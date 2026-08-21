@@ -1,0 +1,106 @@
+name: Build Firefox for Android with built-in Parental Control
+
+on:
+  workflow_dispatch:   # زر "Run workflow" يدوي من داخل تبويب Actions على GitHub
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write   # لازم لإنشاء Release يحتوي رابط تنزيل الـ APK
+
+env:
+  ADDON_URL: https://addons.mozilla.org/firefox/downloads/file/4724939/parental_whitelist_control-1.6.0.xpi
+  ADDON_ID: parental-whitelist@control.local
+  ADDON_DIR: mobile/android/fenix/app/src/main/assets/extensions/parental-whitelist-control
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download and unpack the extension into the app
+        run: |
+          mkdir -p "$ADDON_DIR"
+          curl -L -o /tmp/addon.xpi "$ADDON_URL"
+          unzip -o /tmp/addon.xpi -d "$ADDON_DIR"
+          test -f "$ADDON_DIR/manifest.json" && echo "OK: manifest.json found"
+
+      # محاولة تلقائية لربط الإضافة داخل الكود. إذا فشلت (بسبب تغيّر بنية
+      # المصدر منذ كتابة هذا السكربت)، سيتوقف العمل برسالة واضحة، وحينها
+      # الحل هو تعديل سطر واحد يدويًا عبر محرر GitHub في المتصفح (github.dev)
+      # بدون أي تثبيت أيضًا — راجع الدليل المرفق.
+      - name: Auto-wire the built-in extension into Fenix
+        run: |
+          FILE=$(grep -rl "GeckoRuntime.Builder" mobile/android/fenix/app/src/main/java || true)
+          COUNT=$(echo -n "$FILE" | grep -c . || true)
+          if [ -z "$FILE" ] || [ "$COUNT" -ne 1 ]; then
+            echo "::error::تعذّر تحديد الملف تلقائيًا. عدّله يدويًا عبر github.dev (راجع الدليل) ثم أعد تشغيل العملية."
+            exit 1
+          fi
+          echo "الملف: $FILE"
+          python3 - "$FILE" "$ADDON_ID" << 'PYEOF'
+          import sys, re
+          path, addon_id = sys.argv[1], sys.argv[2]
+          with open(path, encoding="utf-8") as f:
+              content = f.read()
+          m = re.search(r'(GeckoRuntime\.Builder.*?\.build\(\))', content, re.S)
+          if not m:
+              print("::error::تعذّر إيجاد نقطة إدراج آمنة.")
+              sys.exit(1)
+          insertion = f'''
+          runtime.webExtensionController.ensureBuiltIn(
+              "resource://android/assets/extensions/parental-whitelist-control/",
+              "{addon_id}"
+          ).accept({{ ext ->
+              // يسمح لها بالعمل داخل نوافذ التصفح الخاص أيضًا، بلا أي واجهة
+              // للمستخدم لإيقاف ذلك (لا يوجد مسار في واجهة Fenix لتغييره لإضافة
+              // مدمجة بهذه الطريقة)
+              runtime.webExtensionController.setAllowedInPrivateBrowsing(ext, true)
+          }})
+          '''
+          idx = m.end()
+          content = content[:idx] + insertion + content[idx:]
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(content)
+          print("تم التعديل:", path)
+          PYEOF
+
+      - name: Bootstrap for Android (artifact mode, non-interactive)
+        run: |
+          python3 ./mach --no-interactive bootstrap \
+            --application-choice="GeckoView/Firefox for Android Artifact Mode"
+
+      - name: Apply Android artifact mozconfig
+        run: cp mozconfig-android-artifact .mozconfig
+
+      - name: Build
+        run: ./mach build
+
+      - name: Locate and rename APK
+        run: |
+          apk=$(find obj-android-artifact/gradle/build/mobile/android/fenix/app/outputs/apk -name "*.apk" | head -n1)
+          cp "$apk" ./fenix-parental-control.apk
+
+      - name: Publish APK as a downloadable Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Fenix Parental Control build ${{ github.run_number }}
+          files: fenix-parental-control.apk
