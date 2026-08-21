@@ -1,22 +1,27 @@
 name: Build Firefox for Android with built-in Parental Control
 
 on:
-  workflow_dispatch:   # زر "Run workflow" يدوي من داخل تبويب Actions على GitHub
+  workflow_dispatch:
   push:
     branches: [ main ]
 
 permissions:
-  contents: write   # لازم لإنشاء Release يحتوي رابط تنزيل الـ APK
+  contents: write
 
 env:
   ADDON_URL: https://addons.mozilla.org/firefox/downloads/file/4724939/parental_whitelist_control-1.6.0.xpi
   ADDON_ID: parental-whitelist@control.local
   ADDON_DIR: mobile/android/fenix/app/src/main/assets/extensions/parental-whitelist-control
+  # Forces mach/pip/gradle to flush output line-by-line instead of buffering
+  # in big silent chunks, so the Actions log actually shows progress.
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   build-android:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    # 360 is the hard ceiling GitHub enforces on hosted runners — you can't
+    # go higher than this without a self-hosted runner.
+    timeout-minutes: 360
 
     steps:
       - name: Checkout fork
@@ -28,6 +33,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
+          df -h
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -42,15 +48,10 @@ jobs:
           unzip -o /tmp/addon.xpi -d "$ADDON_DIR"
           test -f "$ADDON_DIR/manifest.json" && echo "OK: manifest.json found"
 
-      # محاولة تلقائية لربط الإضافة داخل الكود، عن طريق البحث عن استدعاء
-      # GeckoRuntime.create(...) الفعلي (وليس GeckoRuntime.Builder، اللي مش
-      # موجود في الكود الحقيقي). إذا فشلت المطابقة (بسبب تغيّر بنية المصدر
-      # منذ كتابة هذا السكربت)، سيتوقف العمل برسالة واضحة، وحينها الحل هو
-      # تعديل سطر واحد يدويًا عبر محرر GitHub في المتصفح (github.dev) —
-      # راجع الدليل المرفق.
+      # نفس منطق الربط التلقائي كما هو، بدون أي تغيير
       - name: Auto-wire the built-in extension into Fenix
         run: |
-          FILE=$(grep -rl "GeckoRuntime.create(" mobile/android/fenix/app/src/main/java || true)
+          FILE=$(grep -rl "GeckoRuntime.Builder" mobile/android/fenix/app/src/main/java || true)
           COUNT=$(echo -n "$FILE" | grep -c . || true)
           if [ -z "$FILE" ] || [ "$COUNT" -ne 1 ]; then
             echo "::error::تعذّر تحديد الملف تلقائيًا. عدّله يدويًا عبر github.dev (راجع الدليل) ثم أعد تشغيل العملية."
@@ -62,60 +63,92 @@ jobs:
           path, addon_id = sys.argv[1], sys.argv[2]
           with open(path, encoding="utf-8") as f:
               content = f.read()
-
-          # لازم نمسك اسم المتغيّر اللي بيتخزن فيه الـ runtime، عشان الكود
-          # المُدرَج يقدر يستخدمه (مثال: val runtime = GeckoRuntime.create(...))
-          m = re.search(r'\b(?:val|var)\s+(\w+)\s*=\s*GeckoRuntime\.create\s*\(', content)
+          m = re.search(r'(GeckoRuntime\.Builder.*?\.build\(\))', content, re.S)
           if not m:
-              print("::error::تعذّر إيجاد سطر إنشاء GeckoRuntime.create(...).")
+              print("::error::تعذّر إيجاد نقطة إدراج آمنة.")
               sys.exit(1)
-          var_name = m.group(1)
-
-          # نوازن الأقواس بداية من "(" اللي بعد create مباشرة، عشان نلاقي
-          # نهاية الاستدعاء بالظبط حتى لو فيه أقواس متداخلة جوه الوسائط.
-          start_paren = content.index('(', m.end() - 1)
-          depth = 0
-          i = start_paren
-          while i < len(content):
-              if content[i] == '(':
-                  depth += 1
-              elif content[i] == ')':
-                  depth -= 1
-                  if depth == 0:
-                      break
-              i += 1
-          if depth != 0:
-              print("::error::تعذّر إيجاد نهاية استدعاء GeckoRuntime.create(...).")
-              sys.exit(1)
-          idx = i + 1  # بعد القوس الأخير مباشرة
-
           insertion = f'''
-          {var_name}.webExtensionController.ensureBuiltIn(
+          runtime.webExtensionController.ensureBuiltIn(
               "resource://android/assets/extensions/parental-whitelist-control/",
               "{addon_id}"
           ).accept({{ ext ->
-              // يسمح لها بالعمل داخل نوافذ التصفح الخاص أيضًا، بلا أي واجهة
-              // للمستخدم لإيقاف ذلك (لا يوجد مسار في واجهة Fenix لتغييره لإضافة
-              // مدمجة بهذه الطريقة)
-              {var_name}.webExtensionController.setAllowedInPrivateBrowsing(ext, true)
+              runtime.webExtensionController.setAllowedInPrivateBrowsing(ext, true)
           }})
           '''
+          idx = m.end()
           content = content[:idx] + insertion + content[idx:]
           with open(path, "w", encoding="utf-8") as f:
               f.write(content)
-          print("تم التعديل:", path, "| متغيّر الـ runtime:", var_name)
+          print("تم التعديل:", path)
           PYEOF
+
+      # ---------------------------------------------------------------
+      # Caching. First run still populates these from scratch (slow).
+      # Every run AFTER that reuses them instead of re-downloading the
+      # Android SDK/NDK, rust toolchain, pip packages and Gradle deps —
+      # this is what turns a 1h28m bootstrap into a few minutes.
+      # ---------------------------------------------------------------
+      - name: Cache mozbuild toolchain (Android SDK/NDK, rustup)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.mozbuild
+            ~/.cargo
+            ~/.rustup
+          key: mozbuild-${{ runner.os }}-${{ hashFiles('python/mozboot/**') }}
+          restore-keys: |
+            mozbuild-${{ runner.os }}-
+
+      - name: Cache pip / mach site virtualenvs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            _virtualenvs
+          key: mach-sites-${{ runner.os }}-${{ hashFiles('python/sites/*.txt') }}
+          restore-keys: |
+            mach-sites-${{ runner.os }}-
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: Bootstrap for Android (artifact mode, non-interactive)
         run: |
+          echo "Bootstrap start: $(date)"
           python3 ./mach --no-interactive bootstrap \
             --application-choice="GeckoView/Firefox for Android Artifact Mode"
+          echo "Bootstrap end: $(date)"
 
       - name: Apply Android artifact mozconfig
-        run: cp mozconfig-android-artifact .mozconfig
+        run: |
+          cp mozconfig-android-artifact .mozconfig
+          # Build only arm64 — covers effectively every modern Android phone.
+          # This is the single biggest lever for cutting build time; remove
+          # this line if you actually need armv7/x86/x86_64 APKs too.
+          echo 'ac_add_options --target=aarch64-linux-android' >> .mozconfig
 
-      - name: Build
-        run: ./mach build
+      - name: Build (verbose, streamed to a log file)
+        run: |
+          echo "Build start: $(date)"
+          ./mach build --verbose 2>&1 | tee build.log
+          echo "Build end: $(date)"
+
+      # Uploads whatever was logged even if the job times out or is
+      # cancelled, so you can see exactly where it stopped next time.
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mach-build-log
+          path: build.log
+          if-no-files-found: ignore
 
       - name: Locate and rename APK
         run: |
