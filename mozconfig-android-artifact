@@ -1,0 +1,12 @@
+# Firefox for Android (Fenix) — artifact mode.
+# Fetches a prebuilt GeckoView engine instead of compiling Gecko's C++/Rust
+# from scratch, so this only builds the Kotlin/Java app layer. Use this
+# UNLESS you're also patching native Gecko code, not just the app or the
+# bundled extension.
+
+ac_add_options --enable-project=mobile/android
+ac_add_options --enable-artifact-builds
+ac_add_options --disable-tests
+
+mk_add_options MOZ_OBJDIR=./obj-android-artifact
+mk_add_options AUTOCLOBBER=1
