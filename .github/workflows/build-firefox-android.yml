@@ -42,13 +42,15 @@ jobs:
           unzip -o /tmp/addon.xpi -d "$ADDON_DIR"
           test -f "$ADDON_DIR/manifest.json" && echo "OK: manifest.json found"
 
-      # محاولة تلقائية لربط الإضافة داخل الكود. إذا فشلت (بسبب تغيّر بنية
-      # المصدر منذ كتابة هذا السكربت)، سيتوقف العمل برسالة واضحة، وحينها
-      # الحل هو تعديل سطر واحد يدويًا عبر محرر GitHub في المتصفح (github.dev)
-      # بدون أي تثبيت أيضًا — راجع الدليل المرفق.
+      # محاولة تلقائية لربط الإضافة داخل الكود، عن طريق البحث عن استدعاء
+      # GeckoRuntime.create(...) الفعلي (وليس GeckoRuntime.Builder، اللي مش
+      # موجود في الكود الحقيقي). إذا فشلت المطابقة (بسبب تغيّر بنية المصدر
+      # منذ كتابة هذا السكربت)، سيتوقف العمل برسالة واضحة، وحينها الحل هو
+      # تعديل سطر واحد يدويًا عبر محرر GitHub في المتصفح (github.dev) —
+      # راجع الدليل المرفق.
       - name: Auto-wire the built-in extension into Fenix
         run: |
-          FILE=$(grep -rl "GeckoRuntime.Builder" mobile/android/fenix/app/src/main/java || true)
+          FILE=$(grep -rl "GeckoRuntime.create(" mobile/android/fenix/app/src/main/java || true)
           COUNT=$(echo -n "$FILE" | grep -c . || true)
           if [ -z "$FILE" ] || [ "$COUNT" -ne 1 ]; then
             echo "::error::تعذّر تحديد الملف تلقائيًا. عدّله يدويًا عبر github.dev (راجع الدليل) ثم أعد تشغيل العملية."
@@ -60,26 +62,48 @@ jobs:
           path, addon_id = sys.argv[1], sys.argv[2]
           with open(path, encoding="utf-8") as f:
               content = f.read()
-          m = re.search(r'(GeckoRuntime\.Builder.*?\.build\(\))', content, re.S)
+
+          # لازم نمسك اسم المتغيّر اللي بيتخزن فيه الـ runtime، عشان الكود
+          # المُدرَج يقدر يستخدمه (مثال: val runtime = GeckoRuntime.create(...))
+          m = re.search(r'\b(?:val|var)\s+(\w+)\s*=\s*GeckoRuntime\.create\s*\(', content)
           if not m:
-              print("::error::تعذّر إيجاد نقطة إدراج آمنة.")
+              print("::error::تعذّر إيجاد سطر إنشاء GeckoRuntime.create(...).")
               sys.exit(1)
+          var_name = m.group(1)
+
+          # نوازن الأقواس بداية من "(" اللي بعد create مباشرة، عشان نلاقي
+          # نهاية الاستدعاء بالظبط حتى لو فيه أقواس متداخلة جوه الوسائط.
+          start_paren = content.index('(', m.end() - 1)
+          depth = 0
+          i = start_paren
+          while i < len(content):
+              if content[i] == '(':
+                  depth += 1
+              elif content[i] == ')':
+                  depth -= 1
+                  if depth == 0:
+                      break
+              i += 1
+          if depth != 0:
+              print("::error::تعذّر إيجاد نهاية استدعاء GeckoRuntime.create(...).")
+              sys.exit(1)
+          idx = i + 1  # بعد القوس الأخير مباشرة
+
           insertion = f'''
-          runtime.webExtensionController.ensureBuiltIn(
+          {var_name}.webExtensionController.ensureBuiltIn(
               "resource://android/assets/extensions/parental-whitelist-control/",
               "{addon_id}"
           ).accept({{ ext ->
               // يسمح لها بالعمل داخل نوافذ التصفح الخاص أيضًا، بلا أي واجهة
               // للمستخدم لإيقاف ذلك (لا يوجد مسار في واجهة Fenix لتغييره لإضافة
               // مدمجة بهذه الطريقة)
-              runtime.webExtensionController.setAllowedInPrivateBrowsing(ext, true)
+              {var_name}.webExtensionController.setAllowedInPrivateBrowsing(ext, true)
           }})
           '''
-          idx = m.end()
           content = content[:idx] + insertion + content[idx:]
           with open(path, "w", encoding="utf-8") as f:
               f.write(content)
-          print("تم التعديل:", path)
+          print("تم التعديل:", path, "| متغيّر الـ runtime:", var_name)
           PYEOF
 
       - name: Bootstrap for Android (artifact mode, non-interactive)
