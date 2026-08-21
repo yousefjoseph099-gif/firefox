@@ -185,9 +185,28 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
+      # ملاحظة: المسار الثابت السابق كان يفترض بنية مجلدات غير صحيحة
+      # (كان ناقصًا /build/، وهو المكان القياسي الذي يضع فيه Gradle
+      # مخرجات الـ APK). بدلًا من تخمين مسار ثابت آخر قد يكون خاطئًا
+      # أيضًا بسبب اختلاف اسم الـ variant، نبحث الآن في كامل مجلد
+      # obj-android-artifact ونطبع كل ما نجده، لتشخيص فوري بدل فشل أعمى.
       - name: Locate and rename APK
         run: |
-          apk=$(find obj-android-artifact/gradle/build/mobile/android/fenix/app/outputs/apk -name "*.apk" | head -n1)
+          echo "Searching for APK files under obj-android-artifact..."
+          mapfile -t apks < <(find obj-android-artifact -name "*.apk" -not -path "*/androidTest/*" 2>/dev/null)
+          if [ ${#apks[@]} -eq 0 ]; then
+            echo "::error::لم يتم العثور على أي ملف APK."
+            echo "Listing any 'outputs' directories for diagnosis:"
+            find obj-android-artifact -type d -iname "outputs" 2>/dev/null | while read -r d; do
+              echo "--- $d ---"
+              find "$d" -maxdepth 4
+            done
+            exit 1
+          fi
+          echo "APK(s) found:"
+          printf '%s\n' "${apks[@]}"
+          apk="${apks[0]}"
+          echo "Using: $apk"
           cp "$apk" ./fenix-parental-control.apk
 
       - name: Publish APK as a downloadable Release
