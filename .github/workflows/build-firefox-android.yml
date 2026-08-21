@@ -24,10 +24,15 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      # fetch-depth كان 1 سابقًا، وهذا يمنع "mach artifact install" من
+      # إيجاد أي التزام (commit) بنته أتمتة موزيلا فعليًا، لأنه لا توجد
+      # أي تاريخ محلي للبحث فيه سوى القمة نفسها — وهو بالضبط سبب خطأ
+      # "Tried 2 pushheads, no built artifacts found". رفع العمق إلى
+      # 100 يمنح mach فرصة إيجاد أقرب مراجعة معروفة لموزيلا.
       - name: Checkout fork
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 100
 
       - name: Free up disk space
         run: |
