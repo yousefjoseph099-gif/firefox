@@ -175,22 +175,30 @@ jobs:
           echo "Build end: $(date)"
           exit $STATUS
 
-      # ملاحظة: هذه خطوة جديدة. ./mach build وحده لا يبني Fenix إطلاقًا —
-      # حسب توثيق موزيلا نفسه، Fenix "منتج نهائي" منفصل يُبنى عبر Gradle
-      # الخاص به بعد mach build، وليس جزءًا من أهداف moz.build العادية
-      # (التي تشمل geckoview وgeckoview_example وtest_runner فقط، وهذا
-      # بالضبط ما ظهر في السجلّ السابق). إذا كان اسم المهمة المخمَّن هنا
-      # خاطئًا، تطبع الخطوة قائمة المشاريع والمهام الفعلية بدل الفشل الأعمى.
+      # ملاحظة: تم تصحيح اسم المهمة هنا. الشجرة لا تحتوي مشروعًا فرعيًا
+      # اسمه ':fenix:app' — بل مشروع ':fenix' نفسه هو تطبيق أندرويد
+      # ('com.android.application') ومجلده مضبوط مباشرةً على
+      # mobile/android/fenix/app في settings.gradle الجذري:
+      #   include ':fenix'
+      #   project(':fenix').projectDir = .../mobile/android/fenix/app
+      # وهذا مؤكَّد أيضًا من مخرجات "./mach gradle projects" في التشغيلة
+      # السابقة: project ':fenix' - /mobile/android/fenix/app
+      # لذلك اسم المهمة الصحيح هو 'fenix:assembleDebug'، وليس
+      # 'fenix:app:assembleDebug' (الذي فشل بخطأ "project 'app' not
+      # found in project ':fenix'"). لا توجد نكهات إنتاج (product
+      # flavors) معرّفة في app/build.gradle، فقط أنواع بناء (debug,
+      # nightly, beta, release, benchmark) — لذا 'assembleDebug' وحدها
+      # كافية دون أي بادئة نكهة.
       - name: Build Fenix (Gradle)
         run: |
           set -o pipefail
           echo "Build Fenix start: $(date)" | tee -a build.log
-          if ./mach gradle fenix:app:assembleDebug --stacktrace 2>&1 | tee -a build.log; then
+          if ./mach gradle fenix:assembleDebug --stacktrace 2>&1 | tee -a build.log; then
             echo "Build Fenix end: $(date)" | tee -a build.log
           else
             STATUS=$?
             {
-              echo "::warning::فشلت fenix:app:assembleDebug. عرض المشاريع الفعلية المتاحة:"
+              echo "::warning::فشلت fenix:assembleDebug. عرض المشاريع الفعلية المتاحة:"
               ./mach gradle projects 2>&1 || true
               echo "عرض كل مهام assemble المتاحة فعليًا:"
               ./mach gradle tasks --all 2>&1 | grep -i assemble || true
