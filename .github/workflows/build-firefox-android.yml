@@ -53,9 +53,21 @@ jobs:
           unzip -o /tmp/addon.xpi -d "$ADDON_DIR"
           test -f "$ADDON_DIR/manifest.json" && echo "OK: manifest.json found"
 
-      # ملاحظة: تم تحديث هذه الخطوة — البحث الآن عن الملف بالاسم
-      # (GeckoProvider.kt) بدلًا من نص برمجي قديم لم يعد موجودًا في
-      # الشيفرة الحالية، مع طباعة الفرق (diff) للتحقق البصري.
+      # ملاحظة: تم إصلاح هذه الخطوة بعد فشل حقيقي في compileDebugKotlin.
+      # الإدراج القديم كان يستدعي `runtime.webExtensionController` — لكن
+      # `runtime` في GeckoProvider.kt هو حقل مستوى-الكلاس النوعي المُحتمل
+      # قيمته null (`private var runtime: GeckoRuntime? = null`) ولا
+      # يُسنَد إلا بعد عودة الدالة، وليس هو نفس الغرض الذي أُنشئ للتو عند
+      # نقطة الإدراج. القيمة الصحيحة غير القابلة لـ null في تلك النقطة
+      # هي المتغيّر المحلي `geckoRuntime` من:
+      #   val geckoRuntime = GeckoRuntime.create(context, runtimeSettings)
+      # كما أن `.accept { ext -> ... }` يُعيد `WebExtension?` قابلة لـ
+      # null فعليًا (نتائج GeckoResult غير المتزامنة قد تكتمل بـ null
+      # حتى مع معامل نوع غير قابل لـ null)، لذا يلزم فحصها بأمان قبل
+      # تمريرها إلى setAllowedInPrivateBrowsing التي تتطلب قيمة غير null.
+      # هذا الإصلاح يستهدف تحديدًا شكل الشيفرة الحالي في هذا المستودع
+      # (GeckoRuntime.create مُسندة إلى val اسمه geckoRuntime) — إذا
+      # أعاد موزيلا تسمية هذا المتغيّر مستقبلًا فسيلزم تحديث هذا الاسم هنا.
       - name: Auto-wire the built-in extension into Fenix
         run: |
           FILE=$(find mobile/android/fenix -name "GeckoProvider.kt" | head -n1)
@@ -76,11 +88,13 @@ jobs:
               print("::error::تعذّر إيجاد نقطة إدراج آمنة في GeckoProvider.kt.")
               sys.exit(1)
           insertion = f'''
-          runtime.webExtensionController.ensureBuiltIn(
+          geckoRuntime.webExtensionController.ensureBuiltIn(
               "resource://android/assets/extensions/parental-whitelist-control/",
               "{addon_id}"
           ).accept({{ ext ->
-              runtime.webExtensionController.setAllowedInPrivateBrowsing(ext, true)
+              ext?.let {{ extension ->
+                  geckoRuntime.webExtensionController.setAllowedInPrivateBrowsing(extension, true)
+              }}
           }})
           '''
           idx = m.end()
