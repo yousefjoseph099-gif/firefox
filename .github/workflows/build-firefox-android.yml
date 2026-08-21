@@ -190,20 +190,21 @@ jobs:
       # مخرجات الـ APK). بدلًا من تخمين مسار ثابت آخر قد يكون خاطئًا
       # أيضًا بسبب اختلاف اسم الـ variant، نبحث الآن في كامل مجلد
       # obj-android-artifact ونطبع كل ما نجده، لتشخيص فوري بدل فشل أعمى.
+      # ملاحظة: البحث السابق كان واسعًا جدًا — --enable-project=mobile/android
+      # يبني كل التطبيقات التجريبية المرفقة مع GeckoView أيضًا (مثل
+      # MessagingExample)، وليس Fenix فقط. لذلك أضفنا شرط المسار */fenix/*
+      # حتى لا يلتقط أول ملف APK عشوائي، بل تحديدًا APK الخاص بـ Fenix.
       - name: Locate and rename APK
         run: |
-          echo "Searching for APK files under obj-android-artifact..."
-          mapfile -t apks < <(find obj-android-artifact -name "*.apk" -not -path "*/androidTest/*" 2>/dev/null)
+          echo "Searching for the Fenix APK under obj-android-artifact..."
+          mapfile -t apks < <(find obj-android-artifact -name "*.apk" -path "*/fenix/*" -not -path "*/androidTest/*" 2>/dev/null)
           if [ ${#apks[@]} -eq 0 ]; then
-            echo "::error::لم يتم العثور على أي ملف APK."
-            echo "Listing any 'outputs' directories for diagnosis:"
-            find obj-android-artifact -type d -iname "outputs" 2>/dev/null | while read -r d; do
-              echo "--- $d ---"
-              find "$d" -maxdepth 4
-            done
+            echo "::error::لم يتم العثور على أي ملف APK خاص بـ Fenix."
+            echo "All APKs found anywhere in the tree (for diagnosis):"
+            find obj-android-artifact -name "*.apk" 2>/dev/null
             exit 1
           fi
-          echo "APK(s) found:"
+          echo "Fenix APK(s) found:"
           printf '%s\n' "${apks[@]}"
           apk="${apks[0]}"
           echo "Using: $apk"
