@@ -175,6 +175,29 @@ jobs:
           echo "Build end: $(date)"
           exit $STATUS
 
+      # ملاحظة: هذه خطوة جديدة. ./mach build وحده لا يبني Fenix إطلاقًا —
+      # حسب توثيق موزيلا نفسه، Fenix "منتج نهائي" منفصل يُبنى عبر Gradle
+      # الخاص به بعد mach build، وليس جزءًا من أهداف moz.build العادية
+      # (التي تشمل geckoview وgeckoview_example وtest_runner فقط، وهذا
+      # بالضبط ما ظهر في السجلّ السابق). إذا كان اسم المهمة المخمَّن هنا
+      # خاطئًا، تطبع الخطوة قائمة المشاريع والمهام الفعلية بدل الفشل الأعمى.
+      - name: Build Fenix (Gradle)
+        run: |
+          set -o pipefail
+          echo "Build Fenix start: $(date)" | tee -a build.log
+          if ./mach gradle fenix:app:assembleDebug --stacktrace 2>&1 | tee -a build.log; then
+            echo "Build Fenix end: $(date)" | tee -a build.log
+          else
+            STATUS=$?
+            {
+              echo "::warning::فشلت fenix:app:assembleDebug. عرض المشاريع الفعلية المتاحة:"
+              ./mach gradle projects 2>&1 || true
+              echo "عرض كل مهام assemble المتاحة فعليًا:"
+              ./mach gradle tasks --all 2>&1 | grep -i assemble || true
+            } | tee -a build.log
+            exit $STATUS
+          fi
+
       # يرفع السجلّ حتى لو انتهت المهلة أو أُلغيت المهمة، حتى تعرف
       # بالضبط أين توقفت في المرة القادمة.
       - name: Upload build log
