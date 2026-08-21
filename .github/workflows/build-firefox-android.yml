@@ -53,6 +53,29 @@ jobs:
           unzip -o /tmp/addon.xpi -d "$ADDON_DIR"
           test -f "$ADDON_DIR/manifest.json" && echo "OK: manifest.json found"
 
+      # ملاحظة: خطوة جديدة. نوع البناء debug (المستخدَم فعليًا في
+      # fenix:assembleDebug) لا يملك ملف تجاوز خاص به لاسم التطبيق، على
+      # عكس beta/nightly/release التي يملك كل منها ملف
+      # src/<variant>/res/values/static_strings.xml مستقلًا بقيمة
+      # "Firefox Beta" / "Firefox Nightly" / "Firefox". لذلك يسقط debug
+      # تلقائيًا إلى القيمة الافتراضية في src/main/res/values/static_strings.xml
+      # وهي حرفيًا "Firefox Fenix" — وهذا هو اسم التطبيق الذي يظهر فعليًا
+      # على الهاتف. هذه الخطوة تضيف نفس نوع ملف التجاوز، بنفس نمط الملفات
+      # الموجودة أصلًا في المستودع، مقصورًا على نوع البناء debug فقط —
+      # لا شيء آخر يتغيّر (main وباقي الأنواع تبقى كما هي).
+      - name: Brand the debug build as "Firefox" instead of "Firefox Fenix"
+        run: |
+          DIR="mobile/android/fenix/app/src/debug/res/values"
+          mkdir -p "$DIR"
+          cat > "$DIR/static_strings.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name" translatable="false">Firefox</string>
+          </resources>
+          EOF
+          echo "Wrote $DIR/static_strings.xml:"
+          cat "$DIR/static_strings.xml"
+
       # ملاحظة: تم إصلاح هذه الخطوة بعد فشل حقيقي في compileDebugKotlin.
       # الإدراج القديم كان يستدعي `runtime.webExtensionController` — لكن
       # `runtime` في GeckoProvider.kt هو حقل مستوى-الكلاس النوعي المُحتمل
@@ -239,10 +262,21 @@ jobs:
       # يبني كل التطبيقات التجريبية المرفقة مع GeckoView أيضًا (مثل
       # MessagingExample)، وليس Fenix فقط. لذلك أضفنا شرط المسار */fenix/*
       # حتى لا يلتقط أول ملف APK عشوائي، بل تحديدًا APK الخاص بـ Fenix.
+      #
+      # ملاحظة إضافية — إصلاح جوهري: app/build.gradle يعرّف splits.abi
+      # بثلاث معماريات: armeabi-v7a (32-بت، قديمة)، arm64-v8a (64-بت،
+      # الحديثة التي تستخدمها كل هواتف أندرويد تقريبًا اليوم)، وx86_64.
+      # لكن mozconfig-android-artifact يبني الكود الأصلي (native) لمعمارية
+      # aarch64-linux-android فقط. النتيجة: Gradle يُنتج فعليًا 3 ملفات
+      # APK منفصلة، لكن ملفي armeabi-v7a وx86_64 لا يحتويان مكتبة Gecko
+      # الأصلية على الإطلاق (لأننا لم نبنِ لهما) — أي أنهما معطوبان. أخذ
+      # "${apks[0]}" (الترتيب الأول كيفما جاء من find، غير مضمون) كان قد
+      # يلتقط بالضبط أحد هذين الملفين المعطوبين بدل نسخة arm64-v8a
+      # الفعلية العاملة. الآن نُفلتر صراحةً على arm64-v8a فقط.
       - name: Locate and rename APK
         run: |
           echo "Searching for the Fenix APK under obj-android-artifact..."
-          mapfile -t apks < <(find obj-android-artifact -name "*.apk" -path "*/fenix/*" -not -path "*/androidTest/*" 2>/dev/null)
+          mapfile -t apks < <(find obj-android-artifact -iname "*.apk" -path "*/fenix/*" -not -path "*/androidTest/*" 2>/dev/null)
           if [ ${#apks[@]} -eq 0 ]; then
             echo "::error::لم يتم العثور على أي ملف APK خاص بـ Fenix."
             echo "All APKs found anywhere in the tree (for diagnosis):"
@@ -251,8 +285,23 @@ jobs:
           fi
           echo "Fenix APK(s) found:"
           printf '%s\n' "${apks[@]}"
-          apk="${apks[0]}"
-          echo "Using: $apk"
+
+          apk=""
+          for candidate in "${apks[@]}"; do
+            case "$candidate" in
+              *arm64*)
+                apk="$candidate"
+                break
+                ;;
+            esac
+          done
+
+          if [ -z "$apk" ]; then
+            echo "::error::لم يتم العثور على نسخة arm64-v8a (64-بت) من الـ APK بين الملفات أعلاه."
+            exit 1
+          fi
+
+          echo "Using arm64-v8a (64-bit) build: $apk"
           cp "$apk" ./fenix-parental-control.apk
 
       - name: Publish APK as a downloadable Release
