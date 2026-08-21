@@ -19,8 +19,8 @@ env:
 jobs:
   build-android:
     runs-on: ubuntu-latest
-    # 360 is the hard ceiling GitHub enforces on hosted runners — you can't
-    # go higher than this without a self-hosted runner.
+    # 360 minutes is the hard ceiling GitHub enforces on hosted runners —
+    # you cannot go higher than this without a self-hosted runner.
     timeout-minutes: 360
 
     steps:
@@ -48,7 +48,9 @@ jobs:
           unzip -o /tmp/addon.xpi -d "$ADDON_DIR"
           test -f "$ADDON_DIR/manifest.json" && echo "OK: manifest.json found"
 
-      # نفس منطق الربط التلقائي كما هو، بدون أي تغيير
+      # ملاحظة: تم تحديث هذه الخطوة — البحث الآن عن الملف بالاسم
+      # (GeckoProvider.kt) بدلًا من نص برمجي قديم لم يعد موجودًا في
+      # الشيفرة الحالية، مع طباعة الفرق (diff) للتحقق البصري.
       - name: Auto-wire the built-in extension into Fenix
         run: |
           FILE=$(find mobile/android/fenix -name "GeckoProvider.kt" | head -n1)
@@ -62,8 +64,8 @@ jobs:
           path, addon_id = sys.argv[1], sys.argv[2]
           with open(path, encoding="utf-8") as f:
               content = f.read()
-          # Match either the modern GeckoRuntime.create(...) call or the
-          # older GeckoRuntime.Builder()....build() pattern, whichever is present.
+          # يطابق إما GeckoRuntime.create(...) الحديثة أو نمط
+          # .Builder()....build() الأقدم، أيهما موجودًا فعليًا.
           m = re.search(r'(GeckoRuntime\.create\([^)]*\))|(GeckoRuntime\.Builder.*?\.build\(\))', content, re.S)
           if not m:
               print("::error::تعذّر إيجاد نقطة إدراج آمنة في GeckoProvider.kt.")
@@ -129,22 +131,47 @@ jobs:
             --application-choice="GeckoView/Firefox for Android Artifact Mode"
           echo "Bootstrap end: $(date)"
 
+      # ملاحظة: تم تغيير هذه الخطوة بالكامل. بدلًا من نسخ الملف إلى
+      # .mozconfig (وهو ما تعارض مع ملف mozconfig آخر موجود مسبقًا في
+      # الشجرة وسبّب خطأ "Multiple default mozconfig files present")،
+      # نُنشئ ملفًا بمسار مخصص ونوجّه إليه عبر متغيّر البيئة MOZCONFIG،
+      # ما يتجاوز آلية الاكتشاف التلقائي تمامًا ويمنع تكرار هذا الخطأ.
       - name: Apply Android artifact mozconfig
         run: |
-          cp mozconfig-android-artifact .mozconfig
-          # Build only arm64 — covers effectively every modern Android phone.
-          # This is the single biggest lever for cutting build time; remove
-          # this line if you actually need armv7/x86/x86_64 APKs too.
-          echo 'ac_add_options --target=aarch64-linux-android' >> .mozconfig
+          cat mozconfig-android-artifact > "$GITHUB_WORKSPACE/ci.mozconfig"
+          # بناء arm64 فقط — يغطي فعليًا كل هواتف أندرويد الحديثة.
+          # هذا أكبر عامل لتقليل وقت البناء؛ احذف هذا السطر إذا كنت
+          # فعلًا بحاجة لبناء armv7/x86/x86_64 أيضًا.
+          echo 'ac_add_options --target=aarch64-linux-android' >> "$GITHUB_WORKSPACE/ci.mozconfig"
+          echo "MOZCONFIG=$GITHUB_WORKSPACE/ci.mozconfig" >> "$GITHUB_ENV"
+          echo "Using MOZCONFIG=$GITHUB_WORKSPACE/ci.mozconfig"
+          cat "$GITHUB_WORKSPACE/ci.mozconfig"
 
-      - name: Build (verbose, streamed to a log file)
+      # ملاحظة: تمت إضافة TERM=dumb وخيارات Gradle للطباعة المسطّحة،
+      # لأن الطرفية غير التفاعلية في Actions لا تعرض أشرطة التقدّم
+      # التي يرسمها Gradle عبر رموز \r، فيبدو السجلّ "متجمّدًا" رغم
+      # أن البناء مستمر فعليًا. كما أضفنا نبضة (heartbeat) كل دقيقتين
+      # كدليل حي مستقل عن سلوك أي أداة بناء.
+      - name: Build (verbose, with heartbeat)
+        env:
+          TERM: dumb
+          GRADLE_OPTS: "-Dorg.gradle.console=plain -Dorg.gradle.daemon=false"
         run: |
+          set -o pipefail
           echo "Build start: $(date)"
-          ./mach build --verbose 2>&1 | tee build.log
+          (./mach build --verbose 2>&1 | tee build.log) &
+          BUILD_PID=$!
+          while kill -0 $BUILD_PID 2>/dev/null; do
+            echo "[heartbeat] still building: $(date)"
+            sleep 120
+          done
+          wait $BUILD_PID
+          STATUS=$?
           echo "Build end: $(date)"
+          exit $STATUS
 
-      # Uploads whatever was logged even if the job times out or is
-      # cancelled, so you can see exactly where it stopped next time.
+      # يرفع السجلّ حتى لو انتهت المهلة أو أُلغيت المهمة، حتى تعرف
+      # بالضبط أين توقفت في المرة القادمة.
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
