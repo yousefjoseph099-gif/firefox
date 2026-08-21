@@ -51,10 +51,9 @@ jobs:
       # نفس منطق الربط التلقائي كما هو، بدون أي تغيير
       - name: Auto-wire the built-in extension into Fenix
         run: |
-          FILE=$(grep -rl "GeckoRuntime.Builder" mobile/android/fenix/app/src/main/java || true)
-          COUNT=$(echo -n "$FILE" | grep -c . || true)
-          if [ -z "$FILE" ] || [ "$COUNT" -ne 1 ]; then
-            echo "::error::تعذّر تحديد الملف تلقائيًا. عدّله يدويًا عبر github.dev (راجع الدليل) ثم أعد تشغيل العملية."
+          FILE=$(find mobile/android/fenix -name "GeckoProvider.kt" | head -n1)
+          if [ -z "$FILE" ]; then
+            echo "::error::تعذّر إيجاد GeckoProvider.kt. عدّله يدويًا عبر github.dev (راجع الدليل) ثم أعد تشغيل العملية."
             exit 1
           fi
           echo "الملف: $FILE"
@@ -63,9 +62,11 @@ jobs:
           path, addon_id = sys.argv[1], sys.argv[2]
           with open(path, encoding="utf-8") as f:
               content = f.read()
-          m = re.search(r'(GeckoRuntime\.Builder.*?\.build\(\))', content, re.S)
+          # Match either the modern GeckoRuntime.create(...) call or the
+          # older GeckoRuntime.Builder()....build() pattern, whichever is present.
+          m = re.search(r'(GeckoRuntime\.create\([^)]*\))|(GeckoRuntime\.Builder.*?\.build\(\))', content, re.S)
           if not m:
-              print("::error::تعذّر إيجاد نقطة إدراج آمنة.")
+              print("::error::تعذّر إيجاد نقطة إدراج آمنة في GeckoProvider.kt.")
               sys.exit(1)
           insertion = f'''
           runtime.webExtensionController.ensureBuiltIn(
@@ -81,6 +82,8 @@ jobs:
               f.write(content)
           print("تم التعديل:", path)
           PYEOF
+          echo "----- diff -----"
+          git diff -- "$FILE"
 
       # ---------------------------------------------------------------
       # Caching. First run still populates these from scratch (slow).
