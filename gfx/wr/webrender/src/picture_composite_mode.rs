@@ -174,6 +174,68 @@ impl PictureCompositeMode {
         }
     }
 
+    /// The region of this surface's own space that has to be rasterized in order
+    /// to produce `dest_rect` of its output: the inverse of `get_coverage`.
+    ///
+    /// Larger than `dest_rect` for the modes that sample outside their
+    /// destination. Culling against a rect derived without this would drop
+    /// content that is off-screen itself but visible through a blur or a shadow.
+    pub fn get_required_source_rect(
+        &self,
+        surface: &SurfaceInfo,
+        dest_rect: LayoutRect,
+    ) -> LayoutRect {
+        match self {
+            PictureCompositeMode::Filter(Filter::Blur { width, height, should_inflate, .. }) => {
+                // A blur that doesn't inflate is a backdrop filter: its source is
+                // the captured backdrop rather than primitives drawn into this
+                // surface, and it samples with `BlurEdgeMode::Mirror`, so it
+                // needs nothing from outside `dest_rect`.
+                if *should_inflate {
+                    let (width_factor, height_factor) = surface.clamp_blur_radius(*width, *height);
+
+                    dest_rect.inflate(
+                        width_factor.ceil() * BLUR_SAMPLE_SCALE,
+                        height_factor.ceil() * BLUR_SAMPLE_SCALE,
+                    )
+                } else {
+                    dest_rect
+                }
+            }
+            PictureCompositeMode::Filter(Filter::DropShadows(ref shadows)) => {
+                // Output at a point comes from the surface at that point (the
+                // unshifted copy) and, blurred, from that point less the shadow
+                // offset - the same relationship `get_coverage` walks forwards.
+                let mut rect = dest_rect;
+
+                for shadow in shadows {
+                    let (blur_radius_x, blur_radius_y) = surface.clamp_blur_radius(
+                        shadow.blur_radius,
+                        shadow.blur_radius,
+                    );
+
+                    let shadow_source_rect = dest_rect
+                        .translate(-shadow.offset)
+                        .inflate(
+                            blur_radius_x * BLUR_SAMPLE_SCALE,
+                            blur_radius_y * BLUR_SAMPLE_SCALE,
+                        );
+
+                    rect = rect.union(&shadow_source_rect);
+                }
+
+                rect
+            }
+            PictureCompositeMode::SVGFEGraph(ref filters, _) => {
+                let filters = map_svgfe_subregions(filters, &surface.svgfe_source_map);
+                get_coverage_source_svgfe(&filters, dest_rect)
+            }
+            _ => {
+                dest_rect
+            }
+        }
+    }
+
     pub fn write_gpu_blocks(
         &self,
         gpu_buffers: &mut GpuBufferBuilder,
@@ -269,7 +331,6 @@ pub fn prepare_composite_mode(
     parent_surface_index: SurfaceIndex,
     surface_rects: &SurfaceAllocInfo,
     snapshot: &Option<SnapshotInfo>,
-    can_use_shared_surface: bool,
     frame_context: &FrameBuildingContext,
     frame_state: &mut FrameBuildingState,
     data_stores: &DataStores,
@@ -332,7 +393,7 @@ pub fn prepare_composite_mode(
                         None,
                         clear_color,
                         cmd_buffer_index,
-                        can_use_shared_surface,
+                        true,
                         Some(original_size.round().to_i32()),
                     )
                 ).with_uv_rect_kind(uv_rect_kind)
@@ -369,26 +430,66 @@ pub fn prepare_composite_mode(
 
             let device_rect = surface_rects.clipped;
 
+            let blur_std_deviations: SmallVec<[DeviceSize; 1]> = shadows.iter().map(|shadow| {
+                let (blur_radius_x, blur_radius_y) = surface.clamp_blur_radius(
+                    shadow.blur_radius,
+                    shadow.blur_radius,
+                );
+                DeviceSize::new(
+                    blur_radius_x * surface.local_scale.0 * device_pixel_scale.0,
+                    blur_radius_y * surface.local_scale.1 * device_pixel_scale.0,
+                )
+            }).collect();
+
+            // Align the source to the downscaling grid of the largest blur,
+            // in device space. Otherwise the downscaled pixels move relative to
+            // the content as the blur radius (and so the surface inflation)
+            // changes, and animated shadows visibly pulse.
+            let max_std_deviation = blur_std_deviations
+                .iter()
+                .fold(DeviceSize::zero(), |max, std_dev| max.max(*std_dev));
+            let scale_factor = BlurTask::downscale_factor(device_rect.size(), max_std_deviation);
+            let aligned_rect = DeviceRect::new(
+                (device_rect.min.to_vector() / scale_factor).floor().to_point() * scale_factor,
+                (device_rect.max.to_vector() / scale_factor).ceil().to_point() * scale_factor,
+            );
+            let max_surface_size = frame_context.max_surface_size() as f32;
+            let (task_rect, uv_rect_kind, clear_color, content_size) = if aligned_rect == device_rect ||
+                aligned_rect.width() > max_surface_size ||
+                aligned_rect.height() > max_surface_size
+            {
+                (device_rect, surface_rects.uv_rect_kind, None, None)
+            } else {
+                let uv_rect_kind = calculate_uv_rect_kind(aligned_rect, surface_rects.unclipped);
+                let content_size = (device_rect.max - aligned_rect.min).to_size().to_i32();
+                (aligned_rect, uv_rect_kind, Some(ColorF::TRANSPARENT), Some(content_size))
+            };
+            let task_size = if task_rect == device_rect {
+                surface_rects.task_size
+            } else {
+                task_rect.size().to_i32()
+            };
+
             let cmd_buffer_index = frame_state.cmd_buffers.create_cmd_buffer();
 
             let picture_task_id = frame_state.rg_builder.add().init(
                 RenderTask::new_dynamic(
-                    surface_rects.task_size,
+                    task_size,
                     RenderTaskKind::new_picture(
-                        surface_rects.task_size,
+                        task_size,
                         surface_rects.needs_scissor_rect,
-                        device_rect.min,
+                        task_rect.min,
                         surface_spatial_node_index,
                         raster_spatial_node_index,
                         device_pixel_scale,
                         None,
                         None,
-                        None,
+                        clear_color,
                         cmd_buffer_index,
-                        can_use_shared_surface,
-                        None,
+                        true,
+                        content_size,
                     ),
-                ).with_uv_rect_kind(surface_rects.uv_rect_kind)
+                ).with_uv_rect_kind(uv_rect_kind)
             );
 
             let mut blur_tasks = BlurTaskCache::default();
@@ -396,17 +497,9 @@ pub fn prepare_composite_mode(
             extra_gpu_data.resize(shadows.len(), GpuBufferAddress::INVALID);
 
             let mut blur_render_task_id = picture_task_id;
-            for shadow in shadows {
-                let (blur_radius_x, blur_radius_y) = surface.clamp_blur_radius(
-                    shadow.blur_radius,
-                    shadow.blur_radius,
-                );
-
+            for blur_std_deviation in blur_std_deviations {
                 blur_render_task_id = RenderTask::new_blur(
-                    DeviceSize::new(
-                        blur_radius_x * surface.local_scale.0 * device_pixel_scale.0,
-                        blur_radius_y * surface.local_scale.1 * device_pixel_scale.0,
-                    ),
+                    blur_std_deviation,
                     picture_task_id,
                     frame_state.rg_builder,
                     RenderTargetKind::Color,
@@ -437,28 +530,20 @@ pub fn prepare_composite_mode(
             let map_pic_to_parent = SpaceMapper::new_with_target(
                 parent_surface.surface_spatial_node_index,
                 surface_spatial_node_index,
-                parent_surface.clipping_rect,
+                parent_surface.clipping_rect_in_picture_space(),
                 frame_context.spatial_tree,
             );
             let pic_rect = surface.clipped_local_rect;
-            let pic_in_raster_space = map_pic_to_parent
-                .map(&pic_rect)
-                .expect("bug: unable to map mix-blend content into parent");
+            let backdrop = map_pic_to_parent.map(&pic_rect).and_then(|pic_in_raster_space| {
+                let backdrop_rect = parent_surface.map_to_device_rect(&pic_in_raster_space);
+                backdrop_rect
+                    .intersection(&parent_surface.clipping_rect)
+                    .map(|available_rect| (available_rect, backdrop_rect))
+            });
 
-            let backdrop_rect = pic_in_raster_space;
-            let parent_surface_rect = parent_surface.clipping_rect;
-
-            let readback_task_id = match backdrop_rect.intersection(&parent_surface_rect) {
-                Some(available_rect) => {
-                    let backdrop_rect = parent_surface.map_to_device_rect(
-                        &backdrop_rect,
-                        frame_context.spatial_tree,
-                    );
-
-                    let available_rect = parent_surface.map_to_device_rect(
-                        &available_rect,
-                        frame_context.spatial_tree,
-                    ).round_out();
+            let readback_task_id = match backdrop {
+                Some((available_rect, backdrop_rect)) => {
+                    let available_rect = available_rect.round_out();
 
                     let backdrop_uv = calculate_uv_rect_kind(
                         available_rect,
@@ -514,7 +599,7 @@ pub fn prepare_composite_mode(
                                 None,
                                 None,
                                 cmd_buffer_index,
-                                can_use_shared_surface,
+                                true,
                                 None,
                             )
                         ).with_uv_rect_kind(surface_rects.uv_rect_kind)
@@ -553,7 +638,7 @@ pub fn prepare_composite_mode(
                                 None,
                                 None,
                                 cmd_buffer_index,
-                                can_use_shared_surface,
+                                true,
                                 None,
                             )
                         ).with_uv_rect_kind(surface_rects.uv_rect_kind)
@@ -592,7 +677,7 @@ pub fn prepare_composite_mode(
                                 None,
                                 None,
                                 cmd_buffer_index,
-                                can_use_shared_surface,
+                                true,
                                 None,
                             )
                         ).with_uv_rect_kind(surface_rects.uv_rect_kind)
@@ -632,7 +717,7 @@ pub fn prepare_composite_mode(
                                 None,
                                 None,
                                 cmd_buffer_index,
-                                can_use_shared_surface,
+                                true,
                                 None,
                             )
                         ).with_uv_rect_kind(surface_rects.uv_rect_kind)
@@ -671,7 +756,7 @@ pub fn prepare_composite_mode(
                                 None,
                                 None,
                                 cmd_buffer_index,
-                                can_use_shared_surface,
+                                true,
                                 None,
                             )
                         ).with_uv_rect_kind(surface_rects.uv_rect_kind)
@@ -718,16 +803,11 @@ pub fn prepare_composite_mode(
                         None,
                         None,
                         cmd_buffer_index,
-                        can_use_shared_surface,
+                        true,
                         None,
                     )
                 )
             );
-
-            let subregion_to_device_scale_x = surface_rects.clipped_notsnapped.width() / surface_rects.clipped_local.width();
-            let subregion_to_device_scale_y = surface_rects.clipped_notsnapped.height() / surface_rects.clipped_local.height();
-            let subregion_to_device_offset_x = surface_rects.clipped_notsnapped.min.x - (surface_rects.clipped_local.min.x * subregion_to_device_scale_x).floor();
-            let subregion_to_device_offset_y = surface_rects.clipped_notsnapped.min.y - (surface_rects.clipped_local.min.y * subregion_to_device_scale_y).floor();
 
             let filter_task_id = request_render_task(
                 frame_state,
@@ -745,10 +825,7 @@ pub fn prepare_composite_mode(
                         source_subregion.cast_unit(),
                         target_subregion.cast_unit(),
                         prim_subregion.cast_unit(),
-                        subregion_to_device_scale_x,
-                        subregion_to_device_scale_y,
-                        subregion_to_device_offset_x,
-                        subregion_to_device_offset_y,
+                        surface_rects.picture_to_device,
                     )
                 }
             );
@@ -858,7 +935,10 @@ pub struct SurfaceAllocInfo {
     // Only used for SVGFEGraph currently, this is the source pixels needed to
     // render the pixels in clipped.
     pub source: DeviceRect,
-    // Only used for SVGFEGraph, this is the same as clipped before rounding.
+    // `clipped` before rounding, i.e. the exact device-space image of
+    // `clipped_local`. This is the rect to use where the surface's local ->
+    // device mapping matters rather than the allocated size, which is why it is
+    // what `SurfaceInfo::clipping_rect` is set from.
     pub clipped_notsnapped: DeviceRect,
     pub clipped_local: PictureRect,
     pub uv_rect_kind: UvRectKind,
@@ -867,6 +947,9 @@ pub struct SurfaceAllocInfo {
     // graph is composited in (the surface's spatial node, which for a backdrop
     // filter is the backdrop root). Identity for regular filters.
     pub svgfe_source_map: ScaleOffset,
+    // The surface's picture to device mapping, including any reflection and
+    // the reduced scale if the surface was shrunk to fit `max_surface_size`.
+    pub picture_to_device: ScaleOffset,
 }
 
 /// Map every absolute subregion in an SVGFE filter graph through `map`, moving
@@ -891,42 +974,21 @@ fn map_svgfe_subregions(
     }).collect()
 }
 
-pub fn get_surface_rects(
-    surface_index: SurfaceIndex,
+/// The clipped, unclipped and source local rects of a surface for
+/// `composite_mode`, given the region of it that is needed, `local_clip_rect`.
+fn surface_local_rects(
     composite_mode: &PictureCompositeMode,
-    parent_surface_index: SurfaceIndex,
-    surfaces: &mut [SurfaceInfo],
-    spatial_tree: &SpatialTree,
-    max_surface_size: f32,
-    force_scissor_rect: bool,
-) -> Option<SurfaceAllocInfo> {
-    let parent_surface = &surfaces[parent_surface_index.0];
-
-    let local_to_parent = SpaceMapper::new_with_target(
-        parent_surface.surface_spatial_node_index,
-        surfaces[surface_index.0].surface_spatial_node_index,
-        parent_surface.clipping_rect,
-        spatial_tree,
-    );
-
-    let local_clip_rect = local_to_parent
-        .unmap(&parent_surface.clipping_rect)
-        .unwrap_or(PictureRect::max_rect())
-        .cast_unit();
-
-    let surface = &mut surfaces[surface_index.0];
-
-    let mut svgfe_source_map = ScaleOffset::identity();
-
-    let (clipped_local, unclipped_local, source_local) = match composite_mode {
+    surface: &SurfaceInfo,
+    local_clip_rect: PictureRect,
+) -> Option<(PictureRect, PictureRect, PictureRect)> {
+    Some(match composite_mode {
         PictureCompositeMode::SVGFEGraph(ref filters, _) => {
             // The subregions are authored against the filtered element's
             // spatial node, but the graph is composited in this surface's space
             // (the backdrop root for a backdrop filter). Map them through the
             // relationship computed when the surface was assigned so they line
             // up with the captured source and the output prim.
-            svgfe_source_map = surface.svgfe_source_map;
-            let filters = map_svgfe_subregions(filters, &svgfe_source_map);
+            let filters = map_svgfe_subregions(filters, &surface.svgfe_source_map);
             let filters = &filters;
 
             let prim_subregion = get_coverage_target_svgfe(filters, surface.clipped_local_rect.cast_unit());
@@ -1005,7 +1067,7 @@ pub fn get_surface_rects(
                 None => return None,
             };
 
-            (clipped, unclipped, clipped)
+            (clipped, unclipped.cast_unit(), clipped)
         }
         _ => {
             let surface_origin = surface.clipped_local_rect.min.to_vector().cast_unit();
@@ -1035,54 +1097,111 @@ pub fn get_surface_rects(
 
             (clipped.cast_unit(), unclipped.cast_unit(), clipped.cast_unit())
         }
-    };
+    })
+}
 
-    let (mut clipped, mut unclipped, mut source) = if surface.raster_spatial_node_index != surface.surface_spatial_node_index {
-        assert_eq!(surface.device_pixel_scale.0, 1.0);
+pub fn get_surface_rects(
+    surface_index: SurfaceIndex,
+    composite_mode: &PictureCompositeMode,
+    parent_surface_index: SurfaceIndex,
+    surfaces: &mut [SurfaceInfo],
+    spatial_tree: &SpatialTree,
+    max_surface_size: f32,
+    force_scissor_rect: bool,
+) -> Option<SurfaceAllocInfo> {
+    let parent_surface = &surfaces[parent_surface_index.0];
 
-        let local_to_world = SpaceMapper::new_with_target(
-            spatial_tree.root_reference_frame_index(),
-            surface.surface_spatial_node_index,
-            WorldRect::max_rect(),
-            spatial_tree,
-        );
+    let parent_clipping_rect = parent_surface.clipping_rect_in_picture_space();
 
-        let clipped = local_to_world.map(&clipped_local.cast_unit()).unwrap() * surface.device_pixel_scale;
-        let unclipped = local_to_world.map(&unclipped_local).unwrap() * surface.device_pixel_scale;
-        let source = local_to_world.map(&source_local.cast_unit()).unwrap() * surface.device_pixel_scale;
+    let local_to_parent = SpaceMapper::new_with_target(
+        parent_surface.surface_spatial_node_index,
+        surfaces[surface_index.0].surface_spatial_node_index,
+        parent_clipping_rect,
+        spatial_tree,
+    );
 
-        (clipped, unclipped, source)
+    let local_clip_rect = local_to_parent
+        .unmap(&parent_clipping_rect)
+        .unwrap_or(PictureRect::max_rect())
+        .cast_unit();
+
+    // Without a bound on what can be visible (e.g. under perspective), keep
+    // deciding from the dirty region rather than from the whole surface.
+    let local_culling_rect = if parent_surface.culling_rect == RasterRect::max_rect() {
+        local_clip_rect
     } else {
-        let clipped = clipped_local.cast_unit() * surface.device_pixel_scale;
-        let unclipped = unclipped_local.cast_unit() * surface.device_pixel_scale;
-        let source = source_local.cast_unit() * surface.device_pixel_scale;
-
-        (clipped, unclipped, source)
+        let parent_culling_rect = parent_surface.culling_rect_in_picture_space();
+        SpaceMapper::new_with_target(
+            parent_surface.surface_spatial_node_index,
+            surfaces[surface_index.0].surface_spatial_node_index,
+            parent_culling_rect,
+            spatial_tree,
+        )
+            .unmap(&parent_culling_rect)
+            .unwrap_or(local_clip_rect)
     };
+
+    let surface = &mut surfaces[surface_index.0];
+
+    let mut svgfe_source_map = ScaleOffset::identity();
+
+    if let PictureCompositeMode::SVGFEGraph(..) = composite_mode {
+        svgfe_source_map = surface.svgfe_source_map;
+    }
+
+    let (clipped_local, unclipped_local, source_local) =
+        surface_local_rects(composite_mode, surface, local_clip_rect)?;
+
+    // The scale a surface too large for `max_surface_size` is reduced to must
+    // not depend on the part of it being drawn, which follows the dirty region:
+    // a partial repaint would otherwise draw at a different scale than the rest
+    // of the surface. Decide it from the part that can be visible instead.
+    let (stable_clipped_local, stable_source_local) =
+        surface_local_rects(composite_mode, surface, local_culling_rect)
+            .map_or((clipped_local, source_local), |(clipped, _, source)| (clipped, source));
+
+    let mut clipped = surface.map_to_device_rect(&clipped_local.cast_unit());
+    let mut unclipped = surface.map_to_device_rect(&unclipped_local.cast_unit());
+    let mut source = surface.map_to_device_rect(&source_local.cast_unit());
+
     let mut clipped_snapped = clipped.round_out();
     let mut source_snapped = source.round_out();
+
+    let stable_rects = [stable_clipped_local, stable_source_local];
+    let stable_local_dimension = stable_rects.iter()
+        .fold(0.0f32, |m, r| m.max(r.width()).max(r.height()));
+    let stable_device_dimension = stable_rects.iter()
+        .map(|r| surface.map_to_device_rect(r).round_out())
+        .fold(0.0f32, |m, r| m.max(r.width()).max(r.height()));
 
     let max_dimension =
         clipped_snapped.width().max(
             clipped_snapped.height().max(
                 source_snapped.width().max(
                     source_snapped.height()
-                ))).ceil();
+                ))).max(stable_device_dimension).ceil();
     if max_dimension > max_surface_size {
         let max_dimension =
             clipped_local.width().max(
                 clipped_local.height().max(
                     source_local.width().max(
                         source_local.height()
-                    ))).ceil();
+                    ))).max(stable_local_dimension).ceil();
+        // Child surfaces read `culling_rect`, which is in raster space, so carry
+        // it over to the new raster space (this surface's, at local scale 1).
+        let culling_rect = surface.culling_rect_in_picture_space();
         surface.raster_spatial_node_index = surface.surface_spatial_node_index;
         surface.device_pixel_scale = Scale::new(max_surface_size / max_dimension);
         surface.local_scale = (1.0, 1.0);
+        // The device space this surface rasterizes in just changed, so anything
+        // derived from the old one below has to be re-derived.
+        surface.update_picture_to_device_mapping(spatial_tree);
+        surface.culling_rect = culling_rect.cast_unit();
 
         let add_markers = profiler::thread_is_being_profiled();
         if add_markers {
-            let new_clipped = (clipped_local.cast_unit() * surface.device_pixel_scale).round();
-            let new_source = (source_local.cast_unit() * surface.device_pixel_scale).round();
+            let new_clipped = surface.map_to_device_rect(&clipped_local.cast_unit()).round();
+            let new_source = surface.map_to_device_rect(&source_local.cast_unit()).round();
             profiler::add_text_marker("SurfaceSizeLimited",
                 format!("Surface for {:?} reduced from raster {:?} (source {:?}) to local {:?} (source {:?})",
                     composite_mode.kind(),
@@ -1091,9 +1210,9 @@ pub fn get_surface_rects(
                 Duration::from_secs_f32(new_clipped.width() * new_clipped.height() / 1000000000.0));
         }
 
-        clipped = clipped_local.cast_unit() * surface.device_pixel_scale;
-        unclipped = unclipped_local.cast_unit() * surface.device_pixel_scale;
-        source = source_local.cast_unit() * surface.device_pixel_scale;
+        clipped = surface.map_to_device_rect(&clipped_local.cast_unit());
+        unclipped = surface.map_to_device_rect(&unclipped_local.cast_unit());
+        source = surface.map_to_device_rect(&source_local.cast_unit());
         clipped_snapped = clipped.round();
         source_snapped = source.round();
     }
@@ -1129,6 +1248,7 @@ pub fn get_surface_rects(
         clipped_local,
         uv_rect_kind,
         svgfe_source_map,
+        picture_to_device: surface.picture_to_device,
     })
 }
 

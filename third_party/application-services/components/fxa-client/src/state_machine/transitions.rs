@@ -7,13 +7,13 @@
 //! Each `match` arm reads top-to-bottom as imperative Rust. Use
 //! `.to_state_machine_err(|| target)?` to attach the landing state on failure.
 
-use crate::{Error, FxaEvent, FxaRustAuthState, FxaState};
-
-use super::helpers::{ResultExt, RetryingAccount, StateMachineErr};
+use crate::internal::FirefoxAccount;
+use crate::state_machine::helpers::{ResultExt, StateMachineErr};
+use crate::{AuthorizationStatus, Error, FxaEvent, FxaState};
 
 /// Transition the FSM from `from` given `event`.
 pub fn transition(
-    account: &mut RetryingAccount<'_>,
+    account: &mut FirefoxAccount,
     from: FxaState,
     event: FxaEvent,
 ) -> std::result::Result<FxaState, StateMachineErr> {
@@ -22,15 +22,19 @@ pub fn transition(
 
     match (from, event) {
         // ── From Uninitialized ──────────────────────────────────────────
-        (S::Uninitialized, E::Initialize { device_config }) => match account.get_auth_state() {
-            FxaRustAuthState::Disconnected => Ok(S::Disconnected),
-            FxaRustAuthState::AuthIssues => Ok(S::AuthIssues),
-            FxaRustAuthState::Connected => {
-                match account.finish_initialize(&device_config.capabilities) {
-                    Ok(()) => Ok(S::Connected),
-                    Err(cause) => Err(StateMachineErr::new(cause, S::AuthIssues)),
-                }
+        (S::Uninitialized, E::Initialize { device_config }) => match account.get_initial_state() {
+            S::AuthIssues => Ok(S::AuthIssues),
+            S::Connected => {
+                // For connected accounts, rerun ensure_capabilities() since it's possible the
+                // capabilities have changed since the last run -- for example because the user
+                // upgraded Firefox.
+                account
+                    .ensure_capabilities(&device_config.capabilities)
+                    // TODO(bug 2070265): stay in the connected state on network and other expected errors.
+                    .to_state_machine_err(|| S::AuthIssues)?;
+                Ok(S::Connected)
             }
+            state => Ok(state),
         },
 
         // ── From Disconnected ───────────────────────────────────────────
@@ -48,7 +52,7 @@ pub fn transition(
                 .to_state_machine_err(|| S::Disconnected)?;
             Ok(S::Authenticating {
                 oauth_url,
-                initial_state: FxaRustAuthState::Disconnected,
+                initial_state: Box::new(S::Disconnected),
             })
         }
         (
@@ -66,7 +70,7 @@ pub fn transition(
                 .to_state_machine_err(|| S::Disconnected)?;
             Ok(S::Authenticating {
                 oauth_url,
-                initial_state: FxaRustAuthState::Disconnected,
+                initial_state: Box::new(S::Disconnected),
             })
         }
 
@@ -74,19 +78,31 @@ pub fn transition(
         (S::Authenticating { initial_state, .. }, E::CompleteOAuthFlow { code, state }) => {
             account
                 .complete_oauth_flow(&code, &state)
-                .to_state_machine_err(|| initial_state.into())?;
+                .to_state_machine_err(|| (*initial_state).clone())?;
 
             // Initial state was Connected: device is already initialized, skip the call.
-            if !matches!(initial_state, FxaRustAuthState::Connected) {
-                let dc = account.device_config().clone();
+            if !matches!(*initial_state, S::Connected) {
+                let dc = account.device_config.clone().expect(
+                    "device_config must be set before transition runs (Initialize event seeds it)",
+                );
+
                 account
                     .initialize_device(&dc.name, dc.device_type, &dc.capabilities)
-                    .to_state_machine_err(|| FxaState::Disconnected)?;
+                    // Move to `Disconnected` if `initialize_device` fails since that means we
+                    // didn't register our device name and there's no recovery path to register it
+                    // in the future.  Failures should be unlikely at this point since we just made
+                    // a bunch of successful network requests.
+                    //
+                    // https://bugzilla.mozilla.org/show_bug.cgi?id=2092191
+                    .to_state_machine_err(|| {
+                        account.disconnect();
+                        FxaState::Disconnected
+                    })?;
             }
 
             Ok(S::Connected)
         }
-        (S::Authenticating { initial_state, .. }, E::CancelOAuthFlow) => Ok(initial_state.into()),
+        (S::Authenticating { initial_state, .. }, E::CancelOAuthFlow) => Ok(*initial_state),
         (S::Authenticating { .. }, E::Disconnect) => {
             account.disconnect();
             Ok(S::Disconnected)
@@ -102,7 +118,7 @@ pub fn transition(
             let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
             let oauth_url = account
                 .begin_oauth_flow(&service, &scope_refs, &entrypoint)
-                .to_state_machine_err(|| initial_state.into())?;
+                .to_state_machine_err(|| (*initial_state).clone())?;
             Ok(S::Authenticating {
                 oauth_url,
                 initial_state,
@@ -120,7 +136,7 @@ pub fn transition(
             let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
             let oauth_url = account
                 .begin_pairing_flow(&pairing_url, &service, &scope_refs, &entrypoint)
-                .to_state_machine_err(|| initial_state.into())?;
+                .to_state_machine_err(|| (*initial_state).clone())?;
             Ok(S::Authenticating {
                 oauth_url,
                 initial_state,
@@ -139,16 +155,21 @@ pub fn transition(
             Ok(S::Disconnected)
         }
         (S::Connected, E::CheckAuthorizationStatus) => {
-            // check_authorization_status() failing should leave us in the original state.
-            let active = account
-                .check_authorization_status()
-                .to_state_machine_err(|| S::Connected)?;
-            Ok(if active { S::Connected } else { S::AuthIssues })
+            Ok(match account.check_authorization_status() {
+                AuthorizationStatus::Valid => S::Connected,
+                AuthorizationStatus::Invalid => S::AuthIssues,
+                // Keep the user in the `Connected` state in the face of inconclusive checks, In
+                // particular, we want to stay in `Connected` in the face of network errors and
+                // circuit breaker errors.
+                AuthorizationStatus::Unknown => S::Connected,
+            })
         }
         (S::Connected, E::CallGetProfile) => {
-            account
-                .get_profile()
-                .to_state_machine_err(|| S::AuthIssues)?;
+            account.get_profile(true).to_state_machine_err(|| {
+                // This is called from the debug menu for debugging auth issues.
+                // If this fails, assume it's because of a bad refresh token.
+                S::AuthIssues
+            })?;
             Ok(S::Connected)
         }
         (
@@ -168,7 +189,7 @@ pub fn transition(
                 .to_state_machine_err(|| S::Connected)?;
             Ok(S::Authenticating {
                 oauth_url,
-                initial_state: FxaRustAuthState::Connected,
+                initial_state: Box::new(S::Connected),
             })
         }
         (S::Connected, E::WebChannelPasswordChange { json_payload }) => {
@@ -195,7 +216,7 @@ pub fn transition(
                 .to_state_machine_err(|| S::AuthIssues)?;
             Ok(S::Authenticating {
                 oauth_url,
-                initial_state: FxaRustAuthState::AuthIssues,
+                initial_state: Box::new(S::AuthIssues),
             })
         }
         (S::AuthIssues, E::Disconnect) => {
@@ -209,12 +230,6 @@ pub fn transition(
                 .handle_web_channel_password_change(&json_payload)
                 .to_state_machine_err(|| S::AuthIssues)?;
             Ok(S::Connected)
-        }
-        (S::AuthIssues, E::CheckAuthorizationStatus) => {
-            let active = account
-                .check_authorization_status()
-                .to_state_machine_err(|| S::AuthIssues)?;
-            Ok(if active { S::Connected } else { S::AuthIssues })
         }
 
         // ── Other transitions  ─────────────────────────────────
@@ -258,29 +273,28 @@ mod tests {
         )
     }
 
-    fn authenticating_from(initial_state: FxaRustAuthState) -> FxaState {
+    fn authenticating_from(initial_state: FxaState) -> FxaState {
         FxaState::Authenticating {
             oauth_url: "https://example.com/oauth".to_owned(),
-            initial_state,
+            initial_state: Box::new(initial_state),
         }
     }
 
     #[test]
     fn cancel_oauth_returns_to_initial_state() {
         nss_as::ensure_initialized();
-        for (initial, expected) in [
-            (FxaRustAuthState::Disconnected, FxaState::Disconnected),
-            (FxaRustAuthState::AuthIssues, FxaState::AuthIssues),
-            (FxaRustAuthState::Connected, FxaState::Connected),
+        for state in [
+            FxaState::Disconnected,
+            FxaState::AuthIssues,
+            FxaState::Connected,
         ] {
             let mut account = mock_account();
-            let mut wrapper = RetryingAccount::new(&mut account);
             let result = transition(
-                &mut wrapper,
-                authenticating_from(initial),
+                &mut account,
+                authenticating_from(state.clone()),
                 FxaEvent::CancelOAuthFlow,
             );
-            assert_eq!(result.unwrap(), expected);
+            assert_eq!(result.unwrap(), state);
         }
     }
 
@@ -300,14 +314,13 @@ mod tests {
     fn invalid_state_event_pair_returns_fatal_invalid_state_transition() {
         nss_as::ensure_initialized();
         let mut account = mock_account();
-        let mut wrapper = RetryingAccount::new(&mut account);
         let device_config = DeviceConfig {
             name: "test-device".to_owned(),
             device_type: DeviceType::Mobile,
             capabilities: vec![],
         };
         let result = transition(
-            &mut wrapper,
+            &mut account,
             FxaState::Connected,
             FxaEvent::Initialize { device_config },
         );
@@ -318,8 +331,7 @@ mod tests {
     fn uninitialized_disconnect_invalid() {
         nss_as::ensure_initialized();
         let mut account = mock_account();
-        let mut wrapper = RetryingAccount::new(&mut account);
-        let result = transition(&mut wrapper, FxaState::Uninitialized, FxaEvent::Disconnect);
+        let result = transition(&mut account, FxaState::Uninitialized, FxaEvent::Disconnect);
         assert_fatal_invalid_transition(result);
     }
 
@@ -329,24 +341,23 @@ mod tests {
         // `Disconnect` should be valid from all states and always result in the user being
         // disconnected.
         let mut account = mock_account();
-        let mut wrapper = RetryingAccount::new(&mut account);
 
         assert_eq!(
-            transition(&mut wrapper, FxaState::Connected, FxaEvent::Disconnect).unwrap(),
+            transition(&mut account, FxaState::Connected, FxaEvent::Disconnect).unwrap(),
             FxaState::Disconnected
         );
 
         assert_eq!(
-            transition(&mut wrapper, FxaState::AuthIssues, FxaEvent::Disconnect).unwrap(),
+            transition(&mut account, FxaState::AuthIssues, FxaEvent::Disconnect).unwrap(),
             FxaState::Disconnected
         );
 
         assert_eq!(
             transition(
-                &mut wrapper,
+                &mut account,
                 FxaState::Authenticating {
                     oauth_url: "test".into(),
-                    initial_state: FxaRustAuthState::Disconnected
+                    initial_state: Box::new(FxaState::Disconnected),
                 },
                 FxaEvent::Disconnect
             )
@@ -355,7 +366,7 @@ mod tests {
         );
 
         assert_eq!(
-            transition(&mut wrapper, FxaState::Disconnected, FxaEvent::Disconnect).unwrap(),
+            transition(&mut account, FxaState::Disconnected, FxaEvent::Disconnect).unwrap(),
             FxaState::Disconnected
         );
     }
@@ -375,9 +386,8 @@ mod tests {
     fn connected_web_channel_password_change_is_valid_transition() {
         nss_as::ensure_initialized();
         let mut account = mock_account();
-        let mut wrapper = RetryingAccount::new(&mut account);
         let result = transition(
-            &mut wrapper,
+            &mut account,
             FxaState::Connected,
             FxaEvent::WebChannelPasswordChange {
                 json_payload: "{}".to_owned(),
@@ -390,9 +400,8 @@ mod tests {
     fn auth_issues_web_channel_password_change_is_valid_transition() {
         nss_as::ensure_initialized();
         let mut account = mock_account();
-        let mut wrapper = RetryingAccount::new(&mut account);
         let result = transition(
-            &mut wrapper,
+            &mut account,
             FxaState::AuthIssues,
             FxaEvent::WebChannelPasswordChange {
                 json_payload: "{}".to_owned(),
@@ -405,10 +414,9 @@ mod tests {
     fn authenticating_web_channel_password_change_stays_in_authenticating() {
         nss_as::ensure_initialized();
         let mut account = mock_account();
-        let mut wrapper = RetryingAccount::new(&mut account);
-        let from = authenticating_from(FxaRustAuthState::Connected);
+        let from = authenticating_from(FxaState::Connected);
         let result = transition(
-            &mut wrapper,
+            &mut account,
             from.clone(),
             FxaEvent::WebChannelPasswordChange {
                 json_payload: "{}".to_owned(),

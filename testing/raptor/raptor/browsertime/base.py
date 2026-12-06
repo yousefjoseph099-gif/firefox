@@ -46,6 +46,7 @@ class Browsertime(Perftest, metaclass=ABCMeta):
     def __init__(self, app, binary, **kwargs):
         self.browsertime = True
         self.browsertime_failure = ""
+        self.browsertime_fatal_setup_error = ""
         self.browsertime_user_args = []
         self._crash_directory = None
 
@@ -144,7 +145,7 @@ class Browsertime(Perftest, metaclass=ABCMeta):
                 continue
             parts = pref.strip("\r").split("=")
             try:
-                if "rue" in parts[-1] or "alse" in parts[-1]:
+                if "rue" in parts[-1] or "alse" in parts[-1]:  # codespell:ignore alse
                     parts[-1] = bool_from_str(parts[-1])
                 else:
                     parts[-1] = int(parts[-1])
@@ -193,46 +194,6 @@ class Browsertime(Perftest, metaclass=ABCMeta):
                 else:
                     chromedriver_version = DEFAULT_CHROMEVERSION
 
-                # Bug 1844578 - Remove this, and change the cd_extracted_names during task
-                # setup once all chrome versions use the new artifact setup.
-                cd_extracted_names_115 = {
-                    "windows": str(
-                        pathlib.Path("{}cft-chromedriver-win64", "chromedriver.exe")
-                    ),
-                    "mac-x86_64": str(
-                        pathlib.Path("{}cft-chromedriver-mac", "chromedriver")
-                    ),
-                    "mac-aarch64": str(
-                        pathlib.Path("{}cft-chromedriver-mac", "chromedriver")
-                    ),
-                    "default": str(
-                        pathlib.Path("{}cft-chromedriver-linux", "chromedriver")
-                    ),
-                }
-
-                if int(chromedriver_version) >= 115:
-                    if "mac" in self.config["platform"]:
-                        self.browsertime_chromedriver = (
-                            self.browsertime_chromedriver.replace(
-                                "{}chromedriver",
-                                cd_extracted_names_115[
-                                    f"mac-{self.config['processor']}"
-                                ],
-                            )
-                        )
-                    elif "win" in self.config["platform"]:
-                        self.browsertime_chromedriver = (
-                            self.browsertime_chromedriver.replace(
-                                "{}chromedriver.exe",
-                                cd_extracted_names_115["windows"],
-                            )
-                        )
-                    else:
-                        self.browsertime_chromedriver = (
-                            self.browsertime_chromedriver.replace(
-                                "{}chromedriver", cd_extracted_names_115["default"]
-                            )
-                        )
                 self.browsertime_chromedriver = self.browsertime_chromedriver.format(
                     chromedriver_version
                 )
@@ -267,6 +228,7 @@ class Browsertime(Perftest, metaclass=ABCMeta):
         # Stop the benchmark server if we're running a benchmark test
         if self.benchmark:
             self.benchmark.stop_http_server()
+            self.benchmark = None
 
         if test.get("support_class", None):
             LOG.info("Test support class is cleaning up...")
@@ -388,15 +350,16 @@ class Browsertime(Perftest, metaclass=ABCMeta):
             "true",
             "--pageCompleteCheckStartWait",
             "5000",
-            # url load timeout (milliseconds)
+            # delay between page complete checks (milliseconds)
             "--pageCompleteCheckPollTimeout",
             "1000",
             # delay before pageCompleteCheck (milliseconds)
             "--beforePageCompleteWaitTime",
             "2000",
-            # running browser scripts timeout (milliseconds)
+            # url load timeout (milliseconds)
             "--timeouts.pageLoad",
             str(timeout),
+            # running browser scripts timeout (milliseconds)
             "--timeouts.script",
             str(timeout * int(page_cycles)),
             "--browsertime.page_cycles",
@@ -683,7 +646,7 @@ class Browsertime(Perftest, metaclass=ABCMeta):
             (
                 "gecko_profile_features",
                 "--firefox.geckoProfilerParams.features",
-                "js,stackwalk,screenshots,memory,java",
+                "js,stackwalk,screenshots,memory,java,ipcmessages",
             ),
             (
                 "gecko_profile_threads",
@@ -820,8 +783,8 @@ class Browsertime(Perftest, metaclass=ABCMeta):
         bt_timeout = int(timeout / 1000) * int(test.get("page_cycles", 1))
 
         # the post-startup-delay is a delay after the browser has started, to let it settle
-        # it's handled within browsertime itself by loading a 'preUrl' (about:blank) and having a
-        # delay after that ('preURLDelay') as the post-startup-delay, so we must add that in sec
+        # the raptor test scripts wait for it (--browsertime.post_startup_delay) before the
+        # first cycle, so we must add that in sec
         # pylint --py3k W1619
         bt_timeout += int(self.post_startup_delay / 1000)
 
@@ -881,6 +844,24 @@ class Browsertime(Perftest, metaclass=ABCMeta):
             return False
 
         return True
+
+    def _fatal_setup_error(self, line):
+        """Return instructions for a browsertime error that retrying cannot
+        fix, or None."""
+        if (
+            self.config["app"] in ("safari", "safari-tp")
+            and "Allow remote automation" in line
+        ):
+            return (
+                "Safari does not allow remote automation, so it can't be controlled "
+                "via WebDriver. Enable it in one of two ways, then run the test "
+                "again:\n"
+                "  1. Run: sudo safaridriver --enable\n"
+                '  2. In Safari, open Settings > Advanced and check "Show features '
+                'for web developers", then open Settings > Developer and check '
+                '"Allow remote automation".'
+            )
+        return None
 
     def kill(self, proc):
         if "win" in self.config["platform"]:
@@ -1008,14 +989,13 @@ class Browsertime(Perftest, metaclass=ABCMeta):
         if self.config.get("perf_profile"):
             self._init_perf_profiling(test)
 
-        # timeout is a single page-load timeout value (ms) from the test INI
+        # timeout is a single page-load timeout value (ms) from the test manifest
         # this will be used for btime --timeouts.pageLoad
         cmd = self._compose_cmd(test, timeout)
 
         output_timeout = BROWSERTIME_PAGELOAD_OUTPUT_TIMEOUT
         if test.get("type", "") == "scenario":
-            # Change the timeout for scenarios since they
-            # don't output much for a long period of time
+            # This has no effect: output_timeout is reassigned below before use
             output_timeout = timeout
         elif test.get("type", "") == "benchmark":
             output_timeout = BROWSERTIME_BENCHMARK_OUTPUT_TIMEOUT
@@ -1035,6 +1015,12 @@ class Browsertime(Perftest, metaclass=ABCMeta):
         env["PYTHON"] = sys.executable
         env["MINIDUMP_SAVE_PATH"] = str(self.crash_directory)
         env["MOZ_REMOTE_SETTINGS_DEVTOOLS"] = "1"
+        env["MOZ_REMOTE_SETTINGS_DISABLED"] = "1"
+        # Temporary workaround (bug 2083658): browsertime's bundled geckodriver
+        # doesn't set this. Remove once browsertime is updated (bug 2083786).
+        env["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] = "1"
+        if test.get("support_class", None):
+            test.get("support_class").modify_env(env, test)
         if self.browsertime_video and self.browsertime_ffmpeg:
             ffmpeg_dir = os.path.dirname(os.path.abspath(self.browsertime_ffmpeg))
             old_path = env.setdefault("PATH", "")
@@ -1108,10 +1094,12 @@ class Browsertime(Perftest, metaclass=ABCMeta):
                     that is not needed, and outputs them appropriately based
                     on the level that is found. (Debug and info all go to info).
 
-                    For errors, we set an attribute (self.browsertime_failure) to
-                    it, then raise a generic exception. When we return, we check
-                    if self.browsertime_failure, and raise an Exception if necessary
-                    to stop Raptor execution (preventing the results processing).
+                    Outside debug mode, errors that require stopping browsertime
+                    are stored in self.browsertime_failure and the process is
+                    killed. run_test allows up to BROWSERTIME_MAX_ATTEMPTS
+                    attempts for a nonzero exit, then raises, which stops Raptor
+                    execution (preventing the results processing). Timeouts and
+                    fatal setup errors raise immediately.
                     """
 
                     # Tee the raw line to disk first, before any rewriting
@@ -1130,6 +1118,13 @@ class Browsertime(Perftest, metaclass=ABCMeta):
                     line = line.replace(b"\xcf\x83", b"")
 
                     line = line.decode("utf-8")
+                    fatal_setup_error = self._fatal_setup_error(line)
+                    if fatal_setup_error:
+                        LOG.info(line)
+                        if not self.browsertime_fatal_setup_error:
+                            self.browsertime_fatal_setup_error = fatal_setup_error
+                            proc.kill()
+                        return
                     match = line_matcher.match(line)
                     if not match:
                         LOG.info(line)
@@ -1231,6 +1226,9 @@ class Browsertime(Perftest, metaclass=ABCMeta):
                 if self.browsertime_failure:
                     self.get_failure_screenshot()
 
+                if self.browsertime_fatal_setup_error:
+                    raise Exception(self.browsertime_fatal_setup_error)
+
                 if browsertime_mozprocess.returncode != 0:
                     browsertime_process_attempt_count += 1
 
@@ -1310,7 +1308,8 @@ class Browsertime(Perftest, metaclass=ABCMeta):
 
             if perf_started and self.perf_profiler:
                 try:
-                    self.perf_profiler.stop()
+                    if not self.perf_profiler.stop():
+                        raise RuntimeError("perf recording did not complete")
                     self.perf_profiler.symbolicate()
                     processed_profiles = self.perf_profiler.post_process_profiles()
                     if is_local:

@@ -24,7 +24,7 @@ from mozperftest.metrics.utils import has_callable_method, is_number, write_json
 from mozperftest.utils import strtobool
 
 PERFHERDER_SCHEMA = pathlib.Path(
-    "testing", "mozharness", "external_tools", "performance-artifact-schema.json"
+    "testing", "performance", "common", "performance-artifact-schema.json"
 )
 
 
@@ -52,24 +52,17 @@ class Perfherder(Layer):
     })
 
     def run(self, metadata):
-        """Processes the given results into a perfherder-formatted data blob.
+        """Processes the metadata results into a perfherder-formatted data blob.
 
         If the `--perfherder` flag isn't provided, then the
-        results won't be processed into a perfherder-data blob. If the
-        flavor is unknown to us, then we assume that it comes from
-        browsertime.
+        results won't be processed into a perfherder-data blob.
 
         XXX If needed, make a way to do flavor-specific processing
-
-        :param results list/dict/str: Results to process.
-        :param perfherder bool: True if results should be processed
-            into a perfherder-data blob.
-        :param flavor str: The flavor that is being processed.
         """
         prefix = self.get_arg("prefix")
         output = self.get_arg("output")
 
-        # XXX Make an arugment for exclusions from metrics
+        # XXX Make an argument for exclusions from metrics
         # (or go directly to regex's for metrics)
         exclusions = None
         if not self.get_arg("stats"):
@@ -107,7 +100,7 @@ class Perfherder(Layer):
             app_info["version"] = metadata.binary_version
 
         # converting the metrics list into a mapping where
-        # keys are the metrics nane
+        # keys are the metrics name
         if metrics is not None:
             metrics = dict([(m["name"], m) for m in metrics])
         else:
@@ -141,6 +134,7 @@ class Perfherder(Layer):
                 should_alert=strtobool(settings.get("shouldAlert", False)),
                 application=app_info,
                 alert_threshold=float(settings.get("alertThreshold", 2.0)),
+                alert_severity=settings.get("alertSeverity"),
                 lower_is_better=strtobool(settings.get("lowerIsBetter", True)),
                 unit=settings.get("unit", "ms"),
                 summary=settings.get("value"),
@@ -202,6 +196,7 @@ class Perfherder(Layer):
         framework=None,
         application=None,
         alert_threshold=2.0,
+        alert_severity=None,
         lower_is_better=True,
         unit="ms",
         summary=None,
@@ -224,11 +219,12 @@ class Perfherder(Layer):
         only those will alert and nothing else (including the suite). If the
         suite value should alert, then set `suiteshould_alert` to True.
 
-        :param subtests dict: A dictionary of subtests and the values.
+        :param subtests list: A list of dicts with the name, replicates,
+            and result of each subtest.
             XXX TODO items for subtests:
                 (1) Allow it to contain replicates and individual settings
                     for each of the subtests.
-                (2) The geomean of the replicates will be taken for now,
+                (2) The mean of the replicates will be taken for now,
                     but it should be made more flexible in some way.
                 (3) We need some way to handle making multiple suites.
         :param name str: Name to give to the suite.
@@ -247,15 +243,18 @@ class Perfherder(Layer):
             is being tested. Must include name, and optionally a version.
         :param alert_threshold float: The change in percentage this
             metric must undergo to to generate an alert.
+        :param alert_severity str: The severity of the alerts produced by this
+            suite (`critical`, `subcritical`, or `normal`). Left out of the blob
+            when None, which makes Perfherder fall back to `normal`.
         :param lower_is_better bool: If True, then lower values are better
             than higher ones.
         :param unit str: The unit of the data.
         :param summary float: The summary value to use in the perfherder
-            data blob. By default, the mean of all the subtests will be
-            used.
+            data blob, if the transformer has no summary. By default, no
+            summary value is set.
         :param metrics_info dict: Contains a mapping of metric names to the
             options that are used on the metric.
-        :param transformer str: The name of a predefined tranformer, a module
+        :param transformer str: The name of a predefined transformer, a module
             path to a transform, or a path to the file containing the transformer.
 
         :return dict: The PerfHerder data blob.
@@ -300,6 +299,10 @@ class Perfherder(Layer):
             "subtests": perf_subtests,
         }
 
+        # Only set when given, otherwise Perfherder defaults it to `normal`
+        if alert_severity is not None:
+            suite["alertSeverity"] = alert_severity
+
         perfherder = {
             "suites": [suite],
             "framework": framework,
@@ -319,6 +322,7 @@ class Perfherder(Layer):
 
             # Gather extra settings specified from within a metric specification
             subtest_alert_threshold = alert_threshold
+            subtest_alert_severity = alert_severity
             subtest_lower_is_better = lower_is_better
             subtest_unit = unit
             for met in metrics_info:
@@ -332,6 +336,9 @@ class Perfherder(Layer):
                 subtest_unit = metrics_info[met].get("unit", unit)
                 subtest_lower_is_better = metrics_info[met].get(
                     "lowerIsBetter", lower_is_better
+                )
+                subtest_alert_severity = metrics_info[met].get(
+                    "alertSeverity", alert_severity
                 )
 
                 if metrics_info[met].get("shouldAlert", should_alert):
@@ -366,6 +373,11 @@ class Perfherder(Layer):
                 subtest["lowerIsBetter"] = extra_info["lowerIsBetter"]
             else:
                 subtest["lowerIsBetter"] = subtest_lower_is_better
+
+            if extra_info.get("alertSeverity") is not None:
+                subtest["alertSeverity"] = extra_info["alertSeverity"]
+            elif subtest_alert_severity is not None:
+                subtest["alertSeverity"] = subtest_alert_severity
 
             if has_callable_method(transformer_obj, "subtest_summary"):
                 subtest["value"] = transformer_obj.subtest_summary(subtest)

@@ -13,7 +13,6 @@
 #include <assert.h>
 #include <string.h>  // For memcpy and memset.
 
-#include "libyuv/basic_types.h"
 #include "libyuv/convert_argb.h"       // For kYuvI601Constants
 #include "libyuv/convert_from_argb.h"  // For ArgbConstants
 
@@ -584,6 +583,8 @@ void AR64ToAB64Row_C(const uint16_t* src_ar64, uint16_t* dst_ab64, int width) {
 }
 
 // TODO(fbarchard): Make shuffle compatible with SIMD versions
+// width is in units of 32 bit ARGB pixels (2 per AR64 pixel) so that
+// AR64Shuffle can share the ARGBShuffleRow SIMD kernels.
 void AR64ShuffleRow_C(const uint8_t* src_ar64,
                       uint8_t* dst_ar64,
                       const uint8_t* shuffler,
@@ -1785,6 +1786,26 @@ MAKEYUVCONSTANTS(V2020, YG, YB, UB, UG, VG, VR)
   int r16 = y1 + (vi * vr)
 #endif
 
+#if defined(__aarch64__) || defined(__arm__) || defined(__riscv)
+#define LOAD_YUV_CONSTANTS_AR30                 \
+  int ub = yuvconstants->kUVCoeff[0];           \
+  int vr = yuvconstants->kUVCoeff[1];           \
+  int ug = yuvconstants->kUVCoeff[2];           \
+  int vg = yuvconstants->kUVCoeff[3];           \
+  int yg = yuvconstants->kRGBCoeffBias[0];      \
+  int bb = yuvconstants->kRGBCoeffBias[1] + 24; \
+  int bg = yuvconstants->kRGBCoeffBias[2] - 24; \
+  int br = yuvconstants->kRGBCoeffBias[3] + 24
+#else
+#define LOAD_YUV_CONSTANTS_AR30      \
+  int ub = yuvconstants->kUVToB[0];  \
+  int ug = yuvconstants->kUVToG[0];  \
+  int vg = yuvconstants->kUVToG[1];  \
+  int vr = yuvconstants->kUVToR[1];  \
+  int yg = yuvconstants->kYToRgb[0]; \
+  int yb = yuvconstants->kYBiasToRgb[0] - 24
+#endif
+
 // C reference code that mimics the YUV assembly.
 // Reads 8 bit YUV and leaves result as 16 bit.
 static __inline void YuvPixel(uint8_t y,
@@ -1810,7 +1831,7 @@ static __inline void YuvPixel8_16(uint8_t y,
                                   int* g,
                                   int* r,
                                   const struct YuvConstants* yuvconstants) {
-  LOAD_YUV_CONSTANTS;
+  LOAD_YUV_CONSTANTS_AR30;
   uint32_t y32 = y * 0x0101;
   CALC_RGB16;
   *b = b16;
@@ -2803,16 +2824,15 @@ void MirrorSplitUVRow_C(const uint8_t* src_uv,
 
 void ARGBMirrorRow_C(const uint8_t* src, uint8_t* dst, int width) {
   int x;
-  const uint32_t* src32 = (const uint32_t*)(src);
-  uint32_t* dst32 = (uint32_t*)(dst);
-  src32 += width - 1;
-  for (x = 0; x < width - 1; x += 2) {
-    dst32[x] = src32[0];
-    dst32[x + 1] = src32[-1];
-    src32 -= 2;
-  }
-  if (width & 1) {
-    dst32[width - 1] = src32[0];
+  const uint8_t* s = src + (ptrdiff_t)(width - 1) * 4;
+  uint8_t* d = dst;
+  for (x = 0; x < width; ++x) {
+    d[0] = s[0];
+    d[1] = s[1];
+    d[2] = s[2];
+    d[3] = s[3];
+    s -= 4;
+    d += 4;
   }
 }
 
@@ -2920,8 +2940,10 @@ void DetileToYUY2_C(const uint8_t* src_y,
                     ptrdiff_t src_uv_tile_stride,
                     uint8_t* dst_yuy2,
                     int width) {
-  for (int x = 0; x < width - 15; x += 16) {
-    for (int i = 0; i < 8; i++) {
+  int x;
+  for (x = 0; x < width - 15; x += 16) {
+    int i;
+    for (i = 0; i < 8; i++) {
       dst_yuy2[0] = src_y[0];
       dst_yuy2[1] = src_uv[0];
       dst_yuy2[2] = src_y[1];
@@ -2932,6 +2954,16 @@ void DetileToYUY2_C(const uint8_t* src_y,
     }
     src_y += src_y_tile_stride - 16;
     src_uv += src_uv_tile_stride - 16;
+  }
+  // Remaining pixels of a partial 16 pixel tile.
+  for (x = 0; x < (width & 15); x += 2) {
+    dst_yuy2[0] = src_y[0];
+    dst_yuy2[1] = src_uv[0];
+    dst_yuy2[2] = src_y[1];
+    dst_yuy2[3] = src_uv[1];
+    dst_yuy2 += 4;
+    src_y += 2;
+    src_uv += 2;
   }
 }
 
@@ -3196,8 +3228,10 @@ void DivideRow_16_C(const uint16_t* src_y,
                     int scale,
                     int width) {
   int x;
+  // scale can be 65536 so multiply unsigned to avoid signed overflow.
   for (x = 0; x < width; ++x) {
-    dst_y[x] = (src_y[x] * scale) >> 16;
+    dst_y[x] =
+        STATIC_CAST(uint16_t, ((uint32_t)src_y[x] * (uint32_t)scale) >> 16);
   }
 }
 
@@ -3207,7 +3241,8 @@ void DivideRow_16_C(const uint16_t* src_y,
 // 4096 = 12 bits
 // 256 = 16 bits
 // TODO(fbarchard): change scale to bits
-#define C16TO8(v, scale) clamp255(((v) * (scale)) >> 16)
+#define C16TO8(v, scale) \
+  clamp255((int32_t)(((uint32_t)(v) * (uint32_t)(scale)) >> 16))
 
 void Convert16To8Row_C(const uint16_t* src_y,
                        uint8_t* dst_y,
@@ -3222,16 +3257,15 @@ void Convert16To8Row_C(const uint16_t* src_y,
   }
 }
 
-// Use scale to convert lsb formats to msb, depending how many bits there are:
-// 1024 = 10 bits
+// Convert 8 bit values to 10, 12 or 16 bits.
 void Convert8To16Row_C(const uint8_t* src_y,
                        uint16_t* dst_y,
-                       int scale,
+                       int bits,
                        int width) {
   int x;
-  scale *= 0x0101;  // replicates the byte.
+  int shift = 16 - bits;
   for (x = 0; x < width; ++x) {
-    dst_y[x] = (src_y[x] * scale) >> 16;
+    dst_y[x] = (src_y[x] * 0x0101) >> shift;
   }
 }
 
@@ -3687,19 +3721,16 @@ void HalfWidthRow_16To8_C(const uint16_t* src_uv,
   int x;
   for (x = 0; x < width - 1; x += 2) {
     dst_uv[0] = STATIC_CAST(
-        uint8_t,
-        C16TO8((s[0] + s[1] + t[0] + t[1] + 2) >> 2, scale));
+        uint8_t, C16TO8((s[0] + s[1] + t[0] + t[1] + 2) >> 2, scale));
     dst_uv[1] = STATIC_CAST(
-        uint8_t,
-        C16TO8((s[2] + s[3] + t[2] + t[3] + 2) >> 2, scale));
+        uint8_t, C16TO8((s[2] + s[3] + t[2] + t[3] + 2) >> 2, scale));
     dst_uv += 2;
     s += 4;
     t += 4;
   }
   if (width & 1) {
     dst_uv[0] = STATIC_CAST(
-        uint8_t,
-        C16TO8((s[0] + s[1] + t[0] + t[1] + 2) >> 2, scale));
+        uint8_t, C16TO8((s[0] + s[1] + t[0] + t[1] + 2) >> 2, scale));
   }
 }
 
@@ -3714,19 +3745,16 @@ void HalfWidthRow_16To8_Odd_C(const uint16_t* src_uv,
   width -= 1;
   for (x = 0; x < width - 1; x += 2) {
     dst_uv[0] = STATIC_CAST(
-        uint8_t,
-        C16TO8((s[0] + s[1] + t[0] + t[1] + 2) >> 2, scale));
+        uint8_t, C16TO8((s[0] + s[1] + t[0] + t[1] + 2) >> 2, scale));
     dst_uv[1] = STATIC_CAST(
-        uint8_t,
-        C16TO8((s[2] + s[3] + t[2] + t[3] + 2) >> 2, scale));
+        uint8_t, C16TO8((s[2] + s[3] + t[2] + t[3] + 2) >> 2, scale));
     dst_uv += 2;
     s += 4;
     t += 4;
   }
   if (width & 1) {
     dst_uv[0] = STATIC_CAST(
-        uint8_t,
-        C16TO8((s[0] + s[1] + t[0] + t[1] + 2) >> 2, scale));
+        uint8_t, C16TO8((s[0] + s[1] + t[0] + t[1] + 2) >> 2, scale));
     dst_uv += 1;
     s += 2;
     t += 2;
@@ -3932,9 +3960,15 @@ void HalfFloatRow_C(const uint16_t* src,
                     float scale,
                     int width) {
   int i;
-  float mult = 1.9259299444e-34f * scale;
+  // Multiply by scale first, then by 2^-112 to move the exponent into half
+  // float position. Doing the scale and bias as two multiplies keeps every
+  // intermediate normal; a combined (scale * 2^-112) constant is a denormal
+  // for scale < 2^-14 (e.g. 1/65535), which costs a microcode assist per
+  // multiply on Intel CPUs (50x slower). 2^-112 is a power of 2 so the
+  // result is identical to the single multiply when that was representable.
+  const float kScaleBias = 1.9259299444e-34f;  // 2^-112
   for (i = 0; i < width; ++i) {
-    float value = src[i] * mult;
+    float value = (src[i] * scale) * kScaleBias;
     dst[i] = (uint16_t)((*(const uint32_alias_t*)&value) >> 13);
   }
 }
@@ -4044,7 +4078,7 @@ void I422ToRGB565Row_SSSE3(const uint8_t* src_y,
   while (width > 0) {
     int twidth = width > MAXTWIDTH ? MAXTWIDTH : width;
     I422ToARGBRow_SSSE3(src_y, src_u, src_v, row, yuvconstants, twidth);
-    ARGBToRGB565Row_SSE2(row, dst_rgb565, twidth);
+    ARGBToRGB565Row_C(row, dst_rgb565, twidth);
     src_y += twidth;
     src_u += twidth / 2;
     src_v += twidth / 2;
@@ -4066,7 +4100,7 @@ void I422ToARGB1555Row_SSSE3(const uint8_t* src_y,
   while (width > 0) {
     int twidth = width > MAXTWIDTH ? MAXTWIDTH : width;
     I422ToARGBRow_SSSE3(src_y, src_u, src_v, row, yuvconstants, twidth);
-    ARGBToARGB1555Row_SSE2(row, dst_argb1555, twidth);
+    ARGBToARGB1555Row_C(row, dst_argb1555, twidth);
     src_y += twidth;
     src_u += twidth / 2;
     src_v += twidth / 2;
@@ -4088,7 +4122,7 @@ void I422ToARGB4444Row_SSSE3(const uint8_t* src_y,
   while (width > 0) {
     int twidth = width > MAXTWIDTH ? MAXTWIDTH : width;
     I422ToARGBRow_SSSE3(src_y, src_u, src_v, row, yuvconstants, twidth);
-    ARGBToARGB4444Row_SSE2(row, dst_argb4444, twidth);
+    ARGBToARGB4444Row_C(row, dst_argb4444, twidth);
     src_y += twidth;
     src_u += twidth / 2;
     src_v += twidth / 2;
@@ -4109,7 +4143,7 @@ void NV12ToRGB565Row_SSSE3(const uint8_t* src_y,
   while (width > 0) {
     int twidth = width > MAXTWIDTH ? MAXTWIDTH : width;
     NV12ToARGBRow_SSSE3(src_y, src_uv, row, yuvconstants, twidth);
-    ARGBToRGB565Row_SSE2(row, dst_rgb565, twidth);
+    ARGBToRGB565Row_C(row, dst_rgb565, twidth);
     src_y += twidth;
     src_uv += twidth;
     dst_rgb565 += twidth * 2;
@@ -4262,8 +4296,6 @@ void I422ToARGB4444Row_AVX2(const uint8_t* src_y,
   }
 }
 #endif
-
-
 
 #if defined(HAS_I444TOARGBROW_AVX2) && defined(HAS_ARGBTORGB24ROW_AVX2)
 void I444ToRGB24Row_AVX2(const uint8_t* src_y,
@@ -4658,8 +4690,7 @@ void RGBToUVMatrixRow_AVX512BW(const uint8_t* src_rgb,
 }
 #endif
 
-#if defined(HAS_ARGBTOUV444MATRIXROW_SSSE3) && \
-    defined(HAS_RGB24TOARGBROW_SSSE3)
+#if defined(HAS_ARGBTOUV444MATRIXROW_SSSE3) && defined(HAS_RGB24TOARGBROW_SSSE3)
 void RGBToUV444MatrixRow_SSSE3(const uint8_t* src_rgb,
                                uint8_t* dst_u,
                                uint8_t* dst_v,
@@ -4678,8 +4709,7 @@ void RGBToUV444MatrixRow_SSSE3(const uint8_t* src_rgb,
 }
 #endif
 
-#if defined(HAS_ARGBTOUV444MATRIXROW_AVX2) && \
-    defined(HAS_RGB24TOARGBROW_AVX2)
+#if defined(HAS_ARGBTOUV444MATRIXROW_AVX2) && defined(HAS_RGB24TOARGBROW_AVX2)
 void RGBToUV444MatrixRow_AVX2(const uint8_t* src_rgb,
                               uint8_t* dst_u,
                               uint8_t* dst_v,

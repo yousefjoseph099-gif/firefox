@@ -20,6 +20,14 @@ DEFAULT_SECRET = "project/bhr/aggregation-gcp-key"
 # Index route this task publishes to, used to pick up the previous run's
 # timeseries state so the roll-up stays incremental.
 DEFAULT_STATE_INDEX = "gecko.v2.mozilla-central.latest.firefox.bhr-aggregate"
+# Where a run pinned to a build date publishes, and the run-day offsets the
+# daily cron's own routes need instead. A day re-run through the action is
+# found by the first; a day only the cron ever produced, by the second.
+BUILD_INDEX = "gecko.v2.mozilla-central.bhr-aggregate.build.{date}"
+PUSHDATE_INDEX = (
+    "gecko.v2.mozilla-central.pushdate.{run_day}.latest.firefox.bhr-aggregate"
+)
+RUN_DAY_OFFSETS = (4, 3, 5, 6)
 
 
 def _env_float(name, default):
@@ -93,6 +101,32 @@ def _fetch_previous_state(index_route, name, path):
     return False
 
 
+def _artifact_routes(date):
+    """Index routes that might hold the daily artifact for a build date."""
+    yield BUILD_INDEX.format(date=date)
+    day = datetime.datetime.strptime(date, "%Y%m%d").date()
+    for offset in RUN_DAY_OFFSETS:
+        run_day = day + datetime.timedelta(days=offset)
+        yield PUSHDATE_INDEX.format(run_day=run_day.strftime("%Y.%m.%d"))
+
+
+def _fetch_indexed_artifact(date, name, path):
+    """Download one day's published artifact, returning True if it was found."""
+    for route in _artifact_routes(date):
+        for with_api_prefix in (True, False):
+            url = _state_url(route, name, with_api_prefix)
+            try:
+                with urllib.request.urlopen(url, timeout=900) as response:
+                    data = response.read()
+            except (urllib.error.URLError, urllib.error.HTTPError):
+                continue
+            with open(path, "wb") as artifact:
+                artifact.write(data)
+            print(f"Fetched {name} ({len(data)} bytes) from {route}", flush=True)
+            return True
+    return False
+
+
 def _write_gcp_credentials(secret_name, secret_key, path):
     secret = _fetch_secret(secret_name)["secret"][secret_key]
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -107,6 +141,15 @@ def _write_gcp_credentials(secret_name, secret_key, path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--date", default=os.environ.get("BHR_AGGREGATE_DATE"))
+    parser.add_argument(
+        "--end-date",
+        default=os.environ.get("BHR_AGGREGATE_END_DATE"),
+        help=(
+            "Last build date of the window, inclusive. One BigQuery scan covers "
+            "the whole window, which is far cheaper than a scan per day, and "
+            "each day is still written as its own artifact. Defaults to --date."
+        ),
+    )
     parser.add_argument(
         "--date-offset-days",
         type=int,
@@ -164,6 +207,15 @@ def main():
         default=_env_int("BHR_TIMESERIES_TOP_COUNT", 500),
     )
     parser.add_argument(
+        "--timeseries-refill-dates",
+        default=os.environ.get("BHR_TIMESERIES_REFILL_DATES", ""),
+        help=(
+            "Comma-separated YYYYMMDD build dates to recompute in the roll-up. "
+            "State keeps whatever a day's first run produced, so a backfilled "
+            "or re-run day only reaches the timeseries when named here."
+        ),
+    )
+    parser.add_argument(
         "--timeseries-state-index",
         default=os.environ.get("BHR_TIMESERIES_STATE_INDEX", DEFAULT_STATE_INDEX),
     )
@@ -178,6 +230,9 @@ def main():
         raise ValueError(f"--sample-size must be in (0, 1], got {args.sample_size}")
 
     build_date = _parse_date(args.date) or _default_date(args.date_offset_days)
+    end_date = _parse_date(args.end_date) or build_date
+    if end_date < build_date:
+        raise ValueError(f"--end-date {end_date} is before --date {build_date}")
 
     if not os.path.exists(args.credentials_file):
         if not args.gcp_secret:
@@ -199,18 +254,27 @@ def main():
     sys.path.insert(0, aggregation_dir)
     import bhr_collection
 
+    window = (
+        f"{build_date:%Y-%m-%d}"
+        if end_date == build_date
+        else f"{build_date:%Y-%m-%d}..{end_date:%Y-%m-%d}"
+    )
     print(
-        f"Running BHR aggregation for build date {build_date:%Y-%m-%d} "
+        f"Running BHR aggregation for build date {window} "
         f"at sample-size {args.sample_size}",
         flush=True,
     )
     bhr_collection.aggregate(
         date=build_date,
+        end_date=end_date,
         sample_size=args.sample_size,
         billing_project=args.billing_project,
         output_dir=args.output_dir,
         output_tag=args.output_tag,
         config_overrides={"thread_filter": args.thread_filter},
+        # Only a run pinned to a date, a backfill or its retry, reads an earlier
+        # scan; the cron has to see the pings that arrived since.
+        reuse=args.date is not None,
     )
 
     if args.skip_timeseries:
@@ -225,19 +289,35 @@ def main():
         os.path.join(args.output_dir, state_name),
     )
 
-    # The day just written is the only new input; every earlier day in the
-    # window is already summarized in the state fetched above.
+    # Days being recomputed need their artifacts alongside today's, since the
+    # roll-up reads them from disk. Anything that cannot be fetched is dropped
+    # rather than failing the run: its state entry then simply stays as it was.
+    refill_dates = [
+        d.strip() for d in args.timeseries_refill_dates.split(",") if d.strip()
+    ]
+    fetched = []
+    for date in refill_dates:
+        name = f"hangs_{args.output_tag}_{date}.json"
+        if _fetch_indexed_artifact(date, name, os.path.join(args.output_dir, name)):
+            fetched.append(date)
+        else:
+            print(f"No published artifact for {date}; leaving its state", flush=True)
+
+    # Beyond those, the day just written is the only new input; every earlier
+    # day in the window is already summarized in the state fetched above.
     print(
-        f"Rolling up the last {args.timeseries_window_days} days",
+        f"Rolling up the last {args.timeseries_window_days} days"
+        + (f", recomputing {len(fetched)} of them" if fetched else ""),
         flush=True,
     )
     bhr_timeseries.build_timeseries(
         input_dir=args.output_dir,
         output_dir=args.output_dir,
         output_tag=args.output_tag,
-        end_date=build_date,
+        end_date=end_date,
         window_days=args.timeseries_window_days,
         top_count=args.timeseries_top_count,
+        refill_dates=fetched,
     )
 
 

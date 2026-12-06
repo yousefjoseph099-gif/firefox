@@ -19,8 +19,6 @@
 #include "mozilla/dom/WorkerCommon.h"
 #include "mozilla/dom/cache/Cache.h"
 #include "mozilla/dom/cache/CacheStorage.h"
-#include "mozilla/ipc/BackgroundUtils.h"
-#include "mozilla/ipc/PBackgroundSharedTypes.h"
 #include "mozilla/net/CookieJarSettings.h"
 #include "nsContentUtils.h"
 #include "nsICacheInfoChannel.h"
@@ -33,11 +31,11 @@
 #include "nsIUUIDGenerator.h"
 #include "nsIXPConnect.h"
 #include "nsNetUtil.h"
+#include "nsReadableUtils.h"
 #include "nsStringStream.h"
 
 using mozilla::dom::cache::Cache;
 using mozilla::dom::cache::CacheStorage;
-using mozilla::ipc::PrincipalInfo;
 
 namespace mozilla::dom::serviceWorkerScriptCache {
 
@@ -136,9 +134,7 @@ class CompareNetwork final : public nsIStreamLoaderObserver,
     return internalHeaders.forget();
   }
 
-  UniquePtr<PrincipalInfo> TakePrincipalInfo() {
-    return std::move(mPrincipalInfo);
-  }
+  nsIPrincipal* GetPrincipal() const { return mPrincipal; }
 
   bool Succeeded() const { return NS_SUCCEEDED(mNetworkResult); }
 
@@ -152,8 +148,6 @@ class CompareNetwork final : public nsIStreamLoaderObserver,
 
   void Finish();
 
-  nsresult SetPrincipalInfo(nsIChannel* aChannel);
-
   RefPtr<CompareManager> mManager;
   RefPtr<CompareCache> mCC;
   RefPtr<ServiceWorkerRegistrationInfo> mRegistration;
@@ -163,7 +157,7 @@ class CompareNetwork final : public nsIStreamLoaderObserver,
   nsCString mURL;
   ChannelInfo mChannelInfo;
   RefPtr<InternalHeaders> mInternalHeaders;
-  UniquePtr<PrincipalInfo> mPrincipalInfo;
+  nsCOMPtr<nsIPrincipal> mPrincipal;
   nsTArray<NotNull<RefPtr<nsIURI>>> mURLList;
 
   nsCString mMaxScope;
@@ -537,23 +531,32 @@ class CompareManager final : public PromiseNativeHandler {
       return NS_OK;
     }
 
+    // Scripts can be several megabytes, so the UTF-16 to UTF-8 conversion is
+    // done fallibly here.  Failing the update is much better than aborting the
+    // parent process with an OOM crash.
+    nsCString converted;
+    if (NS_WARN_IF(!CopyUTF16toUTF8(aCN->Buffer(), converted, fallible))) {
+      return NS_ERROR_OUT_OF_MEMORY;
+    }
+
+    // Note that this is the length of the UTF-8 body we just produced, not the
+    // length of the UTF-16 buffer it was converted from.
+    const int64_t bodyLength = converted.Length();
+
     nsCOMPtr<nsIInputStream> body;
-    nsresult rv = NS_NewCStringInputStream(
-        getter_AddRefs(body), NS_ConvertUTF16toUTF8(aCN->Buffer()));
+    nsresult rv =
+        NS_NewCStringInputStream(getter_AddRefs(body), std::move(converted));
     if (NS_WARN_IF(NS_FAILED(rv))) {
       return rv;
     }
 
     SafeRefPtr<InternalResponse> ir =
         MakeSafeRefPtr<InternalResponse>(200, "OK"_ns);
-    ir->SetBody(body, aCN->Buffer().Length());
+    ir->SetBody(body, bodyLength);
     ir->SetURLList(aCN->URLList());
 
     ir->InitChannelInfo(aCN->GetChannelInfo());
-    UniquePtr<PrincipalInfo> principalInfo = aCN->TakePrincipalInfo();
-    if (principalInfo) {
-      ir->SetPrincipalInfo(std::move(principalInfo));
-    }
+    ir->SetPrincipal(aCN->GetPrincipal());
 
     RefPtr<InternalHeaders> internalHeaders = aCN->GetInternalHeaders();
     ir->Headers()->Fill(*(internalHeaders.get()), IgnoreErrors());
@@ -833,42 +836,23 @@ CompareNetwork::OnStartRequest(nsIRequest* aRequest) {
   MOZ_ASSERT(!mChannelInfo.IsInitialized());
   mChannelInfo.InitFromChannel(mChannel);
 
-  nsresult rv = SetPrincipalInfo(mChannel);
+  if (nsCOMPtr<nsICacheInfoChannel> cacheChannel = do_QueryInterface(channel)) {
+    cacheChannel->IsFromCache(&mIsFromCache);
+  }
+
+  nsIScriptSecurityManager* ssm = nsContentUtils::GetSecurityManager();
+  if (!ssm) {
+    return NS_ERROR_FAILURE;
+  }
+
+  nsresult rv =
+      ssm->GetChannelResultPrincipal(mChannel, getter_AddRefs(mPrincipal));
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return rv;
   }
 
   mInternalHeaders->FillResponseHeaders(mChannel);
 
-  nsCOMPtr<nsICacheInfoChannel> cacheChannel(do_QueryInterface(channel));
-  if (cacheChannel) {
-    cacheChannel->IsFromCache(&mIsFromCache);
-  }
-
-  return NS_OK;
-}
-
-nsresult CompareNetwork::SetPrincipalInfo(nsIChannel* aChannel) {
-  nsIScriptSecurityManager* ssm = nsContentUtils::GetSecurityManager();
-  if (!ssm) {
-    return NS_ERROR_FAILURE;
-  }
-
-  nsCOMPtr<nsIPrincipal> channelPrincipal;
-  nsresult rv = ssm->GetChannelResultPrincipal(
-      aChannel, getter_AddRefs(channelPrincipal));
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return rv;
-  }
-
-  UniquePtr<PrincipalInfo> principalInfo = MakeUnique<PrincipalInfo>();
-  rv = PrincipalToPrincipalInfo(channelPrincipal, principalInfo.get());
-
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return rv;
-  }
-
-  mPrincipalInfo = std::move(principalInfo);
   return NS_OK;
 }
 

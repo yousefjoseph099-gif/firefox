@@ -377,8 +377,7 @@ nsresult UpdateUsageUnsetTracked(const FileSystemConnection& aConnection,
 Result<Maybe<Usage>, QMResult> GetMaybeTrackedUsage(
     const FileSystemConnection& aConnection, const FileId& aFileId) {
   const nsLiteralCString trackedUsageQuery =
-      "SELECT usage FROM Usages WHERE tracked = TRUE AND handle = :handle "
-      ");"_ns;
+      "SELECT usage FROM Usages WHERE tracked = TRUE AND handle = :handle;"_ns;
 
   QM_TRY_UNWRAP(ResultStatement stmt,
                 ResultStatement::Create(aConnection, trackedUsageQuery));
@@ -502,6 +501,9 @@ FileSystemDatabaseManagerVersion001::FileSystemDatabaseManagerVersion001(
       mClientMetadata(aDataManager->OriginMetadataRef(),
                       quota::Client::FILESYSTEM),
       mFilesOfUnknownUsage(-1) {}
+
+FileSystemDatabaseManagerVersion001::~FileSystemDatabaseManagerVersion001() =
+    default;
 
 /* static */
 nsresult FileSystemDatabaseManagerVersion001::RescanTrackedUsages(
@@ -728,7 +730,7 @@ Result<EntryId, QMResult> FileSystemDatabaseManagerVersion001::GetOrCreateFile(
 nsresult FileSystemDatabaseManagerVersion001::GetFile(
     const EntryId& aEntryId, const FileId& aFileId, const FileMode& aMode,
     ContentType& aType, TimeStamp& lastModifiedMilliSeconds,
-    nsTArray<Name>& aPath, nsCOMPtr<nsIFile>& aFile) const {
+    nsTArray<Name>& aPath, nsCOMPtr<nsIFile>& aFile, bool aCreate) const {
   MOZ_ASSERT(!aFileId.IsEmpty());
   MOZ_ASSERT(aMode == FileMode::EXCLUSIVE);
 
@@ -739,7 +741,14 @@ nsresult FileSystemDatabaseManagerVersion001::GetFile(
   }
 
   QM_TRY(MOZ_TO_RESULT(GetFileAttributes(mConnection, aEntryId, aType)));
-  QM_TRY_UNWRAP(aFile, mFileManager->GetOrCreateFile(aFileId));
+  if (aCreate) {
+    QM_TRY_UNWRAP(aFile, mFileManager->GetOrCreateFile(aFileId));
+  } else {
+    const nsresult rv = mFileManager->GetExistingFile(aFileId, aFile);
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
+  }
 
   PRTime lastModTime = 0;
   QM_TRY(MOZ_TO_RESULT(aFile->GetLastModifiedTime(&lastModTime)));
@@ -812,18 +821,8 @@ Result<bool, QMResult> FileSystemDatabaseManagerVersion001::RemoveDirectoryImpl(
 
   TryRemoveDuringIdleMaintenance(failedRemovals);
 
-  auto isInFailedRemovals = [&failedRemovals](const auto& aFileId) {
-    return failedRemovals.cend() !=
-           std::find_if(failedRemovals.cbegin(), failedRemovals.cend(),
-                        [&aFileId](const auto& aFailedRemoval) {
-                          return aFileId == aFailedRemoval;
-                        });
-  };
-
   for (const auto& fileId : descendants) {
-    if (!isInFailedRemovals(fileId)) {
-      QM_WARNONLY_TRY(QM_TO_RESULT(RemoveFileId(fileId)));
-    }
+    QM_WARNONLY_TRY(QM_TO_RESULT(RemoveFileId(fileId)));
   }
 
   if (usage > 0) {  // Performance!
@@ -924,18 +923,8 @@ Result<bool, QMResult> FileSystemDatabaseManagerVersion001::RemoveFile(
 
   TryRemoveDuringIdleMaintenance(failedRemovals);
 
-  auto isInFailedRemovals = [&failedRemovals](const auto& aFileId) {
-    return failedRemovals.cend() !=
-           std::find_if(failedRemovals.cbegin(), failedRemovals.cend(),
-                        [&aFileId](const auto& aFailedRemoval) {
-                          return aFileId == aFailedRemoval;
-                        });
-  };
-
   for (const auto& fileId : diskItems) {
-    if (!isInFailedRemovals(fileId)) {
-      QM_WARNONLY_TRY(QM_TO_RESULT(RemoveFileId(fileId)));
-    }
+    QM_WARNONLY_TRY(QM_TO_RESULT(RemoveFileId(fileId)));
   }
 
   if (usage > 0) {  // Performance!
@@ -1097,6 +1086,11 @@ nsresult FileSystemDatabaseManagerVersion001::MergeFileId(
     bool /* aAbort */) {
   // Version 001 should always use exclusive mode and not get here.
   return NS_ERROR_NOT_IMPLEMENTED;
+}
+
+nsresult FileSystemDatabaseManagerVersion001::RemoveFileIdsWithoutMainFile() {
+  // Version 001 has exactly one file per entry which is always the main file.
+  return NS_OK;
 }
 
 void FileSystemDatabaseManagerVersion001::Close() { mConnection->Close(); }
@@ -1284,7 +1278,7 @@ nsresult FileSystemDatabaseManagerVersion001::UpdateCachedQuotaUsage(
                 mFileManager->GetFile(aFileId).mapErr(toNSResult));
 
   RefPtr<quota::QuotaObject> quotaObject = quotaManager->GetQuotaObject(
-      quota::PERSISTENCE_TYPE_DEFAULT, mClientMetadata,
+      mClientMetadata.mPersistenceType, mClientMetadata,
       quota::Client::FILESYSTEM, fileObj, aOldUsage);
   MOZ_ASSERT(quotaObject);
 

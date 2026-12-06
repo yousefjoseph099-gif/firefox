@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -22,31 +23,36 @@ import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import java.time.LocalDate
 import mozilla.components.ExperimentalAndroidComponentsApi
-import mozilla.components.concept.engine.ipprotection.ServiceState
-import mozilla.components.feature.ipprotection.IPProtectionFxaAuthFlow
-import mozilla.components.feature.ipprotection.IPProtectionFxaAuthFlow.Companion.INTENT_ON_COMPLETE
 import mozilla.components.feature.ipprotection.IPProtectionWarningBinding
+import mozilla.components.feature.ipprotection.auth.fxa.IPProtectionFxaAuthFlow
+import mozilla.components.feature.ipprotection.auth.fxa.IPProtectionFxaAuthFlow.Companion.INTENT_ON_COMPLETE
 import mozilla.components.feature.ipprotection.debug.IPProtectionStateDebugContent
 import mozilla.components.feature.ipprotection.store.IPProtectionAction
 import mozilla.components.feature.ipprotection.store.state.AccountStatus
 import mozilla.components.feature.ipprotection.store.state.IPProtectionState
 import mozilla.components.lib.state.ext.observeAsComposableState
 import mozilla.components.support.base.feature.ViewBoundFeatureWrapper
+import mozilla.components.support.ktx.kotlin.toSnakeCase
 import mozilla.telemetry.glean.private.NoExtras
 import org.mozilla.fenix.GleanMetrics.Vpn
+import org.mozilla.fenix.R
 import org.mozilla.fenix.components.components
 import org.mozilla.fenix.e2e.SystemInsetsPaddedFragment
 import org.mozilla.fenix.ext.hideToolbar
+import org.mozilla.fenix.ext.nav
 import org.mozilla.fenix.ext.requireComponents
 import org.mozilla.fenix.home.HomeFragmentDirections
 import org.mozilla.fenix.ipprotection.helpers.IsoPromoDeadline
 import org.mozilla.fenix.ipprotection.helpers.formatPromoDateOrCatch
+import org.mozilla.fenix.ipprotection.recordProxyUnavailable
 import org.mozilla.fenix.ipprotection.ui.IPProtectionSnackbarBinding
 import org.mozilla.fenix.nimbus.FxNimbus
+import org.mozilla.fenix.settings.ipprotection.IPProtectionMessagingBinding
 import org.mozilla.fenix.snackbar.FenixSnackbarDelegate
 import org.mozilla.fenix.theme.FirefoxTheme
 
 /** Fragment hosting the IP Protection settings screen. */
+@OptIn(ExperimentalAndroidComponentsApi::class) // IPProtectionState.currentAuthProvider
 class IPProtectionFragment : Fragment(), SystemInsetsPaddedFragment {
 
     private var showDebugDialog by mutableStateOf(false)
@@ -56,17 +62,17 @@ class IPProtectionFragment : Fragment(), SystemInsetsPaddedFragment {
 
     private val ipProtectionWarningBinding = ViewBoundFeatureWrapper<IPProtectionWarningBinding>()
     private val ipProtectionSnackbarBinding = ViewBoundFeatureWrapper<IPProtectionSnackbarBinding>()
+    private val ipProtectionMessagingBinding = ViewBoundFeatureWrapper<IPProtectionMessagingBinding>()
     private val snackbarHostState = SnackbarHostState()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         if (args.startAuthFlow) {
-            requireComponents.ipProtection.store.dispatch(IPProtectionAction.Toggle)
+            requireComponents.ipProtection.store.dispatch(IPProtectionAction.ActivationAction.Toggle)
         }
     }
 
-    @OptIn(ExperimentalAndroidComponentsApi::class)
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -78,6 +84,9 @@ class IPProtectionFragment : Fragment(), SystemInsetsPaddedFragment {
         // To make the transition smoother, we prevent the fragment from drawing UI in that case.
         if (shouldHideUi(state)) return@content
 
+        val messagingBinding = ipProtectionMessagingBinding.get()
+        val message = messagingBinding?.message?.collectAsState()
+
         val promoDate =
             FxNimbus.features.ipProtection.value().promoDeadline.let { promoDate ->
                 IsoPromoDeadline(promoDate)
@@ -86,23 +95,23 @@ class IPProtectionFragment : Fragment(), SystemInsetsPaddedFragment {
             }
 
         LaunchedEffect(Unit) {
-            requireComponents.ipProtection.store.dispatch(IPProtectionAction.CheckAccount)
+            requireComponents.ipProtection.store.dispatch(IPProtectionAction.AccountAction.CheckAccount)
+            requireComponents.ipProtection.store.dispatch(IPProtectionAction.LocationAction.CheckLocations)
         }
 
         FirefoxTheme {
             IPProtectionScreen(
                 state = state,
                 snackbarHostState = snackbarHostState,
-                readyToUse = state.readyToUse(),
-                syncingData = state.syncingData(),
                 promoDate = promoDate,
                 onVpnToggle = { enabled ->
+                    val authProvider = state.currentAuthProvider.name.toSnakeCase()
                     if (enabled) {
-                        Vpn.settingsTurnedOn.record(NoExtras())
+                        Vpn.settingsTurnedOn.record(Vpn.SettingsTurnedOnExtra(authProvider = authProvider))
                     } else {
-                        Vpn.settingsTurnedOff.record(NoExtras())
+                        Vpn.settingsTurnedOff.record(Vpn.SettingsTurnedOffExtra(authProvider = authProvider))
                     }
-                    requireComponents.ipProtection.store.dispatch(IPProtectionAction.Toggle)
+                    requireComponents.ipProtection.store.dispatch(IPProtectionAction.ActivationAction.Toggle)
                 },
                 onLearnMoreClick = {
                     Vpn.settingsLearnMoreTapped.record(NoExtras())
@@ -117,13 +126,22 @@ class IPProtectionFragment : Fragment(), SystemInsetsPaddedFragment {
                 },
                 onGetStartedClick = {
                     Vpn.getStartedTapped.record(Vpn.GetStartedTappedExtra(entrypoint = "Settings"))
-                    requireComponents.ipProtection.store.dispatch(IPProtectionAction.Toggle)
+                    requireComponents.ipProtection.store.dispatch(IPProtectionAction.ActivationAction.Toggle)
                 },
                 showDebugAction = requireComponents.settings.showSecretDebugMenuThisSession,
                 onDebugActionClick = { showDebugDialog = true },
                 onNavigateBack = { findNavController().popBackStack() },
                 onLocationClicked = { handleOnLocationClicked() },
-                isLocationSelectionEnabled = requireComponents.settings.isIPProtectionLocationsEnabled,
+                isLocationSelectionEnabled = true,
+                message = message?.value,
+                onMessageClick = { clickedMessage ->
+                    messagingBinding?.clickMessageAction(clickedMessage)?.let { intent ->
+                        startActivity(intent)
+                    }
+                },
+                onMessageDismiss = {
+                    messagingBinding?.dismissMessage(it)
+                },
             )
 
             if (showDebugDialog) {
@@ -156,12 +174,19 @@ class IPProtectionFragment : Fragment(), SystemInsetsPaddedFragment {
             owner = this,
         )
 
+        ipProtectionMessagingBinding.set(
+            feature = requireComponents.ipProtection.iPProtectionMessagingBinding,
+            view = view,
+            owner = viewLifecycleOwner,
+        )
+
+        val ipProtectionStore = requireComponents.ipProtection.store
         ipProtectionWarningBinding.set(
             feature =
                 IPProtectionWarningBinding(
-                    store = requireComponents.ipProtection.store,
+                    store = ipProtectionStore,
                     proxyUnavailable = {
-                        Vpn.proxyUnavailable.record()
+                        ipProtectionStore.recordProxyUnavailable()
                         findNavController().navigate(HomeFragmentDirections.actionGlobalIpProtectionUnavailableDialog())
                     },
                 ),
@@ -173,6 +198,8 @@ class IPProtectionFragment : Fragment(), SystemInsetsPaddedFragment {
             feature =
                 IPProtectionSnackbarBinding(
                     appStore = requireComponents.appStore,
+                    context = requireContext(),
+                    navController = findNavController(),
                     snackbarDelegate =
                         FenixSnackbarDelegate(
                             snackbarHostState = snackbarHostState,
@@ -186,30 +213,12 @@ class IPProtectionFragment : Fragment(), SystemInsetsPaddedFragment {
     }
 
     private fun handleOnLocationClicked() {
+        Vpn.locationSelectorTapped.record()
         findNavController()
-            .navigate(IPProtectionFragmentDirections.actionIpProtectionFragmentToIpProtectionLocationFragment())
-    }
-
-    /**
-     * ServiceState is the source of truth for vpn "readiness". Proxy might error out, the data limit might be reached,
-     * but the user is entitled to interrace with it. We also have AccountStatus entitlement, but there is a tiny gap
-     * between as enrolling for IPProtection service, and the service actually becoming active and sending us data - the
-     * gap that should be presented as "connecting" state.
-     */
-    @OptIn(ExperimentalAndroidComponentsApi::class)
-    private fun IPProtectionState.readyToUse() = serviceStatus == ServiceState.Ready
-
-    /**
-     * Syncing state locks the screen from interaction, so we want to be explicit about it: for now, it is specifically
-     * for the enrollment state - when the user has passed the auth flow, but the toolkit service has not been updated
-     * yet. Otherwise, if the ServiceState is not `Ready`, the user gets a "get started" button.
-     */
-    @OptIn(ExperimentalAndroidComponentsApi::class)
-    private fun IPProtectionState.syncingData(): Boolean {
-        return serviceStatus == ServiceState.Unauthenticated &&
-            (accountState.status == AccountStatus.AwaitingEnrollment ||
-                accountState.status == AccountStatus.Authenticated ||
-                accountState.status == AccountStatus.EnrolledAndEntitled)
+            .nav(
+                R.id.ipProtectionFragment,
+                IPProtectionFragmentDirections.actionIpProtectionFragmentToIpProtectionLocationFragment(),
+            )
     }
 
     private fun IPProtectionState.authInProgress() =

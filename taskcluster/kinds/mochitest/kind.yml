@@ -22,10 +22,24 @@ transforms:
 # https://wiki.mozilla.org/Sheriffing/Job_Visibility_Policy
 
 task-defaults:
-    run-on-repo-type: [hg]
+    priority:
+        by-project:
+            autoland: high
+            mozilla-central: medium
+            default: null
     attributes:
         retrigger: true
-    use-python: system
+    use-python:
+        by-test-platform:
+            # android-hw tasks are driven by the host's script.py wrapper,
+            # which imports mozdevice from the host environment; a fetched CI
+            # Python would shadow the host Python on PATH and break that import.
+            android-hw.*: system
+            # Fetched CI python is x86_64; under Rosetta it forces the universal
+            # mac Firefox onto its x86_64 slice and hits a Rosetta hang.  Keep mac
+            # on the native system python until there's an arm64 fetched python.
+            macosx.*: system
+            default: default
     use-uv: true
     worker-type:
         by-test-platform:
@@ -51,18 +65,30 @@ task-defaults:
                 default: []
         toolchain:
             by-test-platform:
-                win.*:
+                win.*-64.*:
                     - win64-node
                     - win32-minidump-stackwalk
                     - win32-fix-stacks
+                    - win64-samply
+                    - profiler-node-tools
+                win.*32.*:
+                    - win64-node
+                    - win32-minidump-stackwalk
+                    - win32-fix-stacks
+                    - win32-samply
+                    - profiler-node-tools
                 macosx.*-64.*:
                     - macosx64-node
                     - macosx64-minidump-stackwalk
                     - macosx64-fix-stacks
+                    - macosx64-samply
+                    - profiler-node-tools
                 macosx.*-aarch64.*:
                     - macosx64-aarch64-node
                     - macosx64-aarch64-minidump-stackwalk
                     - macosx64-aarch64-fix-stacks
+                    - macosx64-aarch64-samply
+                    - profiler-node-tools
                 android-em-14.*:
                     - android34-system-image-x86_64-linux
                     - android34-avd-x86_64-linux
@@ -70,14 +96,22 @@ task-defaults:
                     - linux64-minidump-stackwalk
                     - linux64-fix-stacks
                     - linux64-hostutils
+                    - linux64-node
+                    - linux64-samply
+                    - profiler-node-tools
                 android-hw.*:
                     - linux64-minidump-stackwalk
                     - linux64-fix-stacks
                     - linux64-hostutils
+                    - linux64-node
+                    - linux64-samply
+                    - profiler-node-tools
                 default:
                     - linux64-node
                     - linux64-minidump-stackwalk
                     - linux64-fix-stacks
+                    - linux64-samply
+                    - profiler-node-tools
     suite:
         category: mochitest
     target:
@@ -91,10 +125,7 @@ task-defaults:
                 by-test-platform:
                     linux.*64/debug: 1
                     default: 2
-            default:
-                by-test-platform:
-                    android-em.*/debug-isolated-process: 2
-                    default: default
+            default: default
     mozharness:
         requires-signed-builds:
             by-test-platform:
@@ -132,26 +163,19 @@ tasks:
         loopback-video: true
         virtualization: virtual
         variants:
-            - aab+no-fission
-            - conditioned_profile
+            - aab
             - xorigin
             - no-fission
             - standalone
+            - repeat
             - headless
             - http3
             - http2
             - geckoview-fission-isolate-high-value
+            - geckoview-isolated-process
             - inc-origin-init
         run-on-projects:
             by-variant:
-                conditioned_profile:
-                    by-test-platform:
-                        .*-ccov.*: []
-                        .*-asan.*: []
-                        .*-wayland.*: []
-                        linux2404-64(-shippable)?/opt: ['trunk']
-                        windows11-64.*(-shippable)?(-qr)?/opt: []
-                        default: []
                 xorigin:
                     by-test-platform:
                         .*-asan.*: []
@@ -162,14 +186,22 @@ tasks:
                         macosx.*64(-shippable)?(-qr)?/.*: ['trunk']
                         windows11-64-24h2(-shippable)?(-qr)?/.*: ['trunk']
                         linux.*64-ccov/opt: ['mozilla-central']
-                        android-em.*/debug-isolated-process: ['trunk']
                         android-em.*: ['trunk']
                         default: []
-                aab+no-fission:
+                aab:
                     by-test-platform:
                         android-em.*/debug: built-projects
                         default: []
                 standalone:
+                    by-test-platform:
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
+                        default: []
+                repeat:
                     by-test-platform:
                         linux.*-64-shippable/opt: ['mozilla-central']
                         linux.*-64/debug: ['autoland', 'mozilla-central']
@@ -185,8 +217,6 @@ tasks:
                         default: []
                 no-fission:
                     by-test-platform:
-                        android-em.*/debug-isolated-process: []
-                        android.*: built-projects
                         linux2404-64/debug: ['mozilla-central']
                         linux2404-64-asan/opt: ['mozilla-central']
                         linux2404-64(-shippable)?/opt: ['mozilla-central']
@@ -201,13 +231,15 @@ tasks:
                         default: []
                 geckoview-fission-isolate-high-value:
                     by-test-platform:
-                        android-em.*/debug-isolated-process: ['trunk']
                         android-em.*: built-projects
+                        default: []
+                geckoview-isolated-process:
+                    by-test-platform:
+                        android-em.*/debug: built-projects
                         default: []
                 inc-origin-init: []
                 default:
                     by-test-platform:
-                        android-em.*/debug-isolated-process: ['trunk']
                         android.*: built-projects
                         # Compositor shutdown assertion in DisconnectApzcTreeManager
                         # on headless macOS aarch64 VM workers (Bug 2039987 family);
@@ -225,12 +257,13 @@ tasks:
                         default: 20
                 default:
                     by-test-platform:
-                        android.*/debug: 10
-                        linux.*/debug: 16
-                        linux.*64-tsan/opt: 20
+                        android.*/debug: 11
+                        linux.*/debug: 12
+                        linux.*64-tsan/opt: 18
                         .*-ccov.*: 10
-                        .*-asan.*: 10
-                        linux.*/opt: 8
+                        .*-asan.*: 15
+                        android.*/opt: 8
+                        linux.*/opt: 6
                         windows.*/debug: 8
                         default: 5
         tier:
@@ -248,6 +281,7 @@ tasks:
         max-run-time:
             by-variant:
                 standalone: 5400
+                repeat: 7200
                 default: 3600
         allow-software-gl-layers: false
         mozharness:
@@ -268,22 +302,32 @@ tasks:
                         - linux64-node
                         - linux64-minidump-stackwalk
                         - linux64-fix-stacks
+                        - linux64-samply
+                        - profiler-node-tools
                     macosx.*-64.*:
                         - macosx64-node
                         - macosx64-minidump-stackwalk
                         - macosx64-fix-stacks
+                        - macosx64-samply
+                        - profiler-node-tools
                     macosx.*-aarch64.*:
                         - macosx64-aarch64-node
                         - macosx64-aarch64-minidump-stackwalk
                         - macosx64-aarch64-fix-stacks
+                        - macosx64-aarch64-samply
+                        - profiler-node-tools
                     win.*-64.*:
                         - win64-node
                         - win32-minidump-stackwalk
                         - win32-fix-stacks
+                        - win64-samply
+                        - profiler-node-tools
                     win.*32.*:
-                        - win32-node
+                        - win64-node
                         - win32-minidump-stackwalk
                         - win32-fix-stacks
+                        - win32-samply
+                        - profiler-node-tools
                     android-em-14.*:
                         - android34-system-image-x86_64-linux
                         - android34-avd-x86_64-linux
@@ -291,6 +335,8 @@ tasks:
                         - linux64-node
                         - linux64-minidump-stackwalk
                         - linux64-hostutils
+                        - linux64-samply
+                        - profiler-node-tools
 
     mochitest-a11y:
         description: "Mochitest a11y run"
@@ -301,6 +347,8 @@ tasks:
         variants:
             - 1proc
             - webrender-sw+1proc
+            - standalone+1proc
+            - repeat+1proc
         run-on-projects:
             by-variant:
                 webrender-sw+1proc:
@@ -308,7 +356,30 @@ tasks:
                         android-em.*/debug: built-projects
                         linux.*64/debug: built-projects
                         default: []
+                standalone+1proc:
+                    by-test-platform:
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
+                        default: []
+                repeat+1proc:
+                    by-test-platform:
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
+                        default: []
                 1proc: built-projects
+        max-run-time:
+            by-variant:
+                standalone+1proc: 5400
+                repeat+1proc: 7200
+                default: 3600
         mozharness:
             mochitest-flavor: a11y
 
@@ -324,12 +395,11 @@ tasks:
             - webrender-sw+a11y-checks
             - msix
             - standalone
+            - repeat
             - vertical-tabs
             - inc-origin-init
             - trainhop-beta
             - trainhop-release
-            - no-nova
-            - no-nova+vertical-tabs
             - urlbar-ipc
             - webrender-sw+urlbar-ipc
         run-on-projects:
@@ -378,6 +448,15 @@ tasks:
                         windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
                         windows.*-64-[^-/]+/opt: ['autoland']
                         default: []
+                repeat:
+                    by-test-platform:
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
+                        default: []
                 vertical-tabs:
                     by-test-platform:
                         .*-artifact.*: []
@@ -388,31 +467,12 @@ tasks:
                         windows1.*-64.*(-shippable)?/.*: ['autoland', 'mozilla-central']
                         default: []
                 inc-origin-init: []
-                no-nova:
-                    by-test-platform:
-                        .*-artifact.*: []
-                        .*-asan.*: []
-                        .*-ccov.*: []
-                        linux.*64(-shippable)?/opt: ['trunk']
-                        # limited testing pool
-                        macosx1[45].*64(-shippable)?(-qr)?/opt: ['mozilla-central']
-                        windows11.*-64.*(-shippable)?/opt: ['trunk']
-                        default: []
-                no-nova+vertical-tabs:
-                    by-test-platform:
-                        .*-artifact.*: []
-                        .*-asan.*: []
-                        .*-ccov.*: []
-                        linux.*64(-shippable)?/opt: ['trunk']
-                        macosx1[45].*64(-shippable)?(-qr)?/opt: ['trunk']
-                        windows11.*-64.*(-shippable)?/opt: ['trunk']
-                        default: []
                 urlbar-ipc:
                     by-test-platform:
                         .*-artifact.*: []
                         .*-asan.*: []
                         .*-ccov.*: []
-                        macosx1[45].*64(-shippable)?(-qr)?/opt: ['mozilla-central']
+                        macosx1[45].*64(-shippable)?(-qr)?/opt: ['autoland', 'mozilla-central']
                         windows11.*-64.*(-shippable)?/opt: ['autoland', 'mozilla-central']
                         default: []
                 webrender-sw+urlbar-ipc:
@@ -426,6 +486,8 @@ tasks:
                     by-test-platform:
                         android.*: []
                         linux.*: []  # linux runs M-swr(bc), not M(bc)
+                        # Compositor shutdown assertion on macOS VM debug (Bug 2039987 family).
+                        macosx1500-aarch64-vms/debug: []
                         default: built-projects
         tier:
             by-variant:
@@ -454,19 +516,26 @@ tasks:
                         default: 40
                 default:
                     by-test-platform:
-                        linux.*/debug: 16
-                        linux.*64-asan/opt: 20
-                        linux.*64-tsan/opt: 32
-                        windows.*-asan.*/opt: 20
-                        windows.*-ccov.*/.*: 14
-                        macosx.*64.*/opt: 10
-                        windows11.*/opt: 10
-                        .*/debug: 12
-                        default: 8
+                        linux.*/debug: 40
+                        linux.*64-asan/opt: 45
+                        linux.*64-tsan/opt: 70
+                        windows.*-asan.*/opt: 50
+                        windows.*-ccov.*/.*: 25
+                        macosx.*64.*/opt: 15
+                        windows11.*/opt: 15
+                        macosx.*/debug: 20
+                        .*/debug: 28
+                        default: 18
         max-run-time:
             by-variant:
                 msix: 5400
                 standalone: 5400
+                repeat:
+                    by-test-platform:
+                        linux.*/opt: 10800
+                        macosx.*-vms.*/opt: 10800
+                        .*/debug: 10800
+                        default: 7200
                 default:
                     by-test-platform:
                         linux.*64-ccov/opt: 9000
@@ -474,6 +543,7 @@ tasks:
                         linux.*/opt: 5400
                         windows.*-ccov.*/.*: 10800
                         windows.*-asan.*/opt: 5400
+                        macosx1500-aarch64-vms.*/opt: 5400
                         .*/debug: 5400
                         default: 3600
         mozharness:
@@ -532,21 +602,62 @@ tasks:
             name: mochitest-browser-a11y
         treeherder-symbol: M(ba)
         schedules-component: mochitest-browser-a11y
-        loopback-video: true
-        run-on-projects:
+        use-python:
             by-test-platform:
-                android.*: []
-                .*-wayland.*: []
-                default: built-projects
+                # The linux ATK tests (accessible/tests/browser/atk/a11y_setup.py)
+                # borrow pyatspi/gi from the system Python; a fetched CI Python
+                # can't load those. Windows uses comtypes (pip) and Mac doesn't
+                # run the python runner, so only linux needs the system Python.
+                linux.*: system
+                # Keep mac on the native system python (fetched python is x86_64
+                # and hits a Rosetta hang on the universal mac build).
+                macosx.*: system
+                default: default
+        loopback-video: true
+        variants:
+            - standalone
+            - repeat
+        run-on-projects:
+            by-variant:
+                standalone:
+                    by-test-platform:
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
+                        default: []
+                repeat:
+                    by-test-platform:
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
+                        default: []
+                default:
+                    by-test-platform:
+                        android.*: []
+                        .*-wayland.*: []
+                        default: built-projects
         tier: default
         max-run-time:
-            by-test-platform:
-                .*-tsan.*: 2700
-                linux.*/debug: 2700
-                windows.*-ccov.*: 2700
-                windows.*-asan.*: 2700
-                windows.*/debug: 2700
-                default: 1800
+            by-variant:
+                standalone: 5400
+                repeat:
+                    by-test-platform:
+                        .*/debug: 5400
+                        default: 3600
+                default:
+                    by-test-platform:
+                        .*-tsan.*: 2700
+                        linux.*/debug: 2700
+                        windows.*-ccov.*: 2700
+                        windows.*-asan.*: 2700
+                        windows.*/debug: 2700
+                        default: 1800
         mozharness:
             mochitest-flavor: browser
             chunked:
@@ -570,12 +681,30 @@ tasks:
         treeherder-symbol: M(mda-bc)
         schedules-component: mochitest-browser-media
         loopback-video: true
-        variants: ["wmf-media-engine"]
+        variants: ["wmf-media-engine", "standalone", "repeat"]
         run-on-projects:
             by-variant:
                 wmf-media-engine:
                     by-test-platform:
                         windows11.*: built-projects
+                        default: []
+                standalone:
+                    by-test-platform:
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
+                        default: []
+                repeat:
+                    by-test-platform:
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
                         default: []
                 default:
                     by-test-platform:
@@ -583,9 +712,13 @@ tasks:
                         default: built-projects
         tier: default
         max-run-time:
-            by-test-platform:
-                .*-tsan.*: 1800
-                default: 1200
+            by-variant:
+                standalone: 5400
+                repeat: 2400
+                default:
+                    by-test-platform:
+                        .*-tsan.*: 1800
+                        default: 1200
         mozharness:
             mochitest-flavor: browser
         instance-size: default
@@ -601,7 +734,6 @@ tasks:
             product: test
             job-name: mochitest-browser-screenshots
         loopback-video: true
-        variants: ["no-nova"]
         run-on-projects:
             by-test-platform:
                 linux2404-64.*/opt: ['trunk']
@@ -653,12 +785,14 @@ tasks:
         treeherder-symbol: M(bc-ml)
         schedules-component: mochitest-browser-chrome-ml-models
         loopback-video: true
+        tier: 2
         run-on-projects:
             by-test-platform:
                 # Shippable Linux opt only. The `.*` glob previously also
                 # matched sanitizer variants (asan/tsan), which abort on
                 # upstream ggml UB in the native llama.cpp backend.
                 linux2404-64-shippable/opt: ['mozilla-central']
+                macosx1500-aarch64-shippable/opt: ['mozilla-central']
                 default: []
         max-run-time: 1800
         mozharness:
@@ -675,8 +809,8 @@ tasks:
             - 1proc
             - webrender-sw+1proc
             - standalone
+            - repeat+1proc
             - inc-origin-init
-            - no-nova
         run-on-projects:
             by-variant:
                 webrender-sw+1proc:
@@ -701,16 +835,16 @@ tasks:
                         windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
                         windows.*-64-[^-/]+/opt: ['autoland']
                         default: []
-                inc-origin-init: []
-                no-nova:
+                repeat+1proc:
                     by-test-platform:
-                        .*-artifact.*: []
-                        .*-asan.*: []
-                        .*-ccov.*: []
-                        linux.*64(-shippable)?/opt: ['trunk']
-                        macosx1[45].*64(-shippable)?(-qr)?/opt: ['trunk']
-                        windows11.*-64.*(-shippable)?/opt: ['trunk']
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
                         default: []
+                inc-origin-init: []
         chunks: dynamic
         default-chunks:
             by-variant:
@@ -718,10 +852,12 @@ tasks:
                 default:
                     by-test-platform:
                         .*-tsan.*/opt: 6
+                        windows.*-asan/opt: 5
                         default: 3
         max-run-time:
             by-variant:
                 standalone: 5400
+                repeat+1proc: 7200
                 default: 3600
         mozharness:
             mochitest-flavor: chrome
@@ -741,6 +877,7 @@ tasks:
         variants:
             - a11y-checks
             - standalone
+            - repeat
             - http3
         run-on-projects:
             by-variant:
@@ -749,6 +886,15 @@ tasks:
                         linux.*64(-shippable)?/opt: ['trunk']
                         default: []
                 standalone:
+                    by-test-platform:
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
+                        default: []
+                repeat:
                     by-test-platform:
                         linux.*-64-shippable/opt: ['mozilla-central']
                         linux.*-64/debug: ['autoland', 'mozilla-central']
@@ -769,11 +915,14 @@ tasks:
                         default: built-projects
         tier: default
         max-run-time:
-            by-test-platform:
-                windows.*-ccov.*/.*: 10800
-                linux.*64-ccov.*/.*: 7200
-                linux.*64-tsan/opt: 7200
-                default: 5400
+            by-variant:
+                repeat: 10800
+                default:
+                    by-test-platform:
+                        windows.*-ccov.*/.*: 10800
+                        linux.*64-ccov.*/.*: 7200
+                        linux.*64-tsan/opt: 7200
+                        default: 5400
         chunks: dynamic
         default-chunks:
             by-variant:
@@ -784,13 +933,14 @@ tasks:
                         default: 16
                 default:
                     by-test-platform:
-                        .*-ccov.*: 12
+                        .*-ccov.*: 10
                         linux.*-wayland.*/debug: 14
-                        linux.*64/debug: 14
+                        linux.*/debug: 15
                         macosx.*64(-qr)?/debug: 8
-                        win.*/debug: 8
-                        .*-asan/opt: 8
-                        .*-tsan/opt: 16
+                        win.*/debug: 10
+                        .*-asan/opt: 17
+                        .*-tsan/opt: 26
+                        linux.*/opt: 7
                         default: 5
         mozharness:
             mochitest-flavor: chrome
@@ -809,22 +959,32 @@ tasks:
                         - linux64-node
                         - linux64-minidump-stackwalk
                         - linux64-fix-stacks
+                        - linux64-samply
+                        - profiler-node-tools
                     macosx.*-64.*:
                         - macosx64-node
                         - macosx64-minidump-stackwalk
                         - macosx64-fix-stacks
+                        - macosx64-samply
+                        - profiler-node-tools
                     macosx.*-aarch64.*:
                         - macosx64-aarch64-node
                         - macosx64-aarch64-minidump-stackwalk
                         - macosx64-aarch64-fix-stacks
+                        - macosx64-aarch64-samply
+                        - profiler-node-tools
                     win.*-64.*:
                         - win64-node
                         - win32-minidump-stackwalk
                         - win32-fix-stacks
+                        - win64-samply
+                        - profiler-node-tools
                     win.*32.*:
-                        - win32-node
+                        - win64-node
                         - win32-minidump-stackwalk
                         - win32-fix-stacks
+                        - win32-samply
+                        - profiler-node-tools
                     android-em-14.*:
                         - android34-system-image-x86_64-linux
                         - android34-avd-x86_64-linux
@@ -832,6 +992,8 @@ tasks:
                         - linux64-node
                         - linux64-minidump-stackwalk
                         - linux64-hostutils
+                        - linux64-samply
+                        - profiler-node-tools
 
 
     mochitest-devtools-chrome-failures:
@@ -883,32 +1045,32 @@ tasks:
             - no-fission
             - webrender-sw+no-fission
             - webrender-sw
+            - geckoview-isolated-process
         run-on-projects:
             by-variant:
                 webrender-sw+no-fission:
                     by-test-platform:
-                        android-em.*/debug: built-projects
                         linux.*-asan.*: ['mozilla-central']
                         linux.*64/debug: ['mozilla-central']
                         linux.*64(-shippable)?/opt: ['mozilla-central']
                         default: []
                 webrender-sw:
                     by-test-platform:
+                        android-em.*/debug: built-projects
                         linux.*64/debug: built-projects
                         default: []
                 no-fission:
                     by-test-platform:
-                        android-em.*/debug-isolated-process: []
                         linux.*64-ccov/opt: []
                         .*-tsan/opt: []
                         .*-wayland.*: []
                         linux.*: ['mozilla-central']  # linux opt/debug/asan
-                        android.*: built-projects
                         default: []
-                default:
+                geckoview-isolated-process:
                     by-test-platform:
-                        android-em.*/debug-isolated-process: []
-                        default: built-projects
+                        android-em.*/debug: built-projects
+                        default: []
+                default: built-projects
         virtualization: virtual-with-gpu
         tier:
             by-variant:
@@ -916,10 +1078,7 @@ tasks:
                     by-test-platform:
                         linux.*64.*: 2
                         default: default
-                default:
-                    by-test-platform:
-                        android-em.*/debug-isolated-process: 3
-                        default: default
+                default: default
         mozharness:
             mochitest-flavor: plain
             extra-options:
@@ -975,57 +1134,87 @@ tasks:
                 linux.*64-tsan/opt: xlarge-noscratch  # runs out of memory using 8GB of memory
                 default: default
 
+    mochitest-speech-recognition:
+        description: "Mochitest speech recognition (parakeet) run"
+        suite:
+            name: mochitest-speech-recognition
+        treeherder-symbol: M(sr)
+        schedules-component: mochitest-plain
+        loopback-video: true
+        run-on-projects:
+            by-test-platform:
+                # ASR is impractical on debug and instrumented builds; opt only.
+                android.*: []
+                .*-asan.*: []
+                .*-tsan.*: []
+                .*-ccov.*: []
+                .*/debug: []
+                default: built-projects
+        tier: default
+        max-run-time: 1800
+        instance-size: default
+        allow-software-gl-layers: false
+        virtualization: virtual
+        fetches:
+            fetch:
+                - parakeet-eou-120m
+                - parakeet-nemotron-0.6b
+
     mochitest-media:
         description: "Mochitest media run"
         treeherder-symbol: M(mda)
         schedules-component: mochitest-plain
         max-run-time:
-            by-test-platform:
-                windows.*-ccov.*: 7200
-                linux.*64-tsan/opt: 7200
-                default: 5400
+            by-variant:
+                repeat: 10800
+                default:
+                    by-test-platform:
+                        windows.*-ccov.*: 7200
+                        linux.*64-tsan/opt: 7200
+                        default: 5400
         variants:
             - media-gpu
             - no-fission
             - no-gpu-process
-            - socketprocess+no-fission
-            - socketprocess
             - webrender-sw+no-fission
             - webrender-sw
             - wmf-media-engine
             - msix
+            - geckoview-isolated-process
+            - geckoview-java-media
+            - standalone
+            - repeat
         run-on-projects:
             by-variant:
-                socketprocess+no-fission:
+                standalone:
                     by-test-platform:
-                        .*hw-ref.*: []
-                        android-em-14.*/debug: []  # Bug 1984064
-                        android-em.*/debug: ['autoland', 'mozilla-central']
-                        android-hw-.*-aarch64(-qr)?/debug: built-projects
-                        linux2404-64/debug: ['mozilla-central']
-                        linux2404-64(-shippable)/opt: ['mozilla-central']
-                        linux2404-64-asan/opt: ['mozilla-central']
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
                         default: []
-                socketprocess:
+                repeat:
                     by-test-platform:
-                        android.*: []
-                        windows.*-ccov.*: []
-                        .*hw-ref.*: []
-                        linux.*64-asan/opt: built-projects
-                        linux.*64-devedition/.*: built-projects
-                        linux.*64(-shippable)?/opt: built-projects
-                        linux.*64/debug: built-projects
-                        linux.*64-tsan/opt: ['autoland', 'mozilla-central']
-                        macosx.*-64-devedition(-qr)?/.*: built-projects
-                        macosx.*-64(-shippable)?(-qr)?/.*: built-projects
-                        windows.*-asan.*: ['autoland', 'mozilla-central']
-                        windows1.*: built-projects
+                        linux.*-64-shippable/opt: ['mozilla-central']
+                        linux.*-64/debug: ['autoland', 'mozilla-central']
+                        linux.*-64/opt: ['autoland']
+                        windows.*-64-[^-/]+-shippable/opt: ['mozilla-central']
+                        windows.*-64-[^-/]+/debug: ['autoland', 'mozilla-central']
+                        windows.*-64-[^-/]+/opt: ['autoland']
+                        default: []
+                geckoview-isolated-process:
+                    by-test-platform:
+                        android-em.*/debug: built-projects
+                        default: []
+                geckoview-java-media:
+                    by-test-platform:
+                        android-em.*/debug: built-projects
                         default: []
                 webrender-sw+no-fission:
                     by-test-platform:
                         .*hw-ref.*: []
-                        android-em-14.*/debug: []  # Bug 1984064
-                        android-em.*/debug: ['autoland', 'mozilla-central']
                         linux2404-64/.*: ['mozilla-central']
                         linux2404-64-shippable/opt: ['mozilla-central']
                         linux2404-64-asan/opt: ['mozilla-central']
@@ -1038,12 +1227,7 @@ tasks:
                         default: []
                 no-fission:
                     by-test-platform:
-                        android-hw-.*/opt: []
                         .*hw-ref.*: []
-                        android-hw-.*-arm7.*/(?:debug)?: ['trunk', 'mozilla-beta', 'mozilla-release']
-                        android-em-14.*/debug: []  # Bug 1984064
-                        android-em.*/debug-isolated-process: []
-                        android.*: built-projects
                         linux2404-64/.*: ['mozilla-central']
                         linux2404-64-shippable/opt: ['mozilla-central']
                         linux2404-64-asan/opt: ['mozilla-central']
@@ -1069,7 +1253,6 @@ tasks:
                     by-test-platform:
                         .*hw-ref.*: []
                         android-hw.*/opt: []
-                        android-em.*/debug-isolated-process: []
                         android-em-14.*/debug: []  # Bug 1984064
                         android.*: built-projects
                         linux.*-asan/opt: []
@@ -1084,13 +1267,24 @@ tasks:
         chunks: dynamic
         default-chunks:
             by-variant:
+                standalone:
+                    by-test-platform:
+                        .*-asan.*: 12
+                        .*-ccov.*: 9
+                        .*-tsan.*: 15
+                        .*/debug.*: 9
+                        default: 6
+                repeat:
+                    by-test-platform:
+                        .*/debug.*: 6
+                        default: 4
                 wmf-media-engine: 1
                 media-gpu: 1
                 default:
                     by-test-platform:
                         android.*/opt: 1
                         macosx.*/opt: 1
-                        windows11-64-24h2-asan/opt: 2
+                        windows11-64-25h2-asan/opt: 2
                         windows11-.*/opt: 1
                         linux.*/debug: 3
                         linux.*64-tsan/opt: 5
@@ -1121,23 +1315,15 @@ tasks:
                     by-test-platform:
                         linux.*64.*: 2
                         default: default
-                socketprocess+no-fission:
-                    by-test-platform:
-                        linux.*64.*: 2
-                        default: default
                 default:
                     by-test-platform:
                         .*-ccov.*: 2
-                        android-em.*/debug-isolated-process: 2
                         android-em.*: 1
                         android-hw.*: 1
                         default: default
         worker-type:
             by-variant:
-                media-gpu:
-                    by-test-platform:
-                        linux.*: t-linux-talos-1804
-                        default: default
+                media-gpu: default
                 default:
                     by-test-platform:
                         windows11.*-asan/.*: win11-64-25h2-large
@@ -1193,15 +1379,15 @@ tasks:
                         default: []
                 no-fission:
                     by-test-platform:
-                        android-hw-.*(?<!-shippable)(-qr)?/opt: ['mozilla-central', 'mozilla-beta', 'mozilla-release']
-                        android-hw.*aarch.*-shippable(-qr)?/opt: ['mozilla-central']
-                        android-hw.*aarch.*(-qr)?/debug: ['mozilla-central']
                         linux2404-64/debug: ['trunk']
                         linux2404-64(-shippable)?/opt: ['trunk']
                         linux2404-64-asan/opt: ['trunk']
                         default: []
                 default:
                     by-test-platform:
+                        android-hw-.*(?<!-shippable)(-qr)?/opt: ['mozilla-central', 'mozilla-beta', 'mozilla-release']
+                        android-hw.*aarch.*-shippable(-qr)?/opt: ['mozilla-central']
+                        android-hw.*aarch.*(-qr)?/debug: ['mozilla-central']
                         android.*: []
                         .*-tsan.*: []
                         default: built-projects
@@ -1241,15 +1427,15 @@ tasks:
                         default: []
                 no-fission:
                     by-test-platform:
-                        android-hw-.*(?<!-shippable)(-qr)?/opt: ['mozilla-central', 'mozilla-beta', 'mozilla-release']
-                        android-hw.*aarch.*-shippable(-qr)?/opt: ['mozilla-central']
-                        android-hw.*aarch.*(-qr)?/debug: ['mozilla-central']
                         linux2404-64/.*: ['trunk']
                         linux2404-64-shippable/opt: ['trunk']
                         linux2404-64-asan/opt: ['trunk']
                         default: []
                 default:
                     by-test-platform:
+                        android-hw-.*(?<!-shippable)(-qr)?/opt: ['mozilla-central', 'mozilla-beta', 'mozilla-release']
+                        android-hw.*aarch.*-shippable(-qr)?/opt: ['mozilla-central']
+                        android-hw.*aarch.*(-qr)?/debug: ['mozilla-central']
                         android.*: []
                         .*-tsan.*: []
                         default: built-projects
@@ -1292,15 +1478,15 @@ tasks:
                         default: []
                 no-fission:
                     by-test-platform:
-                        android-hw-.*(?<!-shippable)(-qr)?/opt: ['mozilla-central', 'mozilla-beta', 'mozilla-release']
-                        android-hw.*aarch.*-shippable(-qr)?/opt: ['mozilla-central']
-                        android-hw.*aarch.*(-qr)?/debug: ['mozilla-central']
                         linux2404-64/.*: ['trunk']
                         linux2404-64-shippable/opt: ['trunk']
                         linux2404-64-asan/opt: ['trunk']
                         default: []
                 default:
                     by-test-platform:
+                        android-hw-.*(?<!-shippable)(-qr)?/opt: ['mozilla-central', 'mozilla-beta', 'mozilla-release']
+                        android-hw.*aarch.*-shippable(-qr)?/opt: ['mozilla-central']
+                        android-hw.*aarch.*(-qr)?/debug: ['mozilla-central']
                         android.*: []
                         .*-tsan.*: []
                         .*-wayland.*: []

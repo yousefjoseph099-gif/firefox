@@ -9,6 +9,8 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.annotation.VisibleForTesting
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.wrapContentHeight
@@ -22,7 +24,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
-import androidx.coordinatorlayout.widget.CoordinatorLayout
 import androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams
 import androidx.core.view.isVisible
 import mozilla.components.browser.state.action.AwesomeBarAction
@@ -67,6 +68,7 @@ import org.mozilla.fenix.utils.Settings
  * @param settings [Settings] object to get the toolbar position and other settings.
  * @param customTabSession [CustomTabSessionState] if the toolbar is shown in a custom tab.
  * @param tabStripContent Composable content for the tab strip.
+ * @param tabGroupsStripContent Composable content for the tab groups strip.
  * @param searchSuggestionsContent [Composable] as the search suggestions content to be displayed together with this
  *   toolbar.
  * @param navigationBarContent [Composable] content for the navigation bar.
@@ -82,6 +84,7 @@ class BrowserToolbarComposable(
     private val settings: Settings,
     private val customTabSession: CustomTabSessionState? = null,
     private val tabStripContent: @Composable () -> Unit,
+    private val tabGroupsStripContent: @Composable () -> Unit,
     private val searchSuggestionsContent: @Composable (Modifier) -> Unit,
     private val navigationBarContent: (@Composable () -> Unit)?,
 ) : ScrollableToolbar {
@@ -98,9 +101,19 @@ class BrowserToolbarComposable(
     val layout: View =
         ScrollableToolbarComposeView(activity, this) {
                 val isSearching = toolbarStore.observeAsComposableState { it.isEditMode() }.value
-                val shouldShowTabStrip: Boolean = remember { shouldShowTabStrip() }
+                val shouldShowTabStripAtTop = remember {
+                    customTabSession == null && settings.shouldShowTabStripAtTop
+                }
+                val shouldShowTabStripAtBottom = remember {
+                    customTabSession == null && settings.shouldShowTabStripAtBottom
+                }
+                val shouldShowTabGroupsStrip: Boolean = remember {
+                    customTabSession == null && settings.shouldShowTabGroupsStrip
+                }
+                val isSearchActive = appStore.observeAsComposableState { it.searchState.isSearchActive }.value
+                val hasBottomStrip = (shouldShowTabStripAtBottom && !isSearchActive) || shouldShowTabGroupsStrip
                 val customColors = browserScreenStore.observeAsComposableState { it.customTabColors }
-                val shouldUseBottomToolbar = remember(settings) { settings.shouldUseBottomToolbar }
+                val shouldUseBottomToolbar = remember { settings.shouldUseBottomToolbar }
 
                 val toolbarState by toolbarStore.stateFlow.collectAsState()
                 val toolbarCFR = toolbarState.displayState.cfr
@@ -146,10 +159,12 @@ class BrowserToolbarComposable(
                         }
 
                     MaterialTheme(colorScheme = colorScheme) {
-                        when (shouldShowTabStrip) {
+                        when (!shouldUseBottomToolbar) {
                             true ->
                                 Column(modifier = Modifier.fillMaxWidth().wrapContentHeight()) {
-                                    tabStripContent()
+                                    if (shouldShowTabStripAtTop) {
+                                        tabStripContent()
+                                    }
                                     BrowserToolbar(
                                         store = toolbarStore,
                                         cfr = toolbarCFR,
@@ -163,27 +178,26 @@ class BrowserToolbarComposable(
 
                             false ->
                                 Column(modifier = Modifier.fillMaxWidth().wrapContentHeight()) {
-                                    if (shouldUseBottomToolbar) {
-                                        if (customTabSession == null) {
-                                            searchSuggestionsContent(Modifier.weight(1f))
+                                    if (customTabSession == null) {
+                                        searchSuggestionsContent(Modifier.weight(1f))
+                                    }
+                                    TopDividerColumn(showDivider = hasBottomStrip, modifier = Modifier.fillMaxWidth()) {
+                                        if (shouldShowTabStripAtBottom) {
+                                            Box(modifier = Modifier.background(MaterialTheme.colorScheme.surface)) {
+                                                tabStripContent()
+                                            }
+                                        }
+                                        if (shouldShowTabGroupsStrip) {
+                                            tabGroupsStripContent()
                                         }
                                         BrowserToolbar(
                                             store = toolbarStore,
                                             cfr = toolbarCFR,
                                             useMinimalBottomToolbarWhenEnteringText =
                                                 settings.shouldUseMinimalBottomToolbarWhenEnteringText,
+                                            showDivider = !hasBottomStrip,
                                         )
                                         navigationBarContent?.invoke()
-                                    } else {
-                                        BrowserToolbar(
-                                            store = toolbarStore,
-                                            cfr = toolbarCFR,
-                                            useMinimalBottomToolbarWhenEnteringText =
-                                                settings.shouldUseMinimalBottomToolbarWhenEnteringText,
-                                        )
-                                        if (customTabSession == null) {
-                                            searchSuggestionsContent(Modifier.weight(1f))
-                                        }
                                     }
                                 }
                         }
@@ -191,16 +205,14 @@ class BrowserToolbarComposable(
                 }
             }
             .apply {
-                if (!shouldShowTabStrip()) {
-                    val params = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-
-                    when (settings.toolbarPosition) {
-                        TOP -> params.gravity = Gravity.TOP
-                        BOTTOM -> params.gravity = Gravity.BOTTOM
+                layoutParams =
+                    LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        gravity =
+                            when (settings.toolbarPosition) {
+                                TOP -> Gravity.TOP
+                                BOTTOM -> Gravity.BOTTOM
+                            }
                     }
-
-                    layoutParams = params
-                }
             }
 
     init {
@@ -220,7 +232,7 @@ class BrowserToolbarComposable(
             return
         }
 
-        (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+        (layout.layoutParams as LayoutParams).apply {
             (behavior as? EngineViewScrollingBehavior)?.forceExpand()
         }
     }
@@ -231,21 +243,21 @@ class BrowserToolbarComposable(
             return
         }
 
-        (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+        (layout.layoutParams as LayoutParams).apply {
             (behavior as? EngineViewScrollingBehavior)?.forceCollapse()
         }
     }
 
     override fun enableScrolling() {
         if (!container.isKeyboardVisible()) {
-            (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+            (layout.layoutParams as LayoutParams).apply {
                 (behavior as? EngineViewScrollingBehavior)?.enableScrolling()
             }
         }
     }
 
     override fun disableScrolling() {
-        (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+        (layout.layoutParams as LayoutParams).apply {
             (behavior as? EngineViewScrollingBehavior)?.disableScrolling()
         }
     }
@@ -273,14 +285,14 @@ class BrowserToolbarComposable(
      */
     fun setToolbarBehavior(toolbarPosition: ToolbarPosition, shouldDisableScroll: Boolean = false) {
         when (toolbarPosition) {
-            ToolbarPosition.BOTTOM -> {
+            BOTTOM -> {
                 if (settings.isDynamicToolbarEnabled && !settings.shouldUseFixedTopToolbar) {
                     setDynamicToolbarBehavior(true)
                 } else {
                     expandToolbarAndMakeItFixed()
                 }
             }
-            ToolbarPosition.TOP -> {
+            TOP -> {
                 if (settings.shouldUseFixedTopToolbar || !settings.isDynamicToolbarEnabled || shouldDisableScroll) {
                     expandToolbarAndMakeItFixed()
                 } else {
@@ -293,7 +305,7 @@ class BrowserToolbarComposable(
     @VisibleForTesting
     internal fun expandToolbarAndMakeItFixed() {
         expand()
-        (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+        (layout.layoutParams as LayoutParams).apply {
             behavior = null
         }
     }
@@ -301,7 +313,7 @@ class BrowserToolbarComposable(
     @VisibleForTesting
     internal fun setDynamicToolbarBehavior(isToolbarAtBottom: Boolean) {
         (container.findViewInHierarchy { it is EngineView } as? EngineView)?.let { engineView ->
-            (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+            (layout.layoutParams as LayoutParams).apply {
                 behavior =
                     EngineViewScrollingBehaviorFactory(useScrollData = settings.useNewDynamicToolbarBehaviour)
                         .build(
@@ -316,8 +328,6 @@ class BrowserToolbarComposable(
             }
         }
     }
-
-    private fun shouldShowTabStrip() = customTabSession == null && settings.isTabStripEnabled
 
     private fun setupShowingToolbarsAfterKeyboardHidden() {
         container.addView(

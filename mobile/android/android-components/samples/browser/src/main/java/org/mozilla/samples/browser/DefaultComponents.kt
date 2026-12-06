@@ -12,7 +12,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import mozilla.components.browser.domains.autocomplete.ShippedDomainsProvider
 import mozilla.components.browser.engine.system.SystemEngine
@@ -40,7 +42,6 @@ import mozilla.components.concept.engine.mediaquery.PreferredColorScheme
 import mozilla.components.concept.fetch.Client
 import mozilla.components.feature.addons.AddonManager
 import mozilla.components.feature.addons.amo.AMOAddonsProvider
-import mozilla.components.feature.addons.migration.DefaultSupportedAddonsChecker
 import mozilla.components.feature.addons.update.DefaultAddonUpdater
 import mozilla.components.feature.app.links.AppLinksInterceptor
 import mozilla.components.feature.app.links.AppLinksUseCases
@@ -112,6 +113,9 @@ open class DefaultComponents(private val applicationContext: Context) {
         const val PREF_GLOBAL_PRIVACY_CONTROL = "sample_browser_global_privacy_control"
     }
 
+    /** A [CoroutineScope] tied to the lifetime of the application process. */
+    val applicationScope: CoroutineScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+
     val preferences: SharedPreferences =
         applicationContext.getSharedPreferences(SAMPLE_BROWSER_PREFERENCES, Context.MODE_PRIVATE)
 
@@ -161,14 +165,22 @@ open class DefaultComponents(private val applicationContext: Context) {
     private val lazyHistoryStorage = lazy { PlacesHistoryStorage(applicationContext) }
     val historyStorage by lazy { lazyHistoryStorage.value }
 
-    val sessionStorage by lazy { SessionStorage(applicationContext, engine) }
+    val sessionStorage by lazy {
+        SessionStorage(
+            applicationContext,
+            engine,
+            applicationScope = applicationScope,
+        )
+    }
 
-    val permissionStorage by lazy { OnDiskSitePermissionsStorage(applicationContext) }
+    val permissionStorage by lazy {
+        OnDiskSitePermissionsStorage(applicationContext, coroutineScope = applicationScope)
+    }
 
     val thumbnailStorage by lazy { ThumbnailStorage(applicationContext) }
 
     val fileUploadsDirCleaner: FileUploadsDirCleaner by lazy {
-        FileUploadsDirCleaner { applicationContext.cacheDir }
+        FileUploadsDirCleaner(applicationScope) { applicationContext.cacheDir }
     }
 
     val store by lazy {
@@ -187,11 +199,12 @@ open class DefaultComponents(private val applicationContext: Context) {
                         RegionMiddleware(
                             applicationContext,
                             LocationService.default(),
+                            applicationScope = applicationScope,
                         ),
                         SearchMiddleware(applicationContext),
-                        RecordingDevicesMiddleware(applicationContext, notificationsDelegate),
+                        RecordingDevicesMiddleware(applicationContext, notificationsDelegate, applicationScope),
                         LastAccessMiddleware(),
-                        PromptMiddleware(),
+                        PromptMiddleware(applicationScope),
                         SessionPrioritizationMiddleware(),
                     ) + EngineMiddleware.create(engine)
             )
@@ -230,10 +243,6 @@ open class DefaultComponents(private val applicationContext: Context) {
         )
     }
 
-    val supportedAddonsChecker by lazy {
-        DefaultSupportedAddonsChecker(applicationContext, Frequency(1, TimeUnit.DAYS))
-    }
-
     val searchUseCases by lazy {
         SearchUseCases(store, tabsUseCases, sessionUseCases)
     }
@@ -252,7 +261,7 @@ open class DefaultComponents(private val applicationContext: Context) {
     val appLinksInterceptor by lazy {
         AppLinksInterceptor(
             context = applicationContext,
-            launchInApp = {
+            launchInApp = { _ ->
                 applicationContext.components.preferences.getBoolean(PREF_LAUNCH_EXTERNAL_APP, false)
             },
             launchFromInterceptor = true,
@@ -278,7 +287,12 @@ open class DefaultComponents(private val applicationContext: Context) {
 
     // Intent
     val tabIntentProcessor by lazy {
-        TabIntentProcessor(tabsUseCases, searchUseCases.newTabSearch)
+        TabIntentProcessor(
+            store,
+            tabsUseCases,
+            searchUseCases.newTabSearch,
+            applicationScope = applicationScope,
+        )
     }
     val externalAppIntentProcessors by lazy {
         listOf(
@@ -363,7 +377,7 @@ open class DefaultComponents(private val applicationContext: Context) {
 
         items.add(
             SimpleBrowserMenuItem("Add to homescreen") {
-                    MainScope().launch {
+                    applicationScope.launch {
                         webAppUseCases.addToHomescreen()
                     }
                 }
@@ -554,7 +568,7 @@ open class DefaultComponents(private val applicationContext: Context) {
         NotificationsDelegate(notificationManagerCompat)
     }
 
-    val addonUpdater = DefaultAddonUpdater(applicationContext, Frequency(1, TimeUnit.DAYS), notificationsDelegate)
+    val addonUpdater by lazy { DefaultAddonUpdater(applicationContext, Frequency(1, TimeUnit.DAYS), store) }
 
     val fileSizeFormatter: FileSizeFormatter by lazy { DefaultFileSizeFormatter(applicationContext) }
 

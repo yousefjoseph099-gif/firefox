@@ -4,7 +4,6 @@
 
 // Base preferences file used by performance harnesses
 /* globals user_pref */
-user_pref("app.normandy.api_url", "https://127.0.0.1/selfsupport-dummy/");
 // Disable Bookmark backups by default.
 user_pref("browser.bookmarks.max_backups", 0);
 user_pref("browser.cache.disk.smart_size.enabled", false);
@@ -82,6 +81,8 @@ user_pref("toolkit.telemetry.server", "https://127.0.0.1/telemetry-dummy/");
 user_pref("telemetry.fog.test.localhost_port", -1);
 user_pref("telemetry.fog.test.activity_limit", -1);
 user_pref("telemetry.fog.test.inactivity_limit", -1);
+// Slow down early "events" pings to make testing easier.
+user_pref("telemetry.fog.test.decelerate_early_events", true);
 // The telemetry system sometimes uses a separate program to send telemetry
 // pings, particularly in the case when Firefox is shutting down. The prefs above
 // prevent telemetry from being sent anywhere useful, but even so the process would

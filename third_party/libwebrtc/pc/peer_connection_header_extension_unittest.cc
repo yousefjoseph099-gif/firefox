@@ -46,12 +46,15 @@
 
 namespace webrtc {
 
+using ::testing::AllOf;
 using ::testing::Combine;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::Field;
 using ::testing::IsEmpty;
 using ::testing::Return;
+using ::testing::UnorderedElementsAre;
 using ::testing::Values;
 
 class PeerConnectionHeaderExtensionTest
@@ -92,7 +95,6 @@ class PeerConnectionHeaderExtensionTest
     factory_dependencies.env =
         CreateEnvironment(CreateTestFieldTrialsPtr(field_trials_string));
     factory_dependencies.network_thread = Thread::Current();
-    factory_dependencies.worker_thread = Thread::Current();
     factory_dependencies.signaling_thread = Thread::Current();
     EnableFakeMedia(factory_dependencies, std::move(media_engine));
 
@@ -431,65 +433,6 @@ TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
   // Munging allowed: kRtpHeaderExtensionAdded (41)
   std::unique_ptr<PeerConnectionWrapper> pc =
       CreatePeerConnection(media_type, semantics,
-                           "WebRTC-HeaderExtensionNegotiateMemory/Disabled/"
-                           "WebRTC-NoSdpMangleAllowForTesting/Enabled,41/");
-  std::string sdp =
-      "v=0\r\n"
-      "o=- 0 3 IN IP4 127.0.0.1\r\n"
-      "s=-\r\n"
-      "t=0 0\r\n"
-      "a=fingerprint:sha-256 "
-      "A7:24:72:CA:6E:02:55:39:BA:66:DF:6E:CC:4C:D8:B0:1A:BF:1A:56:65:7D:F4:03:"
-      "AD:7E:77:43:2A:29:EC:93\r\n"
-      "a=ice-ufrag:6HHHdzzeIhkE0CKj\r\n"
-      "a=ice-pwd:XYDGVpfvklQIEnZ6YnyLsAew\r\n";
-  if (media_type == MediaType::AUDIO) {
-    sdp +=
-        "m=audio 9 RTP/AVPF 111\r\n"
-        "a=rtpmap:111 fake_audio_codec/8000\r\n";
-  } else {
-    sdp +=
-        "m=video 9 RTP/AVPF 111\r\n"
-        "a=rtpmap:111 fake_video_codec/90000\r\n";
-  }
-  sdp +=
-      "c=IN IP4 0.0.0.0\r\n"
-      "a=rtcp-mux\r\n"
-      "a=sendrecv\r\n"
-      "a=mid:audio\r\n"
-      "a=setup:actpass\r\n"
-      "a=extmap:1 uri1\r\n";
-  std::unique_ptr<SessionDescriptionInterface> offer =
-      CreateSessionDescription(SdpType::kOffer, sdp);
-  pc->SetRemoteDescription(std::move(offer));
-  std::unique_ptr<SessionDescriptionInterface> answer =
-      pc->CreateAnswer(PeerConnectionInterface::RTCOfferAnswerOptions());
-  std::string modified_sdp;
-  ASSERT_TRUE(answer->ToString(&modified_sdp));
-  modified_sdp += "a=extmap:1 uri1\r\n";
-  auto modified_answer =
-      CreateSessionDescription(SdpType::kAnswer, modified_sdp);
-  ASSERT_TRUE(pc->SetLocalDescription(std::move(modified_answer)));
-
-  auto session_description = pc->CreateOffer();
-  EXPECT_THAT(session_description->description()
-                  ->contents()[0]
-                  .media_description()
-                  ->rtp_header_extensions(),
-              ElementsAre(Field(&RtpExtension::uri, "uri1"),
-                          Field(&RtpExtension::uri, "uri2"),
-                          Field(&RtpExtension::uri, "uri3"),
-                          Field(&RtpExtension::uri, "uri4")));
-}
-TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
-       SdpMungingAnswerWithoutApiUsageEnablesExtensionsWithMemory) {
-  MediaType media_type;
-  SdpSemantics semantics;
-  std::tie(media_type, semantics) = GetParam();
-  // Munging allowed: kRtpHeaderExtensionAdded (41)
-  std::unique_ptr<PeerConnectionWrapper> pc =
-      CreatePeerConnection(media_type, semantics,
-                           "WebRTC-HeaderExtensionNegotiateMemory/Enabled/"
                            "WebRTC-NoSdpMangleAllowForTesting/Enabled,41/");
   std::string sdp =
       "v=0\r\n"
@@ -570,71 +513,12 @@ TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
 }
 
 TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
-       EnablingExtensionsAfterRemoteOfferWithoutHeaderExtensionMemory) {
+       EnablingExtensionsAfterRemoteOffer) {
   MediaType media_type;
   SdpSemantics semantics;
   std::tie(media_type, semantics) = GetParam();
-  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection(
-      media_type, semantics, "WebRTC-HeaderExtensionNegotiateMemory/Disabled/");
-  std::string sdp =
-      "v=0\r\n"
-      "o=- 0 3 IN IP4 127.0.0.1\r\n"
-      "s=-\r\n"
-      "t=0 0\r\n"
-      "a=fingerprint:sha-256 "
-      "A7:24:72:CA:6E:02:55:39:BA:66:DF:6E:CC:4C:D8:B0:1A:BF:1A:56:65:7D:F4:03:"
-      "AD:7E:77:43:2A:29:EC:93\r\n"
-      "a=ice-ufrag:6HHHdzzeIhkE0CKj\r\n"
-      "a=ice-pwd:XYDGVpfvklQIEnZ6YnyLsAew\r\n";
-  if (media_type == MediaType::AUDIO) {
-    sdp +=
-        "m=audio 9 RTP/AVPF 111\r\n"
-        "a=rtpmap:111 fake_audio_codec/8000\r\n";
-  } else {
-    sdp +=
-        "m=video 9 RTP/AVPF 111\r\n"
-        "a=rtpmap:111 fake_video_codec/90000\r\n";
-  }
-  sdp +=
-      "c=IN IP4 0.0.0.0\r\n"
-      "a=rtcp-mux\r\n"
-      "a=sendrecv\r\n"
-      "a=mid:audio\r\n"
-      "a=setup:actpass\r\n"
-      "a=extmap:5 uri1\r\n";
-  std::unique_ptr<SessionDescriptionInterface> offer =
-      CreateSessionDescription(SdpType::kOffer, sdp);
-  pc->SetRemoteDescription(std::move(offer));
-
-  ASSERT_GT(pc->pc()->GetTransceivers().size(), 0u);
-  auto transceiver = pc->pc()->GetTransceivers()[0];
-  auto modified_extensions = transceiver->GetHeaderExtensionsToNegotiate();
-  modified_extensions[0].direction = RtpTransceiverDirection::kSendRecv;
-  transceiver->SetHeaderExtensionsToNegotiate(modified_extensions);
-
-  pc->CreateAnswerAndSetAsLocal(
-      PeerConnectionInterface::RTCOfferAnswerOptions());
-
-  auto session_description = pc->CreateOffer();
-  auto extensions = session_description->description()
-                        ->contents()[0]
-                        .media_description()
-                        ->rtp_header_extensions();
-  EXPECT_THAT(extensions, ElementsAre(Field(&RtpExtension::uri, "uri1"),
-                                      Field(&RtpExtension::uri, "uri2"),
-                                      Field(&RtpExtension::uri, "uri3"),
-                                      Field(&RtpExtension::uri, "uri4")));
-  // Check uri1's id still matches the remote id.
-  EXPECT_EQ(extensions[0].id, RtpHeaderExtensionId(5));
-}
-
-TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
-       EnablingExtensionsAfterRemoteOfferWithHeaderExtensionMemory) {
-  MediaType media_type;
-  SdpSemantics semantics;
-  std::tie(media_type, semantics) = GetParam();
-  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection(
-      media_type, semantics, "WebRTC-HeaderExtensionNegotiateMemory/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection(media_type, semantics);
   std::string sdp =
       "v=0\r\n"
       "o=- 0 3 IN IP4 127.0.0.1\r\n"
@@ -719,42 +603,12 @@ TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
 }
 
 TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
-       TransceiversAddedAfterFirstDoNotCopy) {
-  MediaType media_type;
-  SdpSemantics semantics;
-  std::tie(media_type, semantics) = GetParam();
-  std::unique_ptr<PeerConnectionWrapper> pc1 = CreatePeerConnection(
-      media_type, semantics, "WebRTC-HeaderExtensionNegotiateMemory/Disabled/");
-
-  auto transceiver1 = pc1->AddTransceiver(media_type);
-  auto modified_extensions = transceiver1->GetHeaderExtensionsToNegotiate();
-  modified_extensions[3].direction = RtpTransceiverDirection::kStopped;
-  transceiver1->SetHeaderExtensionsToNegotiate(modified_extensions);
-  auto transceiver2 = pc1->AddTransceiver(media_type);
-
-  auto session_description = pc1->CreateOffer();
-  EXPECT_THAT(session_description->description()
-                  ->contents()[0]
-                  .media_description()
-                  ->rtp_header_extensions(),
-              ElementsAre(Field(&RtpExtension::uri, "uri2"),
-                          Field(&RtpExtension::uri, "uri3")));
-  EXPECT_THAT(session_description->description()
-                  ->contents()[1]
-                  .media_description()
-                  ->rtp_header_extensions(),
-              ElementsAre(Field(&RtpExtension::uri, "uri2"),
-                          Field(&RtpExtension::uri, "uri3"),
-                          Field(&RtpExtension::uri, "uri4")));
-}
-
-TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
        TransceiversAddedAfterFirstTransceiverDoNotCopyExtensionsFromStopped) {
   MediaType media_type;
   SdpSemantics semantics;
   std::tie(media_type, semantics) = GetParam();
-  std::unique_ptr<PeerConnectionWrapper> pc1 = CreatePeerConnection(
-      media_type, semantics, "WebRTC-HeaderExtensionNegotiateMemory/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc1 =
+      CreatePeerConnection(media_type, semantics);
   auto transceiver1 = pc1->AddTransceiver(media_type);
   auto modified_extensions = transceiver1->GetHeaderExtensionsToNegotiate();
   modified_extensions[3].direction = RtpTransceiverDirection::kStopped;
@@ -789,10 +643,10 @@ TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
   MediaType media_type;
   SdpSemantics semantics;
   std::tie(media_type, semantics) = GetParam();
-  std::unique_ptr<PeerConnectionWrapper> pc1 = CreatePeerConnection(
-      media_type, semantics, "WebRTC-HeaderExtensionNegotiateMemory/Enabled/");
-  std::unique_ptr<PeerConnectionWrapper> pc2 = CreatePeerConnection(
-      media_type, semantics, "WebRTC-HeaderExtensionNegotiateMemory/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc1 =
+      CreatePeerConnection(media_type, semantics);
+  std::unique_ptr<PeerConnectionWrapper> pc2 =
+      CreatePeerConnection(media_type, semantics);
   auto transceiver1 = pc1->AddTransceiver(media_type);
   auto modified_extensions = transceiver1->GetHeaderExtensionsToNegotiate();
   modified_extensions[3].direction = RtpTransceiverDirection::kStopped;
@@ -840,10 +694,10 @@ TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
   MediaType media_type;
   SdpSemantics semantics;
   std::tie(media_type, semantics) = GetParam();
-  std::unique_ptr<PeerConnectionWrapper> pc1 = CreatePeerConnection(
-      media_type, semantics, "WebRTC-HeaderExtensionNegotiateMemory/Enabled/");
-  std::unique_ptr<PeerConnectionWrapper> pc2 = CreatePeerConnection(
-      media_type, semantics, "WebRTC-HeaderExtensionNegotiateMemory/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc1 =
+      CreatePeerConnection(media_type, semantics);
+  std::unique_ptr<PeerConnectionWrapper> pc2 =
+      CreatePeerConnection(media_type, semantics);
   auto transceiver1 = pc1->AddTransceiver(media_type);
   auto modified_extensions = transceiver1->GetHeaderExtensionsToNegotiate();
   // this just verifies that setup is correct
@@ -867,8 +721,6 @@ TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
                   .media_description()
                   ->rtp_header_extensions(),
               Contains(Field(&RtpExtension::uri, "encrypted_uri")));
-  auto answerer_extensions =
-      pc2->pc()->GetTransceivers()[0]->GetHeaderExtensionsToNegotiate();
   std::unique_ptr<SessionDescriptionInterface> answer =
       pc2->CreateAnswerAndSetAsLocal();
   EXPECT_THAT(answer->description()
@@ -882,12 +734,58 @@ TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
               Eq(RtpTransceiverDirection::kSendRecv));
 }
 
+TEST_P(PeerConnectionHeaderExtensionUnifiedPlanTest,
+       MandatoryExtensionRemainsNegotiableAfterAnswerWithoutIt) {
+  MediaType media_type;
+  SdpSemantics semantics;
+  std::tie(media_type, semantics) = GetParam();
+  extensions_.push_back(RtpHeaderExtensionCapability(
+      RtpExtension::kMidUri, RtpHeaderExtensionId(6),
+      RtpTransceiverDirection::kSendRecv));
+  std::unique_ptr<PeerConnectionWrapper> pc1 =
+      CreatePeerConnection(media_type, semantics);
+  std::unique_ptr<PeerConnectionWrapper> pc2 =
+      CreatePeerConnection(media_type, semantics);
+  auto transceiver1 = pc1->AddTransceiver(media_type);
+
+  pc2->SetRemoteDescription(pc1->CreateOfferAndSetAsLocal());
+  std::unique_ptr<SessionDescriptionInterface> answer =
+      pc2->CreateAnswerAndSetAsLocal();
+  MediaContentDescription* answer_media =
+      answer->description()->contents()[0].media_description();
+  RtpHeaderExtensions answer_extensions = answer_media->rtp_header_extensions();
+  std::erase_if(answer_extensions, [](const RtpExtension& extension) {
+    return extension.uri == RtpExtension::kMidUri;
+  });
+  answer_media->set_rtp_header_extensions(answer_extensions);
+  ASSERT_TRUE(pc1->SetRemoteDescription(std::move(answer)));
+
+  EXPECT_THAT(transceiver1->GetNegotiatedHeaderExtensions(),
+              Contains(AllOf(Field(&RtpHeaderExtensionCapability::uri,
+                                   RtpExtension::kMidUri),
+                             Field(&RtpHeaderExtensionCapability::direction,
+                                   RtpTransceiverDirection::kStopped))));
+  auto to_negotiate = transceiver1->GetHeaderExtensionsToNegotiate();
+  EXPECT_THAT(to_negotiate,
+              Contains(AllOf(Field(&RtpHeaderExtensionCapability::uri,
+                                   RtpExtension::kMidUri),
+                             Field(&RtpHeaderExtensionCapability::direction,
+                                   RtpTransceiverDirection::kSendRecv))));
+  EXPECT_TRUE(transceiver1->SetHeaderExtensionsToNegotiate(to_negotiate).ok());
+
+  auto transceiver2 = pc1->AddTransceiver(media_type);
+  EXPECT_TRUE(transceiver2
+                  ->SetHeaderExtensionsToNegotiate(
+                      transceiver2->GetHeaderExtensionsToNegotiate())
+                  .ok());
+}
+
 INSTANTIATE_TEST_SUITE_P(
     ,
     PeerConnectionHeaderExtensionTest,
     Combine(Values(SdpSemantics::kPlanB_DEPRECATED, SdpSemantics::kUnifiedPlan),
             Values(MediaType::AUDIO, MediaType::VIDEO)),
-    [](const testing::TestParamInfo<
+    [](const ::testing::TestParamInfo<
         PeerConnectionHeaderExtensionTest::ParamType>& info) {
       MediaType media_type;
       SdpSemantics semantics;
@@ -905,7 +803,7 @@ INSTANTIATE_TEST_SUITE_P(
     PeerConnectionHeaderExtensionUnifiedPlanTest,
     Combine(Values(MediaType::AUDIO, MediaType::VIDEO),
             Values(SdpSemantics::kUnifiedPlan)),
-    [](const testing::TestParamInfo<
+    [](const ::testing::TestParamInfo<
         PeerConnectionHeaderExtensionUnifiedPlanTest::ParamType>& info) {
       MediaType media_type;
       SdpSemantics semantics;

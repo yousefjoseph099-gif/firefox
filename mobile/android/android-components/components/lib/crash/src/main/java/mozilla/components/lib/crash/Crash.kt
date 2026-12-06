@@ -4,16 +4,22 @@
 
 package mozilla.components.lib.crash
 
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.annotation.StringDef
-import java.io.Serializable
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import mozilla.components.concept.base.crash.Breadcrumb
+import mozilla.components.lib.crash.db.CrashReporterUnableToRestoreException
 import mozilla.components.lib.crash.runtimetagproviders.ExperimentData
+import mozilla.components.lib.crash.service.CrashReport.Annotation
+import mozilla.components.support.base.log.logger.Logger
 import mozilla.components.support.utils.ext.getParcelableArrayListCompat
-import mozilla.components.support.utils.ext.getSerializableCompat
+import mozilla.components.support.utils.ext.packageManagerCompatHelper
 import org.json.JSONArray
 
 // Intent extra used to store crash data under when passing crashes in Intent objects
@@ -45,6 +51,8 @@ private const val INTENT_REMOTE_TYPE = "remoteType"
  */
 private fun Bundle.getCrashTimestamp(now: Long = System.currentTimeMillis()): Long =
     getLong(INTENT_CRASH_TIMESTAMP, now)
+
+private val logger = Logger("mozac/Crash")
 
 /** Crash types that are handled by this library. */
 sealed class Crash {
@@ -150,6 +158,94 @@ sealed class Crash {
         }
 
     /**
+     * Helper data class to provide package info for `commonAnnotations`.
+     *
+     * @property packageName The name of the Android package.
+     * @property installTimeSeconds The install time of the Android package.
+     */
+    internal data class AppPackageInfo(
+        val packageName: String,
+        val installTimeSeconds: Long?,
+    ) {
+        companion object {
+            /** Create an `AppPackageInfo` from a `Context`. */
+            fun from(applicationContext: Context): AppPackageInfo {
+                val packageManager = applicationContext.packageManagerCompatHelper
+
+                val packageName = applicationContext.packageName
+                val installTimeSeconds =
+                    try {
+                        val packageInfo = packageManager.getPackageInfoCompat(packageName, 0)
+                        TimeUnit.MILLISECONDS.toSeconds(packageInfo.lastUpdateTime)
+                    } catch (e: PackageManager.NameNotFoundException) {
+                        logger.error("Error getting package info", e)
+                        null
+                    }
+
+                return AppPackageInfo(
+                    packageName = packageName,
+                    installTimeSeconds = installTimeSeconds,
+                )
+            }
+        }
+    }
+
+    /**
+     * Crash annotations common among pings and reports.
+     *
+     * This doesn't necessarily include all of the common annotations (there is still work to do to reduce duplication),
+     * and these should only be used if the annotations aren't already present in a crash's extras file (if present, for
+     * native crashes).
+     *
+     * Set `useRuntimeTags` to `false` to avoid annotations that rely on runtimeTags values. This includes:
+     * - `ApplicationBuildID`
+     * - `StartupTime`
+     */
+    internal fun commonAnnotations(
+        appPackageInfo: AppPackageInfo,
+        useRuntimeTags: Boolean = true,
+    ): Iterator<Pair<Annotation, String>> = iterator {
+        // Android platform information
+        yield(Annotation.Android_Board to Build.BOARD)
+        yield(Annotation.Android_Brand to Build.BRAND)
+        if (Build.SUPPORTED_ABIS.isNotEmpty()) {
+            yield(Annotation.Android_CPU_ABI to Build.SUPPORTED_ABIS[0])
+            if (Build.SUPPORTED_ABIS.size >= 2) {
+                yield(Annotation.Android_CPU_ABI2 to Build.SUPPORTED_ABIS[1])
+            }
+        }
+        yield(Annotation.Android_Device to Build.DEVICE)
+        yield(Annotation.Android_Display to Build.DISPLAY)
+        yield(Annotation.Android_Fingerprint to Build.FINGERPRINT)
+        yield(Annotation.Android_Hardware to Build.HARDWARE)
+        yield(Annotation.Android_Manufacturer to Build.MANUFACTURER)
+        yield(Annotation.Android_Model to Build.MODEL)
+        yield(Annotation.Android_PackageName to appPackageInfo.packageName)
+        yield(Annotation.Android_Version to "${Build.VERSION.SDK_INT} (${Build.VERSION.CODENAME})")
+
+        // System information
+        yield(Annotation.OS to "Android")
+        yield(Annotation.OSVersion to "${Build.VERSION.SDK_INT}")
+        yield(Annotation.CPUArchitecture to Crash.CPU_ARCH)
+        yield(Annotation.useragent_locale to Locale.getDefault().toLanguageTag())
+
+        // Time annotations
+        appPackageInfo.installTimeSeconds?.let { yield(Annotation.InstallTime to it.toString()) }
+        if (useRuntimeTags && startTime != "N/A") {
+            yield(Annotation.StartupTime to startTime)
+        }
+        yield(Annotation.CrashTime to crashTime)
+
+        // Application info
+        if (useRuntimeTags) {
+            yield(Annotation.ApplicationBuildID to versionCode)
+        }
+
+        // Crash info
+        yield(Annotation.CrashEventID to uuid)
+    }
+
+    /**
      * A crash caused by an uncaught exception.
      *
      * @property timestamp Time of when the crash happened.
@@ -168,7 +264,7 @@ sealed class Crash {
         override fun toBundle() =
             Bundle().apply {
                 putString(INTENT_UUID, uuid)
-                putSerializable(INTENT_EXCEPTION, throwable as Serializable)
+                putByteArray(INTENT_EXCEPTION, throwable.serialize())
                 putLong(INTENT_CRASH_TIMESTAMP, timestamp)
                 putParcelableArrayList(INTENT_BREADCRUMBS, breadcrumbs)
                 putSerializable(INTENT_RUNTIME_TAGS, HashMap(runtimeTags))
@@ -176,14 +272,12 @@ sealed class Crash {
 
         companion object {
             @Suppress("UNCHECKED_CAST", "DEPRECATION")
-            internal fun fromBundle(bundle: Bundle) =
-                UncaughtExceptionCrash(
+            internal fun fromBundle(bundle: Bundle): UncaughtExceptionCrash {
+                return UncaughtExceptionCrash(
                     uuid = bundle.getString(INTENT_UUID) as String,
                     throwable =
-                        bundle.getSerializableCompat(
-                            INTENT_EXCEPTION,
-                            Throwable::class.java,
-                        ) as Throwable,
+                        bundle.getByteArray(INTENT_EXCEPTION)?.deserializeThrowable()
+                            ?: CrashReporterUnableToRestoreException("Unable to restore throwable from bundle"),
                     breadcrumbs =
                         bundle.getParcelableArrayListCompat(
                             INTENT_BREADCRUMBS,
@@ -193,6 +287,7 @@ sealed class Crash {
                     runtimeTags =
                         bundle.getSerializable(INTENT_RUNTIME_TAGS) as? HashMap<String, String> ?: hashMapOf(),
                 )
+            }
         }
     }
 
@@ -306,6 +401,20 @@ sealed class Crash {
     }
 
     companion object {
+        /**
+         * The CPU architecture to associate with crashes. This returns a string suitable for the CPUArchitecture crash
+         * annotation.
+         */
+        val CPU_ARCH: String by lazy {
+            when (Build.SUPPORTED_ABIS.getOrNull(0)) {
+                "x86" -> "x86"
+                "x86_64" -> "amd64"
+                "arm64-v8a" -> "arm64"
+                "armeabi-v7a" -> "arm"
+                else -> "unknown"
+            }
+        }
+
         fun fromIntent(intent: Intent): Crash {
             val bundle = intent.getBundleExtra(INTENT_CRASH)!!
 

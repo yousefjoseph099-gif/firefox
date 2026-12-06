@@ -34,6 +34,7 @@
 #include "frontend/ExpressionStatementEmitter.h"  // ExpressionStatementEmitter
 #include "frontend/ForInEmitter.h"                // ForInEmitter
 #include "frontend/ForOfEmitter.h"                // ForOfEmitter
+#include "frontend/FrontendContext.h"             // FrontendContext
 #include "frontend/FunctionEmitter.h"  // FunctionEmitter, FunctionScriptEmitter, FunctionParamsEmitter
 #include "frontend/IfEmitter.h"     // IfEmitter, InternalIfEmitter, CondEmitter
 #include "frontend/LabelEmitter.h"  // LabelEmitter
@@ -64,6 +65,7 @@
 #include "vm/BytecodeUtil.h"  // JOF_*, IsArgOp, IsLocalOp, SET_UINT24, SET_ICINDEX, BytecodeFallsThrough, BytecodeIsJumpTarget
 #include "vm/CompletionKind.h"          // CompletionKind
 #include "vm/ConstantCompareOperand.h"  // ConstantCompareOperand
+#include "vm/EnvironmentObject.h"       // ClassBodyLexicalEnvironmentObject
 #include "vm/FunctionPrefixKind.h"      // FunctionPrefixKind
 #include "vm/GeneratorObject.h"         // AbstractGeneratorObject
 #include "vm/Opcodes.h"                 // JSOp, JSOpLength_*
@@ -293,6 +295,8 @@ bool BytecodeEmitter::checkStrictOrSloppy(JSOp op) const {
 bool BytecodeEmitter::emit1(JSOp op) {
   MOZ_ASSERT(checkStrictOrSloppy(op));
   MOZ_ASSERT(GetOpLength(op) == 1);
+  MOZ_ASSERT_IF(op == JSOp::GetRval || op == JSOp::SetRval,
+                !sc->noScriptRval());
 
   BytecodeOffset offset;
   if (!emitCheck(op, 1, &offset)) {
@@ -513,6 +517,13 @@ bool BytecodeEmitter::emitPopN(unsigned n) {
     return emit1(JSOp::Pop) && emit1(JSOp::Pop);
   }
 
+  // Emit multiple ops if there are many values to pop.
+  while (n > UINT16_MAX) {
+    if (!emitUint16Operand(JSOp::PopN, UINT16_MAX)) {
+      return false;
+    }
+    n -= UINT16_MAX;
+  }
   return emitUint16Operand(JSOp::PopN, n);
 }
 
@@ -1586,6 +1597,12 @@ bool BytecodeEmitter::emitTDZCheckIfNeeded(TaggedParserAtomIndex name,
     return true;
   }
 
+  // `.initializers` is an implementation detail that is always populated
+  // before a constructor can read it.
+  if (name == TaggedParserAtomIndex::WellKnown::dot_initializers_()) {
+    return true;
+  }
+
   Maybe<MaybeCheckTDZ> check =
       innermostTDZCheckCache->needsTDZCheck(this, name);
   if (!check) {
@@ -1956,6 +1973,32 @@ bool BytecodeEmitter::emitNumberOp(double dval) {
   return emitDouble(dval);
 }
 
+// Appends the string literal of each non-default case in `cases` to
+// `caseValues`, in source order. Leaves `caseValues` empty if any case isn't a
+// string literal.
+static bool AnalyzeSwitchForStringCases(
+    FrontendContext* fc, ListNode* cases,
+    Vector<TaggedParserAtomIndex, 32, SystemAllocPolicy>* caseValues) {
+  for (ParseNode* item : cases->contents()) {
+    CaseClause* caseClause = &item->as<CaseClause>();
+    if (caseClause->isDefault()) {
+      continue;
+    }
+
+    ParseNode* caseValue = caseClause->caseExpression();
+    if (!caseValue->isKind(ParseNodeKind::StringExpr)) {
+      caseValues->clear();
+      return true;
+    }
+
+    if (!caseValues->append(caseValue->as<NameNode>().atom())) {
+      js::ReportOutOfMemory(fc);
+      return false;
+    }
+  }
+  return true;
+}
+
 /*
  * Using MOZ_NEVER_INLINE in here is a workaround for llvm.org/pr14047.
  * LLVM is deciding to inline this function which uses a lot of stack space
@@ -2042,8 +2085,26 @@ MOZ_NEVER_INLINE bool BytecodeEmitter::emitSwitch(SwitchStatement* switchStmt) {
   }
 
   bool isTableSwitch = tableGen.isValid();
+  bool isStringCond = false;
+  if (!isTableSwitch) {
+    Vector<TaggedParserAtomIndex, 32, SystemAllocPolicy> caseValues;
+    if (!AnalyzeSwitchForStringCases(fc, cases, &caseValues)) {
+      return false;
+    }
+    if (!caseValues.empty() &&
+        !se.canEmitStringCond(
+            mozilla::Span(caseValues.begin(), caseValues.end()),
+            &isStringCond)) {
+      return false;
+    }
+  }
+
   if (isTableSwitch) {
     if (!se.emitTable(tableGen)) {
+      return false;
+    }
+  } else if (isStringCond) {
+    if (!se.emitStringCond()) {
       return false;
     }
   } else {
@@ -2155,6 +2216,11 @@ bool BytecodeEmitter::allocateResumeIndex(BytecodeOffset offset,
 bool BytecodeEmitter::allocateTableSwitchResumeIndexRange(
     mozilla::Span<BytecodeOffset> caseOffsets, BytecodeOffset switchOffset,
     uint32_t* firstResumeIndex) {
+  if (caseOffsets.empty()) {
+    // Empty switches don't need adjustment.
+    *firstResumeIndex = 0;
+    return true;
+  }
   auto& list = bytecodeSection().tableSwitchOffsetList();
 
   // The final resume index depends on the number of yield and await ops in the
@@ -2219,7 +2285,7 @@ bool BytecodeEmitter::emitYieldOp(JSOp op) {
   }
 
   MOZ_ASSERT(op == JSOp::InitialYield || op == JSOp::Yield ||
-             op == JSOp::Await);
+             op == JSOp::AwaitThenYield || op == JSOp::Await);
 
   BytecodeOffset off;
   if (!emitN(op, 3, &off)) {
@@ -2229,7 +2295,8 @@ bool BytecodeEmitter::emitYieldOp(JSOp op) {
   // InitialYield is always the first yield node.
   MOZ_ASSERT_IF(op == JSOp::InitialYield, bytecodeSection().numYields() == 0);
 
-  if (op == JSOp::InitialYield || op == JSOp::Yield) {
+  if (op == JSOp::InitialYield || op == JSOp::Yield ||
+      op == JSOp::AwaitThenYield) {
     bytecodeSection().addNumYields();
   }
 
@@ -2410,6 +2477,10 @@ bool BytecodeEmitter::emitDeclarationInstantiation(ParseNode* body) {
 }
 
 bool BytecodeEmitter::emitScript(ParseNode* body) {
+  if (!fc->checkCompilationCancellation()) {
+    return false;
+  }
+
   setScriptStartOffsetIfUnset(body->pn_pos.begin);
 
   MOZ_ASSERT(inPrologue());
@@ -2558,6 +2629,12 @@ BytecodeEmitter::createImmutableScriptData() {
         sc->asFunctionBox()->memberInitializers().numMemberInitializers;
   }
 
+#ifdef DEBUG
+  uint32_t codeLength = bytecodeSection().code().length();
+  bytecodeSection().tryNoteList().checkTryNotes(codeLength);
+  bytecodeSection().scopeNoteList().checkScopeNotes(codeLength);
+#endif
+
   return ImmutableScriptData::new_(
       fc, mainOffset(), maxFixedSlots, nslots, bodyScopeIndex,
       bytecodeSection().numICEntries(), isFunction, funLength,
@@ -2601,6 +2678,11 @@ bool BytecodeEmitter::getNslots(uint32_t* nslots) const {
 
 bool BytecodeEmitter::emitFunctionScript(FunctionNode* funNode) {
   MOZ_ASSERT(inPrologue());
+
+  if (!fc->checkCompilationCancellation()) {
+    return false;
+  }
+
   ParamsBodyNode* paramsBody = funNode->body();
   FunctionBox* funbox = sc->asFunctionBox();
 
@@ -3034,7 +3116,7 @@ bool BytecodeEmitter::emitIteratorCloseInScope(EmitterScope& currentScope,
   if (iterKind == IteratorKind::Async) {
     if (completionKind != CompletionKind::Throw) {
       // Await clobbers rval, so save the current rval.
-      if (!emit1(JSOp::GetRval)) {
+      if (!emitSaveRvalForAwait()) {
         //          [stack] ... RESULT RVAL
         return false;
       }
@@ -3054,7 +3136,7 @@ bool BytecodeEmitter::emitIteratorCloseInScope(EmitterScope& currentScope,
         //          [stack] ... RESULT RVAL
         return false;
       }
-      if (!emit1(JSOp::SetRval)) {
+      if (!emitRestoreRvalAfterAwait()) {
         //          [stack] ... RESULT
         return false;
       }
@@ -3110,10 +3192,47 @@ bool BytecodeEmitter::emitIteratorCloseInScope(EmitterScope& currentScope,
   //                [stack] ...
 }
 
+bool BytecodeEmitter::emitDestructuringIteratorClose(
+    SelfHostedIter selfHostedIter) {
+  //                [stack] ... OBJ NEXT ITER DONE
+
+  InternalIfEmitter ifDone(this);
+  if (!ifDone.emitThenElse()) {
+    //              [stack] ... OBJ NEXT ITER
+    return false;
+  }
+  if (!emitPopN(2)) {
+    //              [stack] ... OBJ
+    return false;
+  }
+  if (!ifDone.emitElse()) {
+    //              [stack] ... OBJ NEXT ITER
+    return false;
+  }
+  if (!emit1(JSOp::Swap)) {
+    //              [stack] ... OBJ ITER NEXT
+    return false;
+  }
+  if (!emit1(JSOp::Pop)) {
+    //              [stack] ... OBJ ITER
+    return false;
+  }
+  if (!emitIteratorCloseInInnermostScope(
+          IteratorKind::Sync, CompletionKind::Normal, selfHostedIter)) {
+    //              [stack] ... OBJ
+    return false;
+  }
+  return ifDone.emitEnd();
+}
+
 template <typename InnerEmitter>
 bool BytecodeEmitter::wrapWithDestructuringTryNote(int32_t iterDepth,
                                                    InnerEmitter emitter) {
   MOZ_ASSERT(bytecodeSection().stackDepth() >= iterDepth);
+#ifdef DEBUG
+  auto* control = findInnermostNestableControl<DestructuringControl>();
+  MOZ_ASSERT(*control->nonLocalExitStackDepth() == iterDepth);
+#endif
 
   // Pad a nop at the beginning of the bytecode covered by the trynote so
   // that when unwinding environments, we may unwind to the scope
@@ -3536,6 +3655,12 @@ bool BytecodeEmitter::emitDestructuringOpsArray(ListNode* pattern,
   // IteratorClose is called upon exception only if done is false.
   int32_t tryNoteDepth = bytecodeSection().stackDepth();
 
+  // A forced return from a `yield` will jump out of the destructuring region,
+  // so in that case DestructuringControl emits the IteratorClose after the
+  // loop.
+  DestructuringControl control(this, selfHostedIter);
+  control.setNonLocalExitStackDepth(tryNoteDepth);
+
   for (ParseNode* member : pattern->contents()) {
     bool isFirst = member == pattern->head();
     DebugOnly<bool> hasNext = !!member->pn_next;
@@ -3799,34 +3924,8 @@ bool BytecodeEmitter::emitDestructuringOpsArray(ListNode* pattern,
   // The last DONE value is on top of the stack. If not DONE, call
   // IteratorClose.
   //                [stack] ... OBJ NEXT ITER DONE
-
-  InternalIfEmitter ifDone(this);
-  if (!ifDone.emitThenElse()) {
-    //              [stack] ... OBJ NEXT ITER
-    return false;
-  }
-  if (!emitPopN(2)) {
+  if (!control.emitEnd(this)) {
     //              [stack] ... OBJ
-    return false;
-  }
-  if (!ifDone.emitElse()) {
-    //              [stack] ... OBJ NEXT ITER
-    return false;
-  }
-  if (!emit1(JSOp::Swap)) {
-    //              [stack] ... OBJ ITER NEXT
-    return false;
-  }
-  if (!emit1(JSOp::Pop)) {
-    //              [stack] ... OBJ ITER
-    return false;
-  }
-  if (!emitIteratorCloseInInnermostScope(
-          IteratorKind::Sync, CompletionKind::Normal, selfHostedIter)) {
-    //              [stack] ... OBJ
-    return false;
-  }
-  if (!ifDone.emitEnd()) {
     return false;
   }
 
@@ -5175,31 +5274,23 @@ bool BytecodeEmitter::emitIf(TernaryNode* ifNode) {
   }
 
 if_again:
-  ParseNode* testNode = ifNode->kid1();
-  auto conditionKind = IfEmitter::ConditionKind::Positive;
-  if (testNode->isKind(ParseNodeKind::NotExpr)) {
-    testNode = testNode->as<UnaryNode>().kid();
-    conditionKind = IfEmitter::ConditionKind::Negative;
-  }
-
   if (!markStepBreakpoint()) {
     return false;
   }
 
   // Emit code for the condition before pushing stmtInfo.
-  // NOTE: NotExpr of testNode may be unwrapped, and in that case the negation
-  //       is handled by conditionKind.
-  if (!emitTree(testNode)) {
+  if (!emitTreeForCondition(ifNode->kid1(), JSOp::JumpIfFalse,
+                            ifThenElse.condFalseJumps())) {
     return false;
   }
 
   ParseNode* elseNode = ifNode->kid3();
   if (elseNode) {
-    if (!ifThenElse.emitThenElse(conditionKind)) {
+    if (!ifThenElse.emitThenElse(IfEmitter::ConditionKind::Emitted)) {
       return false;
     }
   } else {
-    if (!ifThenElse.emitThen(conditionKind)) {
+    if (!ifThenElse.emitThen(IfEmitter::ConditionKind::Emitted)) {
       return false;
     }
   }
@@ -5776,7 +5867,7 @@ bool BytecodeEmitter::emitSpread(SelfHostedIter selfHostedIter) {
       return false;
     }
 
-    if (!loopInfo.emitLoopEnd(this, JSOp::Goto, TryNoteKind::ForOf)) {
+    if (!loopInfo.emitLoopEnd(this, TryNoteKind::ForOf)) {
       //            [stack] NEXT ITER ARR I
       return false;
     }
@@ -6151,8 +6242,8 @@ bool BytecodeEmitter::emitCStyleFor(
     if (!markStepBreakpoint()) {
       return false;
     }
-    if (!emitTree(cond)) {
-      //            [stack] VAL
+    if (!emitTreeForCondition(cond, JSOp::JumpIfFalse, cfor.condFalseJumps())) {
+      //            [stack]
       return false;
     }
   }
@@ -6303,7 +6394,8 @@ bool BytecodeEmitter::emitDo(BinaryNode* doNode) {
   if (!markStepBreakpoint()) {
     return false;
   }
-  if (!emitTree(condNode)) {
+  if (!emitTreeForCondition(condNode, JSOp::JumpIfFalse,
+                            doWhile.condFalseJumps())) {
     return false;
   }
 
@@ -6331,7 +6423,7 @@ bool BytecodeEmitter::emitWhile(BinaryNode* whileNode) {
   if (!markStepBreakpoint()) {
     return false;
   }
-  if (!emitTree(condNode)) {
+  if (!emitTreeForCondition(condNode, JSOp::JumpIfFalse, wh.condFalseJumps())) {
     return false;
   }
 
@@ -6566,6 +6658,12 @@ bool BytecodeEmitter::finishReturn(BytecodeOffset setRvalOffset) {
   }
 
   if (needsFinalYield) {
+    // A forced return from a `yield` expression can have extra values on the
+    // expression stack. Pop them here.
+    int32_t nvalues = bytecodeSection().stackDepth();
+    if (nvalues > 0 && !emitPopN(nvalues)) {
+      return false;
+    }
     if (!emitJump(JSOp::Goto, &finalYields)) {
       return false;
     }
@@ -6581,6 +6679,101 @@ bool BytecodeEmitter::finishReturn(BytecodeOffset setRvalOffset) {
 
   // Nothing special needs to be done.
   return emitReturnRval();
+}
+
+bool BytecodeEmitter::emitCheckYieldResumeKind() {
+  // The bytecode below relies on Next being falsy and Throw/Return being
+  // truthy.
+  static_assert(uint8_t(GeneratorResumeKind::Next) == 0);
+  static_assert(uint8_t(GeneratorResumeKind::Throw) != 0);
+  static_assert(uint8_t(GeneratorResumeKind::Return) != 0);
+
+  const int32_t startDepth = bytecodeSection().stackDepth();
+  //                [stack] RVAL RESUMEKIND
+
+  if (!emit1(JSOp::Dup)) {
+    //              [stack] RVAL RESUMEKIND RESUMEKIND
+    return false;
+  }
+  InternalIfEmitter ifNotNext(this);
+  if (!ifNotNext.emitThen()) {
+    //              [stack] RVAL RESUMEKIND
+    return false;
+  }
+
+  // Handle Throw and Return.
+  if (!emitPushResumeKind(GeneratorResumeKind::Throw)) {
+    //              [stack] RVAL RESUMEKIND THROW
+    return false;
+  }
+  if (!emit1(JSOp::StrictEq)) {
+    //              [stack] RVAL (RESUMEKIND==Throw)
+    return false;
+  }
+  InternalIfEmitter ifThrow(this);
+  if (!ifThrow.emitThen()) {
+    //              [stack] RVAL
+    return false;
+  }
+  if (!emit1(JSOp::Throw)) {
+    //              [stack]
+    return false;
+  }
+  bytecodeSection().setStackDepth(startDepth - 1);
+  if (!ifThrow.emitEnd()) {
+    //              [stack] RVAL
+    return false;
+  }
+  if (!emit1(JSOp::SetRval)) {
+    //              [stack]
+    return false;
+  }
+  {
+    NonLocalExitControl nle(this, NonLocalExitKind::Return);
+    if (!nle.emitReturn()) {
+      return false;
+    }
+  }
+
+  bytecodeSection().setStackDepth(startDepth);
+  if (!ifNotNext.emitEnd()) {
+    //              [stack] RVAL RESUMEKIND
+    return false;
+  }
+  if (!emit1(JSOp::Pop)) {
+    //              [stack] RVAL
+    return false;
+  }
+  return true;
+}
+
+bool BytecodeEmitter::emitCheckAwaitResumeKind() {
+  // An `await` is only resumed by a promise reaction, so we don't have to
+  // handle the Return resume kind here, only Next and Throw.
+  // See https://tc39.es/ecma262/#await.
+
+  // The bytecode below relies on Next being falsy and Throw being truthy.
+  static_assert(uint8_t(GeneratorResumeKind::Next) == 0);
+  static_assert(uint8_t(GeneratorResumeKind::Throw) != 0);
+
+  const int32_t startDepth = bytecodeSection().stackDepth();
+  //                [stack] RVAL RESUMEKIND
+
+  InternalIfEmitter ifThrow(this);
+  if (!ifThrow.emitThen()) {
+    //              [stack] RVAL
+    return false;
+  }
+  if (!emit1(JSOp::Throw)) {
+    //              [stack]
+    return false;
+  }
+  bytecodeSection().setStackDepth(startDepth - 1);
+  if (!ifThrow.emitEnd()) {
+    //              [stack] RVAL
+    return false;
+  }
+  return true;
 }
 
 bool BytecodeEmitter::emitGetDotGeneratorInScope(EmitterScope& currentScope) {
@@ -6603,10 +6796,10 @@ bool BytecodeEmitter::emitInitialYield(UnaryNode* yieldNode) {
   }
 
   if (!emitYieldOp(JSOp::InitialYield)) {
-    //              [stack] RVAL GENERATOR RESUMEKIND
+    //              [stack] RVAL RESUMEKIND
     return false;
   }
-  if (!emit1(JSOp::CheckResumeKind)) {
+  if (!emitCheckYieldResumeKind()) {
     //              [stack] RVAL
     return false;
   }
@@ -6642,13 +6835,9 @@ bool BytecodeEmitter::emitYield(UnaryNode* yieldNode) {
     }
   }
 
-  if (sc->asSuspendableContext()->isAsync()) {
-    MOZ_ASSERT(!needsIteratorResult);
-    if (!emitAwaitInInnermostScope()) {
-      //            [stack] RESULT
-      return false;
-    }
-  }
+  // In async generators, JSOp::AwaitThenYield performs the Await.
+  bool isAsync = sc->asSuspendableContext()->isAsync();
+  MOZ_ASSERT_IF(isAsync, !needsIteratorResult);
 
   if (needsIteratorResult) {
     if (!emitFinishIteratorResult(false)) {
@@ -6665,12 +6854,12 @@ bool BytecodeEmitter::emitYield(UnaryNode* yieldNode) {
     return false;
   }
 
-  if (!emitYieldOp(JSOp::Yield)) {
-    //              [stack] YIELDRESULT GENERATOR RESUMEKIND
+  if (!emitYieldOp(isAsync ? JSOp::AwaitThenYield : JSOp::Yield)) {
+    //              [stack] YIELDRESULT RESUMEKIND
     return false;
   }
 
-  if (!emit1(JSOp::CheckResumeKind)) {
+  if (!emitCheckYieldResumeKind()) {
     //              [stack] YIELDRESULT
     return false;
   }
@@ -6686,6 +6875,22 @@ bool BytecodeEmitter::emitAwaitInInnermostScope(UnaryNode* awaitNode) {
     return false;
   }
   return emitAwaitInInnermostScope();
+}
+
+bool BytecodeEmitter::emitSaveRvalForAwait() {
+  if (sc->noScriptRval()) {
+    // Push |undefined| to keep the same stack layout.
+    return emit1(JSOp::Undefined);
+  }
+  return emit1(JSOp::GetRval);
+}
+
+bool BytecodeEmitter::emitRestoreRvalAfterAwait() {
+  if (sc->noScriptRval()) {
+    // Pop the |undefined| value pushed in |emitSaveRvalForAwait|.
+    return emit1(JSOp::Pop);
+  }
+  return emit1(JSOp::SetRval);
 }
 
 bool BytecodeEmitter::emitAwaitInScope(EmitterScope& currentScope) {
@@ -6727,10 +6932,10 @@ bool BytecodeEmitter::emitAwaitInScope(EmitterScope& currentScope) {
     return false;
   }
   if (!emitYieldOp(JSOp::Await)) {
-    //              [stack] RESOLVED GENERATOR RESUMEKIND
+    //              [stack] RESOLVED RESUMEKIND
     return false;
   }
-  if (!emit1(JSOp::CheckResumeKind)) {
+  if (!emitCheckAwaitResumeKind()) {
     //              [stack] RESOLVED
     return false;
   }
@@ -6760,8 +6965,6 @@ bool BytecodeEmitter::emitYieldStar(ParseNode* iter) {
   IteratorKind iterKind = sc->asSuspendableContext()->isAsync()
                               ? IteratorKind::Async
                               : IteratorKind::Sync;
-  bool needsIteratorResult = sc->asSuspendableContext()->needsIteratorResult();
-
   // Steps 2-5.
   if (!emitTree(iter)) {
     //              [stack] ITERABLE
@@ -7037,13 +7240,6 @@ bool BytecodeEmitter::emitYieldStar(ParseNode* iter) {
       //            [stack] NEXT ITER RET ITER RECEIVED
       return false;
     }
-    if (needsIteratorResult) {
-      if (!emitAtomOp(JSOp::GetProp,
-                      TaggedParserAtomIndex::WellKnown::value())) {
-        //          [stack] NEXT ITER RET ITER VAL
-        return false;
-      }
-    }
     if (!emitCall(JSOp::Call, 1)) {
       //            [stack] NEXT ITER RESULT
       return false;
@@ -7086,21 +7282,6 @@ bool BytecodeEmitter::emitYieldStar(ParseNode* iter) {
       //            [stack] NEXT ITER VALUE
       return false;
     }
-    if (needsIteratorResult) {
-      if (!emitPrepareIteratorResult()) {
-        //          [stack] NEXT ITER VALUE RESULT
-        return false;
-      }
-      if (!emit1(JSOp::Swap)) {
-        //          [stack] NEXT ITER RESULT VALUE
-        return false;
-      }
-      if (!emitFinishIteratorResult(true)) {
-        //          [stack] NEXT ITER RESULT
-        return false;
-      }
-    }
-
     if (!ifReturnDone.emitElse()) {
       //            [stack] NEXT ITER RESULT
       return false;
@@ -7113,7 +7294,7 @@ bool BytecodeEmitter::emitYieldStar(ParseNode* iter) {
     }
 
     if (!ifReturnDone.emitEnd()) {
-      //            [stack] NEXT ITER RESULT
+      //            [stack] NEXT ITER VALUE
       return false;
     }
 
@@ -7142,18 +7323,17 @@ bool BytecodeEmitter::emitYieldStar(ParseNode* iter) {
     //
     // Step 7.c.iii.2.
     // Step 7.c.viii.2.
-    if (!emitGetDotGeneratorInInnermostScope()) {
-      //            [stack] NEXT ITER RESULT GENOBJ
+    if (!emit1(JSOp::SetRval)) {
+      //            [stack] NEXT ITER
       return false;
     }
-    if (!emitPushResumeKind(GeneratorResumeKind::Return)) {
-      //            [stack] NEXT ITER RESULT GENOBJ RESUMEKIND
-      return false;
+    {
+      NonLocalExitControl nle(this, NonLocalExitKind::Return);
+      if (!nle.emitReturn()) {
+        return false;
+      }
     }
-    if (!emit1(JSOp::CheckResumeKind)) {
-      //            [stack] NEXT ITER RESULT GENOBJ RESUMEKIND
-      return false;
-    }
+    bytecodeSection().setStackDepth(startDepth - 1);
   }
 
   if (!ifKind.emitEnd()) {
@@ -7200,18 +7380,10 @@ bool BytecodeEmitter::emitYieldStar(ParseNode* iter) {
     return false;
   }
   if (!emitYieldOp(JSOp::Yield)) {
-    //              [stack] NEXT ITER RVAL GENOBJ RESUMEKIND
-    return false;
-  }
-  if (!emit1(JSOp::Swap)) {
-    //              [stack] NEXT ITER RVAL RESUMEKIND GENOBJ
-    return false;
-  }
-  if (!emit1(JSOp::Pop)) {
     //              [stack] NEXT ITER RVAL RESUMEKIND
     return false;
   }
-  if (!loopInfo.emitLoopEnd(this, JSOp::Goto, TryNoteKind::Loop)) {
+  if (!loopInfo.emitLoopEnd(this, TryNoteKind::Loop)) {
     //              [stack] NEXT ITER RVAL RESUMEKIND
     return false;
   }
@@ -9242,6 +9414,79 @@ bool BytecodeEmitter::emitOptionalPrivateExpression(
   return true;
 }
 
+bool BytecodeEmitter::emitTreeForCondition(ParseNode* cond, JSOp jumpOp,
+                                           JumpList* jumps) {
+  MOZ_ASSERT(jumpOp == JSOp::JumpIfFalse || jumpOp == JSOp::JumpIfTrue);
+
+  while (true) {
+    // Emit `!x` as `x` with an inverted |jumpOp|.
+    if (cond->isKind(ParseNodeKind::NotExpr)) {
+      cond = cond->as<UnaryNode>().kid();
+      jumpOp =
+          jumpOp == JSOp::JumpIfFalse ? JSOp::JumpIfTrue : JSOp::JumpIfFalse;
+      continue;
+    }
+    // Emit `x, y` as `x` for its side effects followed by `y` as the condition.
+    // This is a common pattern in minified code.
+    if (cond->isKind(ParseNodeKind::CommaExpr)) {
+      ListNode* operands = &cond->as<ListNode>();
+      if (!emitSequenceExprUnusedOperands(operands)) {
+        return false;
+      }
+      cond = operands->last();
+      if (!updateSourceCoordNotes(cond->pn_pos.begin)) {
+        return false;
+      }
+      continue;
+    }
+    break;
+  }
+
+  if (cond->isKind(ParseNodeKind::AndExpr) ||
+      cond->isKind(ParseNodeKind::OrExpr)) {
+    AutoCheckRecursionLimit recursion(fc);
+    if (!recursion.check(fc)) {
+      return false;
+    }
+
+    // Operands before the last one need a short-circuit jump. There are two
+    // cases:
+    // * If |jumpOp| matches the operator (JumpIfFalse for &&, JumpIfTrue for
+    //   ||), they jump directly to |jumps|. For example, for `if (x && y)` a
+    //   falsy |x| jumps to the else-branch.
+    // * Otherwise, they jump to the code after this condition, skipping the
+    //   remaining operands. For example, for `if (x || y)` a truthy |x| skips
+    //   |y| and enters the then-branch.
+    JumpList afterCondition;
+    JSOp shortCircuitOp = cond->isKind(ParseNodeKind::AndExpr)
+                              ? JSOp::JumpIfFalse
+                              : JSOp::JumpIfTrue;
+    JumpList* shortCircuitJumps =
+        shortCircuitOp == jumpOp ? jumps : &afterCondition;
+    TDZCheckCache tdzCache(this);
+    ListNode* operands = &cond->as<ListNode>();
+    for (ParseNode* operand : operands->contentsTo(operands->last())) {
+      if (!emitTreeForCondition(operand, shortCircuitOp, shortCircuitJumps)) {
+        return false;
+      }
+    }
+    if (!emitTreeForCondition(operands->last(), jumpOp, jumps)) {
+      return false;
+    }
+    return emitJumpTargetAndPatch(afterCondition);
+  }
+
+  if (!emitTree(cond)) {
+    //              [stack] VAL
+    return false;
+  }
+  if (!emitJump(jumpOp, jumps)) {
+    //              [stack]
+    return false;
+  }
+  return true;
+}
+
 bool BytecodeEmitter::emitShortCircuit(ListNode* node, ValueUsage valueUsage) {
   MOZ_ASSERT(node->isKind(ParseNodeKind::OrExpr) ||
              node->isKind(ParseNodeKind::CoalesceExpr) ||
@@ -9302,7 +9547,7 @@ bool BytecodeEmitter::emitShortCircuit(ListNode* node, ValueUsage valueUsage) {
   return true;
 }
 
-bool BytecodeEmitter::emitSequenceExpr(ListNode* node, ValueUsage valueUsage) {
+bool BytecodeEmitter::emitSequenceExprUnusedOperands(ListNode* node) {
   for (ParseNode* child : node->contentsTo(node->last())) {
     if (!updateSourceCoordNotes(child->pn_pos.begin)) {
       return false;
@@ -9314,7 +9559,13 @@ bool BytecodeEmitter::emitSequenceExpr(ListNode* node, ValueUsage valueUsage) {
       return false;
     }
   }
+  return true;
+}
 
+bool BytecodeEmitter::emitSequenceExpr(ListNode* node, ValueUsage valueUsage) {
+  if (!emitSequenceExprUnusedOperands(node)) {
+    return false;
+  }
   ParseNode* child = node->last();
   if (!updateSourceCoordNotes(child->pn_pos.begin)) {
     return false;
@@ -9370,20 +9621,12 @@ bool BytecodeEmitter::emitConditionalExpression(
     return false;
   }
 
-  ParseNode* conditionNode = &conditional.condition();
-  auto conditionKind = IfEmitter::ConditionKind::Positive;
-  if (conditionNode->isKind(ParseNodeKind::NotExpr)) {
-    conditionNode = conditionNode->as<UnaryNode>().kid();
-    conditionKind = IfEmitter::ConditionKind::Negative;
-  }
-
-  // NOTE: NotExpr of conditionNode may be unwrapped, and in that case the
-  //       negation is handled by conditionKind.
-  if (!emitTree(conditionNode)) {
+  if (!emitTreeForCondition(&conditional.condition(), JSOp::JumpIfFalse,
+                            cond.condFalseJumps())) {
     return false;
   }
 
-  if (!cond.emitThenElse(conditionKind)) {
+  if (!cond.emitThenElse()) {
     return false;
   }
 
@@ -9867,7 +10110,7 @@ bool BytecodeEmitter::emitPropertyList(ListNode* obj, PropertyEmitter& pe,
         return false;
       }
       NameOpEmitter noe(this, privateName->atom(),
-                        NameOpEmitter::Kind::SimpleAssignment);
+                        NameOpEmitter::Kind::Initialize);
 
       // Ensure the NameOp emitter doesn't push an environment onto the stack,
       // because that would change the stack location of the home object.
@@ -10303,12 +10546,12 @@ static bool IsPrivateInstanceAccessor(const ClassMethod* classMethod) {
          classMethod->accessorType() != AccessorType::None;
 }
 
-bool BytecodeEmitter::emitCreateMemberInitializers(ClassEmitter& ce,
-                                                   ListNode* obj,
-                                                   FieldPlacement placement
+bool BytecodeEmitter::emitCreateMemberInitializers(
+    ClassEmitter& ce, ListNode* obj, FieldPlacement placement,
+    mozilla::Span<const InlinedField> alreadyInlinedFields
 #ifdef ENABLE_DECORATORS
-                                                   ,
-                                                   bool hasHeritage
+    ,
+    bool hasHeritage
 #endif
 ) {
   // FieldPlacement::Instance, hasHeritage == false
@@ -10330,6 +10573,8 @@ bool BytecodeEmitter::emitCreateMemberInitializers(ClassEmitter& ce,
   }
 
   size_t numInitializers = memberInitializers->numMemberInitializers;
+  MOZ_ASSERT(alreadyInlinedFields.size() <= numInitializers);
+  numInitializers -= alreadyInlinedFields.size();
   if (numInitializers == 0) {
     return true;
   }
@@ -10353,8 +10598,17 @@ bool BytecodeEmitter::emitCreateMemberInitializers(ClassEmitter& ce,
     }
   }
 
+  // The leading instance fields were inlined into the constructor.
+  size_t numSkipped = 0;
   for (ParseNode* propdef : obj->contents()) {
     if (!HasInitializer(propdef, isStatic)) {
+      continue;
+    }
+    if (numSkipped < alreadyInlinedFields.size()) {
+      MOZ_ASSERT(propdef->as<ClassField>().name().is<NameNode>());
+      MOZ_ASSERT(propdef->as<ClassField>().name().as<NameNode>().atom() ==
+                 alreadyInlinedFields[numSkipped].name);
+      numSkipped++;
       continue;
     }
 
@@ -10937,6 +11191,143 @@ const MemberInitializers& BytecodeEmitter::findMemberInitializersForCall()
   return *compilationState.scopeContext.memberInitializers;
 }
 
+bool BytecodeEmitter::emitGetConstructorPrivateBrand(
+    const MemberInitializers& memberInitializers) {
+  // Load the |.privateBrand| for the constructor found by
+  // |findMemberInitializersForCall|. This is used at the start of base class
+  // constructors and after |super()| calls in derived class constructors.
+  //
+  // We can't look up |.privateBrand| by name here. Each class with private
+  // methods has its own |.privateBrand| binding in its class body scope, and
+  // |super()| can be inside the class body of a nested class. For example:
+  //
+  //   class Outer extends Base {
+  //     #outerMethod() {}
+  //     constructor() {
+  //       class Inner {
+  //         #innerMethod() {}
+  //         [super()]() {}
+  //       }
+  //     }
+  //   }
+  //
+  // Here a name lookup from |super()| would find Inner's |.privateBrand|, but
+  // the |super()| belongs to Outer's constructor, so the brand must come from
+  // Outer.
+
+  MOZ_ASSERT(memberInitializers.hasPrivateBrand);
+
+  // Find the constructor (the nearest non-arrow function scope), then load
+  // |.privateBrand| from the class body scope enclosing it.
+  uint32_t numHops = 0;
+  bool foundConstructor = false;
+  for (const auto* current = this; current; current = current->parent) {
+    for (EmitterScope* es = current->innermostEmitterScope(); es;
+         es = es->enclosingInFrame()) {
+      AbstractScopePtr scope = es->scope(current);
+      if (foundConstructor && scope.is<ClassBodyScope>()) {
+        MOZ_RELEASE_ASSERT(scope.hasEnvironment());
+        return emitGetPrivateBrandAtHops(numHops);
+      }
+      if (scope.is<FunctionScope>() && !scope.isArrow()) {
+        MOZ_ASSERT(!foundConstructor);
+        MOZ_ASSERT(&current->sc->asFunctionBox()->memberInitializers() ==
+                   &memberInitializers);
+        foundConstructor = true;
+      }
+      if (scope.hasEnvironment()) {
+        numHops++;
+      }
+    }
+  }
+
+  MOZ_ASSERT(compilationState.input.target ==
+                 CompilationInput::CompilationTarget::Delazification ||
+             compilationState.input.target ==
+                 CompilationInput::CompilationTarget::Eval);
+
+  // For lazy functions and direct eval, continue at the compilation's enclosing
+  // scope.
+  for (InputScopeIter si(compilationState.input.enclosingScope); si; si++) {
+    if (foundConstructor && si.kind() == ScopeKind::ClassBody) {
+      MOZ_RELEASE_ASSERT(si.hasSyntacticEnvironment());
+      return emitGetPrivateBrandAtHops(numHops);
+    }
+    if (si.kind() == ScopeKind::Function && !si.scope().isArrow()) {
+      MOZ_ASSERT(!foundConstructor);
+      MOZ_ASSERT(si.scope().useMemberInitializers());
+      MOZ_ASSERT(si.scope().getMemberInitializers().serialize() ==
+                 memberInitializers.serialize());
+      foundConstructor = true;
+    }
+    if (si.hasSyntacticEnvironment()) {
+      numHops++;
+    }
+  }
+
+  MOZ_CRASH("Class constructor without enclosing class body scope");
+}
+
+bool BytecodeEmitter::emitGetPrivateBrandAtHops(uint32_t numHops) {
+  MOZ_RELEASE_ASSERT(numHops < ENVCOORD_HOPS_LIMIT - 1);
+  NameLocation loc = NameLocation::EnvironmentCoordinate(
+      BindingKind::Synthetic, numHops,
+      ClassBodyLexicalEnvironmentObject::privateBrandSlot());
+  return emitGetNameAtLocation(
+      TaggedParserAtomIndex::WellKnown::dot_privateBrand_(), loc);
+}
+
+bool BytecodeEmitter::emitInlinedFieldValue(const InlinedField& field) {
+  switch (field.valueKind) {
+    case InlinedFieldValueKind::Number:
+      return emitNumberOp(field.initialValue);
+    case InlinedFieldValueKind::True:
+      return emit1(JSOp::True);
+    case InlinedFieldValueKind::False:
+      return emit1(JSOp::False);
+    case InlinedFieldValueKind::Null:
+      return emit1(JSOp::Null);
+    case InlinedFieldValueKind::Undefined:
+      return emit1(JSOp::Undefined);
+    case InlinedFieldValueKind::EmptyArray:
+      return emitUint32Operand(JSOp::NewArray, 0);
+    case InlinedFieldValueKind::EmptyObject: {
+      // Same as emitObject for a non-singleton `{}`: an empty-shape ObjLiteral.
+      ObjLiteralWriter writer;
+      writer.beginShape(JSOp::NewObject);
+      GCThingIndex index;
+      if (!addObjLiteralData(writer, &index)) {
+        return false;
+      }
+      return emitGCIndexOp(JSOp::NewObject, index);
+    }
+    case InlinedFieldValueKind::StaticRead: {
+      // This read can run a getter or throw. It runs in the constructor's
+      // frame, so stack traces have no initializer frame for the field.
+      TaggedParserAtomIndex ownerName = sc->asFunctionBox()->explicitName();
+      MOZ_ASSERT(ownerName);
+      NameLocation owner = lookupName(ownerName);
+      bool skipTDZCheck = false;
+#ifndef ENABLE_DECORATORS
+      // A constructor only runs once the class binding is initialized.
+      skipTDZCheck = owner.kind() == NameLocation::Kind::EnvironmentCoordinate;
+#endif
+      if (skipTDZCheck ? !emitEnvCoordOp(JSOp::GetAliasedVar,
+                                         owner.environmentCoordinate())
+                       : !emitGetNameAtLocation(ownerName, owner)) {
+        return false;
+      }
+      if (field.staticMemberIsPrivate) {
+        PrivateOpEmitter xoe(this, PrivateOpEmitter::Kind::Get,
+                             field.staticMember);
+        return xoe.emitReference() && xoe.emitGet();
+      }
+      return emitAtomOp(JSOp::GetProp, field.staticMember);
+    }
+  }
+  MOZ_CRASH("unexpected InlinedFieldValueKind");
+}
+
 bool BytecodeEmitter::emitInitializeInstanceMembers(
     bool isDerivedClassConstructor) {
   const MemberInitializers& memberInitializers =
@@ -10949,7 +11340,7 @@ bool BytecodeEmitter::emitInitializeInstanceMembers(
       //            [stack] THIS
       return false;
     }
-    if (!emitGetName(TaggedParserAtomIndex::WellKnown::dot_privateBrand_())) {
+    if (!emitGetConstructorPrivateBrand(memberInitializers)) {
       //            [stack] THIS BRAND
       return false;
     }
@@ -10978,7 +11369,59 @@ bool BytecodeEmitter::emitInitializeInstanceMembers(
     }
   }
 
-  size_t numInitializers = memberInitializers.numMemberInitializers;
+  size_t numInlinedFields = 0;
+  if (memberInitializers.hasInlinedFields) {
+    MOZ_ASSERT(!isDerivedClassConstructor);
+    numInlinedFields = sc->asFunctionBox()->inlinedFields().size();
+    for (const InlinedField& field : sc->asFunctionBox()->inlinedFields()) {
+      if (!emitGetName(TaggedParserAtomIndex::WellKnown::dot_this_())) {
+        //              [stack] THIS
+        return false;
+      }
+      if (field.isPrivate) {
+        if (!emitGetPrivateName(field.name)) {
+          //            [stack] THIS KEY
+          return false;
+        }
+        // There is no private brand to check, this class has no private
+        // methods.
+        if (!emitCheckPrivateField(ThrowCondition::ThrowHas,
+                                   ThrowMsgKind::PrivateDoubleInit)) {
+          //            [stack] THIS KEY BOOL
+          return false;
+        }
+        if (!emit1(JSOp::Pop)) {
+          //            [stack] THIS KEY
+          return false;
+        }
+        if (!emitInlinedFieldValue(field)) {
+          //            [stack] THIS KEY VALUE
+          return false;
+        }
+        if (!emit1(JSOp::InitHiddenElem)) {
+          //            [stack] THIS
+          return false;
+        }
+      } else {
+        if (!emitInlinedFieldValue(field)) {
+          //            [stack] THIS VALUE
+          return false;
+        }
+        if (!emitAtomOp(JSOp::InitProp, field.name)) {
+          //            [stack] THIS
+          return false;
+        }
+      }
+      if (!emit1(JSOp::Pop)) {
+        //              [stack]
+        return false;
+      }
+    }
+  }
+
+  // The remaining fields run through .initializers, after the inlined ones.
+  size_t numInitializers =
+      memberInitializers.numMemberInitializers - numInlinedFields;
   if (numInitializers > 0) {
     if (!emitGetName(TaggedParserAtomIndex::WellKnown::dot_initializers_())) {
       //              [stack] ARRAY
@@ -12312,6 +12755,8 @@ bool BytecodeEmitter::emitClass(
                TaggedParserAtomIndex::WellKnown::dot_initializers_());
 #endif
 
+    ctor = &constructorScope->scopeBody()->as<ClassMethod>().method();
+
     auto needsInitializer = [](ParseNode* propdef) {
       return NeedsFieldInitializer(propdef, false) ||
              NeedsAccessorInitializer(propdef, false);
@@ -12332,9 +12777,10 @@ bool BytecodeEmitter::emitClass(
 #endif
       // Any class with field initializers will have a constructor
       if (!emitCreateMemberInitializers(ce, classMembers,
-                                        FieldPlacement::Instance
+                                        FieldPlacement::Instance,
+                                        ctor->funbox()->inlinedFields()
 #ifdef ENABLE_DECORATORS
-                                        ,
+                                            ,
                                         isDerived
 #endif
                                         )) {
@@ -12342,7 +12788,6 @@ bool BytecodeEmitter::emitClass(
       }
     }
 
-    ctor = &constructorScope->scopeBody()->as<ClassMethod>().method();
   } else {
     // The |.initializers| binding is never emitted when in self-hosting mode.
     MOZ_ASSERT(emitterMode == BytecodeEmitter::SelfHosting);
@@ -12385,7 +12830,7 @@ bool BytecodeEmitter::emitClass(
   }
 #endif
 
-  if (!emitCreateMemberInitializers(ce, classMembers, FieldPlacement::Static
+  if (!emitCreateMemberInitializers(ce, classMembers, FieldPlacement::Static, {}
 #ifdef ENABLE_DECORATORS
                                     ,
                                     false

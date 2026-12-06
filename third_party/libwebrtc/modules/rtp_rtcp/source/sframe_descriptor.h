@@ -11,7 +11,9 @@
 #ifndef MODULES_RTP_RTCP_SOURCE_SFRAME_DESCRIPTOR_H_
 #define MODULES_RTP_RTCP_SOURCE_SFRAME_DESCRIPTOR_H_
 
+#include <bitset>
 #include <cstddef>
+#include <cstdint>
 
 namespace webrtc {
 
@@ -41,6 +43,7 @@ enum class SframeEncryptionLevel {
 struct SframeDescriptor {
   // Wire-format constants for the 1-byte descriptor.
   static constexpr size_t kSize = 1;
+  static constexpr size_t kNumBits = 8;
   // Bit indices within the sframe header descriptor byte.
   static constexpr size_t kSBit = 7;
   static constexpr size_t kEBit = 6;
@@ -51,6 +54,19 @@ struct SframeDescriptor {
   SframeEncryptionLevel encryption_level =
       SframeEncryptionLevel::kFrame;  // T bit
 };
+
+// Returns the Sframe payload descriptor byte.
+inline uint8_t BuildSframeDescriptorByte(
+    bool start,
+    bool end,
+    SframeEncryptionLevel encryption_level) {
+  std::bitset<SframeDescriptor::kNumBits> bits;
+  bits.set(SframeDescriptor::kSBit, start);
+  bits.set(SframeDescriptor::kEBit, end);
+  bits.set(SframeDescriptor::kTBit,
+           encryption_level == SframeEncryptionLevel::kPacket);
+  return static_cast<uint8_t>(bits.to_ulong());
+}
 
 }  // namespace webrtc
 

@@ -25,6 +25,11 @@ EXPORTS += [
     "RetainedDisplayListHelpers.h",
     "TransformClipNode.h",
     "WindowRenderer.h",
+    "WrPathRecorder.h",
+]
+
+EXPORTS.mozilla += [
+    "DisplayListArenaObjectId.h",
 ]
 
 UNIFIED_SOURCES += [
@@ -43,6 +48,7 @@ UNIFIED_SOURCES += [
     "nsImageRenderer.cpp",
     "RetainedDisplayListBuilder.cpp",
     "WindowRenderer.cpp",
+    "WrPathRecorder.cpp",
 ]
 
 include("/ipc/chromium/chromium-config.mozbuild")
@@ -51,7 +57,6 @@ LOCAL_INCLUDES += [
     "/docshell/base",
     "/dom/base",
     "/gfx/2d",
-    "/gfx/cairo/cairo/src",
     "/layout/base",
     "/layout/generic",
     "/layout/style",
@@ -62,3 +67,10 @@ LOCAL_INCLUDES += [
 LOCAL_INCLUDES += CONFIG["SKIA_INCLUDES"]
 
 FINAL_LIBRARY = "xul"
+
+SOURCE_HEADERS += [
+    "BorderCache.h",
+    "BorderConsts.h",
+    "DashedCornerFinder.h",
+    "DottedCornerFinder.h",
+]

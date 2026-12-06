@@ -32,6 +32,8 @@
 #include "wasm/WasmIonCompile.h"
 #include "wasm/WasmStubs.h"
 
+#include "jit/MacroAssembler-inl.h"
+
 using namespace js;
 using namespace js::jit;
 using namespace js::wasm;
@@ -235,7 +237,7 @@ bool ModuleGenerator::linkCallSites() {
       case CallSiteKind::CollapseFrame:
       case CallSiteKind::FuncRef:
       case CallSiteKind::FuncRefFast:
-      case CallSiteKind::ReturnStub:
+      case CallSiteKind::ReturnCallFallback:
       case CallSiteKind::StackSwitch:
       case CallSiteKind::RequestTierUp:
         break;
@@ -263,7 +265,7 @@ bool ModuleGenerator::linkCallSites() {
             existingCallFarJumps.lookupForAdd(target.funcIndex());
         if (!p) {
           Offsets offsets;
-          offsets.begin = masm_->currentOffset();
+          offsets.begin = masm_->indirectTarget(TargetKind::ImmCall).offset();
           if (!callFarJumps_.emplaceBack(target.funcIndex(),
                                          masm_->farJumpWithPatch().offset())) {
             return false;
@@ -808,7 +810,7 @@ bool ModuleGenerator::compileFuncDef(uint32_t funcIndex,
   if (compilingTier1()) {
     static_assert(MaxFunctionBytes < UINT32_MAX);
     uint32_t bodyLength = (uint32_t)(end - begin);
-    funcDefRanges_.infallibleAppend(BytecodeRange(bytecodeOffset, bodyLength));
+    funcDefRanges_.infallibleEmplaceBack(bytecodeOffset, bodyLength);
   }
 
   uint32_t threshold;

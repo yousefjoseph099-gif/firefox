@@ -4,9 +4,6 @@
 
 SPHINX_TREES["addon-manager"] = "docs"
 
-with Files("docs/**"):
-    SCHEDULES.exclusive = ["docs"]
-
 if CONFIG["MOZ_BUILD_APP"] == "browser":
     DEFINES["MOZ_BUILD_APP_IS_BROWSER"] = True
 
@@ -69,7 +66,6 @@ EXTRA_JS_MODULES += [
     "amManager.sys.mjs",
     "amWebAPI.sys.mjs",
     "Blocklist.sys.mjs",
-    "ColorwayThemeMigration.sys.mjs",
     "LightweightThemeManager.sys.mjs",
 ]
 
@@ -106,3 +102,7 @@ with Files("Blocklist.sys.mjs"):
 
 with Files("content/blocklist**"):
     BUG_COMPONENT = ("Toolkit", "Blocklist Implementation")
+
+SOURCE_HEADERS += [
+    "AddonManagerStartup-inlines.h",
+]

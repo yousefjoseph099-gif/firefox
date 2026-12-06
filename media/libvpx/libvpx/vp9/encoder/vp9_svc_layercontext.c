@@ -42,7 +42,6 @@ void vp9_init_layer_context(VP9_COMP *const cpi) {
   svc->use_partition_reuse = 0;
   svc->use_gf_temporal_ref = 1;
   svc->use_gf_temporal_ref_current_layer = 0;
-  svc->scaled_temp_is_alloc = 0;
   svc->scaled_one_half = 0;
   svc->current_superframe = 0;
   svc->non_reference_frame = 0;
@@ -346,7 +345,6 @@ void vp9_restore_layer_context(VP9_COMP *const cpi) {
   const int old_ext_use_post_encode_drop = cpi->rc.ext_use_post_encode_drop;
 
   cpi->rc = lc->rc;
-  cpi->twopass = lc->twopass;
   cpi->oxcf.target_bandwidth = lc->target_bandwidth;
   cpi->alt_ref_source = lc->alt_ref_source;
   // Check if it is one_pass_cbr_svc mode and lc->speed > 0 (real-time mode
@@ -387,7 +385,6 @@ void vp9_save_layer_context(VP9_COMP *const cpi) {
   LAYER_CONTEXT *const lc = get_layer_context(cpi);
 
   lc->rc = cpi->rc;
-  lc->twopass = cpi->twopass;
   lc->target_bandwidth = (int)oxcf->target_bandwidth;
   lc->alt_ref_source = cpi->alt_ref_source;
   lc->frame_qp = cpi->common.base_qindex;
@@ -416,24 +413,6 @@ void vp9_save_layer_context(VP9_COMP *const cpi) {
     lc->qindex_delta[2] = cr->qindex_delta[2];
   }
 }
-
-#if !CONFIG_REALTIME_ONLY
-void vp9_init_second_pass_spatial_svc(VP9_COMP *cpi) {
-  SVC *const svc = &cpi->svc;
-  int i;
-
-  for (i = 0; i < svc->number_spatial_layers; ++i) {
-    TWO_PASS *const twopass = &svc->layer_context[i].twopass;
-
-    svc->spatial_layer_id = i;
-    vp9_init_second_pass(cpi);
-
-    twopass->total_stats.spatial_layer_id = i;
-    twopass->total_left_stats.spatial_layer_id = i;
-  }
-  svc->spatial_layer_id = 0;
-}
-#endif  // !CONFIG_REALTIME_ONLY
 
 void vp9_inc_frame_in_layer(VP9_COMP *const cpi) {
   LAYER_CONTEXT *const lc =
@@ -722,7 +701,7 @@ static void set_flags_and_fb_idx_for_temporal_mode_noLayering(
 static void set_flags_and_fb_idx_bypass_via_set_ref_frame_config(
     VP9_COMP *const cpi) {
   SVC *const svc = &cpi->svc;
-  int sl = svc->spatial_layer_id = svc->spatial_layer_to_encode;
+  const int sl = svc->spatial_layer_id;
   cpi->svc.temporal_layer_id = cpi->svc.temporal_layer_id_per_spatial[sl];
   cpi->ext_refresh_frame_flags_pending = 1;
   cpi->lst_fb_idx = svc->lst_fb_idx[sl];
@@ -813,6 +792,7 @@ int vp9_one_pass_svc_start_layer(VP9_COMP *const cpi) {
     }
   }
 
+  svc->spatial_layer_id = svc->spatial_layer_to_encode;
   if (svc->temporal_layering_mode == VP9E_TEMPORAL_LAYERING_MODE_0212) {
     set_flags_and_fb_idx_for_temporal_mode3(cpi);
   } else if (svc->temporal_layering_mode ==
@@ -871,6 +851,8 @@ int vp9_one_pass_svc_start_layer(VP9_COMP *const cpi) {
   // first_spatial_layer_to_encode.
   if (svc->spatial_layer_id == svc->first_spatial_layer_to_encode) {
     vp9_zero(svc->drop_spatial_layer);
+    // current_superframe is not incremented on a full superframe drop.
+    svc->scaled_one_half = 0;
     // TODO(jianj/marpan): Investigate why setting svc->lst/gld/alt_fb_idx
     // causes an issue with frame dropping and temporal layers, when the frame
     // flags are passed via the encode call (bypass mode). Issue is that we're
@@ -923,12 +905,23 @@ int vp9_one_pass_svc_start_layer(VP9_COMP *const cpi) {
                        scaling_factor_den, &width, &height);
 
   // Use Eightap_smooth for low resolutions.
-  if (width * height <= 320 * 240)
-    svc->downsample_filter_type[svc->spatial_layer_id] = EIGHTTAP_SMOOTH;
-  // For scale factors > 0.75, set the phase to 0 (aligns decimated pixel
-  // to source pixel).
-  if (scaling_factor_num > ((int64_t)3 * scaling_factor_den) >> 2)
-    svc->downsample_filter_phase[svc->spatial_layer_id] = 0;
+  for (int sl = 0; sl < svc->number_spatial_layers; ++sl) {
+    const LAYER_CONTEXT *const lc_sl =
+        &svc->layer_context[sl * svc->number_temporal_layers +
+                            svc->temporal_layer_id];
+    int num = scaling_factor_num, den = scaling_factor_den;
+    int w = width, h = height;
+    if (sl != svc->spatial_layer_id) {
+      num = lc_sl->scaling_factor_num;
+      den = lc_sl->scaling_factor_den;
+      get_layer_resolution(cpi->oxcf.width, cpi->oxcf.height, num, den, &w, &h);
+    }
+    svc->downsample_filter_type[sl] =
+        ((int64_t)w * h <= 320 * 240) ? EIGHTTAP_SMOOTH : BILINEAR;
+    // For scale factors > 0.75, set the phase to 0 (aligns decimated pixel
+    // to source pixel).
+    svc->downsample_filter_phase[sl] = (num > ((int64_t)3 * den) >> 2) ? 0 : 8;
+  }
 
   // The usage of use_base_mv or partition_reuse assumes down-scale of 2x2.
   // For now, turn off use of base motion vectors and partition reuse if the
@@ -948,10 +941,13 @@ int vp9_one_pass_svc_start_layer(VP9_COMP *const cpi) {
         break;
       }
     }
-    // For non-zero spatial layers: if the previous spatial layer was dropped
-    // disable the base_mv and partition_reuse features.
+    // For non-zero spatial layers: if the previous spatial layer was dropped,
+    // or if only the top spatial layer is encoded, disable the base_mv and
+    // partition_reuse features.
     if (svc->spatial_layer_id > 0 &&
-        svc->drop_spatial_layer[svc->spatial_layer_id - 1]) {
+        (svc->drop_spatial_layer[svc->spatial_layer_id - 1] ||
+         (svc->spatial_layer_id == svc->number_spatial_layers - 1 &&
+          svc->spatial_layer_id == svc->first_spatial_layer_to_encode))) {
       svc->use_base_mv = 0;
       svc->use_partition_reuse = 0;
     }

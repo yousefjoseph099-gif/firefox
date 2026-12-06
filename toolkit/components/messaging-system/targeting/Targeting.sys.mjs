@@ -10,11 +10,10 @@ ChromeUtils.defineESModuleGetters(lazy, {
   ASRouterTargeting:
     // eslint-disable-next-line mozilla/no-browser-refs-in-toolkit
     "resource:///modules/asrouter/ASRouterTargeting.sys.mjs",
-  ClientEnvironment: "resource://normandy/lib/ClientEnvironment.sys.mjs",
   ClientEnvironmentBase:
-    "resource://gre/modules/components-utils/ClientEnvironment.sys.mjs",
+    "moz-src:///toolkit/components/utils/ClientEnvironment.sys.mjs",
   FilterExpressions:
-    "resource://gre/modules/components-utils/FilterExpressions.sys.mjs",
+    "moz-src:///toolkit/components/utils/FilterExpressions.sys.mjs",
   TelemetryEnvironment: "resource://gre/modules/TelemetryEnvironment.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
@@ -40,7 +39,7 @@ const TargetingEnvironment = {
   },
 
   get userId() {
-    return lazy.ClientEnvironment.userId;
+    return lazy.ClientEnvironmentBase.legacyRandomizationId;
   },
 
   get version() {

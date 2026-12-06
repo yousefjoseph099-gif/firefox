@@ -71,7 +71,6 @@ class MozillaSocorroServiceTest {
 
     @Test
     fun `MozillaSocorroService generated server URL have no spaces`() {
-        val versionName = "test version name"
         val service =
             MozillaSocorroService(
                 testContext,
@@ -185,12 +184,19 @@ class MozillaSocorroServiceTest {
             assert(request.contains("name=Android_Device\r\n\r\nrobolectric"))
             assert(request.contains("name=CrashType\r\n\r\n$FATAL_NATIVE_CRASH_TYPE"))
             assert(request.contains("name=CrashTime\r\n\r\n123"))
+            assert(request.contains("name=OS\r\n\r\nAndroid"))
+            assert(request.contains("name=OSVersion\r\n\r\n"))
+            assert(request.contains("name=CPUArchitecture\r\n\r\n"))
             assert(request.contains("name=useragent_locale\r\n\r\nen-US"))
             assert(
                 request.contains(
                     "name=Breadcrumbs\r\n\r\n[{\"timestamp\":\"2018-06-12T19:30:00\",\"message\":\"Hello World\",\"category\":\"\",\"level\":\"Debug\",\"type\":\"Default\",\"data\":{}}]"
                 )
             )
+
+            val boundary = request.substringBefore("\r\n").removePrefix("--")
+            assert(request.endsWith("\r\n--$boundary--\r\n"))
+            assert(!request.contains("\r\n\r\n--$boundary--"))
 
             verify(service).report(crash)
             verify(service).sendReport(crash)
@@ -543,6 +549,9 @@ class MozillaSocorroServiceTest {
             assert(request.contains("name=Android_Device\r\n\r\nrobolectric"))
             assert(request.contains("name=CrashType\r\n\r\n$UNCAUGHT_EXCEPTION_TYPE"))
             assert(request.contains("name=CrashTime\r\n\r\n123"))
+            assert(request.contains("name=OS\r\n\r\nAndroid"))
+            assert(request.contains("name=OSVersion\r\n\r\n"))
+            assert(request.contains("name=CPUArchitecture\r\n\r\n"))
             assert(request.contains("name=useragent_locale\r\n\r\nen-US"))
 
             verify(service).report(crash)
@@ -629,16 +638,14 @@ class MozillaSocorroServiceTest {
         val file = File(getResource("TestExtrasFile").file)
         val extrasMap = service.readExtrasFromFile(file)
 
-        assertEquals(extrasMap.size, 25)
+        assertEquals(extrasMap.size, 22)
         assertEquals(extrasMap["ContentSandboxLevel"], "2")
         assertEquals(extrasMap["TelemetryEnvironment"], "{\"EscapedField\":\"EscapedData\n\nfoo\"}")
         assertEquals(extrasMap["EMCheckCompatibility"], "true")
         assertEquals(extrasMap["ProductName"], "Firefox")
         assertEquals(extrasMap["ContentSandboxCapabilities"], "119")
-        assertEquals(extrasMap["TelemetryClientId"], "")
         assertEquals(extrasMap["Vendor"], "Mozilla")
         assertEquals(extrasMap["InstallTime"], "1000000000")
-        assertEquals(extrasMap["Theme"], "classic/1.0")
         assertEquals(extrasMap["ReleaseChannel"], "default")
         assertEquals(extrasMap["SafeMode"], "0")
         assertEquals(extrasMap["ContentSandboxCapable"], "1")
@@ -646,17 +653,20 @@ class MozillaSocorroServiceTest {
         assertEquals(extrasMap["Version"], "55.0a1")
         assertEquals(extrasMap["BuildID"], "20170512114708")
         assertEquals(extrasMap["ProductID"], "{ec8030f7-c20a-464f-9b0e-13a3a9e97384}")
-        assertEquals(extrasMap["TelemetryServerURL"], "")
         assertEquals(extrasMap["DOMIPCEnabled"], "1")
-        assertEquals(extrasMap["Add-ons"], "")
         assertEquals(extrasMap["CrashTime"], "1494582646")
         assertEquals(extrasMap["UptimeTS"], "14.9179586")
-        assertEquals(extrasMap["ThreadIdNameMapping"], "")
         assertEquals(extrasMap["ContentSandboxEnabled"], "1")
         assertEquals(extrasMap["StartupTime"], "1000000000")
+        assertEquals("content", extrasMap["ProcessType"])
+        assertEquals("", extrasMap["Add-ons"])
+        assertEquals("test", extrasMap["StackTraces"])
+        // The above exhaustively tests the contents of the extras map, but lets be pedantic and ensure certain keys are
+        // always removed.
         assertFalse(extrasMap.contains("URL"))
         assertFalse(extrasMap.contains("ServerURL"))
-        assertFalse(extrasMap.contains("StackTraces"))
+        assertFalse(extrasMap.contains("TelemetryServerURL"))
+        assertFalse(extrasMap.contains("TelemetryClientId"))
     }
 
     @Test
@@ -671,16 +681,14 @@ class MozillaSocorroServiceTest {
         val file = File(getResource("TestLegacyExtrasFile").file)
         val extrasMap = service.readExtrasFromFile(file)
 
-        assertEquals(extrasMap.size, 25)
+        assertEquals(extrasMap.size, 22)
         assertEquals(extrasMap["ContentSandboxLevel"], "2")
         assertEquals(extrasMap["TelemetryEnvironment"], "{\"EscapedField\":\"EscapedData\n\nfoo\"}")
         assertEquals(extrasMap["EMCheckCompatibility"], "true")
         assertEquals(extrasMap["ProductName"], "Firefox")
         assertEquals(extrasMap["ContentSandboxCapabilities"], "119")
-        assertEquals(extrasMap["TelemetryClientId"], "")
         assertEquals(extrasMap["Vendor"], "Mozilla")
         assertEquals(extrasMap["InstallTime"], "1000000000")
-        assertEquals(extrasMap["Theme"], "classic/1.0")
         assertEquals(extrasMap["ReleaseChannel"], "default")
         assertEquals(extrasMap["SafeMode"], "0")
         assertEquals(extrasMap["ContentSandboxCapable"], "1")
@@ -688,17 +696,20 @@ class MozillaSocorroServiceTest {
         assertEquals(extrasMap["Version"], "55.0a1")
         assertEquals(extrasMap["BuildID"], "20170512114708")
         assertEquals(extrasMap["ProductID"], "{ec8030f7-c20a-464f-9b0e-13a3a9e97384}")
-        assertEquals(extrasMap["TelemetryServerURL"], "")
         assertEquals(extrasMap["DOMIPCEnabled"], "1")
-        assertEquals(extrasMap["Add-ons"], "")
         assertEquals(extrasMap["CrashTime"], "1494582646")
         assertEquals(extrasMap["UptimeTS"], "14.9179586")
-        assertEquals(extrasMap["ThreadIdNameMapping"], "")
         assertEquals(extrasMap["ContentSandboxEnabled"], "1")
         assertEquals(extrasMap["StartupTime"], "1000000000")
+        assertEquals("content", extrasMap["ProcessType"])
+        assertEquals("", extrasMap["Add-ons"])
+        assertEquals("test", extrasMap["StackTraces"])
+        // The above exhaustively tests the contents of the extras map, but lets be pedantic and ensure certain keys are
+        // always removed.
         assertFalse(extrasMap.contains("URL"))
         assertFalse(extrasMap.contains("ServerURL"))
-        assertFalse(extrasMap.contains("StackTraces"))
+        assertFalse(extrasMap.contains("TelemetryServerURL"))
+        assertFalse(extrasMap.contains("TelemetryClientId"))
     }
 
     @Test
@@ -845,5 +856,49 @@ class MozillaSocorroServiceTest {
         } finally {
             mockWebServer.close()
         }
+    }
+
+    @Test
+    fun `MozillaSocorroService reports throwables that have no stack trace`() {
+        val mockWebServer = MockWebServer()
+
+        try {
+            mockWebServer.enqueue(MockResponse(code = 200, body = "CrashID=bp-00000000-0000-0000-0000-000000000000"))
+            mockWebServer.start()
+            val service =
+                MozillaSocorroService(
+                    testContext,
+                    "Test App",
+                    serverUrl = mockWebServer.url("/").toString(),
+                )
+
+            val throwable = StacklessException("Job was cancelled")
+            assertEquals(0, throwable.stackTrace.size)
+
+            service.report(Crash.UncaughtExceptionCrash(123456, throwable, arrayListOf()))
+
+            val body = ByteArrayInputStream(mockWebServer.takeRequest().body!!.toByteArray())
+            val request = GZIPInputStream(body).reader().readText()
+
+            assert(
+                request.contains("name=JavaStackTrace\r\n\r\n${StacklessException::class.java.name}: Job was cancelled")
+            )
+            assert(request.contains("\tat \$Missing.<stackTrace>(Unknown Source)"))
+            assert(request.contains("\"type\":\"StacklessException\""))
+            assert(request.contains("\"module\":\"\$Missing\""))
+        } finally {
+            mockWebServer.close()
+        }
+    }
+}
+
+/**
+ * Mirrors kotlinx.coroutines' `JobCancellationException`, which clears its own stack trace unless the coroutines
+ * library is in debug mode.
+ */
+private class StacklessException(message: String) : RuntimeException(message) {
+    override fun fillInStackTrace(): Throwable {
+        stackTrace = emptyArray()
+        return this
     }
 }

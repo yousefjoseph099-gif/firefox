@@ -39,7 +39,7 @@ const static uint8_t kCannedTls13ClientHello[] = {
     0x05, 0x08, 0x06, 0x04, 0x01, 0x05, 0x01, 0x06, 0x01, 0x02, 0x01, 0x04,
     0x02, 0x05, 0x02, 0x06, 0x02, 0x02, 0x02};
 static const size_t kFirstFragmentSize = 20;
-static const char *k0RttData = "ABCDEF";
+static const char* k0RttData = "ABCDEF";
 
 TEST_P(TlsAgentTest, EarlyFinished) {
   DataBuffer buffer;
@@ -197,11 +197,39 @@ TEST_F(TlsAgentStreamTestClient, Set0RttOptionThenRead) {
   agent_->Set0RttEnabled(true);
   DataBuffer buffer;
   MakeRecord(ssl_ct_application_data, SSL_LIBRARY_VERSION_TLS_1_3,
-             reinterpret_cast<const uint8_t *>(k0RttData), strlen(k0RttData),
+             reinterpret_cast<const uint8_t*>(k0RttData), strlen(k0RttData),
              &buffer);
   ExpectAlert(kTlsAlertUnexpectedMessage);
   ProcessMessage(buffer, TlsAgent::STATE_ERROR,
                  SSL_ERROR_RX_UNEXPECTED_APPLICATION_DATA);
+}
+
+// A client whose ClientHello could not be sent must not later decide that its
+// handshake is complete and write application data in the clear.
+TEST_F(TlsAgentStreamTestClient, WriteAfterClientHelloFailure) {
+  EnsureInit();
+  agent_->SetVersionRange(SSL_LIBRARY_VERSION_TLS_1_2,
+                          SSL_LIBRARY_VERSION_TLS_1_3);
+  agent_->StartConnect();
+  agent_->DisableAllCiphers();
+  agent_->ExpectReceiveAlert(kTlsAlertUnrecognizedName, kTlsAlertWarning);
+  auto recorder =
+      MakeTlsFilter<TlsRecordRecorder>(agent_, ssl_ct_application_data);
+
+  static const char kSecret[] = "TOP SECRET";
+  EXPECT_EQ(-1, PR_Write(agent_->ssl_fd(), kSecret, strlen(kSecret)));
+  EXPECT_EQ(SSL_ERROR_NO_CIPHERS_SUPPORTED, PORT_GetError());
+
+  static const uint8_t kWarningAlert[] = {kTlsAlertWarning,
+                                          kTlsAlertUnrecognizedName};
+  DataBuffer alert;
+  MakeRecord(ssl_ct_alert, SSL_LIBRARY_VERSION_TLS_1_0, kWarningAlert,
+             PR_ARRAY_SIZE(kWarningAlert), &alert);
+  agent_->adapter()->PacketReceived(alert);
+
+  EXPECT_EQ(-1, PR_Write(agent_->ssl_fd(), kSecret, strlen(kSecret)));
+  EXPECT_EQ(SSL_ERROR_HANDSHAKE_NOT_COMPLETED, PORT_GetError());
+  EXPECT_EQ(0U, recorder->count());
 }
 
 // The server is allowing 0-RTT but the client doesn't offer it,
@@ -218,7 +246,7 @@ TEST_F(TlsAgentStreamTestServer, Set0RttOptionClientHelloThenRead) {
              kCannedTls13ClientHello, sizeof(kCannedTls13ClientHello), &buffer);
   ProcessMessage(buffer, TlsAgent::STATE_CONNECTING);
   MakeRecord(ssl_ct_application_data, SSL_LIBRARY_VERSION_TLS_1_3,
-             reinterpret_cast<const uint8_t *>(k0RttData), strlen(k0RttData),
+             reinterpret_cast<const uint8_t*>(k0RttData), strlen(k0RttData),
              &buffer);
   ExpectAlert(kTlsAlertBadRecordMac);
   ProcessMessage(buffer, TlsAgent::STATE_ERROR, SSL_ERROR_BAD_MAC_READ);

@@ -20,6 +20,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   PanelMultiView:
     "moz-src:///browser/components/customizableui/PanelMultiView.sys.mjs",
   ProfileAge: "resource://gre/modules/ProfileAge.sys.mjs",
+  Referrals: "moz-src:///browser/components/referrals/Referrals.sys.mjs",
   ResetProfile: "resource://gre/modules/ResetProfile.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
   UIState: "resource://services-sync/UIState.sys.mjs",
@@ -415,7 +416,17 @@ export var UITour = {
       }
 
       case "showNewTab": {
-        this.showNewTab(window, browser);
+        this.showNewTab(window, browser, data.hash);
+        break;
+      }
+
+      case "showHome": {
+        this.showHome(window, browser, data.hash);
+        break;
+      }
+
+      case "showReferrals": {
+        lazy.Referrals.openReferralsTab(window, "uitour");
         break;
       }
 
@@ -496,6 +507,13 @@ export var UITour = {
       }
 
       case "showFirefoxAccountsForAIWindow": {
+        if (AppConstants.IS_ESR) {
+          lazy.log.warn(
+            "showFirefoxAccountsForAIWindow: Smart Window is not available on ESR"
+          );
+          break;
+        }
+
         // if user "Blocked" Smart Window feature from AI Control or global AI Control default
         // override Smart Window feature to "available"
         if (lazy.AIWindow.isBlocked) {
@@ -505,7 +523,11 @@ export var UITour = {
           );
         }
 
-        lazy.AIWindow.launchWindow(browser).then(success => {
+        lazy.AIWindow.launchWindow(
+          browser,
+          false,
+          data.entrypoint ? `bedrock-${data.entrypoint}` : "bedrock"
+        ).then(success => {
           if (!success) {
             lazy.log.warn(
               "showFirefoxAccountsForAIWindow: Failed to launch Smart Window"
@@ -567,6 +589,14 @@ export var UITour = {
         if (shell) {
           shell.pinToTaskbar().catch(console.error);
         }
+        break;
+      }
+
+      case "setNewtabWallpaper": {
+        let prefix = "browser.newtabpage.activity-stream.newtabWallpapers.";
+        Services.prefs.setStringPref(prefix + "wallpaper", data.wallpaper);
+        Services.prefs.setStringPref(prefix + "initialWallpaper", "");
+        Services.prefs.setBoolPref(prefix + "user.enabled", true);
         break;
       }
 
@@ -1482,9 +1512,13 @@ export var UITour = {
     }
   },
 
-  showNewTab(aWindow, aBrowser) {
+  // Shared by showNewTab and showHome.
+  _showPage(aWindow, aBrowser, aBaseUrl, aHash) {
     aWindow.gURLBar.focus();
-    let url = "about:newtab";
+    let url = aBaseUrl;
+    if (typeof aHash == "string" && /^[a-zA-Z0-9_-]+$/.test(aHash)) {
+      url += "#" + aHash;
+    }
     aWindow.openLinkIn(url, "current", {
       targetBrowser: aBrowser,
       triggeringPrincipal:
@@ -1493,6 +1527,14 @@ export var UITour = {
           {}
         ),
     });
+  },
+
+  showNewTab(aWindow, aBrowser, aHash) {
+    this._showPage(aWindow, aBrowser, "about:newtab", aHash);
+  },
+
+  showHome(aWindow, aBrowser, aHash) {
+    this._showPage(aWindow, aBrowser, "about:home", aHash);
   },
 
   showProtectionReport(aWindow, aBrowser) {
@@ -1671,6 +1713,14 @@ export var UITour = {
           ),
           smartWindow: Services.prefs.getStringPref(
             "browser.ai.control.smartWindow",
+            "default"
+          ),
+          speechRecognition: Services.prefs.getStringPref(
+            "browser.ai.control.speechRecognition",
+            "default"
+          ),
+          generatedWidgets: Services.prefs.getStringPref(
+            "browser.ai.control.generatedWidgets",
             "default"
           ),
         });

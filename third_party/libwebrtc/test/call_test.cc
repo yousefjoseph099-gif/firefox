@@ -16,10 +16,14 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
+#include "absl/functional/any_invocable.h"
 #include "api/audio/audio_device.h"
 #include "api/audio/builtin_audio_processing_builder.h"
 #include "api/audio_codecs/audio_decoder_factory.h"
@@ -29,14 +33,16 @@
 #include "api/environment/environment.h"
 #include "api/environment/environment_factory.h"
 #include "api/field_trials.h"
+#include "api/field_trials_view.h"
 #include "api/rtc_event_log/rtc_event_log.h"
 #include "api/rtp_headers.h"
 #include "api/rtp_parameters.h"
 #include "api/scoped_refptr.h"
+#include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
-#include "api/task_queue/task_queue_factory.h"
 #include "api/test/create_frame_generator.h"
 #include "api/test/simulated_network.h"
+#include "api/test/time_controller.h"
 #include "api/transport/bitrate_settings.h"
 #include "api/units/time_delta.h"
 #include "api/video/builtin_video_bitrate_allocator_factory.h"
@@ -58,6 +64,11 @@
 #include "modules/audio_mixer/audio_mixer_impl.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
 #include "rtc_base/checks.h"
+#include "rtc_base/copy_on_write_buffer.h"
+#include "rtc_base/experiments/field_trial_parser.h"
+#include "rtc_base/experiments/rfc8888_congestion_control_feedback_experiment.h"
+#include "rtc_base/network/sent_packet.h"
+#include "rtc_base/null_socket_server.h"
 #include "rtc_base/task_queue_for_test.h"
 #include "rtc_base/thread.h"
 #include "test/create_test_environment.h"
@@ -75,9 +86,155 @@
 namespace webrtc {
 namespace test {
 
+// Packet receiver bridge that is invoked on a transport thread and marshals
+// packet delivery calls across to the network thread asynchronously, decoupling
+// packet parsing/delivery from the transport thread.
+class TransportToNetworkPacketBridge : public PacketReceiver {
+ public:
+  TransportToNetworkPacketBridge(TaskQueueBase* network_thread,
+                                 PacketReceiver* receiver)
+      : network_thread_(network_thread),
+        receiver_(receiver),
+        safety_(PendingTaskSafetyFlag::CreateAttachedToTaskQueue(
+            /*alive=*/true,
+            network_thread)) {}
+  ~TransportToNetworkPacketBridge() override = default;
+
+  void DeliverRtcpPacket(CopyOnWriteBuffer packet) override {
+    if (!receiver_)
+      return;
+    if (network_thread_->IsCurrent()) {
+      receiver_->DeliverRtcpPacket(std::move(packet));
+    } else {
+      PostToNetworkThread(
+          [receiver = receiver_, packet = std::move(packet)]() mutable {
+            receiver->DeliverRtcpPacket(std::move(packet));
+          });
+    }
+  }
+
+  void DeliverRtpPacket(MediaType media_type,
+                        RtpPacketReceived packet,
+                        absl_nonnull OnUndemuxablePacketHandler
+                            undemuxable_packet_handler) override {
+    if (!receiver_)
+      return;
+    if (network_thread_->IsCurrent()) {
+      receiver_->DeliverRtpPacket(media_type, std::move(packet),
+                                  std::move(undemuxable_packet_handler));
+    } else {
+      PostToNetworkThread(
+          [receiver = receiver_, media_type, packet = std::move(packet),
+           handler = std::move(undemuxable_packet_handler)]() mutable {
+            receiver->DeliverRtpPacket(media_type, std::move(packet),
+                                       std::move(handler));
+          });
+    }
+  }
+
+ protected:
+  // Runs `task` on the network thread unless the bridge is destroyed first.
+  void PostToNetworkThread(absl::AnyInvocable<void() &&> task) {
+    network_thread_->PostTask(SafeTask(safety_.flag(), std::move(task)));
+  }
+
+ private:
+  TaskQueueBase* const network_thread_;
+  PacketReceiver* const receiver_;
+  ScopedTaskSafety safety_;
+};
+
+// Transport and packet receiver bridge for sender streams. Invoked on Call's
+// send/pacing thread to forward outgoing packets to the underlying send
+// transport while marshaling received packets and OnSentPacket notifications
+// across to the network thread.
+class SendingTransportToNetworkPacketBridge
+    : public TransportToNetworkPacketBridge,
+      public Transport {
+ public:
+  SendingTransportToNetworkPacketBridge(TaskQueueBase* network_thread,
+                                        PacketReceiver* receiver,
+                                        Call* send_call,
+                                        Transport* send_transport,
+                                        const Environment& env)
+      : TransportToNetworkPacketBridge(network_thread, receiver),
+        send_call_(send_call),
+        send_transport_(send_transport),
+        env_(env) {
+    if (send_call_) {
+      PostToNetworkThread([send_call = send_call_]() {
+        send_call->SignalChannelNetworkState(MediaType::AUDIO, kNetworkUp);
+        send_call->SignalChannelNetworkState(MediaType::VIDEO, kNetworkUp);
+      });
+    }
+  }
+
+  bool SendRtp(std::span<const uint8_t> packet,
+               const PacketOptions& options) override {
+    bool sent = send_transport_->SendRtp(packet, options);
+    if (sent && send_call_) {
+      PacketInfo packet_info;
+      packet_info.included_in_feedback = options.included_in_feedback;
+      packet_info.included_in_allocation = options.included_in_allocation;
+      packet_info.packet_size_bytes = packet.size();
+      packet_info.packet_type = PacketType::kData;
+      SentPacketInfo sent_packet(
+          options.packet_id, env_.clock().TimeInMilliseconds(), packet_info);
+      PostToNetworkThread([send_call = send_call_, sent_packet]() {
+        send_call->OnSentPacket(sent_packet);
+      });
+    }
+    return sent;
+  }
+
+  bool SendRtcp(std::span<const uint8_t> packet,
+                const PacketOptions& options) override {
+    return send_transport_->SendRtcp(packet, options);
+  }
+
+ private:
+  Call* const send_call_;
+  Transport* const send_transport_;
+  const Environment& env_;
+};
+
+namespace {
+CreateTestEnvironmentOptions GetTestEnvironmentOptions(
+    TimeController* time_controller,
+    const FieldTrials* field_trials) {
+  CreateTestEnvironmentOptions options{.field_trials = field_trials};
+  if (time_controller != nullptr) {
+    options.time = time_controller;
+  }
+  return options;
+}
+
+bool HasTransportSequenceNumberExtension(
+    std::span<const RtpExtension> extensions) {
+  return absl::c_any_of(extensions, [](const RtpExtension& ext) {
+    return ext.uri == RtpExtension::kTransportSequenceNumberUri ||
+           ext.uri == RtpExtension::kTransportSequenceNumberV2Uri;
+  });
+}
+
+bool IsOfferRfc8888Enabled(const FieldTrialsView& field_trials) {
+  FieldTrialParameter<bool> offer("offer", false);
+  ParseFieldTrial(
+      {&offer}, Rfc8888CongestionControlFeedbackFieldTrialString(field_trials));
+  return offer.Get();
+}
+}  // namespace
+
 CallTest::CallTest(FieldTrials field_trials)
-    : field_trials_(std::move(field_trials)),
-      env_(CreateTestEnvironment({.field_trials = &field_trials_})),
+    : CallTest(/*time_controller=*/static_cast<TimeController*>(nullptr),
+               std::move(field_trials)) {}
+
+CallTest::CallTest(TimeController* time_controller, FieldTrials field_trials)
+    : owned_time_controller_(nullptr),
+      time_controller_(time_controller),
+      field_trials_(std::move(field_trials)),
+      env_(CreateTestEnvironment(
+          GetTestEnvironmentOptions(time_controller_, &field_trials_))),
       send_env_(env_),
       recv_env_(env_),
       audio_send_config_(/*send_transport=*/nullptr),
@@ -101,11 +258,24 @@ CallTest::CallTest(FieldTrials field_trials)
       num_flexfec_streams_(0),
       audio_decoder_factory_(CreateBuiltinAudioDecoderFactory()),
       audio_encoder_factory_(CreateBuiltinAudioEncoderFactory()),
-      network_thread_(Thread::CreateWithSocketServer()),
-      task_queue_(env_.task_queue_factory().CreateTaskQueue(
-          "CallTestTaskQueue",
-          TaskQueueFactory::Priority::kNormal)) {
-  network_thread_->Start();
+      network_thread_(time_controller_ != nullptr
+                          ? time_controller_->CreateThread(
+                                "CallNetwork",
+                                std::make_unique<NullSocketServer>())
+                          : Thread::CreateWithSocketServer()),
+      transport_thread_(time_controller_ != nullptr
+                            ? time_controller_->CreateThread("CallTransport")
+                            : Thread::Create()) {
+  if (time_controller_ == nullptr) {
+    network_thread_->Start();
+    transport_thread_->Start();
+  }
+}
+
+CallTest::CallTest(std::unique_ptr<TimeController> time_controller,
+                   FieldTrials field_trials)
+    : CallTest(time_controller.get(), std::move(field_trials)) {
+  owned_time_controller_ = std::move(time_controller);
 }
 
 CallTest::~CallTest() = default;
@@ -146,6 +316,7 @@ void CallTest::RegisterRtpExtension(const RtpExtension& extension) {
 }
 
 void CallTest::RunBaseTest(BaseTest* test) {
+  test->SetTimeController(time_controller_);
   SendTask(task_queue(), [this, test]() {
     num_video_streams_ = test->GetNumVideoStreams();
     num_audio_streams_ = test->GetNumAudioStreams();
@@ -185,8 +356,17 @@ void CallTest::RunBaseTest(BaseTest* test) {
       CreateReceiverCall(std::move(recv_config));
     }
     test->OnCallsCreated(sender_call_.get(), receiver_call_.get());
-    CreateReceiveTransport(test->GetReceiveTransportConfig(), test);
-    CreateSendTransport(test->GetSendTransportConfig(), test);
+    PacketReceiver* send_receiver =
+        test->ShouldCreateReceivers()
+            ? (receiver_call_ ? receiver_call_->Receiver() : nullptr)
+            : (sender_call_ ? sender_call_->Receiver() : nullptr);
+    PacketReceiver* receive_receiver =
+        test->ShouldCreateReceivers()
+            ? (sender_call_ ? sender_call_->Receiver() : nullptr)
+            : nullptr;
+    CreateReceiveTransport(test->GetReceiveTransportConfig(), test,
+                           receive_receiver);
+    CreateSendTransport(test->GetSendTransportConfig(), test, send_receiver);
     test->OnTransportCreated(send_transport_.get(), send_simulated_network_,
                              receive_transport_.get(),
                              receive_simulated_network_);
@@ -195,14 +375,10 @@ void CallTest::RunBaseTest(BaseTest* test) {
         receiver_call_->SignalChannelNetworkState(MediaType::VIDEO, kNetworkUp);
         receiver_call_->SignalChannelNetworkState(MediaType::AUDIO, kNetworkUp);
       });
-    } else {
-      // Sender-only call delivers to itself.
-      send_transport_->SetReceiver(sender_call_->Receiver());
-      receive_transport_->SetReceiver(nullptr);
     }
 
     CreateSendConfig(num_video_streams_, num_audio_streams_,
-                     num_flexfec_streams_, send_transport_.get());
+                     num_flexfec_streams_, send_transport_bridge_.get());
     if (test->ShouldCreateReceivers()) {
       CreateMatchingReceiveConfigs();
     }
@@ -216,6 +392,17 @@ void CallTest::RunBaseTest(BaseTest* test) {
     if (num_flexfec_streams_ > 0) {
       test->ModifyFlexfecConfigs(&flexfec_receive_configs_);
     }
+
+    bool has_transport_seq_num =
+        (num_video_streams_ > 0 &&
+         absl::c_any_of(video_send_configs_,
+                        [](const VideoSendStream::Config& config) {
+                          return HasTransportSequenceNumberExtension(
+                              config.rtp.extensions);
+                        })) ||
+        (num_audio_streams_ > 0 && HasTransportSequenceNumberExtension(
+                                       audio_send_config_.rtp.extensions));
+    MaybeSetPreferredRtcpCcAckType(has_transport_seq_num);
 
     if (num_flexfec_streams_ > 0) {
       CreateFlexfecStreams();
@@ -249,9 +436,6 @@ void CallTest::RunBaseTest(BaseTest* test) {
     Stop();
     test->OnStreamsStopped();
     DestroyStreams();
-    send_transport_.reset();
-    receive_transport_.reset();
-
     frame_generator_capturer_ = nullptr;
     DestroyCalls();
 
@@ -260,27 +444,27 @@ void CallTest::RunBaseTest(BaseTest* test) {
   });
 }
 
-CallConfig CallTest::SendCallConfig(TaskQueueBase* worker_task_queue) const {
-  if (worker_task_queue == nullptr) {
-    worker_task_queue = task_queue_.get();
+CallConfig CallTest::SendCallConfig(TaskQueueBase* network_task_queue) const {
+  if (network_task_queue == nullptr) {
+    network_task_queue = network_thread_.get();
   }
-  CallConfig sender_config(send_env_, worker_task_queue, network_thread_.get());
+  CallConfig sender_config(send_env_, network_task_queue);
   sender_config.network_state_predictor_factory =
       network_state_predictor_factory_.get();
   sender_config.network_controller_factory = network_controller_factory_.get();
   return sender_config;
 }
 
-CallConfig CallTest::RecvCallConfig(TaskQueueBase* worker_task_queue) const {
-  if (worker_task_queue == nullptr) {
-    worker_task_queue = task_queue_.get();
+CallConfig CallTest::RecvCallConfig(TaskQueueBase* network_task_queue) const {
+  if (network_task_queue == nullptr) {
+    network_task_queue = network_thread_.get();
   }
-  return CallConfig(recv_env_, worker_task_queue, network_thread_.get());
+  return CallConfig(recv_env_, network_task_queue);
 }
 
-void CallTest::CreateCalls(TaskQueueBase* worker_task_queue) {
-  CreateCalls(SendCallConfig(worker_task_queue),
-              RecvCallConfig(worker_task_queue));
+void CallTest::CreateCalls(TaskQueueBase* network_task_queue) {
+  CreateCalls(SendCallConfig(network_task_queue),
+              RecvCallConfig(network_task_queue));
 }
 
 void CallTest::CreateCalls(CallConfig sender_config,
@@ -289,59 +473,58 @@ void CallTest::CreateCalls(CallConfig sender_config,
   CreateReceiverCall(std::move(receiver_config));
 }
 
-void CallTest::CreateSenderCall(TaskQueueBase* worker_task_queue) {
-  CreateSenderCall(SendCallConfig(worker_task_queue));
+void CallTest::CreateSenderCall(TaskQueueBase* network_task_queue) {
+  CreateSenderCall(SendCallConfig(network_task_queue));
 }
 
 void CallTest::CreateSenderCall(CallConfig config) {
-  TaskQueueBase* worker = config.worker_task_queue;
-  if (worker->IsCurrent()) {
+  TaskQueueBase* network_queue = config.network_task_queue_;
+  if (network_queue->IsCurrent()) {
     sender_call_ = Call::Create(std::move(config));
   } else {
-    SendTask(worker, [this, config = std::move(config)]() mutable {
+    SendTask(network_queue, [this, config = std::move(config)]() mutable {
       sender_call_ = Call::Create(std::move(config));
     });
   }
 }
 
-void CallTest::CreateReceiverCall(TaskQueueBase* worker_task_queue) {
-  CreateReceiverCall(RecvCallConfig(worker_task_queue));
+void CallTest::CreateReceiverCall(TaskQueueBase* network_task_queue) {
+  CreateReceiverCall(RecvCallConfig(network_task_queue));
 }
 
 void CallTest::CreateReceiverCall(CallConfig config) {
-  TaskQueueBase* worker = config.worker_task_queue;
-  if (worker->IsCurrent()) {
+  TaskQueueBase* network_queue = config.network_task_queue_;
+  if (network_queue->IsCurrent()) {
     receiver_call_ = Call::Create(std::move(config));
   } else {
-    SendTask(worker, [this, config = std::move(config)]() mutable {
+    SendTask(network_queue, [this, config = std::move(config)]() mutable {
       receiver_call_ = Call::Create(std::move(config));
     });
   }
 }
 
 void CallTest::DestroyCalls() {
+  send_transport_.reset();
+  receive_transport_.reset();
+  // Destroying the bridges drops packet deliveries and OnSentPacket
+  // notifications that are still queued on the network thread.
+  send_transport_bridge_.reset();
+  receive_transport_bridge_.reset();
+
   if (sender_call_) {
-    TaskQueueBase* worker = sender_call_->worker_thread();
-    if (worker->IsCurrent()) {
-      send_transport_.reset();
+    TaskQueueBase* network_queue = sender_call_->network_thread();
+    if (network_queue->IsCurrent()) {
       sender_call_.reset();
     } else {
-      SendTask(worker, [this]() {
-        send_transport_.reset();
-        sender_call_.reset();
-      });
+      SendTask(network_queue, [this]() { sender_call_.reset(); });
     }
   }
   if (receiver_call_) {
-    TaskQueueBase* worker = receiver_call_->worker_thread();
-    if (worker->IsCurrent()) {
-      receive_transport_.reset();
+    TaskQueueBase* network_queue = receiver_call_->network_thread();
+    if (network_queue->IsCurrent()) {
       receiver_call_.reset();
     } else {
-      SendTask(worker, [this]() {
-        receive_transport_.reset();
-        receiver_call_.reset();
-      });
+      SendTask(network_queue, [this]() { receiver_call_.reset(); });
     }
   }
 }
@@ -441,6 +624,15 @@ void CallTest::SetReceiveUlpFecConfig(
   receive_config->rtp
       .rtx_associated_payload_types[VideoTestConstants::kRtxRedPayloadType] =
       VideoTestConstants::kRedPayloadType;
+}
+
+void CallTest::CreateSendConfig(size_t num_video_streams,
+                                size_t num_audio_streams,
+                                size_t num_flexfec_streams) {
+  CreateSendConfig(num_video_streams, num_audio_streams, num_flexfec_streams,
+                   send_transport_bridge_
+                       ? static_cast<Transport*>(send_transport_bridge_.get())
+                       : static_cast<Transport*>(send_transport_.get()));
 }
 
 void CallTest::CreateSendConfig(size_t num_video_streams,
@@ -625,8 +817,9 @@ void CallTest::CreateVideoStreams() {
   CreateVideoSendStreams();
   for (size_t i = 0; i < video_receive_configs_.size(); ++i) {
     video_receive_streams_.push_back(receiver_call_->CreateVideoReceiveStream(
-        video_receive_configs_[i].Copy()));
+        std::move(video_receive_configs_[i])));
   }
+  video_receive_configs_.clear();
 }
 
 void CallTest::CreateVideoSendStreams() {
@@ -676,9 +869,39 @@ void CallTest::CreateAudioStreams() {
   RTC_DCHECK(audio_receive_streams_.empty());
   audio_send_stream_ = sender_call_->CreateAudioSendStream(audio_send_config_);
   for (size_t i = 0; i < audio_receive_configs_.size(); ++i) {
-    audio_receive_streams_.push_back(
-        receiver_call_->CreateAudioReceiveStream(audio_receive_configs_[i]));
+    audio_receive_streams_.push_back(receiver_call_->CreateAudioReceiveStream(
+        std::move(audio_receive_configs_[i])));
   }
+  audio_receive_configs_.clear();
+}
+
+void CallTest::MaybeSetPreferredRtcpCcAckType(
+    bool has_transport_sequence_number) {
+  std::optional<RtcpFeedbackType> ack_type;
+  if (IsOfferRfc8888Enabled(send_env_.field_trials()) &&
+      IsRfc8888CongestionControlFeedbackEnabled(recv_env_.field_trials())) {
+    ack_type = RtcpFeedbackType::CCFB;
+  } else if (has_transport_sequence_number) {
+    ack_type = RtcpFeedbackType::TRANSPORT_CC;
+  }
+  if (!ack_type.has_value()) {
+    return;
+  }
+  auto set_ack_type = [ack_type = *ack_type](Call* call) {
+    if (!call) {
+      return;
+    }
+    TaskQueueBase* network_queue = call->network_thread();
+    if (network_queue->IsCurrent()) {
+      call->SetPreferredRtcpCcAckType(ack_type);
+    } else {
+      SendTask(network_queue, [call, ack_type]() {
+        call->SetPreferredRtcpCcAckType(ack_type);
+      });
+    }
+  };
+  set_ack_type(sender_call_.get());
+  set_ack_type(receiver_call_.get());
 }
 
 void CallTest::CreateFlexfecStreams() {
@@ -691,29 +914,50 @@ void CallTest::CreateFlexfecStreams() {
 
 void CallTest::CreateSendTransport(const BuiltInNetworkBehaviorConfig& config,
                                    RtpRtcpObserver* observer) {
-  PacketReceiver* receiver =
-      receiver_call_ ? receiver_call_->Receiver() : nullptr;
+  CreateSendTransport(config, observer,
+                      receiver_call_ ? receiver_call_->Receiver() : nullptr);
+}
 
+void CallTest::CreateSendTransport(const BuiltInNetworkBehaviorConfig& config,
+                                   RtpRtcpObserver* observer,
+                                   PacketReceiver* receiver) {
   auto network = std::make_unique<SimulatedNetwork>(config);
   send_simulated_network_ = network.get();
+  auto fake_network_pipe = std::make_unique<FakeNetworkPipe>(
+      &env_.clock(), std::move(network), nullptr);
+  FakeNetworkPipe* fake_network_pipe_ptr = fake_network_pipe.get();
   send_transport_ = std::make_unique<PacketTransport>(
-      env_, network_thread_.get(), sender_call_.get(), observer,
-      test::PacketTransport::kSender, payload_type_map_,
-      std::make_unique<FakeNetworkPipe>(&env_.clock(), std::move(network),
-                                        receiver),
+      env_, transport_thread_.get(), nullptr, observer,
+      PacketTransport::kSender, payload_type_map_, std::move(fake_network_pipe),
       rtp_extensions_, rtp_extensions_);
+  send_transport_bridge_ =
+      std::make_unique<SendingTransportToNetworkPacketBridge>(
+          network_thread_.get(), receiver, sender_call_.get(),
+          send_transport_.get(), env_);
+  fake_network_pipe_ptr->SetReceiver(send_transport_bridge_.get());
 }
 
 void CallTest::CreateReceiveTransport(
     const BuiltInNetworkBehaviorConfig& config,
     RtpRtcpObserver* observer) {
+  CreateReceiveTransport(config, observer,
+                         sender_call_ ? sender_call_->Receiver() : nullptr);
+}
+
+void CallTest::CreateReceiveTransport(
+    const BuiltInNetworkBehaviorConfig& config,
+    RtpRtcpObserver* observer,
+    PacketReceiver* receiver) {
+  receive_transport_bridge_ = std::make_unique<TransportToNetworkPacketBridge>(
+      network_thread_.get(), receiver);
+
   auto network = std::make_unique<SimulatedNetwork>(config);
   receive_simulated_network_ = network.get();
   receive_transport_ = std::make_unique<PacketTransport>(
-      env_, network_thread_.get(), nullptr, observer,
-      test::PacketTransport::kReceiver, payload_type_map_,
+      env_, transport_thread_.get(), nullptr, observer,
+      PacketTransport::kReceiver, payload_type_map_,
       std::make_unique<FakeNetworkPipe>(&env_.clock(), std::move(network),
-                                        sender_call_->Receiver()),
+                                        receive_transport_bridge_.get()),
       rtp_extensions_, rtp_extensions_);
 }
 

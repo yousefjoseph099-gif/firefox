@@ -130,6 +130,12 @@ class SVGContentUtils {
                               const ComputedStyle* aComputedStyle,
                               const SVGContextPaint* aContextPaint);
 
+  /**
+   * Returns true if some aspect of the stroke depends on percentages.
+   */
+  static bool HasPercentageDependentStroke(
+      const ComputedStyle* aComputedStyle,
+      const SVGContextPaint* aContextPaint);
   /*
    * Get the number of CSS px (user units) per em (i.e. the em-height in user
    * units) for an nsIContent
@@ -214,6 +220,15 @@ class SVGContentUtils {
       float aViewportWidth, float aViewportHeight, float aViewboxX,
       float aViewboxY, float aViewboxWidth, float aViewboxHeight,
       const SVGPreserveAspectRatio& aPreserveAspectRatio);
+
+  /**
+   * Convert -0.0 to 0.0, otherwise leave the number unchanged.
+   */
+  static void NormalizeFloat(float& aValue) {
+    if (IsNegativeZero(aValue)) {
+      aValue = 0.0f;
+    }
+  }
 
   /**
    * Parses the sign (+ or -) of a number and moves aIter to the next

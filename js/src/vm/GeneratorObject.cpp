@@ -24,8 +24,13 @@
 using namespace js;
 
 AbstractGeneratorObject* AbstractGeneratorObject::create(
-    JSContext* cx, HandleFunction callee, HandleScript script,
-    HandleObject environmentChain, Handle<ArgumentsObject*> argsObject) {
+    JSContext* cx, HandleFunction callee, HandleObject environmentChain,
+    Handle<ArgumentsObject*> argsObject) {
+  // Create a new generator object for a generator or async function. This is
+  // called by createFromFrame and (for Ion) jit::CreateGenerator. Ion frames
+  // can't be debuggee frames, so we call DebugAPI::onNewGenerator only in
+  // createFromFrame.
+
   Rooted<AbstractGeneratorObject*> genObj(cx);
   if (!callee->isAsync()) {
     genObj = GeneratorObject::create(cx, callee);
@@ -44,58 +49,32 @@ AbstractGeneratorObject* AbstractGeneratorObject::create(
     genObj->setArgsObj(*argsObject.get());
   }
 
-  ArrayObject* stack = NewDenseFullyAllocatedArray(cx, script->nslots());
+  ArrayObject* stack =
+      NewDenseFullyAllocatedArray(cx, callee->nonLazyScript()->nslots());
   if (!stack) {
     return nullptr;
   }
 
   genObj->setStackStorage(*stack);
-
-  // Note: This assumes that a Warp frame cannot be the target of
-  //       the debugger, as we do not call OnNewGenerator.
   return genObj;
 }
 
-JSObject* AbstractGeneratorObject::createFromFrame(JSContext* cx,
-                                                   AbstractFramePtr frame) {
-  MOZ_ASSERT(frame.isGeneratorFrame());
-  MOZ_ASSERT(!frame.isConstructing());
+AbstractGeneratorObject* AbstractGeneratorObject::create(
+    JSContext* cx, Handle<ModuleObject*> module,
+    HandleObject environmentChain) {
+  // Create a new generator object for an async module. This is called by
+  // createFromFrame and (for Ion) jit::CreateModuleGenerator. Ion frames can't
+  // be debuggee frames, so we call DebugAPI::onNewGenerator only in
+  // createFromFrame.
 
-  if (frame.isModuleFrame()) {
-    return createModuleGenerator(cx, frame);
-  }
-
-  RootedFunction fun(cx, frame.callee());
-  Rooted<ArgumentsObject*> maybeArgs(
-      cx, frame.script()->needsArgsObj() ? &frame.argsObj() : nullptr);
-  RootedObject environmentChain(cx, frame.environmentChain());
-
-  RootedScript script(cx, frame.script());
   Rooted<AbstractGeneratorObject*> genObj(
-      cx, AbstractGeneratorObject::create(cx, fun, script, environmentChain,
-                                          maybeArgs));
-  if (!genObj) {
-    return nullptr;
-  }
-
-  if (!DebugAPI::onNewGenerator(cx, frame, genObj)) {
-    return nullptr;
-  }
-
-  return genObj;
-}
-
-JSObject* AbstractGeneratorObject::createModuleGenerator(
-    JSContext* cx, AbstractFramePtr frame) {
-  Rooted<ModuleObject*> module(cx, frame.script()->module());
-  Rooted<AbstractGeneratorObject*> genObj(cx);
-  genObj = AsyncFunctionGeneratorObject::create(cx, module);
+      cx, AsyncFunctionGeneratorObject::create(cx, module));
   if (!genObj) {
     return nullptr;
   }
 
   genObj->setModule(*module);
-  genObj->setEnvironmentChain(*frame.environmentChain());
+  genObj->setEnvironmentChain(*environmentChain);
 
   ArrayObject* stack =
       NewDenseFullyAllocatedArray(cx, module->script()->nslots());
@@ -104,6 +83,33 @@ JSObject* AbstractGeneratorObject::createModuleGenerator(
   }
 
   genObj->setStackStorage(*stack);
+  return genObj;
+}
+
+JSObject* AbstractGeneratorObject::createFromFrame(JSContext* cx,
+                                                   AbstractFramePtr frame) {
+  MOZ_ASSERT(frame.isGeneratorFrame());
+  MOZ_ASSERT(!frame.isConstructing());
+
+  RootedObject environmentChain(cx, frame.environmentChain());
+  Rooted<AbstractGeneratorObject*> genObj(cx);
+
+  if (frame.isModuleFrame()) {
+    Rooted<ModuleObject*> module(cx, frame.script()->module());
+    genObj = AbstractGeneratorObject::create(cx, module, environmentChain);
+    if (!genObj) {
+      return nullptr;
+    }
+  } else {
+    RootedFunction fun(cx, frame.callee());
+    Rooted<ArgumentsObject*> maybeArgs(
+        cx, frame.script()->needsArgsObj() ? &frame.argsObj() : nullptr);
+    genObj =
+        AbstractGeneratorObject::create(cx, fun, environmentChain, maybeArgs);
+    if (!genObj) {
+      return nullptr;
+    }
+  }
 
   if (!DebugAPI::onNewGenerator(cx, frame, genObj)) {
     return nullptr;
@@ -120,12 +126,14 @@ bool AbstractGeneratorObject::suspend(JSContext* cx, HandleObject obj,
                                       AbstractFramePtr frame,
                                       const jsbytecode* pc, unsigned nvalues) {
   MOZ_ASSERT(JSOp(*pc) == JSOp::InitialYield || JSOp(*pc) == JSOp::Yield ||
-             JSOp(*pc) == JSOp::Await);
+             JSOp(*pc) == JSOp::AwaitThenYield || JSOp(*pc) == JSOp::Await);
 
   auto genObj = obj.as<AbstractGeneratorObject>();
   MOZ_ASSERT(!genObj->hasStackStorage() || genObj->isStackStorageEmpty());
   MOZ_ASSERT_IF(JSOp(*pc) == JSOp::Await, genObj->script()->isAsync());
   MOZ_ASSERT_IF(JSOp(*pc) == JSOp::Yield, genObj->script()->isGenerator());
+  MOZ_ASSERT_IF(JSOp(*pc) == JSOp::AwaitThenYield,
+                genObj->script()->isGenerator() && genObj->script()->isAsync());
 
   if (nvalues > 0) {
     ArrayObject* stack = nullptr;
@@ -210,20 +218,32 @@ static AbstractGeneratorObject* GetGeneratorObjectForCall(JSContext* cx,
              : nullptr;
 }
 
+AbstractGeneratorObject* js::GetGeneratorObjectForModule(ModuleObject* module) {
+  ModuleEnvironmentObject* moduleEnv = module->environment();
+  if (!moduleEnv) {
+    return nullptr;
+  }
+
+  PropertyName* name =
+      module->runtimeFromMainThread()->commonNames->dot_generator_;
+  mozilla::Maybe<PropertyInfo> prop = moduleEnv->lookupPure(name);
+  if (prop.isNothing()) {
+    return nullptr;
+  }
+
+  Value genValue = moduleEnv->getRawSlot(prop->slot());
+  return genValue.isObject()
+             ? &genValue.toObject().as<AbstractGeneratorObject>()
+             : nullptr;
+}
+
 AbstractGeneratorObject* js::GetGeneratorObjectForFrame(
     JSContext* cx, AbstractFramePtr frame) {
   cx->check(frame);
   MOZ_ASSERT(frame.isGeneratorFrame());
 
   if (frame.isModuleFrame()) {
-    ModuleEnvironmentObject* moduleEnv =
-        frame.script()->module()->environment();
-    mozilla::Maybe<PropertyInfo> prop =
-        moduleEnv->lookup(cx, cx->names().dot_generator_);
-    Value genValue = moduleEnv->getSlot(prop->slot());
-    return genValue.isObject()
-               ? &genValue.toObject().as<AbstractGeneratorObject>()
-               : nullptr;
+    return GetGeneratorObjectForModule(frame.script()->module());
   }
   if (!frame.hasInitialEnvironment()) {
     return nullptr;
@@ -236,25 +256,6 @@ AbstractGeneratorObject* js::GetGeneratorObjectForEnvironment(
     JSContext* cx, HandleObject env) {
   auto* call = CallObject::find(env);
   return call ? GetGeneratorObjectForCall(cx, *call) : nullptr;
-}
-
-bool js::GeneratorThrowOrReturn(JSContext* cx, AbstractFramePtr frame,
-                                Handle<AbstractGeneratorObject*> genObj,
-                                HandleValue arg,
-                                GeneratorResumeKind resumeKind) {
-  MOZ_ASSERT(genObj->isRunning());
-  if (resumeKind == GeneratorResumeKind::Throw) {
-    cx->setPendingException(arg, ShouldCaptureStack::Maybe);
-  } else {
-    MOZ_ASSERT(resumeKind == GeneratorResumeKind::Return);
-
-    MOZ_ASSERT_IF(genObj->is<GeneratorObject>(), arg.isObject());
-    frame.setReturnValue(arg);
-
-    RootedValue closing(cx, MagicValue(JS_GENERATOR_CLOSING));
-    cx->setPendingException(closing, nullptr);
-  }
-  return false;
 }
 
 void AbstractGeneratorObject::resume(JSContext* cx,
@@ -292,11 +293,10 @@ void AbstractGeneratorObject::resume(JSContext* cx,
   uint32_t offset = script->resumeOffsets()[resumeIndex];
   activation.regs().pc = script->offsetToPC(offset);
 
-  // Push arg, generator, resumeKind Values on the generator's stack.
-  activation.regs().sp += 3;
+  // Push arg and resumeKind Values on the generator's stack.
+  activation.regs().sp += 2;
   MOZ_ASSERT(activation.regs().spForStackDepth(activation.regs().stackDepth()));
-  activation.regs().sp[-3] = arg;
-  activation.regs().sp[-2] = ObjectValue(*genObj);
+  activation.regs().sp[-2] = arg;
   activation.regs().sp[-1] = Int32Value(int32_t(resumeKind));
 }
 
@@ -313,11 +313,16 @@ bool js::ResumeGenerator(JSContext* cx, Handle<AbstractGeneratorObject*> genObj,
 GeneratorObject* GeneratorObject::create(JSContext* cx, HandleFunction fun) {
   MOZ_ASSERT(fun->isGenerator() && !fun->isAsync());
 
-  // FIXME: This would be faster if we could avoid doing a lookup to get
-  // the prototype for the instance.  Bug 906600.
+  // In general, we have to look up the prototype for the instance here
+  // (although it would be nice if we could avoid it somehow; see bug 906600.)
+  // Self-hosted generators are only used to implement iterator helpers, which
+  // are specified as abstract closures. They always use the default prototype
+  // instead of reading it from the constructor.
+  // See https://tc39.es/ecma262/#sec-createiteratorfromclosure.
   RootedTuple<Value, JSObject*> roots(cx);
   RootedField<Value, 0> pval(roots);
-  if (!GetProperty(cx, fun, fun, cx->names().prototype, &pval)) {
+  if (!fun->isSelfHostedBuiltin() &&
+      !GetProperty(cx, fun, fun, cx->names().prototype, &pval)) {
     return nullptr;
   }
   RootedField<JSObject*, 1> proto(roots,
@@ -448,6 +453,13 @@ void AbstractGeneratorObject::setUnaliasedLocal(uint32_t slot,
 }
 
 void AbstractGeneratorObject::setClosed(JSContext* cx) {
+  // If the top-level await generator is suspended in
+  // ModuleObject::onTopLevelEvaluationFinished, clear the SCRIPT_SLOT since
+  // the generator is closed.
+  if (isModuleGenerator() && module().status() == ModuleStatus::Evaluated) {
+    module().setReservedSlotTyped(ModuleObject::SCRIPT_SLOT, UndefinedValue());
+  }
+
   setFixedSlotTyped(CALLEE_OR_MODULE_SLOT, NullValue());
   setFixedSlotTyped(ENV_CHAIN_SLOT, NullValue());
   setFixedSlotTyped(ARGS_OBJ_SLOT, NullValue());
@@ -457,28 +469,15 @@ void AbstractGeneratorObject::setClosed(JSContext* cx) {
   DebugAPI::onGeneratorClosed(cx, this);
 }
 
-bool AbstractGeneratorObject::isAfterYield() {
-  return isAfterYieldOrAwait(JSOp::Yield);
-}
-
-bool AbstractGeneratorObject::isAfterAwait() {
-  return isAfterYieldOrAwait(JSOp::Await);
-}
-
-bool AbstractGeneratorObject::isAfterYieldOrAwait(JSOp op) {
-  if (isClosed() || isRunning()) {
-    return false;
-  }
+JSOp AbstractGeneratorObject::suspendOp() const {
+  MOZ_RELEASE_ASSERT(isSuspended());
 
   JSScript* script = this->script();
   jsbytecode* code = script->code();
   uint32_t nextOffset = script->resumeOffsets()[resumeIndex()];
-  if (JSOp(code[nextOffset]) != JSOp::AfterYield) {
-    return false;
-  }
+  MOZ_RELEASE_ASSERT(JSOp(code[nextOffset]) == JSOp::AfterYield);
 
-  jsbytecode* suspendPC = SuspendPCForAfterYield(code + nextOffset);
-  return JSOp(*suspendPC) == op;
+  return JSOp(*SuspendPCForAfterYield(code + nextOffset));
 }
 
 template <>

@@ -221,16 +221,16 @@ TEST_P(TlsConnectGenericPre13, P384PriorityFromModelSocket) {
 
 class TlsKeyExchangeGroupCapture : public TlsHandshakeFilter {
  public:
-  TlsKeyExchangeGroupCapture(const std::shared_ptr<TlsAgent> &a)
+  TlsKeyExchangeGroupCapture(const std::shared_ptr<TlsAgent>& a)
       : TlsHandshakeFilter(a, {kTlsHandshakeServerKeyExchange}),
         group_(ssl_grp_none) {}
 
   SSLNamedGroup group() const { return group_; }
 
  protected:
-  virtual PacketFilter::Action FilterHandshake(const HandshakeHeader &header,
-                                               const DataBuffer &input,
-                                               DataBuffer *output) {
+  virtual PacketFilter::Action FilterHandshake(const HandshakeHeader& header,
+                                               const DataBuffer& input,
+                                               DataBuffer* output) {
     uint32_t value = 0;
     EXPECT_TRUE(input.Read(0, 1, &value));
     EXPECT_EQ(3U, value) << "curve type has to be 3";
@@ -538,16 +538,64 @@ TEST_P(TlsKeyExchangeTest13, MultipleClientShares) {
   CheckKEXDetails(client_groups, shares);
 }
 
+// Resetting a client after it has sent a ClientHello must not carry the old
+// key shares into the next ClientHello.
+TEST_P(TlsKeyExchangeTest13, ResetHandshakeAfterClientHello) {
+  if (variant_ == ssl_variant_datagram) {
+    GTEST_SKIP() << "DTLS reset after ClientHello is fixed separately";
+  }
+  EnsureKeyShareSetup();
+  const std::vector<SSLNamedGroup> groups = {ssl_grp_ec_curve25519};
+  ConfigNamedGroups(groups);
+
+  client_->StartConnect();
+  client_->Handshake();
+  ASSERT_TRUE(shares_capture_->captured());
+  EXPECT_EQ(groups, GetShareDetails(shares_capture_));
+
+  EXPECT_EQ(SECSuccess, SSL_ResetHandshake(client_->ssl_fd(), PR_FALSE));
+  // SSL_ForceHandshake doesn't restart the handshake here, but a read does.
+  uint8_t buf[1];
+  EXPECT_GT(0, PR_Read(client_->ssl_fd(), buf, sizeof(buf)));
+  EXPECT_EQ(PR_WOULD_BLOCK_ERROR, PORT_GetError());
+
+  EXPECT_EQ(groups, GetShareDetails(shares_capture2_));
+  EXPECT_NE(shares_capture_->extension(), shares_capture2_->extension());
+}
+
+// A client imported from a model that has already sent a ClientHello must
+// generate its own key shares.
+TEST_P(TlsKeyExchangeTest13, ImportFromModelAfterClientHello) {
+  EnsureKeyShareSetup();
+  const std::vector<SSLNamedGroup> groups = {ssl_grp_ec_curve25519};
+  ConfigNamedGroups(groups);
+
+  client_->StartConnect();
+  client_->Handshake();
+  ASSERT_TRUE(shares_capture_->captured());
+  DataBuffer first_shares = shares_capture_->extension();
+
+  auto model = client_;
+  Reset();
+  ASSERT_TRUE(client_->EnsureTlsSetup(model->ssl_fd().get()));
+  EnsureKeyShareSetup();
+  server_->ConfigNamedGroups(groups);
+
+  Connect();
+  EXPECT_EQ(groups, GetShareDetails(shares_capture_));
+  EXPECT_NE(first_shares, shares_capture_->extension());
+}
+
 // Replace the point in the client key exchange message with an empty one
 class ECCClientKEXFilter : public TlsHandshakeFilter {
  public:
-  ECCClientKEXFilter(const std::shared_ptr<TlsAgent> &client)
+  ECCClientKEXFilter(const std::shared_ptr<TlsAgent>& client)
       : TlsHandshakeFilter(client, {kTlsHandshakeClientKeyExchange}) {}
 
  protected:
-  virtual PacketFilter::Action FilterHandshake(const HandshakeHeader &header,
-                                               const DataBuffer &input,
-                                               DataBuffer *output) {
+  virtual PacketFilter::Action FilterHandshake(const HandshakeHeader& header,
+                                               const DataBuffer& input,
+                                               DataBuffer* output) {
     // Replace the client key exchange message with an empty point
     output->Allocate(1);
     output->Write(0, 0U, 1);  // set point length 0
@@ -558,13 +606,13 @@ class ECCClientKEXFilter : public TlsHandshakeFilter {
 // Replace the point in the server key exchange message with an empty one
 class ECCServerKEXFilter : public TlsHandshakeFilter {
  public:
-  ECCServerKEXFilter(const std::shared_ptr<TlsAgent> &server)
+  ECCServerKEXFilter(const std::shared_ptr<TlsAgent>& server)
       : TlsHandshakeFilter(server, {kTlsHandshakeServerKeyExchange}) {}
 
  protected:
-  virtual PacketFilter::Action FilterHandshake(const HandshakeHeader &header,
-                                               const DataBuffer &input,
-                                               DataBuffer *output) {
+  virtual PacketFilter::Action FilterHandshake(const HandshakeHeader& header,
+                                               const DataBuffer& input,
+                                               DataBuffer* output) {
     // Replace the server key exchange message with an empty point
     output->Allocate(4);
     output->Write(0, 3U, 1);  // named curve
@@ -591,16 +639,16 @@ TEST_P(TlsConnectGenericPre13, ConnectECDHEmptyClientPoint) {
 // Damage ECParams/ECPoint of a SKE.
 class ECCServerKEXDamager : public TlsHandshakeFilter {
  public:
-  ECCServerKEXDamager(const std::shared_ptr<TlsAgent> &server, ECType ec_type,
+  ECCServerKEXDamager(const std::shared_ptr<TlsAgent>& server, ECType ec_type,
                       SSLNamedGroup named_curve)
       : TlsHandshakeFilter(server, {kTlsHandshakeServerKeyExchange}),
         ec_type_(ec_type),
         named_curve_(named_curve) {}
 
  protected:
-  virtual PacketFilter::Action FilterHandshake(const HandshakeHeader &header,
-                                               const DataBuffer &input,
-                                               DataBuffer *output) {
+  virtual PacketFilter::Action FilterHandshake(const HandshakeHeader& header,
+                                               const DataBuffer& input,
+                                               DataBuffer* output) {
     size_t offset = 0;
     output->Allocate(5);
     offset = output->Write(offset, ec_type_, 1);
@@ -671,7 +719,7 @@ TEST_P(TlsConnectTls12, ConnectIncorrectSigAlg) {
 }
 
 static void CheckSkeSigScheme(
-    std::shared_ptr<TlsHandshakeRecorder> &capture_ske,
+    std::shared_ptr<TlsHandshakeRecorder>& capture_ske,
     uint16_t expected_scheme) {
   TlsParser parser(capture_ske->buffer());
   uint32_t tmp = 0;

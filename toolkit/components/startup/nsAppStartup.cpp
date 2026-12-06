@@ -27,6 +27,7 @@
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/ResultExtensions.h"
 #include "mozilla/Try.h"
+#include "nsThread.h"
 
 #include "GeckoProfiler.h"
 #include "prprf.h"
@@ -35,6 +36,8 @@
 #include "nsAppRunner.h"
 #include "nsAppShellCID.h"
 #include "nsXPCOMCIDInternal.h"
+#include "nsXPCOMCID.h"
+#include "nsISupportsPrimitives.h"
 #include "mozilla/Services.h"
 #include "jsapi.h"
 #include "js/Date.h"
@@ -49,6 +52,10 @@
 #  include <windows.h>
 #elif defined(XP_DARWIN)
 #  include <mach/mach_time.h>
+#endif
+
+#ifdef XP_MACOSX
+#  include "nsIMacDockSupport.h"
 #endif
 
 #include "mozilla/IOInterposer.h"
@@ -311,8 +318,7 @@ nsAppStartup::Run(void) {
   // Make sure that the appropriate quit notifications have been dispatched
   // regardless of whether the event loop has spun or not. Note that this call
   // is a no-op if Quit has already been called previously.
-  bool userAllowedQuit = true;
-  Quit(eForceQuit, 0, &userAllowedQuit);
+  Quit(eForceQuit, 0);
 
   nsresult retval = NS_OK;
   if (mozilla::AppShutdown::IsRestarting()) {
@@ -323,18 +329,13 @@ nsAppStartup::Run(void) {
 }
 
 NS_IMETHODIMP
-nsAppStartup::Quit(uint32_t aMode, int aExitCode, bool* aUserAllowedQuit) {
+nsAppStartup::Quit(uint32_t aMode, int aExitCode) {
   if ((aMode & eSilently) != 0 && (aMode & eRestart) == 0) {
     // eSilently is only valid when combined with eRestart.
     return NS_ERROR_INVALID_ARG;
   }
 
   uint32_t ferocity = (aMode & 0xF);
-
-  // If the shutdown was cancelled due to a hidden window or
-  // because one of the windows was not permitted to be closed,
-  // return NS_OK with |aUserAllowedQuit| = false.
-  *aUserAllowedQuit = false;
 
   // Quit the application. We will asynchronously call the appshell's
   // Exit() method via nsAppExitEvent to allow one last pass
@@ -407,7 +408,6 @@ nsAppStartup::Quit(uint32_t aMode, int aExitCode, bool* aUserAllowedQuit) {
     PROFILER_MARKER_UNTYPED("Shutdown start", OTHER);
     mozilla::RecordShutdownStartTimeStamp();
 
-    *aUserAllowedQuit = true;
     mShuttingDown = true;
     auto shutdownMode = ((aMode & eRestart) != 0)
                             ? mozilla::AppShutdownMode::Restart
@@ -546,7 +546,7 @@ static_assert(int(nsIAppStartup::SHUTDOWN_PHASE_NOTINSHUTDOWN) ==
                       int(mozilla::ShutdownPhase::AppShutdown) &&
                   int(nsIAppStartup::SHUTDOWN_PHASE_APPSHUTDOWNQM) ==
                       int(mozilla::ShutdownPhase::AppShutdownQM) &&
-                  int(nsIAppStartup::SHUTDOWN_PHASE_APPSHUTDOWNRELEMETRY) ==
+                  int(nsIAppStartup::SHUTDOWN_PHASE_APPSHUTDOWNTELEMETRY) ==
                       int(mozilla::ShutdownPhase::AppShutdownTelemetry) &&
                   int(nsIAppStartup::SHUTDOWN_PHASE_XPCOMWILLSHUTDOWN) ==
                       int(mozilla::ShutdownPhase::XPCOMWillShutdown) &&
@@ -581,6 +581,22 @@ nsAppStartup::IsInOrBeyondShutdownPhase(IDLShutdownPhase aPhase,
 NS_IMETHODIMP
 nsAppStartup::SetImpendingShutdown() {
   AppShutdown::SetImpendingShutdown();
+  return NS_OK;
+}
+
+namespace mozilla {
+
+void CollectShutdownHangAnnotations() {
+#ifdef NS_THREAD_SHUTDOWN_ANNOTATIONS_ENABLED
+  nsThread::CollectShutdownHangAnnotation();
+#endif
+}
+
+}  // namespace mozilla
+
+NS_IMETHODIMP
+nsAppStartup::CollectShutdownHangAnnotations() {
+  mozilla::CollectShutdownHangAnnotations();
   return NS_OK;
 }
 
@@ -619,15 +635,43 @@ nsAppStartup::ExitLastWindowClosingSurvivalArea(void) {
   --mConsiderQuitStopper;
 
   if (mRunning) {
-    bool userAllowedQuit = false;
-
     // A previous call to Quit may have told all windows to close and then
     // bailed out waiting for that to happen. This is how we get back into Quit
     // after each window closes so the exit process can continue when ready.
     // Make sure to pass along the exit code that was initially passed to Quit.
-    Quit(eConsiderQuit, mozilla::AppShutdown::GetExitCode(), &userAllowedQuit);
+    Quit(eConsiderQuit, mozilla::AppShutdown::GetExitCode());
   }
 
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsAppStartup::CanQuit(const nsAString& aReason, bool* aResult) {
+  NS_ENSURE_ARG_POINTER(aResult);
+  *aResult = true;
+
+  // Early exit if we're already shutting down. mAttemptingQuit is never
+  // cleared, but every path that abandons a quit returns before Quit() sets it.
+  if (mShuttingDown || mAttemptingQuit) {
+    return NS_OK;
+  }
+
+  nsCOMPtr<nsIObserverService> obsService =
+      mozilla::services::GetObserverService();
+  nsCOMPtr<nsISupportsPRBool> cancelQuit =
+      do_CreateInstance(NS_SUPPORTS_PRBOOL_CONTRACTID);
+  if (!obsService || !cancelQuit) {
+    return NS_OK;
+  }
+
+  cancelQuit->SetData(false);
+  obsService->NotifyObservers(
+      cancelQuit, "quit-application-requested",
+      aReason.IsEmpty() ? nullptr : PromiseFlatString(aReason).get());
+
+  bool cancelled = false;
+  cancelQuit->GetData(&cancelled);
+  *aResult = !cancelled;
   return NS_OK;
 }
 
@@ -941,8 +985,10 @@ nsAppStartup::TrackStartupCrashBegin(bool* aIsSafeModeNecessary) {
   // XRE_PROFILE_PATH is set.  After profile manager, the profile lock's mod.
   // time has been changed so can't be used on this startup. After a restart,
   // it's safe to assume the last startup was successful.
+  // Startup clears XRE_PROFILE_PATH by setting it empty, which leaves it in the
+  // environment on Unix for processes this one launches.
   char* xreProfilePath = PR_GetEnv("XRE_PROFILE_PATH");
-  if (xreProfilePath) {
+  if (xreProfilePath && *xreProfilePath) {
     GetAutomaticSafeModeNecessary(aIsSafeModeNecessary);
     return NS_ERROR_NOT_AVAILABLE;
   }
@@ -1082,8 +1128,7 @@ nsAppStartup::TrackStartupCrashEnd() {
 NS_IMETHODIMP
 nsAppStartup::RestartInSafeMode(uint32_t aQuitMode) {
   PR_SetEnv("MOZ_SAFE_MODE_RESTART=1");
-  bool userAllowedQuit = false;
-  this->Quit(aQuitMode | nsIAppStartup::eRestart, 0, &userAllowedQuit);
+  this->Quit(aQuitMode | nsIAppStartup::eRestart, 0);
 
   return NS_OK;
 }
@@ -1095,6 +1140,20 @@ nsAppStartup::CreateInstanceWithProfile(nsIToolkitProfile* aProfile,
     return NS_ERROR_FAILURE;
   }
 
+  nsAutoCString profileName;
+  nsresult rv = aProfile->GetName(profileName);
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return rv;
+  }
+
+  // Build argument list: -P <profile_name> followed by any additional args
+  nsTArray<nsString> args = {u"-P"_ns, NS_ConvertUTF8toUTF16(profileName)};
+  args.AppendElements(aArgs);
+  return LaunchNewInstance(args);
+}
+
+NS_IMETHODIMP
+nsAppStartup::LaunchNewInstance(const nsTArray<nsString>& aArgs) {
   if (NS_WARN_IF(gAbsoluteArgv0Path.IsEmpty())) {
     return NS_ERROR_FAILURE;
   }
@@ -1104,6 +1163,28 @@ nsAppStartup::CreateInstanceWithProfile(nsIToolkitProfile* aProfile,
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return rv;
   }
+
+#ifdef XP_MACOSX
+  // Launching the app bundle through LaunchServices gives the new instance its
+  // own launchd job, instead of the one this instance was started in. The
+  // executable is in <bundle>.app/Contents/MacOS.
+  nsCOMPtr<nsIFile> appBundle = execPath;
+  for (int i = 0; i < 3 && appBundle; i++) {
+    nsCOMPtr<nsIFile> parent;
+    appBundle->GetParent(getter_AddRefs(parent));
+    appBundle = std::move(parent);
+  }
+  nsAutoString bundleName;
+  if (appBundle && NS_SUCCEEDED(appBundle->GetLeafName(bundleName)) &&
+      StringEndsWith(bundleName, u".app"_ns)) {
+    nsCOMPtr<nsIMacDockSupport> dockSupport =
+        do_GetService("@mozilla.org/widget/macdocksupport;1", &rv);
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return rv;
+    }
+    return dockSupport->LaunchAppBundle(appBundle, aArgs);
+  }
+#endif
 
   nsCOMPtr<nsIProcess> process = do_CreateInstance(NS_PROCESS_CONTRACTID, &rv);
   if (NS_WARN_IF(NS_FAILED(rv))) {
@@ -1115,18 +1196,7 @@ nsAppStartup::CreateInstanceWithProfile(nsIToolkitProfile* aProfile,
     return rv;
   }
 
-  nsAutoCString profileName;
-  rv = aProfile->GetName(profileName);
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return rv;
-  }
-
-  NS_ConvertUTF8toUTF16 wideName(profileName);
-
-  // Build argument list: -P <profile_name> followed by any additional args
-  AutoTArray<const char16_t*, 2> args = {u"-P", wideName.get()};
-
-  // Add optional arguments if provided
+  nsTArray<const char16_t*> args(aArgs.Length());
   for (const auto& arg : aArgs) {
     args.AppendElement(arg.get());
   }

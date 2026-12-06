@@ -86,10 +86,8 @@
 @BINPATH@/@MOZ_CHILD_PROCESS_NAME@.app/
 @BINPATH@/@MOZ_EME_PROCESS_NAME@.app/
 @BINPATH@/@MOZ_GPU_PROCESS_NAME@.app/
-#ifdef NIGHTLY_BUILD
 #ifndef MOZ_NO_SMART_CARDS
 @BINPATH@/@MOZ_PKCS11_PROCESS_NAME@.app/
-#endif
 #endif
 #endif
 #ifdef XP_WIN
@@ -113,6 +111,8 @@
 @BINPATH@/@DLL_PREFIX@Microsoft.UI.Input@DLL_SUFFIX@
 @BINPATH@/@DLL_PREFIX@Microsoft.UI.Windowing.Core@DLL_SUFFIX@
 @BINPATH@/@DLL_PREFIX@Microsoft.UI.Windowing@DLL_SUFFIX@
+@BINPATH@/@DLL_PREFIX@Microsoft.WindowsAppRuntime@DLL_SUFFIX@
+@BINPATH@/@DLL_PREFIX@Microsoft.WindowsAppRuntime.Insights.Resource@DLL_SUFFIX@
 #endif
 #ifdef MOZ_GTK
 ; This is a standalone binary launched by Firefox on Linux to verify
@@ -422,6 +422,18 @@ bin/libfreebl_64int_3.so
 ;
 #if defined(MOZ_NOTIFICATION_SERVER)
 @BINPATH@/@DLL_PREFIX@notificationserver@DLL_SUFFIX@
+#endif
+
+; [ MSIX Background Task COM Server ]
+;
+#if defined(XP_WIN) && defined(MOZ_BACKGROUNDTASKS)
+@BINPATH@/@DLL_PREFIX@msixcomserver@DLL_SUFFIX@
+#endif
+
+; [ Push Notification Helper ]
+;
+#if defined(MOZ_PUSH_NOTIFICATION_HELPER)
+@BINPATH@/notification-helper@BIN_SUFFIX@
 #endif
 
 #ifdef LLVM_SYMBOLIZER

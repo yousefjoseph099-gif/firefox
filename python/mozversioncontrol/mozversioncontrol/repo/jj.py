@@ -2,11 +2,15 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this,
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
+import functools
 import json
 import re
 import string
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -23,9 +27,52 @@ from mozversioncontrol.errors import (
     CannotDeleteFromRootOfRepositoryException,
     MissingVCSExtension,
     MissingVCSInfo,
+    StaleWorkspaceError,
 )
 from mozversioncontrol.repo.base import Repository
 from mozversioncontrol.repo.git import GitRepository
+
+_git_root_lock = threading.Lock()
+
+
+@functools.cache
+def _git_root(jj: str, path: str) -> str:
+    return subprocess.run(
+        (jj, "--quiet", "git", "root"),
+        cwd=path,
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
+def _files_matching_diff_filter(lines, diff_filter):
+    """Given lines of "status\tsource\ttarget" rendered from jj diff entries,
+    return the paths diff_filter selects. A renamed file counts as its source
+    deleted and its target added, and a copied file as its target added."""
+    files = []
+    for line in lines:
+        op, source, target = line.split("\t")
+        if op == "modified":
+            if "M" in diff_filter:
+                files.append(source)
+        elif op == "added":
+            if "A" in diff_filter:
+                files.append(source)
+        elif op == "removed":
+            if "D" in diff_filter:
+                files.append(source)
+        elif op == "copied":
+            if "A" in diff_filter:
+                files.append(target)
+        elif op == "renamed":
+            if "A" in diff_filter:
+                files.append(target)
+            if "D" in diff_filter:
+                files.append(source)
+        else:
+            raise Exception(f"unexpected jj file status '{op}'")
+    return files
 
 
 class JjVersionError(Exception):
@@ -37,16 +84,24 @@ class JjVersionError(Exception):
 class JujutsuRepository(Repository):
     """An implementation of `Repository` for JJ repositories using the git backend."""
 
-    # Revset for a "HEAD-like" change. Use @ (the working copy commit) unless it
-    # would be discarded when switching away (because it's empty and has no
-    # description.)
-    HEAD_REVSET = 'coalesce(@ ~ (empty() & description(exact:"")) ~ bookmarks(), @-)'
+    # Use @ unless it would be discarded when switching away: empty, without
+    # a description, and without bookmarks.
+    HEAD_REVSET = 'coalesce(@ ~ (empty() & description(exact:"") ~ bookmarks()), @-)'
 
     def __init__(self, path: Path, jj="jj", git="git"):
         super().__init__(path, tool=jj)
         self._git = GitRepository(path, git=git)
 
-        git_dir = self._run("git", "root")
+        try:
+            with _git_root_lock:
+                git_dir = _git_root(str(self._tool), self.path)
+        except subprocess.CalledProcessError as e:
+            stderr = e.stderr or ""
+            if "working copy is stale" in stderr.lower():
+                raise StaleWorkspaceError(stderr.rstrip()) from e
+            print(stderr, end="", file=sys.stderr)
+            raise
+
         if not git_dir:
             raise MissingVCSInfo("cannot find `jj git root`")
 
@@ -111,6 +166,10 @@ class JujutsuRepository(Repository):
     def head_rev(self):
         return self._resolve_to_commit(self.HEAD_REVSET)
 
+    @property
+    def is_shallow(self):
+        return self._git.is_shallow
+
     def is_cinnabar_repo(self) -> bool:
         return self._git.is_cinnabar_repo()
 
@@ -144,7 +203,9 @@ class JujutsuRepository(Repository):
             "--revisions",
             self.HEAD_REVSET,
             "--template",
-            'local_bookmarks.join("\n")',
+            # Use name() rather than the default RefName formatting, which
+            # decorates diverged ("*") and conflicted ("??") bookmarks.
+            'local_bookmarks.map(|b| b.name()).join("\n")',
         )
         bookmark = output.split("\n")[0].strip()
         return bookmark or None
@@ -205,30 +266,7 @@ class JujutsuRepository(Repository):
             "--template",
             'diff.files().map(|f| surround("", "\n", separate("\t", f.status(), f.source().path(), f.target().path()))).join("")',
         )
-        changed = []
-        for line in out.splitlines():
-            op, source, target = line.split("\t")
-            if op == "modified":
-                if "M" in diff_filter:
-                    changed.append(source)
-            elif op == "added":
-                if "A" in diff_filter:
-                    changed.append(source)
-            elif op == "removed":
-                if "D" in diff_filter:
-                    changed.append(source)
-            elif op == "copied":
-                if "A" in diff_filter:
-                    changed.append(target)
-            elif op == "renamed":
-                if "A" in diff_filter:
-                    changed.append(target)
-                if "D" in diff_filter:
-                    changed.append(source)
-            else:
-                raise Exception(f"unexpected jj file status '{op}'")
-
-        return changed
+        return _files_matching_diff_filter(out.splitlines(), diff_filter)
 
     # Convert a line in a regexp-based ignore file (in this case,
     # .clang-format-ignore) to a jj fileset expression. Support the small number
@@ -292,15 +330,12 @@ class JujutsuRepository(Repository):
             upstream,
             "--to",
             "@",
-            "--summary",
+            "--template",
+            'separate("\t", status, source.path(), target.path()) ++ "\n"',
         ).splitlines()
-
-        outgoing = []
-        for line in lines:
-            op, file = line.split(" ", 1)
-            if op.upper() in diff_filter:
-                outgoing.append(mozpath.normsep(file))
-        return outgoing
+        return [
+            mozpath.normsep(f) for f in _files_matching_diff_filter(lines, diff_filter)
+        ]
 
     def add_remove_files(self, *paths: Union[str, Path], force: bool = False):
         if not paths:
@@ -319,6 +354,11 @@ class JujutsuRepository(Repository):
     def get_tracked_files_finder(self, path=None):
         files = [mozpath.normsep(p) for p in self._run("file", "list").splitlines()]
         return FileListFinder(files)
+
+    def _get_tracked_files(self, patterns):
+        fileset = " | ".join(f'root-glob:"{pattern}"' for pattern in patterns)
+        files = self._run("file", "list", fileset).splitlines()
+        return sorted(mozpath.normsep(p) for p in files)
 
     def get_ignored_files_finder(self):
         raise Exception("unimplemented")
@@ -339,7 +379,11 @@ class JujutsuRepository(Repository):
 
         self._run("restore", "--", str(path))
 
-    def commit(self, message, author=None, date=None, paths=None):
+    def commit(
+        self, message, author=None, date=None, paths=None, include_unstaged=False
+    ):
+        # jj always commits every change to a tracked file, so include_unstaged
+        # changes nothing
         run_kwargs = {}
         cmd = ["commit", "--message", message]
         if date:
@@ -376,6 +420,9 @@ class JujutsuRepository(Repository):
         if ref and dest_branch:
             ref = self._resolve_to_commit(ref)
         self._git.push(remote, ref=ref, dest_branch=dest_branch, force=force, env=env)
+
+    def _try_head_to_commit(self, head):
+        return self._resolve_to_commit(head)
 
     def _resolve_try_branch(self):
         dest_branch = self.branch
@@ -463,6 +510,10 @@ class JujutsuRepository(Repository):
             cmd.extend(follow)
 
         return list(reversed(self._run_read_only(*cmd).splitlines()))
+
+    def get_ancestors(self, limit: int = 20) -> list[str]:
+        """Return the SHAs of the head commit and its ancestors, newest first."""
+        return self._git.get_ancestors(self.head_rev, limit)
 
     def _looks_like_change_id(self, id):
         return len(id) > 0 and all(letter >= "k" and letter <= "z" for letter in id)
@@ -649,13 +700,18 @@ class JujutsuRepository(Repository):
             return True
         return False
 
-    def configure(self, state_dir: Path, update_only: bool = False):
+    def configure(
+        self,
+        state_dir: Path,
+        update_only: bool = False,
+        no_system_changes: bool = False,
+    ):
         """Run the Jujutsu configuration steps."""
         print(
             "\nOur jj support currently relies on Git; checks will run for both jj and Git.\n"
         )
 
-        self._git.configure(state_dir, update_only)
+        self._git.configure(state_dir, update_only, no_system_changes=no_system_changes)
 
         topsrcdir = Path(self.path)
         if not update_only:

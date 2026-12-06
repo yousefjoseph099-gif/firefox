@@ -7,7 +7,9 @@ package org.mozilla.fenix.helpers
 import android.util.Log
 import kotlinx.coroutines.runBlocking
 import mozilla.components.feature.sitepermissions.SitePermissionsRules
+import mozilla.components.lib.crash.store.CrashReportOption
 import org.mozilla.fenix.R
+import org.mozilla.fenix.crashes.crashReportOption
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.ext.getPreferenceKey
 import org.mozilla.fenix.helpers.Constants.TAG
@@ -26,7 +28,9 @@ class FeatureSettingsHelperDelegate : FeatureSettingsHelper {
      */
     private val initialFeatureFlags =
         FeatureFlags(
+            isHomepageAsNewTabEnabled = settings.enableHomepageAsNewTab,
             isPocketEnabled = settings.showPocketRecommendationsFeature,
+            isBookmarksHomeFeatureEnabled = settings.showBookmarksHomeFeature,
             isRecentTabsFeatureEnabled = settings.showRecentTabsFeature,
             isRecentlyVisitedFeatureEnabled = settings.historyMetadataUIFeature,
             isWallpaperOnboardingEnabled = settings.showWallpaperOnboarding,
@@ -42,19 +46,30 @@ class FeatureSettingsHelperDelegate : FeatureSettingsHelper {
             openLinksInApp = getOpenLinksInApp(settings),
             tabManagerOpeningAnimationEnabled = settings.tabManagerOpeningAnimationEnabled,
             hasSeenShakeToSummarizeToolbarCfr = settings.shakeToSummarizeToolbarCfrShown,
-            shakeToSummarizeFeatureFlagEnabled = settings.shakeToSummarizeFeatureFlagEnabled,
-            isPrivateModeAndStoriesEntryPointEnabled = settings.privateModeAndStoriesEntryPointEnabled,
             shouldUseExpandedToolbar = settings.shouldUseExpandedToolbar,
             isTabStripEnabled = settings.isTabStripEnabled,
+            isTabGroupsStripEnabled = settings.tabGroupsStripEnabled,
             nativeShareSheetEnabled = settings.nativeShareSheetEnabled,
             showVoiceSearchInDisplayToolbar = settings.showVoiceSearchInDisplayToolbar,
             isHomepageTrendingRecentSearchEnabled = settings.enableHomepageTrendingRecentSearch,
+            isHomepageCustomizationEnabled = settings.enableHomepageCustomization,
+            isCollectionsToTabGroupsMigrationEnabled = settings.migrateCollectionsToTabGroupsEnabled,
+            isCollectionsUiHidden = settings.hideCollectionsUi,
+            isGoogleLensIntegrationEnabled = settings.googleLensIntegrationEnabled,
+            isGoogleLensIntegrationUserEnabled = settings.googleLensIntegrationUserEnabled,
+            isFxSuggestEnabled = settings.enableFxSuggest,
+            showAddressBarInFocusMode = settings.showAddressBarInFocusMode,
+            isTrendingSearchSuggestionsEnabled = settings.trendingSearchSuggestionsEnabled,
+            shouldShowSearchSuggestionsInPrivate = settings.shouldShowSearchSuggestionsInPrivate,
+            crashReportOption = settings.crashReportOption(),
         )
 
     /** The current feature flags updated in tests. */
     private var updatedFeatureFlags = initialFeatureFlags.copy()
 
+    override var isHomepageAsNewTabEnabled: Boolean by updatedFeatureFlags::isHomepageAsNewTabEnabled
     override var isPocketEnabled: Boolean by updatedFeatureFlags::isPocketEnabled
+    override var isBookmarksHomeFeatureEnabled: Boolean by updatedFeatureFlags::isBookmarksHomeFeatureEnabled
     override var isWallpaperOnboardingEnabled: Boolean by updatedFeatureFlags::isWallpaperOnboardingEnabled
     override var isRecentTabsFeatureEnabled: Boolean by updatedFeatureFlags::isRecentTabsFeatureEnabled
     override var isRecentlyVisitedFeatureEnabled: Boolean by updatedFeatureFlags::isRecentlyVisitedFeatureEnabled
@@ -70,15 +85,25 @@ class FeatureSettingsHelperDelegate : FeatureSettingsHelper {
     override var openLinksInExternalApp: OpenLinksInApp by updatedFeatureFlags::openLinksInApp
     override var tabManagerOpeningAnimationEnabled: Boolean by updatedFeatureFlags::tabManagerOpeningAnimationEnabled
     override var hasSeenShakeToSummarizeToolbarCfr: Boolean by updatedFeatureFlags::hasSeenShakeToSummarizeToolbarCfr
-    override var shakeToSummarizeFeatureFlagEnabled: Boolean by updatedFeatureFlags::shakeToSummarizeFeatureFlagEnabled
-    override var isPrivateModeAndStoriesEntryPointEnabled: Boolean by
-        updatedFeatureFlags::isPrivateModeAndStoriesEntryPointEnabled
     override var shouldUseExpandedToolbar: Boolean by updatedFeatureFlags::shouldUseExpandedToolbar
     override var isTabStripEnabled: Boolean by updatedFeatureFlags::isTabStripEnabled
+    override var isTabGroupsStripEnabled: Boolean by updatedFeatureFlags::isTabGroupsStripEnabled
     override var nativeShareSheetEnabled: Boolean by updatedFeatureFlags::nativeShareSheetEnabled
     override var showVoiceSearchInDisplayToolbar: Boolean by updatedFeatureFlags::showVoiceSearchInDisplayToolbar
     override var isHomepageTrendingRecentSearchEnabled: Boolean by
         updatedFeatureFlags::isHomepageTrendingRecentSearchEnabled
+    override var isHomepageCustomizationEnabled: Boolean by updatedFeatureFlags::isHomepageCustomizationEnabled
+    override var isCollectionsToTabGroupsMigrationEnabled: Boolean by
+        updatedFeatureFlags::isCollectionsToTabGroupsMigrationEnabled
+    override var isCollectionsUiHidden: Boolean by updatedFeatureFlags::isCollectionsUiHidden
+    override var isGoogleLensIntegrationEnabled: Boolean by updatedFeatureFlags::isGoogleLensIntegrationEnabled
+    override var isGoogleLensIntegrationUserEnabled: Boolean by updatedFeatureFlags::isGoogleLensIntegrationUserEnabled
+    override var isFxSuggestEnabled: Boolean by updatedFeatureFlags::isFxSuggestEnabled
+    override var showAddressBarInFocusMode: Boolean by updatedFeatureFlags::showAddressBarInFocusMode
+    override var isTrendingSearchSuggestionsEnabled: Boolean by updatedFeatureFlags::isTrendingSearchSuggestionsEnabled
+    override var shouldShowSearchSuggestionsInPrivate: Boolean by
+        updatedFeatureFlags::shouldShowSearchSuggestionsInPrivate
+    override var crashReportOption: CrashReportOption by updatedFeatureFlags::crashReportOption
 
     override fun applyFlagUpdates() {
         Log.i(TAG, "applyFlagUpdates: Trying to apply the updated feature flags: $updatedFeatureFlags")
@@ -95,7 +120,9 @@ class FeatureSettingsHelperDelegate : FeatureSettingsHelper {
     override var isDeleteSitePermissionsEnabled: Boolean by updatedFeatureFlags::isDeleteSitePermissionsEnabled
 
     private fun applyFeatureFlags(featureFlags: FeatureFlags) {
+        settings.enableHomepageAsNewTab = featureFlags.isHomepageAsNewTabEnabled
         settings.showPocketRecommendationsFeature = featureFlags.isPocketEnabled
+        settings.showBookmarksHomeFeature = featureFlags.isBookmarksHomeFeatureEnabled
         settings.showRecentTabsFeature = featureFlags.isRecentTabsFeatureEnabled
         settings.historyMetadataUIFeature = featureFlags.isRecentlyVisitedFeatureEnabled
         settings.showWallpaperOnboarding = featureFlags.isWallpaperOnboardingEnabled
@@ -111,18 +138,29 @@ class FeatureSettingsHelperDelegate : FeatureSettingsHelper {
         setOpenLinksInApp(featureFlags.openLinksInApp)
         settings.tabManagerOpeningAnimationEnabled = featureFlags.tabManagerOpeningAnimationEnabled
         settings.shakeToSummarizeToolbarCfrShown = featureFlags.hasSeenShakeToSummarizeToolbarCfr
-        settings.shakeToSummarizeFeatureFlagEnabled = featureFlags.shakeToSummarizeFeatureFlagEnabled
-        settings.privateModeAndStoriesEntryPointEnabled = featureFlags.isPrivateModeAndStoriesEntryPointEnabled
         settings.shouldUseExpandedToolbar = featureFlags.shouldUseExpandedToolbar
         settings.isTabStripEnabled = featureFlags.isTabStripEnabled
+        settings.tabGroupsStripEnabled = featureFlags.isTabGroupsStripEnabled
         settings.nativeShareSheetEnabled = featureFlags.nativeShareSheetEnabled
         settings.showVoiceSearchInDisplayToolbar = featureFlags.showVoiceSearchInDisplayToolbar
         settings.enableHomepageTrendingRecentSearch = featureFlags.isHomepageTrendingRecentSearchEnabled
+        settings.enableHomepageCustomization = featureFlags.isHomepageCustomizationEnabled
+        settings.migrateCollectionsToTabGroupsEnabled = featureFlags.isCollectionsToTabGroupsMigrationEnabled
+        settings.hideCollectionsUi = featureFlags.isCollectionsUiHidden
+        settings.showAddressBarInFocusMode = featureFlags.showAddressBarInFocusMode
+        settings.trendingSearchSuggestionsEnabled = featureFlags.isTrendingSearchSuggestionsEnabled
+        settings.shouldShowSearchSuggestionsInPrivate = featureFlags.shouldShowSearchSuggestionsInPrivate
+        settings.crashReportChoice = featureFlags.crashReportOption.label
+        settings.googleLensIntegrationEnabled = featureFlags.isGoogleLensIntegrationEnabled
+        settings.googleLensIntegrationUserEnabled = featureFlags.isGoogleLensIntegrationUserEnabled
+        settings.enableFxSuggest = featureFlags.isFxSuggestEnabled
     }
 }
 
 private data class FeatureFlags(
+    var isHomepageAsNewTabEnabled: Boolean,
     var isPocketEnabled: Boolean,
+    var isBookmarksHomeFeatureEnabled: Boolean,
     var isRecentTabsFeatureEnabled: Boolean,
     var isRecentlyVisitedFeatureEnabled: Boolean,
     var isWallpaperOnboardingEnabled: Boolean,
@@ -138,13 +176,22 @@ private data class FeatureFlags(
     var openLinksInApp: OpenLinksInApp,
     var tabManagerOpeningAnimationEnabled: Boolean,
     var hasSeenShakeToSummarizeToolbarCfr: Boolean,
-    var shakeToSummarizeFeatureFlagEnabled: Boolean,
-    var isPrivateModeAndStoriesEntryPointEnabled: Boolean,
     var shouldUseExpandedToolbar: Boolean,
     var isTabStripEnabled: Boolean,
+    var isTabGroupsStripEnabled: Boolean,
     var nativeShareSheetEnabled: Boolean,
     var showVoiceSearchInDisplayToolbar: Boolean,
     var isHomepageTrendingRecentSearchEnabled: Boolean,
+    var isHomepageCustomizationEnabled: Boolean,
+    var isCollectionsToTabGroupsMigrationEnabled: Boolean,
+    var isCollectionsUiHidden: Boolean,
+    var showAddressBarInFocusMode: Boolean,
+    var isTrendingSearchSuggestionsEnabled: Boolean,
+    var shouldShowSearchSuggestionsInPrivate: Boolean,
+    var crashReportOption: CrashReportOption,
+    var isGoogleLensIntegrationEnabled: Boolean,
+    var isGoogleLensIntegrationUserEnabled: Boolean,
+    var isFxSuggestEnabled: Boolean,
 )
 
 internal fun getETPPolicy(settings: Settings): ETPPolicy {

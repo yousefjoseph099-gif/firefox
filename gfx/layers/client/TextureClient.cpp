@@ -13,6 +13,7 @@
 #include "gfxPlatform.h"  // for gfxPlatform
 #include "gfxUtils.h"     // for gfxUtils::GetAsLZ4Base64Str
 #include "mozilla/Atomics.h"
+#include "mozilla/CheckedInt.h"
 #include "mozilla/Mutex.h"
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/SchedulerGroup.h"
@@ -73,7 +74,7 @@ using namespace mozilla::gl;
 using namespace mozilla::gfx;
 
 struct TextureDeallocParams {
-  TextureData* data = nullptr;
+  UniquePtr<TextureData> data;
   RefPtr<TextureChild> actor;
   RefPtr<TextureReadLock> readLock;
   RefPtr<LayersIPCChannel> allocator;
@@ -84,25 +85,12 @@ struct TextureDeallocParams {
   TextureDeallocParams(const TextureDeallocParams&) = delete;
   TextureDeallocParams& operator=(const TextureDeallocParams&) = delete;
 
-  TextureDeallocParams(TextureDeallocParams&& aOther)
-      : data(aOther.data),
-        actor(std::move(aOther.actor)),
-        readLock(std::move(aOther.readLock)),
-        allocator(std::move(aOther.allocator)),
-        clientDeallocation(aOther.clientDeallocation),
-        syncDeallocation(aOther.syncDeallocation) {
-    aOther.data = nullptr;
-  }
+  TextureDeallocParams(TextureDeallocParams&&) = default;
+  TextureDeallocParams& operator=(TextureDeallocParams&&) = delete;
 
-  TextureDeallocParams& operator=(TextureDeallocParams&& aOther) {
-    data = aOther.data;
-    aOther.data = nullptr;
-    actor = std::move(aOther.actor);
-    readLock = std::move(aOther.readLock);
-    allocator = std::move(aOther.allocator);
-    clientDeallocation = aOther.clientDeallocation;
-    syncDeallocation = aOther.syncDeallocation;
-    return *this;
+  ~TextureDeallocParams() {
+    MOZ_RELEASE_ASSERT(
+        !data, "TextureData ownership must be transferred before destruction");
   }
 };
 
@@ -122,7 +110,9 @@ void DeallocateTextureClient(TextureDeallocParams& params);
 class TextureChild final : public PTextureChild {
   ~TextureChild() {
     // We should have deallocated mTextureData in ActorDestroy
-    MOZ_ASSERT(!mTextureData);
+    MOZ_RELEASE_ASSERT(!mTextureData);
+    // Protect access to mTextureClient with the same lock used to clear it.
+    MutexAutoLock lock(mClientLock);
     MOZ_ASSERT_IF(!mOwnerCalledDestroy, !mTextureClient);
   }
 
@@ -145,24 +135,16 @@ class TextureChild final : public PTextureChild {
 
   void ActorDestroy(ActorDestroyReason why) override;
 
-  void Lock() const {
-    if (mUsesImageBridge) {
-      mLock.Enter();
-    }
-  }
+  void Lock() const { mLock.Enter(); }
 
-  void Unlock() const {
-    if (mUsesImageBridge) {
-      mLock.Leave();
-    }
-  }
+  void Unlock() const { mLock.Leave(); }
 
  private:
   /// The normal way to destroy the actor.
   ///
   /// This will asynchronously send a Destroy message to the parent actor, whom
   /// will send the delete message.
-  void Destroy(const TextureDeallocParams& aParams);
+  void Destroy(TextureDeallocParams& aParams);
 
   // This lock is used order to prevent several threads to access the
   // TextureClient's data concurrently. In particular, it prevents shutdown
@@ -233,8 +215,10 @@ class TextureChild final : public PTextureChild {
   RefPtr<CompositableForwarder> mCompositableForwarder;
   RefPtr<TextureForwarder> mTextureForwarder;
 
-  TextureClient* mTextureClient;
-  TextureData* mTextureData;
+  // Protect the weak TextureClient pointer and TryAddRef() against detach.
+  mutable Mutex mClientLock{"TextureChild::mClientLock"};
+  TextureClient* mTextureClient MOZ_GUARDED_BY(mClientLock);
+  UniquePtr<TextureData> mTextureData;
   Atomic<bool> mDestroyed;
   bool mOwnsTextureData;
   bool mOwnerCalledDestroy;
@@ -274,13 +258,6 @@ static TextureType ChooseTextureType(gfx::SurfaceFormat aFormat,
   }
 #endif
 
-#ifdef MOZ_WIDGET_ANDROID
-  if (StaticPrefs::gfx_use_surfacetexture_textures_AtStartup() &&
-      !aKnowsCompositor->UsingSoftwareWebRender()) {
-    return TextureType::AndroidNativeWindow;
-  }
-#endif
-
   return TextureType::Unknown;
 }
 
@@ -306,10 +283,6 @@ TextureData* TextureData::Create(TextureType aTextureType,
     case TextureType::MacIOSurface:
       return MacIOSurfaceTextureData::Create(aSize, aFormat, aBackendType);
 #endif
-#ifdef MOZ_WIDGET_ANDROID
-    case TextureType::AndroidNativeWindow:
-      return AndroidNativeWindowTextureData::Create(aSize, aFormat);
-#endif
     default:
       return nullptr;
   }
@@ -332,8 +305,7 @@ TextureData* TextureData::Create(TextureForwarder* aAllocator,
           TexTypeForWebgl(aKnowsCompositor, /* aIsWebglOop */ true);
       if (canvasChild->EnsureRecorder(aSize, aFormat, textureType,
                                       webglTextureType)) {
-        return new RecordedTextureData(canvasChild.forget(), aSize, aFormat,
-                                       textureType, webglTextureType);
+        return new RecordedTextureData(canvasChild.forget(), aSize, aFormat);
       }
     }
     // If we must be remote, but there is no canvas child, then falling back
@@ -372,7 +344,7 @@ bool TextureData::IsRemote(KnowsCompositor* aKnowsCompositor,
   }
 }
 
-static void DestroyTextureData(TextureData* aTextureData,
+static void DestroyTextureData(UniquePtr<TextureData> aTextureData,
                                LayersIPCChannel* aAllocator, bool aDeallocate) {
   if (!aTextureData) {
     return;
@@ -383,19 +355,24 @@ static void DestroyTextureData(TextureData* aTextureData,
   } else {
     aTextureData->Forget(aAllocator);
   }
-  delete aTextureData;
+  // TextureData is deleted when aTextureData goes out of scope.
 }
 
 void TextureChild::ActorDestroy(ActorDestroyReason why) {
   AUTO_PROFILER_LABEL("TextureChild::ActorDestroy", GRAPHICS);
 
+  {
+    MutexAutoLock lock(mClientLock);
+    mTextureClient = nullptr;
+  }
+
   if (mTextureData) {
-    DestroyTextureData(mTextureData, GetAllocator(), mOwnsTextureData);
-    mTextureData = nullptr;
+    DestroyTextureData(std::move(mTextureData), GetAllocator(),
+                       mOwnsTextureData);
   }
 }
 
-void TextureChild::Destroy(const TextureDeallocParams& aParams) {
+void TextureChild::Destroy(TextureDeallocParams& aParams) {
   MOZ_ASSERT(!mOwnerCalledDestroy);
   if (mOwnerCalledDestroy) {
     return;
@@ -404,13 +381,13 @@ void TextureChild::Destroy(const TextureDeallocParams& aParams) {
   mOwnerCalledDestroy = true;
 
   if (!CanSend()) {
-    DestroyTextureData(aParams.data, aParams.allocator,
+    DestroyTextureData(std::move(aParams.data), aParams.allocator,
                        aParams.clientDeallocation);
     return;
   }
 
   // DestroyTextureData will be called by TextureChild::ActorDestroy
-  mTextureData = aParams.data;
+  mTextureData = std::move(aParams.data);
   mOwnsTextureData = aParams.clientDeallocation;
 
   if (!mCompositableForwarder ||
@@ -441,6 +418,9 @@ void DeallocateTextureClient(TextureDeallocParams& params) {
       // An allocator with no thread means we are too late in the shutdown
       // sequence.
       gfxCriticalError() << "Texture deallocated too late during shutdown";
+      // Release ownership of TextureData, leaving it allocated because its
+      // deallocation requires the allocator thread, which is unavailable.
+      (void)params.data.release();
       return;
     }
   }
@@ -493,7 +473,8 @@ void DeallocateTextureClient(TextureDeallocParams& params) {
     // TextureClient before sharing it with the compositor. It means the data
     // cannot be owned by the TextureHost since we never created the
     // TextureHost...
-    DestroyTextureData(params.data, params.allocator, /* aDeallocate */ true);
+    DestroyTextureData(std::move(params.data), params.allocator,
+                       /* aDeallocate */ true);
     return;
   }
 
@@ -504,14 +485,37 @@ void TextureClient::Destroy() {
   // Async paints should have been flushed by now.
   MOZ_RELEASE_ASSERT(mPaintThreadRefs == 0);
 
-  if (mActor && !mIsLocked) {
-    mActor->Lock();
+  // Protect mActor and mActorDestroying with the same mutex used by
+  // LockActor() and InitIPDLActor().
+  // This does not synchronize TextureData destruction with drawing operations.
+  RefPtr<TextureChild> actor;
+  bool actorLockAcquired = false;
+  {
+    MutexAutoLock lock(mMutex);
+    if (mActorDestroying) {
+      return;
+    }
+    mActorDestroying = true;
+    actor = std::move(mActor);
+  }
+  // Acquire the actor lock only for non-ImageBridge textures. For ImageBridge,
+  // leave any LockActor()/UnlockActor() pair to the thread that acquired it.
+  // Concurrent drawing and Destroy(), or Destroy() during such a pair, are
+  // outside the synchronization provided here.
+  if (actor && !actor->mUsesImageBridge) {
+    actor->Lock();
+    actorLockAcquired = true;
   }
 
-  mBorrowedDrawTarget = nullptr;
+  if (mBorrowedDrawTarget) {
+    if (mData) {
+      mData->ReturnDrawTarget(mBorrowedDrawTarget.forget());
+    } else {
+      mBorrowedDrawTarget->DetachAllSnapshots();
+      mBorrowedDrawTarget = nullptr;
+    }
+  }
   mBorrowedSnapshot = false;
-
-  RefPtr<TextureChild> actor = std::move(mActor);
 
   RefPtr<TextureReadLock> readLock;
   {
@@ -519,13 +523,26 @@ void TextureClient::Destroy() {
     readLock = std::move(mReadLock);
   }
 
-  if (actor && !actor->mDestroyed.compareExchange(false, true)) {
-    actor->Unlock();
-    actor = nullptr;
+  if (actor) {
+    bool alreadyDestroyed;
+    {
+      MutexAutoLock lock(actor->mClientLock);
+      alreadyDestroyed = !actor->mDestroyed.compareExchange(false, true);
+      actor->mTextureClient = nullptr;
+    }
+    if (alreadyDestroyed) {
+      if (actorLockAcquired) {
+        actor->Unlock();
+      }
+      actor = nullptr;
+    }
   }
 
-  TextureData* data = mData;
-  mData = nullptr;
+  UniquePtr<TextureData> data;
+  {
+    MutexAutoLock lock(mMutex);
+    data = std::move(mData);
+  }
 
   if (data || actor || readLock) {
     TextureDeallocParams params;
@@ -533,7 +550,7 @@ void TextureClient::Destroy() {
     params.readLock = std::move(readLock);
     params.allocator = mAllocator;
     params.clientDeallocation = !!(mFlags & TextureFlags::DEALLOCATE_CLIENT);
-    params.data = data;
+    params.data = std::move(data);
     // At the moment we always deallocate synchronously when deallocating on the
     // client side, but having asynchronous deallocate in some of the cases will
     // be a worthwhile optimization.
@@ -542,7 +559,7 @@ void TextureClient::Destroy() {
     // Release the lock before calling DeallocateTextureClient because the
     // latter may wait for the main thread which could create a dead-lock.
 
-    if (params.actor) {
+    if (actorLockAcquired && params.actor) {
       params.actor->Unlock();
     }
 
@@ -551,14 +568,40 @@ void TextureClient::Destroy() {
 }
 
 void TextureClient::LockActor() const {
-  if (mActor) {
-    mActor->Lock();
+  RefPtr<TextureChild> actor;
+  {
+    MutexAutoLock lock(mMutex);
+    MOZ_ASSERT(!mActorForUnlock);
+    if (!mActorDestroying && mActor && mActor->mUsesImageBridge) {
+      actor = mActor;
+    }
+  }
+  if (actor) {
+    // Keep this actor for the matching UnlockActor() call on this thread.
+    actor->Lock();
+    bool detached;
+    {
+      MutexAutoLock lock(mMutex);
+      detached = mActorDestroying || mActor != actor;
+      if (!detached) {
+        MOZ_ASSERT(!mActorForUnlock);
+        mActorForUnlock = actor;
+      }
+    }
+    if (detached) {
+      actor->Unlock();
+    }
   }
 }
 
 void TextureClient::UnlockActor() const {
-  if (mActor) {
-    mActor->Unlock();
+  RefPtr<TextureChild> actor;
+  {
+    MutexAutoLock lock(mMutex);
+    actor = std::move(mActorForUnlock);
+  }
+  if (actor) {
+    actor->Unlock();
   }
 }
 
@@ -981,6 +1024,35 @@ void TextureData::ReturnSnapshot(
   RefPtr<gfx::SourceSurface> snapshot(aSnapshot);
 }
 
+already_AddRefed<gfx::SourceSurface> TextureClient::GetBufferSnapshot() {
+  MutexAutoLock lock(mMutex);
+  if (!mData) {
+    return nullptr;
+  }
+  auto* bufferData = mData->AsBufferTextureData();
+  if (!bufferData) {
+    return nullptr;
+  }
+
+  RefPtr<gfx::DrawTarget> drawTarget = bufferData->BorrowDrawTarget();
+  if (!drawTarget) {
+    return nullptr;
+  }
+  RefPtr<gfx::SourceSurface> surface = drawTarget->Snapshot();
+  if (!surface) {
+    return nullptr;
+  }
+
+  static gfx::UserDataKey sShmemHolderKey;
+  RefPtr<ShmemHolder> shmemHolder = bufferData->GetShmemHolder();
+  if (shmemHolder && !surface->GetUserData(&sShmemHolderKey)) {
+    surface->AddUserData(
+        &sShmemHolderKey, shmemHolder.forget().take(),
+        [](void* aData) { static_cast<ShmemHolder*>(aData)->Release(); });
+  }
+  return surface.forget();
+}
+
 void TextureClient::ReturnSnapshot(
     already_AddRefed<gfx::SourceSurface> aSnapshot) {
   RefPtr<gfx::SourceSurface> snapshot = aSnapshot;
@@ -1009,9 +1081,24 @@ bool TextureClient::BorrowMappedYCbCrData(MappedYCbCrTextureData& aMap) {
   return mData ? mData->BorrowMappedYCbCrData(aMap) : false;
 }
 
-bool TextureClient::ToSurfaceDescriptor(SurfaceDescriptor& aOutDescriptor) {
-  MOZ_ASSERT(IsValid());
+bool TextureClient::BorrowMappedYCbCrData(MappedYCbCrTextureData& aMap,
+                                          RefPtr<ShmemHolder>& aShmemHolder) {
+  MOZ_ASSERT(IsLocked());
+  // Acquire the mapping and its owner together, before Destroy() can detach
+  // mData. Do not return borrowed shmem pointers without their keep-alive.
+  MutexAutoLock lock(mMutex);
+  aShmemHolder = nullptr;
+  if (!mData || !mData->BorrowMappedYCbCrData(aMap)) {
+    return false;
+  }
+  if (auto* bufferData = mData->AsBufferTextureData()) {
+    aShmemHolder = bufferData->GetShmemHolder();
+  }
+  return true;
+}
 
+bool TextureClient::ToSurfaceDescriptor(SurfaceDescriptor& aOutDescriptor) {
+  MutexAutoLock lock(mMutex);
   return mData ? mData->Serialize(aOutDescriptor) : false;
 }
 
@@ -1029,19 +1116,12 @@ already_AddRefed<TextureClient> TextureClient::AsTextureClient(
 
   TextureChild* tc = static_cast<TextureChild*>(actor);
 
-  tc->Lock();
-
-  // Since TextureClient may be destroyed asynchronously with respect to its
-  // IPDL actor, we must acquire a reference within a lock. The mDestroyed bit
-  // tells us whether or not the main thread has disconnected the TextureClient
-  // from its actor.
-  if (tc->mDestroyed) {
-    tc->Unlock();
+  // Serialize weak-reference acquisition with TextureClient::Destroy().
+  MutexAutoLock lock(tc->mClientLock);
+  if (tc->mDestroyed || !tc->mTextureClient) {
     return nullptr;
   }
-
-  RefPtr<TextureClient> texture = tc->mTextureClient;
-  tc->Unlock();
+  RefPtr<TextureClient> texture = tc->mTextureClient->TryAddRef();
 
   return texture.forget();
 }
@@ -1075,6 +1155,8 @@ void TextureClient::RecycleTexture(TextureFlags aFlags) {
 }
 
 void TextureClient::SetAddedToCompositableClient() {
+  MOZ_ASSERT(mAllocator && mAllocator->GetThread() &&
+             mAllocator->GetThread()->IsOnCurrentThread());
   if (!mAddedToCompositableClient) {
     mAddedToCompositableClient = true;
     if (!(GetFlags() & TextureFlags::RECYCLE)) {
@@ -1108,6 +1190,8 @@ static void CancelTextureClientNotifyNotUsed(uint64_t aTextureId,
 }
 
 void TextureClient::CancelWaitForNotifyNotUsed() {
+  MOZ_ASSERT(mAllocator && mAllocator->GetThread() &&
+             mAllocator->GetThread()->IsOnCurrentThread());
   if (GetFlags() & TextureFlags::RECYCLE) {
     CancelTextureClientNotifyNotUsed(mSerial, GetAllocator());
     return;
@@ -1134,6 +1218,7 @@ void TextureClient::SetRecycleAllocator(
 bool TextureClient::InitIPDLActor(CompositableForwarder* aForwarder) {
   RefPtr<TextureForwarder> textureFwd = aForwarder->GetTextureForwarder();
   MOZ_ASSERT(aForwarder && textureFwd->GetThread() == mAllocator->GetThread());
+  MOZ_ASSERT(mAllocator->GetThread()->IsOnCurrentThread());
 
   if (mActor && !mActor->CanSend()) {
     return false;
@@ -1184,7 +1269,7 @@ bool TextureClient::InitIPDLActor(CompositableForwarder* aForwarder) {
     MutexAutoLock lock(mMutex);
     EnsureHasReadLock();
     if (mReadLock) {
-      mReadLock->Serialize(readLockDescriptor, GetAllocator()->GetParentPid());
+      mReadLock->Serialize(readLockDescriptor);
     }
   }
 
@@ -1202,18 +1287,42 @@ bool TextureClient::InitIPDLActor(CompositableForwarder* aForwarder) {
     return false;
   }
 
-  mActor = actor.forget().downcast<TextureChild>();
-  mActor->mCompositableForwarder = aForwarder;
-  mActor->mTextureForwarder = textureFwd;
-  mActor->mTextureClient = this;
-
-  // If the TextureClient is already locked, we have to lock TextureChild's
-  // mutex since it will be unlocked in TextureClient::Unlock.
-  if (mIsLocked) {
-    LockActor();
+  // Initialize the new actor before assigning it to mActor.
+  RefPtr<TextureChild> newActor = actor.forget().downcast<TextureChild>();
+  newActor->mCompositableForwarder = aForwarder;
+  newActor->mTextureForwarder = textureFwd;
+  newActor->mUsesImageBridge = textureFwd->UsesImageBridge();
+  {
+    MutexAutoLock lock(newActor->mClientLock);
+    newActor->mTextureClient = this;
   }
 
-  return mActor->CanSend();
+  // Assign the initialized actor to mActor only if the client is active.
+  // Assigning the actor to mActor does not acquire its lock.
+  bool destroyNewActor = false;
+  {
+    MutexAutoLock lock(mMutex);
+    if (mActorDestroying) {
+      destroyNewActor = true;
+    } else {
+      mActor = newActor;
+    }
+  }
+  if (destroyNewActor) {
+    // The actor was not assigned to mActor; clear its client association and
+    // dispose of it through the normal allocator path.
+    {
+      MutexAutoLock lock(newActor->mClientLock);
+      newActor->mTextureClient = nullptr;
+      newActor->mDestroyed = true;
+    }
+    TextureDeallocParams params;
+    params.actor = std::move(newActor);
+    params.allocator = mAllocator;
+    DeallocateTextureClient(params);
+    return false;
+  }
+  return newActor->CanSend();
 }
 
 bool TextureClient::InitIPDLActor(KnowsCompositor* aKnowsCompositor,
@@ -1221,6 +1330,7 @@ bool TextureClient::InitIPDLActor(KnowsCompositor* aKnowsCompositor,
   RefPtr<TextureForwarder> textureFwd = aKnowsCompositor->GetTextureForwarder();
   MOZ_ASSERT(aKnowsCompositor &&
              textureFwd->GetThread() == mAllocator->GetThread());
+  MOZ_ASSERT(mAllocator->GetThread()->IsOnCurrentThread());
   if (mActor && !mActor->mDestroyed) {
     CompositableForwarder* currentFwd = mActor->mCompositableForwarder;
 
@@ -1254,7 +1364,7 @@ bool TextureClient::InitIPDLActor(KnowsCompositor* aKnowsCompositor,
     MutexAutoLock lock(mMutex);
     EnsureHasReadLock();
     if (mReadLock) {
-      mReadLock->Serialize(readLockDescriptor, GetAllocator()->GetParentPid());
+      mReadLock->Serialize(readLockDescriptor);
     }
   }
 
@@ -1271,20 +1381,48 @@ bool TextureClient::InitIPDLActor(KnowsCompositor* aKnowsCompositor,
     return false;
   }
 
-  mActor = actor.forget().downcast<TextureChild>();
-  mActor->mTextureForwarder = textureFwd;
-  mActor->mTextureClient = this;
-
-  // If the TextureClient is already locked, we have to lock TextureChild's
-  // mutex since it will be unlocked in TextureClient::Unlock.
-  if (mIsLocked) {
-    LockActor();
+  // Initialize the new actor before assigning it to mActor.
+  RefPtr<TextureChild> newActor = actor.forget().downcast<TextureChild>();
+  newActor->mTextureForwarder = textureFwd;
+  newActor->mUsesImageBridge = textureFwd->UsesImageBridge();
+  {
+    MutexAutoLock lock(newActor->mClientLock);
+    newActor->mTextureClient = this;
   }
 
-  return mActor->CanSend();
+  // Assign the initialized actor to mActor only if the client is active.
+  // Assigning the actor to mActor does not acquire its lock.
+  bool destroyNewActor = false;
+  {
+    MutexAutoLock lock(mMutex);
+    if (mActorDestroying) {
+      destroyNewActor = true;
+    } else {
+      mActor = newActor;
+    }
+  }
+  if (destroyNewActor) {
+    // The actor was not assigned to mActor; clear its client association and
+    // dispose of it through the normal allocator path.
+    {
+      MutexAutoLock lock(newActor->mClientLock);
+      newActor->mTextureClient = nullptr;
+      newActor->mDestroyed = true;
+    }
+    TextureDeallocParams params;
+    params.actor = std::move(newActor);
+    params.allocator = mAllocator;
+    DeallocateTextureClient(params);
+    return false;
+  }
+  return newActor->CanSend();
 }
 
-PTextureChild* TextureClient::GetIPDLActor() { return mActor; }
+PTextureChild* TextureClient::GetIPDLActor() {
+  MOZ_ASSERT(mAllocator && mAllocator->GetThread() &&
+             mAllocator->GetThread()->IsOnCurrentThread());
+  return mActor;
+}
 
 // static
 already_AddRefed<TextureClient> TextureClient::CreateForDrawing(
@@ -1518,12 +1656,12 @@ void TextureClient::GetSurfaceDescriptorRemoteDecoder(
     SurfaceDescriptorRemoteDecoder* const aOutDesc) {
   const auto handle = GetSerial();
 
-  RemoteDecoderVideoSubDescriptor subDesc = null_t();
   MOZ_RELEASE_ASSERT(mData);
-  mData->GetSubDescriptor(&subDesc);
+
+  auto videoType = mData->GetRemoteDecoderVideoType();
 
   *aOutDesc = SurfaceDescriptorRemoteDecoder(
-      handle, std::move(subDesc), Nothing(),
+      handle, videoType, Nothing(),
       SurfaceDescriptorRemoteDecoderId::GetNext());
 }
 
@@ -1543,7 +1681,7 @@ class MemoryTextureReadLock : public NonBlockingTextureReadLock {
 
   bool IsValid() const override { return true; };
 
-  bool Serialize(ReadLockDescriptor& aOutput, base::ProcessId aOther) override;
+  bool Serialize(ReadLockDescriptor& aOutput) override;
 
   Atomic<int32_t> mReadCount;
 };
@@ -1576,7 +1714,7 @@ class ShmemTextureReadLock : public NonBlockingTextureReadLock {
 
   LockType GetType() override { return TYPE_NONBLOCKING_SHMEM; }
 
-  bool Serialize(ReadLockDescriptor& aOutput, base::ProcessId aOther) override;
+  bool Serialize(ReadLockDescriptor& aOutput) override;
 
   mozilla::layers::ShmemSection& GetShmemSection() { return mShmemSection; }
 
@@ -1626,7 +1764,7 @@ class CrossProcessSemaphoreReadLock : public TextureReadLock {
   }
   bool IsValid() const override { return !!mSemaphore; }
 
-  bool Serialize(ReadLockDescriptor& aOutput, base::ProcessId aOther) override;
+  bool Serialize(ReadLockDescriptor& aOutput) override;
 
   LockType GetType() override { return TYPE_CROSS_PROCESS_SEMAPHORE; }
 
@@ -1705,8 +1843,7 @@ MemoryTextureReadLock::~MemoryTextureReadLock() {
   MOZ_COUNT_DTOR(MemoryTextureReadLock);
 }
 
-bool MemoryTextureReadLock::Serialize(ReadLockDescriptor& aOutput,
-                                      base::ProcessId aOther) {
+bool MemoryTextureReadLock::Serialize(ReadLockDescriptor& aOutput) {
   // AddRef here and Release when receiving on the host side to make sure the
   // reference count doesn't go to zero before the host receives the message.
   // see TextureReadLock::Deserialize
@@ -1752,8 +1889,7 @@ ShmemTextureReadLock::~ShmemTextureReadLock() {
   MOZ_COUNT_DTOR(ShmemTextureReadLock);
 }
 
-bool ShmemTextureReadLock::Serialize(ReadLockDescriptor& aOutput,
-                                     base::ProcessId aOther) {
+bool ShmemTextureReadLock::Serialize(ReadLockDescriptor& aOutput) {
   aOutput = ReadLockDescriptor(UntrustedShmemSection(
       Shmem(mShmemSection.shmem()), std::move(mShmemSection.offset()),
       std::move(mShmemSection.size())));
@@ -1818,8 +1954,7 @@ int32_t ShmemTextureReadLock::GetReadCount() {
   return info->readCount;
 }
 
-bool CrossProcessSemaphoreReadLock::Serialize(ReadLockDescriptor& aOutput,
-                                              base::ProcessId aOther) {
+bool CrossProcessSemaphoreReadLock::Serialize(ReadLockDescriptor& aOutput) {
   if (!mShared && IsValid()) {
     aOutput = ReadLockDescriptor(
         CrossProcessSemaphoreDescriptor(mSemaphore->CloneHandle()));
@@ -1848,6 +1983,11 @@ bool UpdateYCbCrTextureClient(TextureClient* aTexture,
   MOZ_ASSERT(aTexture->IsValid());
   MOZ_ASSERT(aData.mCbSkip == aData.mCrSkip);
 
+  const auto sizes = aData.GetPlaneSizes();
+  if (!sizes) {
+    return false;
+  }
+
   MappedYCbCrTextureData mapped;
   if (!aTexture->BorrowMappedYCbCrData(mapped)) {
     NS_WARNING("Failed to extract YCbCr info!");
@@ -1858,17 +1998,17 @@ bool UpdateYCbCrTextureClient(TextureClient* aTexture,
       BytesPerPixel(SurfaceFormatForColorDepth(aData.mColorDepth));
   MappedYCbCrTextureData srcData;
   srcData.y.data = aData.mYChannel;
-  srcData.y.size = aData.YDataSize();
+  srcData.y.size = sizes->mY;
   srcData.y.stride = aData.mYStride;
   srcData.y.skip = aData.mYSkip;
   srcData.y.bytesPerPixel = bytesPerPixel;
   srcData.cb.data = aData.mCbChannel;
-  srcData.cb.size = aData.CbCrDataSize();
+  srcData.cb.size = sizes->mCbCr;
   srcData.cb.stride = aData.mCbCrStride;
   srcData.cb.skip = aData.mCbSkip;
   srcData.cb.bytesPerPixel = bytesPerPixel;
   srcData.cr.data = aData.mCrChannel;
-  srcData.cr.size = aData.CbCrDataSize();
+  srcData.cr.size = sizes->mCbCr;
   srcData.cr.stride = aData.mCbCrStride;
   srcData.cr.skip = aData.mCrSkip;
   srcData.cr.bytesPerPixel = bytesPerPixel;
@@ -1918,34 +2058,50 @@ static void copyData(PixelDataType* aDst,
 }
 
 bool MappedYCbCrChannelData::CopyInto(MappedYCbCrChannelData& aDst) {
-  if (!data || !aDst.data || size != aDst.size) {
+  if (!data || !aDst.data || size != aDst.size || size.IsEmpty()) {
     return false;
   }
 
-  if (stride == aDst.stride && skip == aDst.skip) {
-    // fast path!
-    // We assume that the padding in the destination is there for alignment
-    // purposes and doesn't contain useful data.
-    memcpy(aDst.data, data, stride * size.height);
-    return true;
+  CheckedInt32 rowBytes(size.width);
+  rowBytes *= bytesPerPixel;
+  if (!rowBytes.isValid() || rowBytes.value() > stride ||
+      rowBytes.value() > aDst.stride) {
+    return false;
   }
 
   if (aDst.skip == 0 && skip == 0) {
-    // fast-ish path
-    for (int32_t i = 0; i < size.height; ++i) {
-      memcpy(aDst.data + i * aDst.stride, data + i * stride,
-             size.width * bytesPerPixel);
+    if (stride == aDst.stride) {
+      // fast path
+      CheckedInt<size_t> length =
+          CheckedInt<size_t>(stride) * (size.height - 1);
+      length += rowBytes.value();
+      if (!length.isValid()) {
+        return false;
+      }
+      memcpy(aDst.data, data, length.value());
+    } else {
+      // fast-ish path
+      for (int32_t i = 0; i < size.height; ++i) {
+        memcpy(aDst.data + i * aDst.stride, data + i * stride,
+               rowBytes.value());
+      }
     }
-    return true;
+  } else {
+    MOZ_ASSERT(bytesPerPixel == 1 || bytesPerPixel == 2);
+    // slow path
+    if (bytesPerPixel == 1) {
+      copyData(aDst.data, aDst, data, *this);
+    } else if (bytesPerPixel == 2) {
+      copyData(reinterpret_cast<uint16_t*>(aDst.data), aDst,
+               reinterpret_cast<uint16_t*>(data), *this);
+    }
   }
 
-  MOZ_ASSERT(bytesPerPixel == 1 || bytesPerPixel == 2);
-  // slow path
-  if (bytesPerPixel == 1) {
-    copyData(aDst.data, aDst, data, *this);
-  } else if (bytesPerPixel == 2) {
-    copyData(reinterpret_cast<uint16_t*>(aDst.data), aDst,
-             reinterpret_cast<uint16_t*>(data), *this);
+  if (aDst.skip == 0 && rowBytes.value() < aDst.stride) {
+    for (int32_t i = 0; i < size.height; ++i) {
+      memset(aDst.data + size_t(i) * aDst.stride + rowBytes.value(), 0,
+             aDst.stride - rowBytes.value());
+    }
   }
   return true;
 }

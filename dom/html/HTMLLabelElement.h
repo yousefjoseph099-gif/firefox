@@ -38,12 +38,16 @@ class HTMLLabelElement final : public nsGenericHTMLElement {
   }
   nsGenericHTMLElement* GetControlForBindings() const;
 
+  nsChangeHint GetAttributeChangeHint(const nsAtom* aAttribute,
+                                      AttrModType aModType) const override;
+
   using nsGenericHTMLElement::Focus;
   virtual void Focus(const FocusOptions& aOptions,
                      const mozilla::dom::CallerType aCallerType,
                      ErrorResult& aError) override;
 
   // nsIContent
+  virtual void GetEventTargetParent(EventChainPreVisitor& aVisitor) override;
   MOZ_CAN_RUN_SCRIPT_BOUNDARY
   virtual nsresult PostHandleEvent(EventChainPostVisitor& aVisitor) override;
   MOZ_CAN_RUN_SCRIPT

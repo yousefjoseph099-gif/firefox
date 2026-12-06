@@ -5,6 +5,7 @@
 //! A cache from rule node to computed values, in order to cache reset
 //! properties.
 
+use crate::FxHashMap;
 use crate::computed_value_flags::ComputedValueFlags;
 use crate::context::CascadeInputs;
 use crate::logical_geometry::WritingMode;
@@ -14,9 +15,9 @@ use crate::selector_parser::PseudoElement;
 use crate::shared_lock::StylesheetGuards;
 use crate::values::computed::{Context, NonNegativeLength};
 use crate::values::specified::color::ColorSchemeFlags;
-use rustc_hash::FxHashMap;
 use servo_arc::Arc;
 use smallvec::SmallVec;
+use style_traits::dom::OpaqueNode;
 
 /// The conditions for caching and matching a style in the rule cache.
 #[derive(Clone, Debug, Default)]
@@ -26,25 +27,32 @@ pub struct RuleCacheConditions {
     line_height: Option<NonNegativeLength>,
     writing_mode: Option<WritingMode>,
     color_scheme: Option<ColorSchemeFlags>,
+    sibling_count_parent: Option<OpaqueNode>,
 }
 
 impl RuleCacheConditions {
     /// Sets the style as depending in the font-size value.
     pub fn set_font_size_dependency(&mut self, font_size: NonNegativeLength) {
-        debug_assert!(self.font_size.map_or(true, |f| f == font_size));
+        debug_assert!(self.font_size.is_none_or(|f| f == font_size));
         self.font_size = Some(font_size);
     }
 
     /// Sets the style as depending in the line-height value.
     pub fn set_line_height_dependency(&mut self, line_height: NonNegativeLength) {
-        debug_assert!(self.line_height.map_or(true, |l| l == line_height));
+        debug_assert!(self.line_height.is_none_or(|l| l == line_height));
         self.line_height = Some(line_height);
     }
 
     /// Sets the style as depending in the color-scheme property value.
     pub fn set_color_scheme_dependency(&mut self, color_scheme: ColorSchemeFlags) {
-        debug_assert!(self.color_scheme.map_or(true, |cs| cs == color_scheme));
+        debug_assert!(self.color_scheme.is_none_or(|cs| cs == color_scheme));
         self.color_scheme = Some(color_scheme);
+    }
+
+    /// Sets the style as depending on sharing a common parent, for `sibling-count()`.
+    pub fn set_sibling_count_parent_dependency(&mut self, parent: OpaqueNode) {
+        debug_assert!(self.sibling_count_parent.is_none_or(|n| n == parent));
+        self.sibling_count_parent = Some(parent);
     }
 
     /// Sets the style as uncacheable.
@@ -54,7 +62,7 @@ impl RuleCacheConditions {
 
     /// Sets the style as depending in the writing-mode value `writing_mode`.
     pub fn set_writing_mode_dependency(&mut self, writing_mode: WritingMode) {
-        debug_assert!(self.writing_mode.map_or(true, |wm| wm == writing_mode));
+        debug_assert!(self.writing_mode.is_none_or(|wm| wm == writing_mode));
         self.writing_mode = Some(writing_mode);
     }
 
@@ -70,11 +78,17 @@ struct CachedConditions {
     line_height: Option<NonNegativeLength>,
     color_scheme: Option<ColorSchemeFlags>,
     writing_mode: Option<WritingMode>,
+    sibling_count_parent: Option<OpaqueNode>,
 }
 
 impl CachedConditions {
     /// Returns whether `style` matches the conditions.
-    fn matches(&self, cached_style: &ComputedValues, style: &StyleBuilder) -> bool {
+    fn matches(
+        &self,
+        cached_style: &ComputedValues,
+        style: &StyleBuilder,
+        parent: Option<OpaqueNode>,
+    ) -> bool {
         if cached_style.effective_zoom != style.effective_zoom {
             return false;
         }
@@ -89,17 +103,17 @@ impl CachedConditions {
             return false;
         }
 
-        if let Some(fs) = self.font_size {
-            if style.get_font().clone_font_size().computed_size != fs {
-                return false;
-            }
+        if let Some(fs) = self.font_size
+            && style.get_font().slow_clone_font_size().computed_size != fs
+        {
+            return false;
         }
 
         if let Some(lh) = self.line_height {
             let new_line_height =
                 style
                     .device
-                    .calc_line_height(&style.get_font(), style.writing_mode, None);
+                    .calc_line_height(style.get_font(), style.writing_mode, None);
             if new_line_height != lh {
                 return false;
             }
@@ -116,6 +130,11 @@ impl CachedConditions {
             return false;
         }
 
+        if self.sibling_count_parent.is_some() && self.sibling_count_parent != parent {
+            // Assuming here that `sibling-count()` with no parent is uncacheable here.
+            return false;
+        }
+
         true
     }
 }
@@ -124,6 +143,12 @@ impl CachedConditions {
 pub struct RuleCache {
     // FIXME(emilio): Consider using LRUCache or something like that?
     map: FxHashMap<StrongRuleNode, SmallVec<[(CachedConditions, Arc<ComputedValues>); 1]>>,
+}
+
+impl Default for RuleCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RuleCache {
@@ -179,8 +204,7 @@ impl RuleCache {
         if context
             .builder
             .pseudo
-            .and_then(|p| p.property_restriction())
-            .is_some()
+            .is_some_and(|p| !p.property_restriction().is_empty())
         {
             return None;
         }
@@ -197,8 +221,8 @@ impl RuleCache {
         let rules = Self::get_rule_node_for_cache(guards, rules)?;
         let cached_values = self.map.get(rules)?;
 
-        for &(ref conditions, ref values) in cached_values.iter() {
-            if conditions.matches(values, &context.builder) {
+        for (conditions, values) in cached_values.iter() {
+            if conditions.matches(values, &context.builder, context.parent_node()) {
                 debug!("Using cached reset style with conditions {:?}", conditions);
                 return Some(&**values);
             }
@@ -224,7 +248,7 @@ impl RuleCache {
         // A pseudo-element with property restrictions can result in different computed values if
         // it's also used for a non-pseudo.
         // TODO: we could consider inserting them and just checking the builder like we do for zoom.
-        if pseudo.and_then(|p| p.property_restriction()).is_some() {
+        if pseudo.is_some_and(|p| !p.property_restriction().is_empty()) {
             return false;
         }
 
@@ -251,6 +275,7 @@ impl RuleCache {
             font_size: conditions.font_size,
             line_height: conditions.line_height,
             color_scheme: conditions.color_scheme,
+            sibling_count_parent: conditions.sibling_count_parent,
         };
         self.map
             .entry(rules)

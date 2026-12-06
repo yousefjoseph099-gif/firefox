@@ -38,6 +38,7 @@ import org.mozilla.geckoview.WebExtension.InvalidMetaDataException;
  */
 public class WebExtensionController {
   private static final String LOGTAG = "WebExtension";
+  private static final boolean DEBUG = false;
 
   private AddonManagerDelegate mAddonManagerDelegate;
   private ExtensionProcessDelegate mExtensionProcessDelegate;
@@ -143,15 +144,17 @@ public class WebExtensionController {
 
   /* package */ void releasePendingMessages(
       final WebExtension extension, final String nativeApp, final GeckoSession session) {
-    Log.i(
-        LOGTAG,
-        "releasePendingMessages:"
-            + " extension="
-            + extension.id
-            + " nativeApp="
-            + nativeApp
-            + " session="
-            + session);
+    if (DEBUG) {
+      Log.i(
+          LOGTAG,
+          "releasePendingMessages:"
+              + " extension="
+              + extension.id
+              + " nativeApp="
+              + nativeApp
+              + " session="
+              + session);
+    }
     final List<Message> messages =
         mPendingMessages.remove(new MessageRecipient(nativeApp, extension.id, session));
     if (messages == null) {
@@ -352,7 +355,7 @@ public class WebExtensionController {
      * @param extension The {@link WebExtension} that is being disabled.
      */
     @UiThread
-    default void onDisabling(@NonNull WebExtension extension) {}
+    default void onDisabling(@NonNull final WebExtension extension) {}
 
     /**
      * Called whenever optional permissions of an extension have changed.
@@ -360,7 +363,7 @@ public class WebExtensionController {
      * @param extension The {@link WebExtension} that has optional permissions changed.
      */
     @UiThread
-    default void onOptionalPermissionsChanged(@NonNull WebExtension extension) {}
+    default void onOptionalPermissionsChanged(@NonNull final WebExtension extension) {}
 
     /**
      * Called whenever an extension has been disabled.
@@ -447,7 +450,8 @@ public class WebExtensionController {
   }
 
   /**
-   * @return the current {@link PromptDelegate} instance.
+   * {@return the current {@link PromptDelegate} instance}
+   *
    * @see PromptDelegate
    */
   @UiThread
@@ -681,9 +685,9 @@ public class WebExtensionController {
    *
    * <p>When calling this method, the GeckoView library will download the extension, validate its
    * manifest and signature, and give you an opportunity to verify its permissions through {@link
-   * PromptDelegate#installPromptRequest(GeckoBundle, EventCallback)}, you can use this method to
-   * prompt the user if appropriate. If you are looking to provide an {@link InstallationMethod},
-   * please use {@link WebExtensionController#install(String, String)}
+   * PromptDelegate#onInstallPromptRequest}, you can use this method to prompt the user if
+   * appropriate. If you are looking to provide an {@link InstallationMethod}, please use {@link
+   * WebExtensionController#install(String, String)}
    *
    * @param uri URI to the extension's <code>.xpi</code> package. This can be a remote <code>https:
    *     </code> URI or a local <code>file:</code> or <code>resource:</code> URI. Note: the app
@@ -696,7 +700,7 @@ public class WebExtensionController {
    *     exceptionally with a {@link WebExtension.InstallException InstallException} that will
    *     contain the relevant error code in {@link WebExtension.InstallException#code
    *     InstallException#code}.
-   * @see PromptDelegate#installPromptRequest
+   * @see PromptDelegate#onInstallPromptRequest
    * @see WebExtension.InstallException.ErrorCodes
    * @see WebExtension#metaData
    */
@@ -916,6 +920,13 @@ public class WebExtensionController {
    * {@link #disable}.
    */
   public static class EnableSource {
+    /**
+     * @deprecated Not meant to be instantiated. This constructor will become private.
+     */
+    @Deprecated
+    @DeprecationSchedule(id = "private-api-constructors", version = 167)
+    public EnableSource() {}
+
     /** Action has been requested by the user. */
     public static final int USER = 1;
 
@@ -1020,7 +1031,7 @@ public class WebExtensionController {
    * the web extension's manifest property <a
    * href="https://extensionworkshop.com/documentation/manage/updating-your-extension/">browser_specific_settings.gecko.update_url</a>.
    * If an update is found it will be downloaded and installed. If the extension needs any new
-   * permissions the {@link PromptDelegate#updatePrompt} will be triggered.
+   * permissions the {@link PromptDelegate#onUpdatePrompt} will be triggered.
    *
    * <p>More information about the update manifest format is available <a
    * href="https://extensionworkshop.com/documentation/manage/updating-your-extension/#manifest-structure">here</a>.
@@ -1029,8 +1040,8 @@ public class WebExtensionController {
    * @return A {@link GeckoResult} that will complete when the update process finishes. If an update
    *     is found and installed successfully, the GeckoResult will return the updated {@link
    *     WebExtension}. If no update is available, null will be returned. If the updated extension
-   *     requires new permissions, the {@link PromptDelegate#installPromptRequest} will be called.
-   * @see PromptDelegate#updatePrompt
+   *     requires new permissions, the {@link PromptDelegate#onUpdatePrompt} will be called.
+   * @see PromptDelegate#onUpdatePrompt
    */
   @HandlerThread
   @NonNull
@@ -1074,7 +1085,7 @@ public class WebExtensionController {
       final GeckoSession session) {
     final Message message = new Message(event, bundle, callback, session);
 
-    Log.d(LOGTAG, "handleMessage " + event);
+    if (DEBUG) Log.d(LOGTAG, "handleMessage " + event);
 
     try {
       if ("GeckoView:WebExtension:InstallPrompt".equals(event)) {

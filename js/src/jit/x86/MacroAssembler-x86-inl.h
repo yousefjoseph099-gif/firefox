@@ -7,6 +7,8 @@
 
 #include "jit/x86/MacroAssembler-x86.h"
 
+#include "mozilla/Casting.h"
+
 #include "jit/x86-shared/MacroAssembler-x86-shared-inl.h"
 
 namespace js {
@@ -118,6 +120,10 @@ void MacroAssembler::load32SignExtendToPtr(const Address& src, Register dest) {
   load32(src, dest);
 }
 
+void MacroAssembler::load32ZeroExtendToPtr(const Address& src, Register dest) {
+  load32(src, dest);
+}
+
 // ===============================================================
 // Logical functions
 
@@ -200,6 +206,13 @@ void MacroAssembler::xorPtr(Imm32 imm, Register src, Register dest) {
     movl(src, dest);
   }
   xorl(imm, dest);
+}
+
+void MacroAssembler::andNot64(Register64 lhs, Register64 rhs, Register64 dest) {
+  MOZ_ASSERT(dest.low != rhs.high);
+  MOZ_ASSERT(dest.low != lhs.high);
+  andNot32(lhs.low, rhs.low, dest.low);
+  andNot32(lhs.high, rhs.high, dest.high);
 }
 
 // ===============================================================
@@ -1138,6 +1151,12 @@ void MacroAssembler::branchTestMagic(Condition cond, const BaseIndex& valaddr,
   bind(&notMagic);
 }
 
+void MacroAssembler::branchTestNullOrUndefined(Condition cond,
+                                               const ValueOperand& value,
+                                               Label* label) {
+  branchTestNullOrUndefined(cond, value.typeReg(), label);
+}
+
 template <typename T>
 void MacroAssembler::branchTestValue(Condition cond, const T& lhs,
                                      const ValueOperand& rhs, Label* label) {
@@ -1442,21 +1461,25 @@ void MacroAssembler::maxPtr(Register lhs, ImmWord rhs, Register dest) {
 //}}} check_macroassembler_style
 // ===============================================================
 
-// Note: this function clobbers the source register.
 void MacroAssemblerX86::convertUInt32ToDouble(Register src,
                                               FloatRegister dest) {
-  // src is [0, 2^32-1]
-  subl(Imm32(0x80000000), src);
+  // Move |src| from GPR to xmm register. This zeroes the upper bits of |dest|.
+  vmovd(src, dest);
 
-  // Now src is [-2^31, 2^31-1] - int range, but not the same value.
-  convertInt32ToDouble(src, dest);
+  // Bitwise-or 0x1p52 into |dest| to compute `0x1p52 + double(src)`.
+  //
+  // Setting any bits in the significand component will yield an integral
+  // number, because 0x1p52 doesn't have any bits available to represent
+  // fractional digits. The upper lane of |dest| stays zeroed.
+  const int64_t exponent[2] = {mozilla::BitwiseCast<int64_t>(0x1p52), 0};
+  SimdConstant c = SimdConstant::CreateX2(exponent);
+  vporSimd128(c, dest, dest);
 
-  // dest is now a double with the int range.
-  // correct the double value by adding 0x80000000.
-  asMasm().addConstantDouble(2147483648.0, dest);
+  // Subtract `0x1p52` to obtain `double(src)`. The upper lane of |dest| stays
+  // cleared (`+0.0 - +0.0`).
+  vsubpdSimd128(c, dest, dest);
 }
 
-// Note: this function clobbers the source register.
 void MacroAssemblerX86::convertUInt32ToFloat32(Register src,
                                                FloatRegister dest) {
   convertUInt32ToDouble(src, dest);

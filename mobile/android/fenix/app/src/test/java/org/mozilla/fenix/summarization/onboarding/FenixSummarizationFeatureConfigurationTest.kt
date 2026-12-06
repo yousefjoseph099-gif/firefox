@@ -24,14 +24,14 @@ class FenixSummarizationFeatureConfigurationTest {
     private lateinit var discoverySettings: FenixSummarizationFeatureConfiguration
     private lateinit var settingsBinding: FakeSummarizationSettingsBinding
 
-    private class FakeSummarizationSettingsBinding() : SummarizationSettingsBinding {
-        val _isFeatureEnabled = MutableStateFlow(false)
-        val _isGestureEnabled = MutableStateFlow(false)
-        val _shakeSensitivity = MutableStateFlow(ShakeSensitivity.Medium)
+    private class FakeSummarizationSettingsBinding : SummarizationSettingsBinding {
+        val isFeatureEnabledFlow = MutableStateFlow(false)
+        val isGestureEnabledFlow = MutableStateFlow(false)
+        val shakeSensitivityFlow = MutableStateFlow(ShakeSensitivity.Medium)
 
-        override val isFeatureEnabled: StateFlow<Boolean> = _isFeatureEnabled
-        override val isGestureEnabled: StateFlow<Boolean> = _isGestureEnabled
-        override val shakeSensitivity: StateFlow<ShakeSensitivity> = _shakeSensitivity
+        override val isFeatureEnabled: StateFlow<Boolean> = isFeatureEnabledFlow
+        override val isGestureEnabled: StateFlow<Boolean> = isGestureEnabledFlow
+        override val shakeSensitivity: StateFlow<ShakeSensitivity> = shakeSensitivityFlow
     }
 
     @Before
@@ -51,48 +51,29 @@ class FenixSummarizationFeatureConfigurationTest {
     }
 
     @Test
-    fun `menu item is visible if the feature flag is enabled and the feature itself is turned on`() {
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+    fun `menu item is visible if the feature is enabled`() {
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         assertTrue(
-            "Menu item should be visible if the feature flag is enabled and the feature itself is turned on",
+            "Menu item should be visible if the feature is enabled",
             discoverySettings.showMenuItem,
         )
     }
 
     @Test
-    fun `menu item is not visible if the feature flag is enabled and the feature itself is not enabled`() {
-        // GIVEN the feature flag is enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-
-        // AND the feature is not enabled
-        settingsBinding._isFeatureEnabled.value = false
+    fun `menu item is not visible if the feature is not enabled`() {
+        // GIVEN the feature is not enabled
+        settingsBinding.isFeatureEnabledFlow.value = false
 
         assertFalse(
-            "Menu item should not be visible if the feature flag is enabled and the feature itself is not enabled",
-            discoverySettings.showMenuItem,
-        )
-    }
-
-    @Test
-    fun `menu item is not visible if the feature flag is not enabled`() {
-        // GIVEN the feature flag is not enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = false
-
-        // AND the feature is somehow left enabled
-        settingsBinding._isFeatureEnabled.value = true
-
-        assertFalse(
-            "Menu item should not be visible if the feature flag is not enabled",
+            "Menu item should not be visible if the feature is not enabled",
             discoverySettings.showMenuItem,
         )
     }
 
     @Test
     fun `menu item is highlighted after menu item is exposed once`() {
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         // menu item is exposed once
         discoverySettings.cacheDiscoveryEvent(SummarizeDiscoveryEvent.MenuItemExposure)
@@ -105,9 +86,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `menu item is not highlighted after menu item is exposed the second time`() {
-        // Given both the feature flag and feature are enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        // GIVEN the feature is enabled
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         // WHEN menu item is exposed twice
         discoverySettings.cacheDiscoveryEvent(SummarizeDiscoveryEvent.MenuItemExposure)
@@ -121,11 +101,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `menu item is not highlighted if the feature is not enabled`() {
-        // GIVEN the feature flag is enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-
-        // AND the feature is not enabled
-        settingsBinding._isFeatureEnabled.value = false
+        // GIVEN the feature is not enabled
+        settingsBinding.isFeatureEnabledFlow.value = false
 
         assertFalse(
             "Menu item should not be highlighted if the feature is not enabled",
@@ -134,40 +111,9 @@ class FenixSummarizationFeatureConfigurationTest {
     }
 
     @Test
-    fun `menu item is not highlighted if the feature flag is not enabled`() {
-        // GIVEN the feature flag is NOT enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = false
-
-        // GIVEN the feature is somehow enabled
-        settingsBinding._isFeatureEnabled.value = true
-
-        assertFalse(
-            "Menu item should not be highlighted if the feature flag is not enabled",
-            discoverySettings.shouldHighlightMenuItem,
-        )
-    }
-
-    @Test
-    fun `menu overflow is not highlighted if the feature flag is not enabled`() {
-        // GIVEN the feature flag is NOT enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = false
-
-        // GIVEN the feature is somehow enabled
-        settingsBinding._isFeatureEnabled.value = true
-
-        assertFalse(
-            "Menu overflow should not be highlighted if the feature flag is not enabled",
-            discoverySettings.shouldHighlightOverflowMenuItem,
-        )
-    }
-
-    @Test
     fun `menu overflow is not highlighted if the feature is not enabled`() {
-        // GIVEN the feature flag is enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-
         // GIVEN the feature is NOT enabled
-        settingsBinding._isFeatureEnabled.value = false
+        settingsBinding.isFeatureEnabledFlow.value = false
 
         assertFalse(
             "Menu overflow should not be highlighted if the feature is not enabled",
@@ -177,9 +123,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `menu overflow is highlighted if the overflow menu item is not interacted with at all`() {
-        // GIVEN the feature flag fully available
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        // GIVEN the feature is enabled
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         assertTrue(
             "Menu overflow should be highlighted after the overflow menu item is not interacted with",
@@ -189,9 +134,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `menu overflow is not highlighted after the overflow menu item is interacted with once`() {
-        // GIVEN the feature flag fully available
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        // GIVEN the feature is enabled
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         // WHEN the overflow menu item is interacted with
         discoverySettings.cacheDiscoveryEvent(SummarizeDiscoveryEvent.MenuOverflowInteraction)
@@ -204,9 +148,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `menu overflow interaction does not get recorded if it is already more than one time`() {
-        // GIVEN the feature flag fully available
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        // GIVEN the feature is enabled
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         // WHEN the overflow menu item is interacted with multiple times
         repeat(10) {
@@ -223,9 +166,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `menu item exposure does not get recorded if it is already more than two times`() {
-        // GIVEN the feature flag fully available
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        // GIVEN the feature is enabled
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         // WHEN the overflow menu item is interacted with multiple times
         repeat(10) {
@@ -242,9 +184,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `toolbar overflow menu interaction does not get recorded if it is already more than once`() {
-        // GIVEN the feature flag fully available
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        // GIVEN the feature is enabled
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         // WHEN the toolbar overflow is interacted with multiple times
         repeat(10) {
@@ -261,9 +202,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `cfr is marked as shown if it was not previously seen before`() {
-        // GIVEN the feature flag is enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        // GIVEN the feature is enabled
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         // when the cfr is shown
         discoverySettings.cacheDiscoveryEvent(SummarizeDiscoveryEvent.CfrExposure)
@@ -276,26 +216,9 @@ class FenixSummarizationFeatureConfigurationTest {
     }
 
     @Test
-    fun `toolbar cfr is not shown if the feature flag is not enabled`() {
-        // GIVEN the feature flag is NOT enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = false
-
-        // GIVEN the feature is enabled
-        settingsBinding._isFeatureEnabled.value = true
-
-        assertFalse(
-            "Toolbar CFR should not be shown if the feature flag is not enabled",
-            discoverySettings.shouldToolbarShowCfr,
-        )
-    }
-
-    @Test
     fun `toolbar cfr is not shown if the user settings for the feature itself is not enabled`() {
-        // GIVEN the feature flag is enabled
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-
-        // AND the feature is NOT enabled
-        settingsBinding._isFeatureEnabled.value = false
+        // GIVEN the feature is NOT enabled
+        settingsBinding.isFeatureEnabledFlow.value = false
 
         assertFalse(
             "Toolbar CFR should not be shown if the feature itself is not enabled",
@@ -305,9 +228,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `toolbar cfr is shown if we have not shown it before`() {
-        // GIVEN the feature flag fully available
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        // GIVEN the feature is enabled
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         // AND we have not shown the flag before
         testSettings.shakeToSummarizeToolbarCfrShown = false
@@ -320,9 +242,8 @@ class FenixSummarizationFeatureConfigurationTest {
 
     @Test
     fun `toolbar cfr is not shown if we have shown it before even if the feature is fully available`() {
-        // GIVEN the feature flag fully available
-        testSettings.shakeToSummarizeFeatureFlagEnabled = true
-        settingsBinding._isFeatureEnabled.value = true
+        // GIVEN the feature is enabled
+        settingsBinding.isFeatureEnabledFlow.value = true
 
         // AND we have shown the flag before
         testSettings.shakeToSummarizeToolbarCfrShown = true

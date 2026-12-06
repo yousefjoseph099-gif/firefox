@@ -25,7 +25,6 @@
 #include "mozilla/UniquePtr.h"
 #include "mozilla/WeakPtr.h"
 #include "mozilla/gfx/Point.h"
-#include "mozilla/layers/GpuFence.h"
 
 class nsIThread;
 
@@ -42,6 +41,7 @@ class LayersIPCChannel;
 class SharedSurfaceTextureClient;
 class SurfaceDescriptor;
 class TextureClient;
+class TextureHost;
 enum class TextureFlags : uint32_t;
 enum class TextureType : int8_t;
 }  // namespace layers
@@ -58,10 +58,7 @@ struct PartialSharedSurfaceDesc {
   const layers::TextureType consumerType;
   const bool canRecycle;
 
-  bool operator==(const PartialSharedSurfaceDesc& rhs) const {
-    return gl == rhs.gl && type == rhs.type &&
-           consumerType == rhs.consumerType && canRecycle == rhs.canRecycle;
-  }
+  bool operator==(const PartialSharedSurfaceDesc& rhs) const = default;
 };
 struct SharedSurfaceDesc : public PartialSharedSurfaceDesc {
   gfx::IntSize size = {};
@@ -86,6 +83,7 @@ class SharedSurface {
  protected:
   bool mIsLocked = false;
   bool mIsProducerAcquired = false;
+  RefPtr<layers::TextureHost> mTextureHost;
 
   SharedSurface(const SharedSurfaceDesc&, UniquePtr<MozFramebuffer>);
 
@@ -101,6 +99,12 @@ class SharedSurface {
 
   // Unlocking is harmless if we're already unlocked.
   void UnlockProd();
+
+  RefPtr<layers::TextureHost> GetTextureHost();
+
+  void SetTextureHost(layers::TextureHost* aTextureHost);
+
+  void ClearTextureHost();
 
   // This surface has been moved to the front buffer and will not be locked
   // again until it is recycled. Do any finalization steps here.
@@ -143,6 +147,9 @@ class SharedSurface {
   // even when its buffer is still being used.
   virtual void WaitForBufferOwnership() {}
 
+  // Backends may use a different ownership wait when starting a new write.
+  virtual void WaitForBufferOwnershipForWrite() { WaitForBufferOwnership(); }
+
   // Returns true if the buffer is available.
   // You can call WaitForBufferOwnership to wait for availability.
   virtual bool IsBufferAvailable() const { return true; }
@@ -151,13 +158,12 @@ class SharedSurface {
 
   // Returns true if the surface is still valid to use. If false, the underlying
   // resource has been released and we must allocate a new surface instead.
-  virtual bool IsValid() const { return true; };
+  virtual bool IsValid() const { return bool(mDesc.gl); };
 
   virtual Maybe<layers::SurfaceDescriptor> ToSurfaceDescriptor() = 0;
-  virtual RefPtr<layers::GpuFence> TakeGpuFence() { return nullptr; }
 
   void BeginWrite() {
-    WaitForBufferOwnership();
+    WaitForBufferOwnershipForWrite();
     ProducerAcquire();
     LockProd();
   }
@@ -207,12 +213,16 @@ class SurfaceFactory {
  public:
   virtual bool SupportsCspaces() const { return false; }
 
-  UniquePtr<SharedSurface> CreateShared(const gfx::IntSize& size,
-                                        gfx::ColorSpace2 cs) {
+  gfx::ColorSpace2 GetFactoryCspace(const gfx::ColorSpace2 cs) const {
     if (!SupportsCspaces()) {
-      cs = gfx::ColorSpace2::Display;
+      return gfx::ColorSpace2::Display;
     }
-    return CreateSharedImpl({mDesc, size, cs});
+    return cs;
+  }
+
+  UniquePtr<SharedSurface> CreateShared(const gfx::IntSize& size,
+                                        const gfx::ColorSpace2 cs) {
+    return CreateSharedImpl({mDesc, size, GetFactoryCspace(cs)});
   }
 };
 

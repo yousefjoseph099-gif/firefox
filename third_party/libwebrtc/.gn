@@ -8,6 +8,10 @@
 
 import("//chromium/build/dotfile_settings.gni")
 
+# Defines check_includes_strict_exceptions, the exceptions to the strict include
+# checks that GN enables by default (see "gn help check_includes_strict").
+#import("//chromium/build/strict_deps_failures.gni")
+
 # The location of the build configuration file.
 buildconfig = "//chromium/build/config/BUILDCONFIG.gn"
 
@@ -106,4 +110,7 @@ default_args = {
 
   # WebRTC must stay in C++20 for longer compared to Chromium.
   use_cxx23 = false
+
+  # Perfetto with zstd doesn't build when build_with_chromium=false
+  enable_perfetto_zstd = false
 }

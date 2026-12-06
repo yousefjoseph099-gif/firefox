@@ -70,8 +70,9 @@ static EnterJitStatus JS_HAZ_JSNATIVE_CALLER EnterJit(JSContext* cx,
   if (state.isInvoke()) {
     const CallArgs& args = state.asInvoke()->args();
     numActualArgs = args.length();
-
-    if (TooManyActualArguments(numActualArgs)) {
+    size_t numFormals = args.callee().as<JSFunction>().nargs();
+    size_t numPushedArgs = std::max(numActualArgs, numFormals);
+    if (TooManyActualArguments(numPushedArgs)) {
       // Fall back to the C++ interpreter to avoid running out of stack space.
       return EnterJitStatus::NotEntered;
     }
@@ -90,6 +91,10 @@ static EnterJitStatus JS_HAZ_JSNATIVE_CALLER EnterJit(JSContext* cx,
   } else if (state.isGeneratorResume()) {
     GeneratorResumeState& resumeState = *state.asGeneratorResume();
     AbstractGeneratorObject* genObj = resumeState.generator();
+    if (!genObj->isModuleGenerator() &&
+        TooManyActualArguments(genObj->callee().nargs())) {
+      return EnterJitStatus::NotEntered;
+    }
     ResumeFrameArgs::init(resumeArgv, resumeState.resumeValue(),
                           ObjectValue(*genObj), resumeState.resumeKind(),
                           genObj->resumeIndex());
@@ -169,8 +174,7 @@ static EnterJitStatus JS_HAZ_JSNATIVE_CALLER EnterJit(JSContext* cx,
     cx->runtime()->jitRuntime()->freeIonOsrTempData();
   }
 
-  if (result.isMagic()) {
-    MOZ_ASSERT(result.isMagic(JS_ION_ERROR));
+  if (result.isMagic(JS_ION_ERROR)) {
     return EnterJitStatus::Error;
   }
 
@@ -222,14 +226,12 @@ EnterJitStatus js::jit::MaybeEnterJit(JSContext* cx, RunState& state) {
       return EnterJitStatus::NotEntered;
     }
 
-    // A Next resume enters the highest available tier via jitCodeRaw. Throw and
-    // Return resume in Baseline: they always enter the exception handler
-    // machinery and that would be slower for Ion frames. We also assume
-    // Next-only resumes in WarpBuilder::build_AfterYield and
-    // build_CheckResumeKind.
+    // A Next or Return resume enters the highest available tier via jitCodeRaw.
+    // Throw always resumes in Baseline because it enters the exception handler
+    // machinery and that would be slower for Ion frames.
     JitScript* jitScript = script->jitScript();
     uint8_t* code;
-    if (state.asGeneratorResume()->resumeKind() != GeneratorResumeKind::Next &&
+    if (state.asGeneratorResume()->resumeKind() == GeneratorResumeKind::Throw &&
         jitScript->hasIonScript()) {
       code = jitScript->baselineScript()->method()->raw();
     } else {

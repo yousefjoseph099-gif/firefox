@@ -2,12 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+/** @import {InputPickerCallbacks} from "moz-src:///toolkit/actors/InputPickerParentCommon.sys.mjs" */
+
 export class InputPickerPanelCommon {
   #element;
   #filename;
   #pickerState;
   #type;
   #detail;
+  /** @type {InputPickerCallbacks} */
+  #callbacks;
   /** @type {AbortController} */
   #abortController;
 
@@ -31,11 +35,22 @@ export class InputPickerPanelCommon {
     return frame;
   }
 
-  openPicker(type, rect, detail) {
+  /**
+   * @param {string} type The input element type
+   * @param {DOMRect} rect The input element rect, to anchor the panel to
+   * @param {object} detail The argument from the child actor's openPickerImpl
+   * @param {boolean} isDarkBackground
+   * @param {InputPickerCallbacks} callbacks
+   */
+  openPicker(type, rect, detail, isDarkBackground, callbacks) {
     const impl = this.openPickerImpl(type);
+    this.#callbacks = callbacks;
     this.#pickerState = {};
     // TODO: Resize picker according to content zoom level
     this.#element.style.fontSize = "10px";
+    // The color scheme is inherited by the popup frame's document, so the
+    // picker's system colors match the input's.
+    this.#element.style.colorScheme = isDarkBackground ? "dark" : "light";
     this.#type = impl.type;
     this.#detail = detail;
     this.#abortController = new AbortController();
@@ -74,7 +89,7 @@ export class InputPickerPanelCommon {
 
   closePicker(clear) {
     if (clear) {
-      this.#element.dispatchEvent(new CustomEvent(`InputPickerValueCleared`));
+      this.#callbacks.onValueCleared();
     }
     this.#pickerState = {};
     this.#type = undefined;
@@ -104,11 +119,7 @@ export class InputPickerPanelCommon {
 
   sendPickerValueChanged() {
     let detail = this.sendPickerValueChangedImpl(this.#type, this.#pickerState);
-    this.#element.dispatchEvent(
-      new CustomEvent(`InputPickerValueChanged`, {
-        detail,
-      })
-    );
+    this.#callbacks.onValueChanged(detail);
   }
 
   /**

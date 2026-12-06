@@ -36,7 +36,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberStandardBottomSheetState
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -70,6 +70,8 @@ import mozilla.components.compose.base.annotation.FlexibleWindowPreview
 import mozilla.components.compose.base.button.FilledButton
 import mozilla.components.compose.base.modifier.thenConditional
 import mozilla.components.compose.base.theme.AcornCorners
+import mozilla.components.compose.base.theme.PreviewThemeProvider
+import mozilla.components.compose.base.theme.Theme
 import mozilla.components.compose.base.theme.layout.AcornWindowSize.Companion.isLargeWindow
 import org.mozilla.fenix.R
 import org.mozilla.fenix.tabstray.TabsTrayTestTag
@@ -81,8 +83,6 @@ import org.mozilla.fenix.tabstray.redux.state.TabGroupFormState
 import org.mozilla.fenix.tabstray.redux.state.TabsTrayState
 import org.mozilla.fenix.tabstray.redux.store.TabsTrayStore
 import org.mozilla.fenix.theme.FirefoxTheme
-import org.mozilla.fenix.theme.PreviewThemeProvider
-import org.mozilla.fenix.theme.Theme
 
 private val formFieldShape: Shape
     @Composable get() = MaterialTheme.shapes.large
@@ -435,8 +435,13 @@ private fun EditTabGroupBottomSheetPreview(@PreviewParameter(PreviewThemeProvide
     FirefoxTheme(theme) {
         Surface {
             ModalBottomSheet(
-                // rememberStandardBottomSheetState() allows this sheet to display properly for Previews
-                sheetState = rememberStandardBottomSheetState(initialValue = SheetValue.Expanded),
+                // Enabling only the expanded/partially-expanded values (no hidden) allows this sheet to
+                // display properly for Previews
+                sheetState =
+                    rememberBottomSheetState(
+                        initialValue = SheetValue.Expanded,
+                        enabledValues = setOf(SheetValue.PartiallyExpanded, SheetValue.Expanded),
+                    ),
                 dragHandle = {
                     BottomSheetHandle(
                         onRequestDismiss = {},

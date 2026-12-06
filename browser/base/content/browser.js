@@ -24,7 +24,6 @@ ChromeUtils.defineESModuleGetters(this, {
   BrowserUIUtils: "resource:///modules/BrowserUIUtils.sys.mjs",
   BrowserUsageTelemetry: "resource:///modules/BrowserUsageTelemetry.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
-  CFRPageActions: "resource:///modules/asrouter/CFRPageActions.sys.mjs",
   Color: "resource://gre/modules/Color.sys.mjs",
   ContentAnalysis:
     "moz-src:///browser/components/contentanalysis/content/ContentAnalysis.sys.mjs",
@@ -41,22 +40,20 @@ ChromeUtils.defineESModuleGetters(this, {
     "moz-src:///browser/components/downloads/DownloadsCommon.sys.mjs",
   E10SUtils: "resource://gre/modules/E10SUtils.sys.mjs",
   ExtensionsUI: "resource:///modules/ExtensionsUI.sys.mjs",
+  FullZoom: "moz-src:///browser/components/tabbrowser/FullZoom.sys.mjs",
   HomePage: "resource:///modules/HomePage.sys.mjs",
   LightweightThemeConsumer:
     "resource://gre/modules/LightweightThemeConsumer.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
   LoginManagerParent: "resource://gre/modules/LoginManagerParent.sys.mjs",
-  MigrationUtils: "resource:///modules/MigrationUtils.sys.mjs",
+  MigrationUtils:
+    "moz-src:///browser/components/migration/MigrationUtils.sys.mjs",
   NetUtil: "resource://gre/modules/NetUtil.sys.mjs",
-  NewTabPagePreloading:
-    "moz-src:///browser/components/tabbrowser/NewTabPagePreloading.sys.mjs",
-  NewTabUtils: "resource://gre/modules/NewTabUtils.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   nsContextMenu: "chrome://browser/content/nsContextMenu.sys.mjs",
   OpenSearchManager:
     "moz-src:///browser/components/search/OpenSearchManager.sys.mjs",
   PageActions: "resource:///modules/PageActions.sys.mjs",
-  PageThumbs: "resource://gre/modules/PageThumbs.sys.mjs",
   PanelMultiView:
     "moz-src:///browser/components/customizableui/PanelMultiView.sys.mjs",
   PanelView:
@@ -77,10 +74,11 @@ ChromeUtils.defineESModuleGetters(this, {
     "moz-src:///toolkit/profile/ProfilesDatastoreService.sys.mjs",
   PromptUtils: "resource://gre/modules/PromptUtils.sys.mjs",
   ReaderMode: "moz-src:///toolkit/components/reader/ReaderMode.sys.mjs",
-  Referrals: "resource:///modules/referrals/Referrals.sys.mjs",
+  Referrals: "moz-src:///browser/components/referrals/Referrals.sys.mjs",
   ResetPBMPanel:
     "moz-src:///browser/components/privatebrowsing/ResetPBMPanel.sys.mjs",
-  SafeBrowsing: "resource://gre/modules/SafeBrowsing.sys.mjs",
+  SafeBrowsing:
+    "moz-src:///toolkit/components/url-classifier/SafeBrowsing.sys.mjs",
   Sanitizer: "resource:///modules/Sanitizer.sys.mjs",
   ScreenshotsUtils:
     "moz-src:///browser/components/screenshots/ScreenshotsUtils.sys.mjs",
@@ -100,10 +98,11 @@ ChromeUtils.defineESModuleGetters(this, {
   SubDialog: "resource://gre/modules/SubDialog.sys.mjs",
   SubDialogManager: "resource://gre/modules/SubDialog.sys.mjs",
   TabCrashHandler: "resource:///modules/ContentCrashHandlers.sys.mjs",
+  Tabbrowser: "moz-src:///browser/components/tabbrowser/Tabbrowser.sys.mjs",
   TabsSetupFlowManager:
     "resource:///modules/firefox-view-tabs-setup-manager.sys.mjs",
   TaskbarTabsChrome:
-    "resource:///modules/taskbartabs/TaskbarTabsChrome.sys.mjs",
+    "moz-src:///browser/components/taskbartabs/TaskbarTabsChrome.sys.mjs",
   TelemetryEnvironment: "resource://gre/modules/TelemetryEnvironment.sys.mjs",
   ToolbarContextMenu:
     "moz-src:///browser/components/customizableui/ToolbarContextMenu.sys.mjs",
@@ -111,6 +110,7 @@ ChromeUtils.defineESModuleGetters(this, {
     "moz-src:///browser/components/customizableui/ToolbarDropHandler.sys.mjs",
   ToolbarIconColor: "moz-src:///browser/themes/ToolbarIconColor.sys.mjs",
   TranslationsParent: "resource://gre/actors/TranslationsParent.sys.mjs",
+  UIDensityTelemetry: "moz-src:///browser/modules/UIDensityTelemetry.sys.mjs",
   UITour: "moz-src:///browser/components/uitour/UITour.sys.mjs",
   UpdateUtils: "resource://gre/modules/UpdateUtils.sys.mjs",
   URILoadingHelper: "resource:///modules/URILoadingHelper.sys.mjs",
@@ -124,9 +124,21 @@ ChromeUtils.defineESModuleGetters(this, {
   Weave: "resource://services-sync/main.sys.mjs",
   WebNavigationFrames: "resource://gre/modules/WebNavigationFrames.sys.mjs",
   webrtcUI: "resource:///modules/webrtcUI.sys.mjs",
-  WebsiteFilter: "resource:///modules/policies/WebsiteFilter.sys.mjs",
   ZoomUI: "resource:///modules/ZoomUI.sys.mjs",
 });
+
+ChromeUtils.defineESModuleGetters(
+  this,
+  {
+    ctrlTab: "chrome://browser/content/tabbrowser/browser-ctrlTab.mjs",
+    gTabsPanel: "chrome://browser/content/tabbrowser/all-tabs-menu.mjs",
+    StatusPanel: "chrome://browser/content/tabbrowser/status-panel.mjs",
+    TabBarVisibility:
+      "chrome://browser/content/tabbrowser/tab-bar-visibility.mjs",
+    TabContextMenu: "chrome://browser/content/tabbrowser/tab-context-menu.mjs",
+  },
+  { global: "current" }
+);
 
 ChromeUtils.defineLazyGetter(this, "fxAccounts", () => {
   return ChromeUtils.importESModule(
@@ -162,11 +174,6 @@ XPCOMUtils.defineLazyScriptGetter(
 );
 XPCOMUtils.defineLazyScriptGetter(
   this,
-  "FullZoom",
-  "chrome://browser/content/tabbrowser/browser-fullZoom.js"
-);
-XPCOMUtils.defineLazyScriptGetter(
-  this,
   "PanelUI",
   "chrome://browser/content/customizableui/panelUI.js"
 );
@@ -177,11 +184,6 @@ XPCOMUtils.defineLazyScriptGetter(
 );
 XPCOMUtils.defineLazyScriptGetter(
   this,
-  "gTabsPanel",
-  "chrome://browser/content/tabbrowser/browser-allTabsMenu.js"
-);
-XPCOMUtils.defineLazyScriptGetter(
-  this,
   [
     "BrowserAddonUI",
     "gExtensionsNotifications",
@@ -189,16 +191,6 @@ XPCOMUtils.defineLazyScriptGetter(
     "gXPInstallObserver",
   ],
   "chrome://browser/content/browser-addons.js"
-);
-XPCOMUtils.defineLazyScriptGetter(
-  this,
-  "ctrlTab",
-  "chrome://browser/content/tabbrowser/browser-ctrlTab.js"
-);
-XPCOMUtils.defineLazyScriptGetter(
-  this,
-  ["CustomizationHandler", "AutoHideMenubar"],
-  "chrome://browser/content/browser-customization.js"
 );
 XPCOMUtils.defineLazyScriptGetter(
   this,
@@ -252,11 +244,6 @@ XPCOMUtils.defineLazyScriptGetter(
 );
 XPCOMUtils.defineLazyScriptGetter(
   this,
-  "gBrowserThumbnails",
-  "chrome://browser/content/browser-thumbnails.js"
-);
-XPCOMUtils.defineLazyScriptGetter(
-  this,
   [
     "DownloadsPanel",
     "DownloadsOverlayLoader",
@@ -304,11 +291,12 @@ XPCOMUtils.defineLazyScriptGetter(
   "gPageStyleMenu",
   "chrome://browser/content/browser-pagestyle.js"
 );
-XPCOMUtils.defineLazyScriptGetter(
-  this,
-  "gProfiles",
-  "chrome://browser/content/browser-profiles.js"
-);
+ChromeUtils.defineLazyGetter(this, "gProfiles", () => {
+  let { BrowserProfiles } = ChromeUtils.importESModule(
+    "moz-src:///browser/components/profiles/BrowserProfiles.sys.mjs"
+  );
+  return BrowserProfiles.forWindow(window);
+});
 
 // lazy service getters
 
@@ -459,7 +447,7 @@ ChromeUtils.defineLazyGetter(this, "PopupNotifications", () => {
       return (
         (urlBarEdited && gURLBar.focused) ||
         (gURLBar.getAttribute("pageproxystate") != "valid" &&
-          gBrowser.selectedBrowser._awaitingSetURI) ||
+          gBrowser.selectedBrowser.awaitingSetURI) ||
         shouldSuppressPopupNotifications()
       );
     };
@@ -474,7 +462,11 @@ ChromeUtils.defineLazyGetter(this, "PopupNotifications", () => {
       anchorElement?.dispatchEvent(
         new CustomEvent("PopupNotificationsBeforeAnchor", { bubbles: true })
       );
-      if (anchorElement?.checkVisibility()) {
+      if (
+        anchorElement?.checkVisibility(
+          PopupNotifications.CHECK_VISIBILITY_OPTIONS
+        )
+      ) {
         return anchorElement;
       }
       let fallback = [
@@ -483,7 +475,11 @@ ChromeUtils.defineLazyGetter(this, "PopupNotifications", () => {
         document.getElementById("identity-icon"),
         document.getElementById("remote-control-icon"),
       ];
-      return fallback.find(element => element?.checkVisibility()) ?? null;
+      return (
+        fallback.find(element =>
+          element?.checkVisibility(PopupNotifications.CHECK_VISIBILITY_OPTIONS)
+        ) ?? null
+      );
     };
 
     return new PopupNotifications(
@@ -508,33 +504,41 @@ ChromeUtils.defineLazyGetter(this, "MacUserActivityUpdater", () => {
   );
 });
 
+// Returns an object even when unavailable so it can be a category consumer.
 ChromeUtils.defineLazyGetter(this, "Win7Features", () => {
-  if (AppConstants.platform != "win") {
-    return null;
-  }
-
+  let aeroPeek = null;
   const WINTASKBAR_CONTRACTID = "@mozilla.org/windows-taskbar;1";
   if (
+    AppConstants.platform == "win" &&
     WINTASKBAR_CONTRACTID in Cc &&
     Cc[WINTASKBAR_CONTRACTID].getService(Ci.nsIWinTaskbar).available
   ) {
-    let { AeroPeek } = ChromeUtils.importESModule(
+    aeroPeek = ChromeUtils.importESModule(
       "resource:///modules/WindowsPreviewPerTab.sys.mjs"
-    );
-    return {
-      onOpenWindow() {
-        AeroPeek.onOpenWindow(window);
-        this.handledOpening = true;
-      },
-      onCloseWindow() {
-        if (this.handledOpening) {
-          AeroPeek.onCloseWindow(window);
-        }
-      },
-      handledOpening: false,
-    };
+    ).AeroPeek;
   }
-  return null;
+  return {
+    available: !!aeroPeek,
+    handledOpening: false,
+    onOpenWindow() {
+      if (aeroPeek) {
+        aeroPeek.onOpenWindow(window);
+        this.handledOpening = true;
+      }
+    },
+    onCloseWindow() {
+      if (this.handledOpening) {
+        aeroPeek.onCloseWindow(window);
+      }
+    },
+  };
+});
+
+ChromeUtils.defineLazyGetter(this, "CustomizationHandler", () => {
+  let { CustomizationHandler: Handler } = ChromeUtils.importESModule(
+    "moz-src:///browser/components/customizableui/BrowserCustomization.sys.mjs"
+  );
+  return new Handler(window);
 });
 
 ChromeUtils.defineLazyGetter(this, "gRestoreLastSessionObserver", () => {
@@ -650,6 +654,15 @@ customElements.setElementCreationCallback(
   }
 );
 
+// The "Tasks" panel (Smart Window) renders its content with this custom
+// element, which pulls in agent-monitor-item for the create form.
+customElements.setElementCreationCallback("agent-monitor-panel", () => {
+  ChromeUtils.importESModule(
+    "chrome://browser/content/aiwindow/components/agent-monitor-panel.mjs",
+    { global: "current" }
+  );
+});
+
 // The "Group my tabs" panel and flyout (Smart Window) render their content with
 // these light-DOM custom elements; both live in one module.
 for (const smartwindowGroupTabsTag of [
@@ -684,13 +697,28 @@ Object.defineProperty(this, "gReduceMotion", {
   get() {
     return typeof gReduceMotionOverride == "boolean"
       ? gReduceMotionOverride
-      : gReduceMotionSetting;
+      : gReduceMotionManager.setting;
   },
 });
-// Reduce motion during startup. The setting will be reset later.
-let gReduceMotionSetting = true;
 // This is for tests to set.
 var gReduceMotionOverride;
+
+// TODO bug 2056447: read the media query directly instead of caching.
+var gReduceMotionManager = {
+  // Reduce motion during startup. The setting will be reset later.
+  setting: true,
+
+  init() {
+    let reduceMotionQuery = window.matchMedia(
+      "(prefers-reduced-motion: reduce)"
+    );
+    let readSetting = () => {
+      this.setting = reduceMotionQuery.matches;
+    };
+    reduceMotionQuery.addListener(readSetting);
+    readSetting();
+  },
+};
 
 // Smart getter for the findbar.  If you don't wish to force the creation of
 // the findbar, check gFindBarInitialized first.
@@ -717,6 +745,9 @@ Object.defineProperty(this, "gFindBarPromise", {
 });
 
 function shouldSuppressPopupNotifications() {
+  const { WindowLock } = ChromeUtils.importESModule(
+    "moz-src:///browser/modules/WindowLock.sys.mjs"
+  );
   // We have to hide notifications explicitly when the window is
   // minimized because of the effects of the "noautohide" attribute on Linux.
   // This can be removed once bug 545265 and bug 1320361 are fixed.
@@ -725,7 +756,8 @@ function shouldSuppressPopupNotifications() {
   return (
     window.windowState == window.STATE_MINIMIZED ||
     gBrowser?.selectedBrowser.hasAttribute("tabDialogShowing") ||
-    gDialogBox?.isOpen
+    gDialogBox?.isOpen ||
+    WindowLock.isWindowLocked(window)
   );
 }
 
@@ -808,11 +840,17 @@ function updateFxaToolbarMenu(enable, isInitialUpdate = false) {
   const taskbarTab = mainWindowEl.hasAttribute("taskbartab");
 
   // To minimize the toolbar button flickering or appearing/disappearing during startup,
-  // we use this pref to anticipate the likely FxA status.
-  const statusGuess = !!Services.prefs.getStringPref(
-    "identity.fxaccounts.account.device.name",
-    ""
-  );
+  // we use this pref to anticipate the likely FxA status. Only guess a signed-in
+  // state when accounts are enabled: a device name can be persisted without ever
+  // signing in (e.g. it is written on first read or when creating a backup), so
+  // without gating on syncEnabled a profile with accounts disabled would
+  // incorrectly report "signed_in".
+  const statusGuess =
+    syncEnabled &&
+    !!Services.prefs.getStringPref(
+      "identity.fxaccounts.account.device.name",
+      ""
+    );
   mainWindowEl.setAttribute(
     "fxastatus",
     statusGuess ? "signed_in" : "not_configured"
@@ -1201,21 +1239,12 @@ var gKeywordURIFixup = {
         }
 
         let displayHostName = "http://" + hostName + "/";
-        let message = gNavigatorBundle.getFormattedString(
-          "keywordURIFixup.message",
-          [displayHostName]
-        );
-        let yesMessage = gNavigatorBundle.getFormattedString(
-          "keywordURIFixup.goTo",
-          [displayHostName]
-        );
+        let l10nArgs = { hostName: displayHostName };
 
         let buttons = [
           {
-            label: yesMessage,
-            accessKey: gNavigatorBundle.getString(
-              "keywordURIFixup.goTo.accesskey"
-            ),
+            "l10n-id": "keyword-uri-fixup-go-to-button",
+            "l10n-args": l10nArgs,
             callback() {
               // Do not set this preference while in private browsing.
               if (!PrivateBrowsingUtils.isWindowPrivate(window)) {
@@ -1237,7 +1266,10 @@ var gKeywordURIFixup = {
         let notification = await notificationBox.appendNotification(
           "keyword-uri-fixup",
           {
-            label: message,
+            label: {
+              "l10n-id": "keyword-uri-fixup-message",
+              "l10n-args": l10nArgs,
+            },
             priority: notificationBox.PRIORITY_INFO_HIGH,
           },
           buttons
@@ -1534,7 +1566,6 @@ function CreateContainerTabMenu(event) {
     return;
   }
   createUserContextMenu(event, {
-    useAccessKeys: false,
     showDefaultTab: true,
     containerSource: "new_tab_button",
   });
@@ -1705,11 +1736,7 @@ function toOpenWindowByType(inType, uri, features) {
   } else if (features) {
     window.open(uri, "_blank", features);
   } else {
-    window.open(
-      uri,
-      "_blank",
-      "chrome,extrachrome,menubar,resizable,status,toolbar"
-    );
+    window.open(uri, "_blank", "chrome,resizable,toolbar");
   }
 }
 /**
@@ -1870,11 +1897,14 @@ let gFileMenu = {
    * when applicable.
    */
   updateTabCloseCountState() {
-    document.l10n.setAttributes(
-      document.getElementById("menu_close"),
-      "menu-file-close-tab",
-      { tabCount: gBrowser.selectedTabs.length }
-    );
+    let closeTab = document.getElementById("menu_close");
+    if (document.getElementById("menu_closeWindow").hidden) {
+      document.l10n.setAttributes(closeTab, "menu-file-close");
+    } else {
+      document.l10n.setAttributes(closeTab, "menu-file-close-tab", {
+        tabCount: gBrowser.selectedTabs.length,
+      });
+    }
   },
 
   onPopupShowing(event) {
@@ -2151,9 +2181,9 @@ var XULBrowserWindow = {
         if (aRequest instanceof Ci.nsIChannel || "URI" in aRequest) {
           location = aRequest.URI;
 
-          // For keyword URIs clear the user typed value since they will be changed into real URIs
+          // For keyword URIs clear the address bar value override since they will be changed into real URIs
           if (location.scheme == "keyword" && aWebProgress.isTopLevel) {
-            gBrowser.userTypedValue = null;
+            gBrowser.urlbarOverrideValue = null;
           }
 
           canViewSource = location.scheme != "view-source";
@@ -2427,7 +2457,11 @@ var XULBrowserWindow = {
       }
     }
 
-    if (TranslationsParent.isFullPageTranslationsRestrictedForPage(gBrowser)) {
+    if (
+      TranslationsParent.isFullPageTranslationsRestrictedForPage(
+        gBrowser.selectedBrowser
+      )
+    ) {
       this._menuItemForTranslations.setAttribute("disabled", "true");
     } else {
       this._menuItemForTranslations.removeAttribute("disabled");
@@ -2620,7 +2654,11 @@ var XULBrowserWindow = {
     _aTotalProgress
   ) {
     if (FullZoom.updateBackgroundTabs) {
-      FullZoom.onLocationChange(gBrowser.currentURI, true);
+      FullZoom.onLocationChange(
+        gBrowser.currentURI,
+        true,
+        gBrowser.selectedBrowser
+      );
     }
 
     // Docshell should normally take care of hiding the tooltip, but we need to do it
@@ -3196,6 +3234,7 @@ var gUIDensity = {
 
   init() {
     this.update();
+    UIDensityTelemetry.init(window);
     Services.obs.addObserver(this, "tablet-mode-change");
     Services.prefs.addObserver(this.uiDensityPref, this);
     Services.prefs.addObserver(this.autoTouchModePref, this);
@@ -3305,22 +3344,37 @@ var gUIDensity = {
     if (!(threshold > 0)) {
       return false;
     }
+    const { width, height } = this._densityReferenceSize();
     if (
-      window.innerHeight &&
-      this.AUTO_COMPACT_REFERENCE_TABSTRIP_HEIGHT / window.innerHeight >
-        threshold
+      height &&
+      this.AUTO_COMPACT_REFERENCE_TABSTRIP_HEIGHT / height > threshold
     ) {
       return true;
     }
     if (
-      window.innerWidth &&
+      width &&
       this._isSidebarLauncherCollapsed() &&
-      this.AUTO_COMPACT_REFERENCE_SIDEBAR_LAUNCHER_WIDTH / window.innerWidth >
-        threshold
+      this.AUTO_COMPACT_REFERENCE_SIDEBAR_LAUNCHER_WIDTH / width > threshold
     ) {
       return true;
     }
     return false;
+  },
+
+  // This function returns our window size, for the purpose of judging whether we
+  // should auto-compact. If we're maximized (as indicated by "sizemode"), we don't
+  // trust window.inner{Width,Height} as authoritative, because we might be a
+  // newly-spawned window, waiting on the OS to tell us our correct size. Hence: for
+  // maximized windows, we use the screen size (if it's larger), since it doesn't
+  // change as often and is likely to be close to the maximized window-size.
+  _densityReferenceSize() {
+    if (document.documentElement.getAttribute("sizemode") == "maximized") {
+      return {
+        width: Math.max(window.screen.availWidth, window.innerWidth),
+        height: Math.max(window.screen.availHeight, window.innerHeight),
+      };
+    }
+    return { width: window.innerWidth, height: window.innerHeight };
   },
 
   // Whether the sidebar.revamp launcher is currently visible (sidebar is
@@ -3431,6 +3485,9 @@ var gUIDensity = {
     if (mode == this._appliedMode) {
       return;
     }
+    // The first call applies the density the window opened with, which isn't
+    // a change worth reporting to telemetry.
+    let isInitialUpdate = this._appliedMode === undefined;
     this._appliedMode = mode;
 
     if (sidebarContentDoc) {
@@ -3444,6 +3501,10 @@ var gUIDensity = {
     }
 
     window.dispatchEvent(new CustomEvent("uidensitychanged"));
+
+    if (!isInitialUpdate) {
+      UIDensityTelemetry.onDensityChanged(window);
+    }
   },
 };
 
@@ -3498,36 +3559,39 @@ const DynamicShortcutTooltip = {
   },
 
   getText(nodeId) {
-    if (!this.cache.has(nodeId) && nodeId in this.nodeToTooltipMap) {
-      let strId = this.nodeToTooltipMap[nodeId];
-      let args = [];
-      let shouldCache = true;
-      if (nodeId in this.nodeToShortcutMap) {
-        let shortcutId = this.nodeToShortcutMap[nodeId];
-        let shortcut = document.getElementById(shortcutId);
-        if (shortcut) {
-          let prettyShortcut = ShortcutUtils.prettifyShortcut(shortcut);
-          args.push(prettyShortcut);
-          if (!prettyShortcut) {
-            shouldCache = false;
-          }
-        }
-      }
-      let string = gNavigatorBundle.getFormattedString(strId, args);
-      if (shouldCache) {
-        this.cache.set(nodeId, string);
-      }
-      return string;
+    if (!(nodeId in this.nodeToTooltipMap)) {
+      return "";
     }
-    return this.cache.get(nodeId);
+    let args = [];
+    if (nodeId in this.nodeToShortcutMap) {
+      let shortcut = document.getElementById(this.nodeToShortcutMap[nodeId]);
+      if (shortcut) {
+        if (!ShortcutUtils.hasShortcut(shortcut)) {
+          // These tooltips all show the shortcut, so a node whose key has none
+          // uses its own name instead.
+          let node = document.getElementById(nodeId);
+          return (
+            node.getAttribute("aria-label") || node.getAttribute("label") || ""
+          );
+        }
+        args.push(ShortcutUtils.prettifyShortcut(shortcut));
+      }
+    }
+    return gNavigatorBundle.getFormattedString(
+      this.nodeToTooltipMap[nodeId],
+      args
+    );
   },
 
+  /**
+   * @param {XULPopupElement} aTooltip
+   * @returns {boolean} Whether there is text to show.
+   */
   updateText(aTooltip) {
-    let nodeId = aTooltip.triggerNode.id;
-    aTooltip.setAttribute("label", this.getText(nodeId));
+    let text = this.getText(aTooltip.triggerNode.id);
+    aTooltip.setAttribute("label", text);
+    return !!text;
   },
-
-  cache: new Map(),
 };
 
 /*
@@ -3823,6 +3887,14 @@ function CanCloseWindow() {
     return true;
   }
 
+  // Don't show beforeunload prompts while the window is locked.
+  const { WindowLock } = ChromeUtils.importESModule(
+    "moz-src:///browser/modules/WindowLock.sys.mjs"
+  );
+  if (WindowLock.isWindowLocked(window)) {
+    return true;
+  }
+
   for (let browser of gBrowser.browsers) {
     // Don't instantiate lazy browsers.
     if (!browser.isConnected) {
@@ -3903,7 +3975,7 @@ function WindowIsClosing(event) {
     "resource:///modules/asrouter/ASRouter.sys.mjs"
   );
   const { TaskbarTabsUtils } = ChromeUtils.importESModule(
-    "resource:///modules/taskbartabs/TaskbarTabsUtils.sys.mjs"
+    "moz-src:///browser/components/taskbartabs/TaskbarTabsUtils.sys.mjs"
   );
   if (gLastWindowCloseTriggerHandled) {
     // The user is closing this window again while a message from a previous
@@ -3913,10 +3985,12 @@ function WindowIsClosing(event) {
     Glean.messagingSystem.lastWindowCloseTriggerBypassed.add(1);
   } else if (
     isLastWindow &&
-    // Web app (Taskbar Tabs) windows aren't a normal browsing window this
-    // trigger targets, even though they keep the toolbar visible and don't
-    // change windowtype, so they otherwise look like one to the checks here.
+    // Web app (Taskbar Tabs) and mini windows aren't a normal browsing window
+    // this trigger targets, even though they keep the toolbar visible and
+    // don't change windowtype, so they otherwise look like one to the checks
+    // here.
     !TaskbarTabsUtils.isTaskbarTabWindow(window) &&
+    !document.documentElement.hasAttribute("mini-window") &&
     !shouldWarnForTabs &&
     ASRouter.initialized &&
     // Pre-check for messages so we don't hold up every last-window close when
@@ -3965,15 +4039,21 @@ function WindowIsClosing(event) {
  * @returns true if closing can proceed, false if it got cancelled.
  */
 function warnAboutClosingWindow() {
-  // Popups aren't considered full browser windows; we also ignore private windows.
+  // Popups aren't considered full browser windows; we also ignore private windows
+  // unless users explicitly set the pref to enable prompting in private browsing.
   let isPBWindow =
     PrivateBrowsingUtils.isWindowPrivate(window) &&
     !PrivateBrowsingUtils.permanentPrivateBrowsing;
 
+  // Gate skipping prompt in private browsing
+  let skipPrivatePrompt =
+    isPBWindow &&
+    !Services.prefs.getBoolPref("browser.tabs.warnOnClose.pbmode");
+
   if (!isPBWindow && !toolbar.visible) {
     return gBrowser.warnAboutClosingTabs(
       gBrowser.openTabs.length,
-      gBrowser.closingTabsEnum.ALL
+      Tabbrowser.closingTabsEnum.ALL
     );
   }
 
@@ -4010,10 +4090,10 @@ function warnAboutClosingWindow() {
 
   if (otherWindowExists) {
     return (
-      isPBWindow ||
+      skipPrivatePrompt ||
       gBrowser.warnAboutClosingTabs(
         gBrowser.openTabs.length,
-        gBrowser.closingTabsEnum.ALL
+        Tabbrowser.closingTabsEnum.ALL
       )
     );
   }
@@ -4035,10 +4115,10 @@ function warnAboutClosingWindow() {
   // closing multiple tabs.
   return (
     AppConstants.platform != "macosx" ||
-    isPBWindow ||
+    skipPrivatePrompt ||
     gBrowser.warnAboutClosingTabs(
       gBrowser.openTabs.length,
-      gBrowser.closingTabsEnum.ALL
+      Tabbrowser.closingTabsEnum.ALL
     )
   );
 }
@@ -4046,7 +4126,7 @@ function warnAboutClosingWindow() {
 var MailIntegration = {
   sendLinkForBrowser(aBrowser) {
     this.sendMessage(
-      gURLBar.makeURIReadable(aBrowser.currentURI).displaySpec,
+      BrowserUtils.getExposableURI(aBrowser.currentURI).displaySpec,
       aBrowser.contentTitle
     );
   },
@@ -4145,38 +4225,8 @@ const gRemoteControl = {
 };
 
 /**
- * Switch to a tab that has a given URI, and focuses its browser window.
- * If a matching tab is in this window, it will be switched to. Otherwise, other
- * windows will be searched.
- *
- * @param aURI
- *        URI to search for
- * @param aOpenNew
- *        True to open a new tab and switch to it, if no existing tab is found.
- *        If no suitable window is found, a new one will be opened.
- * @param aOpenParams
- *        If switching to this URI results in us opening a tab, aOpenParams
- *        will be the parameter object that gets passed to openTrustedLinkIn. Please
- *        see the documentation for openTrustedLinkIn to see what parameters can be
- *        passed via this object.
- *        This object also allows:
- *        - 'ignoreFragment' property to be set to true to exclude fragment-portion
- *        matching when comparing URIs.
- *          If set to "whenComparing", the fragment will be unmodified.
- *          If set to "whenComparingAndReplace", the fragment will be replaced.
- *        - 'ignoreQueryString' boolean property to be set to true to exclude query string
- *        matching when comparing URIs.
- *        - 'replaceQueryString' boolean property to be set to true to exclude query string
- *        matching when comparing URIs and overwrite the initial query string with
- *        the one from the new URI.
- *        - 'adoptIntoActiveWindow' boolean property to be set to true to adopt the tab
- *        into the current window.
- * @param aUserContextId
- *        If not null, will switch to the first found tab having the provided
- *        userContextId.
- * @param aSplitView
- *        If not null, will move the tab to the active split view instead of switching to tab
- * @return True if an existing tab was found, false otherwise
+ * Forwards to URILoadingHelper.switchToTabHavingURI, which documents the
+ * parameters and the return value.
  */
 function switchToTabHavingURI(
   aURI,
@@ -4490,6 +4540,8 @@ class TabDialogBox {
    * (among other protection mechanisms, that are not handled here, see the bug for reference).
    * @param {nsIWebProgress} [aOptions.webProgress] - If passed, use to detect when a site is being
    * navigated to in order to close the dialog. By default, this.browser.webProgress is used.
+   * @param {Event} [aOptions.triggeringEvent] - The event that made the user
+   * open the dialog, see SubDialog.open().
    * @returns {object} [result] Returns an object { closedPromise, dialog }.
    * @returns {Promise} [result.closedPromise] Resolves once the dialog has been closed.
    * @returns {SubDialog} [result.dialog] A reference to the opened SubDialog.
@@ -4505,6 +4557,7 @@ class TabDialogBox {
       allowFocusCheckbox = false,
       hideContent = false,
       webProgress = undefined,
+      triggeringEvent,
     } = {},
     ...aParams
   ) {
@@ -4548,6 +4601,7 @@ class TabDialogBox {
         closingCallback,
         closedCallback: resolveClosed,
         hideContent,
+        triggeringEvent,
       },
       ...aParams
     );
@@ -4748,7 +4802,13 @@ var gDialogBox = {
     this._nextOpenJumpsQueue = true;
   },
 
-  async open(uri, args) {
+  /**
+   * @param {string} uri - URI of the dialog document.
+   * @param {object} args - Arguments for the dialog.
+   * @param {Event} [triggeringEvent] - The event that made the user open the
+   * dialog, see SubDialog.open().
+   */
+  async open(uri, args, triggeringEvent) {
     // If we need to queue, some callers indicate they should go first.
     const queueMethod = this._nextOpenJumpsQueue ? "unshift" : "push";
     this._nextOpenJumpsQueue = false;
@@ -4757,7 +4817,13 @@ var gDialogBox = {
     // queue the next one to be opened later.
     if (this.isOpen) {
       return new Promise((resolve, reject) => {
-        this._queued[queueMethod]({ resolve, reject, uri, args });
+        this._queued[queueMethod]({
+          resolve,
+          reject,
+          uri,
+          args,
+          triggeringEvent,
+        });
       });
     }
 
@@ -4780,17 +4846,14 @@ var gDialogBox = {
     // Bring the window to the front in case we're minimized or occluded:
     window.focus();
 
-    try {
-      // Prevent moz-urlbars from showing on top of modal
-      for (let mozUrlbar of document.querySelectorAll("moz-urlbar")) {
-        mozUrlbar.incrementBreakoutBlockerCount();
-      }
-    } catch (ex) {
-      console.error(ex);
+    // Prevent urlbar views from showing on top of the modal.
+    for (let urlbar of document.querySelectorAll(".urlbar")) {
+      urlbar.view?.close();
     }
 
+    using disposables = new DisposableStack();
     try {
-      await this._open(uri, args);
+      await this._open(uri, args, triggeringEvent, disposables);
     } catch (ex) {
       console.error(ex);
     } finally {
@@ -4809,13 +4872,8 @@ var gDialogBox = {
       document.documentElement.removeAttribute("window-modal-open");
       dialog.removeEventListener("dialogopen", this);
       dialog.removeEventListener("close", this);
-      this._updateMenuAndCommandState(true /* to enable */);
       this._dialog = null;
       UpdatePopupNotificationsVisibility();
-      // Restore moz-urlbar breakout if needed
-      for (let mozUrlbar of document.querySelectorAll("moz-urlbar")) {
-        mozUrlbar.decrementBreakoutBlockerCount();
-      }
     }
     if (this._queued.length) {
       setTimeout(() => this._openNextDialog(), 0);
@@ -4825,8 +4883,9 @@ var gDialogBox = {
 
   _openNextDialog() {
     if (!this.isOpen) {
-      let { resolve, reject, uri, args } = this._queued.shift();
-      this.open(uri, args).then(resolve, reject);
+      let { resolve, reject, uri, args, triggeringEvent } =
+        this._queued.shift();
+      this.open(uri, args, triggeringEvent).then(resolve, reject);
     }
   },
 
@@ -4842,7 +4901,15 @@ var gDialogBox = {
     }
   },
 
-  _open(uri, args) {
+  /**
+   * @param {string} uri - URI of the dialog document.
+   * @param {object} args - Arguments for the dialog.
+   * @param {Event} [triggeringEvent] - The event that made the user open the
+   * dialog, see SubDialog.open().
+   * @param {DisposableStack} disposables - Receives what needs to be undone
+   * once the dialog is closed.
+   */
+  _open(uri, args, triggeringEvent, disposables) {
     // Get this offset before we touch style below, as touching style seems
     // to reset the cached layout bounds.
     let offset = window.windowUtils.getBoundsWithoutFlushing(
@@ -4860,7 +4927,7 @@ var gDialogBox = {
     this._didOpenHTMLDialog = true;
 
     // Disable menus and shortcuts.
-    this._updateMenuAndCommandState(false /* to disable */);
+    this.disableMenusAndCommands(disposables);
 
     // Now actually set up the dialog contents:
     let template = document.getElementById("window-modal-dialog-template")
@@ -4889,6 +4956,7 @@ var gDialogBox = {
         closedCallback: () => {
           this._closedCallback();
         },
+        triggeringEvent,
       },
       args
     );
@@ -4901,6 +4969,9 @@ var gDialogBox = {
     "key_browserConsole",
     "key_browserToolbox",
 
+    // Locking windows must stay possible while a dialog is open.
+    "cmd_lockWindows",
+
     // Don't touch the editing keys/commands which we might want inside the dialog.
     "key_undo",
     "key_redo",
@@ -4911,6 +4982,26 @@ var gDialogBox = {
     "key_delete",
     "key_selectAll",
   ]),
+
+  // Number of callers currently requiring menus and commands to be disabled.
+  _menuAndCommandDisablers: 0,
+
+  /**
+   * Disables menus and commands until the given stack is disposed. They only
+   * get enabled again once every stack passed here has been disposed.
+   *
+   * @param {DisposableStack} disposables
+   */
+  disableMenusAndCommands(disposables) {
+    disposables.defer(() => {
+      if (--this._menuAndCommandDisablers == 0) {
+        this._updateMenuAndCommandState(true /* to enable */);
+      }
+    });
+    if (this._menuAndCommandDisablers++ == 0) {
+      this._updateMenuAndCommandState(false /* to disable */);
+    }
+  },
 
   _updateMenuAndCommandState(shouldBeEnabled) {
     let editorCommands = document.getElementById("editMenuCommands");
@@ -4953,6 +5044,8 @@ if (window.location.href != AppConstants.BROWSER_CHROME_URL) {
 
 var ConfirmationHint = {
   _timerID: null,
+  _duration: 0,
+  _pendingShow: null,
 
   /**
    * Shows a transient, non-interactive confirmation hint anchored to an
@@ -4975,7 +5068,19 @@ var ConfirmationHint = {
    *         - l10nArgs (object): l10n arguments for the messageId.
    *         - hideCheckmark: Whether to hide the animated checkmark
    */
-  show(
+  show(anchor, messageId, options = {}) {
+    if (this._panel.state == "hiding") {
+      // openPopup does nothing while the panel is hiding.
+      this._pendingShow = [anchor, messageId, options];
+      return;
+    }
+    this._show(anchor, messageId, options);
+  },
+
+  /**
+   * Does the work of show(). Called internally to handle queued hints not counting twice.
+   */
+  _show(
     anchor,
     messageId,
     {
@@ -4995,9 +5100,16 @@ var ConfirmationHint = {
     // IP Protection strings are still in preview (see Bug 2011776).
     // Only insert the preview file if we're showing a hint for IP Protection.
     if (
-      messageId === "confirmation-hint-ipprotection-navigated-to-excluded-site"
+      messageId ===
+        "confirmation-hint-ipprotection-navigated-to-excluded-site" ||
+      messageId === "confirmation-hint-ipprotection-navigated-to-included-site"
     ) {
       MozXULElement.insertFTLIfNeeded("browser/ipProtection.ftl");
+    }
+
+    // Smart Window digest strings are still in preview.
+    if (messageId === "confirmation-hint-digest-updated") {
+      MozXULElement.insertFTLIfNeeded("preview/aiWindow.ftl");
     }
 
     document.l10n.setAttributes(this._message, messageId, l10nArgs);
@@ -5016,41 +5128,71 @@ var ConfirmationHint = {
       this._panel.classList.add("with-checkmark");
     }
 
-    // The timeout value used here allows the panel to stay open for
-    // 3s after the text transition (duration=120ms) has finished.
-    // If there is a description, we show for 6s after the text transition.
-    const DURATION = showDescription ? 6000 : 3000;
-    let startAutoHideTimer = () => {
-      this._animationBox.setAttribute("animate", "true");
-      this._timerID = setTimeout(() => {
-        this._panel.hidePopup(true);
-      }, DURATION + 120);
-    };
+    // The panel stays open for the visible duration after the text transition
+    // has finished, or twice as long if there is a description.
+    let visibleDuration = this.getMotionDuration("duration-visible");
+    this._duration = showDescription ? visibleDuration * 2 : visibleDuration;
 
     if (this._panel.state == "open") {
       // A hint is already showing: openPopup below would be a no-op and no
       // popupshown event would fire to restart the timer _reset just cleared.
-      startAutoHideTimer();
+      this._startAutoHideTimer();
       return;
     }
-
-    this._panel.addEventListener("popupshown", startAutoHideTimer, {
-      once: true,
-    });
-
-    this._panel.addEventListener(
-      "popuphidden",
-      () => {
-        // reset the timerId in case our timeout wasn't the cause of the popup being hidden
-        this._reset();
-      },
-      { once: true }
-    );
 
     this._panel.openPopup(anchor, {
       position: position ?? "bottomleft topleft",
       triggerEvent: event,
     });
+  },
+
+  handleEvent(event) {
+    switch (event.type) {
+      case "popupshown":
+        this._startAutoHideTimer();
+        break;
+      case "popuphidden": {
+        // reset the timerId in case our timeout wasn't the cause of the popup being hidden
+        this._reset();
+        let pending = this._pendingShow;
+        this._pendingShow = null;
+        if (pending) {
+          this._show(...pending);
+        }
+        break;
+      }
+    }
+  },
+
+  /**
+   * Shows the hint's message and hides the hint after `_duration` ms, plus
+   * the length of the message's text transition.
+   */
+  _startAutoHideTimer() {
+    this._animationBox.setAttribute("animate", "true");
+    this._timerID = setTimeout(
+      () => {
+        this._panel.hidePopup(true);
+      },
+      this._duration + this.getMotionDuration("duration-enter")
+    );
+  },
+
+  /**
+   * Returns the value in milliseconds of a --confirmation-hint-motion-* token.
+   *
+   * @param {string} name
+   *        The token name without the --confirmation-hint-motion- prefix.
+   * @returns {number}
+   */
+  getMotionDuration(name) {
+    return (
+      parseFloat(
+        getComputedStyle(document.documentElement).getPropertyValue(
+          `--confirmation-hint-motion-${name}`
+        )
+      ) || 0
+    );
   },
 
   _reset() {
@@ -5099,6 +5241,8 @@ var ConfirmationHint = {
       let wrapper = document.getElementById("confirmation-hint-wrapper");
       wrapper.replaceWith(wrapper.content);
       this.__panel = document.getElementById("confirmation-hint");
+      this.__panel.addEventListener("popupshown", this);
+      this.__panel.addEventListener("popuphidden", this);
     }
   },
 };
@@ -5134,9 +5278,13 @@ var FirefoxViewHandler = {
     if (section) {
       viewURL = `${viewURL}#${section}`;
     }
-    // Need to account for navigation to Firefox View pages
+    // Need to account for navigation to Firefox View pages, but keep a tab
+    // that hasn't committed its first load yet, e.g. when a click follows the
+    // mousedown that opened it.
     if (
       this.tab &&
+      !this.tab.linkedBrowser.browsingContext.currentWindowGlobal
+        .isInitialDocument &&
       this.tab.linkedBrowser.currentURI.spec.split("#")[0] != viewURL
     ) {
       gBrowser.removeTab(this.tab);

@@ -9,6 +9,7 @@ import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.customannotations.Converted
+import org.mozilla.fenix.customannotations.Critical
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.helpers.AppAndSystemHelper.disableWifiNetworkConnection
 import org.mozilla.fenix.helpers.AppAndSystemHelper.enableDataSaverSystemSetting
@@ -41,40 +42,6 @@ class TranslationsTest {
 
     @get:Rule(order = 2) val memoryLeaksRule = DetectMemoryLeaksRule(composeTestRule = { composeTestRule })
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2436643
-    @Converted(
-        replacedBy =
-            [
-                "org.mozilla.fenix.ui.efficiency.tests.TranslationsTest#verifyTheFirstTranslationNotNowButtonFunctionalityTest"
-            ],
-        bug = 2059397,
-        since = "2026-07",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheFirstTranslationNotNowButtonFunctionalityTest() {
-        val testPage = mockWebServer.firstForeignWebPageAsset
-
-        navigationToolbar(composeTestRule) {}.enterURLAndEnterToBrowser(testPage.url) {}
-        translationsRobot(composeTestRule) {
-                verifyTranslationSheetIsDisplayed(isDisplayed = true)
-            }
-            .clickNotNowButton {}
-            .openThreeDotMenu {
-                clickTheMoreButton()
-            }
-            .clickTranslateButton {
-                verifyTranslationSheetIsDisplayed(isDisplayed = true)
-            }
-            .swipeCloseTranslationsSheet {}
-            .openThreeDotMenu {
-                clickTheMoreButton()
-            }
-            .clickTranslateButton {
-                verifyTranslationSheetIsDisplayed(isDisplayed = true)
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2437107
     @Converted(
         replacedBy =
@@ -103,74 +70,16 @@ class TranslationsTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2439667
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3105333
     @Converted(
         replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.TranslationsTest#verifyTheDownloadLanguagesFunctionalityTest"],
-        bug = 2063223,
-        since = "2026-08",
+            [
+                "org.mozilla.fenix.ui.efficiency.tests.TranslationsTest#verifyFirstTranslationBottomSheetTranslateFunctionalityTest"
+            ],
+        bug = 2084594,
+        since = "2026-10",
     )
-    @SmokeTest
-    @Test
-    fun verifyTheDownloadLanguagesFunctionalityTest() {
-        val firstTestPage = mockWebServer.firstForeignWebPageAsset
-
-        navigationToolbar(composeTestRule) {}.enterURLAndEnterToBrowser(firstTestPage.url) {}
-        translationsRobot(composeTestRule) {
-                verifyTranslationSheetIsDisplayed(isDisplayed = true)
-                clickTranslationsOptionsButton()
-            }
-            .clickTranslationSettingsButton {
-                clickDownloadLanguagesButton()
-                clickLanguageToDownload("Bosnian")
-                verifyDownloadedLanguage("Bosnian")
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2437991
-    @SmokeTest
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.TranslationsTest#verifyTheNeverTranslateOptionTest"],
-        bug = 2063228,
-        since = "2026-08",
-    )
-    @Test
-    fun verifyTheNeverTranslateOptionTest() {
-        val firstTestPage = mockWebServer.firstForeignWebPageAsset
-        val secondTestPage = mockWebServer.secondForeignWebPageAsset
-
-        navigationToolbar(composeTestRule) {}.enterURLAndEnterToBrowser(firstTestPage.url) {}
-        translationsRobot(composeTestRule) {
-                verifyTranslationSheetIsDisplayed(isDisplayed = true)
-                clickTranslationsOptionsButton()
-                clickNeverTranslateLanguageOption(languageToTranslate = "French")
-                verifyTheNeverTranslateLanguageDescription()
-                verifyTheNeverTranslateLanguageOptionIsChecked(isChecked = true)
-            }
-            .clickTranslationSettingsButton {
-                clickAutomaticTranslationButton()
-                verifyNeverAutomaticallyTranslateForLanguage(languageToTranslate = "French")
-                clickLanguageFromAutomaticTranslationMenu(languageToTranslate = "French")
-                verifyNeverTranslateOptionState(isChecked = true)
-            }
-            .goBackToAutomaticTranslationSubMenu {}
-            .goBackToTranslationSettingsSubMenu {}
-            .goBackToTranslationOptionSheet {
-                closeTranslationsSheet()
-            }
-        browserScreen(composeTestRule) {}
-            .openTabDrawer(composeTestRule) {}
-            .openNewTab {}
-            .submitQuery(secondTestPage.url.toString()) {
-                waitForPageToLoad(pageLoadWaitingTime = waitingTimeLong)
-                verifyPageContent(secondTestPage.content)
-            }
-        translationsRobot(composeTestRule) {
-            verifyTranslationSheetIsDisplayed(isDisplayed = false)
-        }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2436642
+    @Critical
     @Test
     fun verifyFirstTranslationBottomSheetTranslateFunctionalityTest() {
         val testPage = mockWebServer.firstForeignWebPageAsset
@@ -181,6 +90,7 @@ class TranslationsTest {
             }
             .clickTranslateButton {
                 verifyPageContent("Article of the day")
+                verifyTheTranslationBannerIsDisplayed(translatedFrom = "French", translatedTo = "English")
             }
     }
 

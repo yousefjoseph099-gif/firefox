@@ -14,6 +14,7 @@
 #include "mozilla/dom/CrossShadowBoundaryRange.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/DocumentInlines.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/Selection.h"
 #include "mozilla/dom/ShadowIncludingTreeIterator.h"
 #include "mozilla/dom/StaticRange.h"
@@ -23,7 +24,6 @@
 #include "nsFmtString.h"
 #include "nsINode.h"
 #include "nsLayoutUtils.h"
-#include "nsRange.h"
 #include "nsTArray.h"
 #include "nsTextFrame.h"
 
@@ -31,16 +31,16 @@ namespace mozilla::dom {
 
 template nsresult AbstractRange::SetStartAndEndInternal(
     const RangeBoundary& aStartBoundary, const RangeBoundary& aEndBoundary,
-    nsRange* aRange, AllowRangeCrossShadowBoundary aAllowCrossShadowBoundary);
+    Range* aRange, AllowRangeCrossShadowBoundary aAllowCrossShadowBoundary);
 template nsresult AbstractRange::SetStartAndEndInternal(
     const RangeBoundary& aStartBoundary, const RawRangeBoundary& aEndBoundary,
-    nsRange* aRange, AllowRangeCrossShadowBoundary aAllowCrossShadowBoundary);
+    Range* aRange, AllowRangeCrossShadowBoundary aAllowCrossShadowBoundary);
 template nsresult AbstractRange::SetStartAndEndInternal(
     const RawRangeBoundary& aStartBoundary, const RangeBoundary& aEndBoundary,
-    nsRange* aRange, AllowRangeCrossShadowBoundary aAllowCrossShadowBoundary);
+    Range* aRange, AllowRangeCrossShadowBoundary aAllowCrossShadowBoundary);
 template nsresult AbstractRange::SetStartAndEndInternal(
     const RawRangeBoundary& aStartBoundary,
-    const RawRangeBoundary& aEndBoundary, nsRange* aRange,
+    const RawRangeBoundary& aEndBoundary, Range* aRange,
     AllowRangeCrossShadowBoundary aAllowCrossShadowBoundary);
 template nsresult AbstractRange::SetStartAndEndInternal(
     const RangeBoundary& aStartBoundary, const RangeBoundary& aEndBoundary,
@@ -58,7 +58,7 @@ template nsresult AbstractRange::SetStartAndEndInternal(
     const RawRangeBoundary& aStartBoundary,
     const RawRangeBoundary& aEndBoundary, StaticRange* aRange,
     AllowRangeCrossShadowBoundary aAllowCrossShadowBoundary);
-template bool AbstractRange::MaybeCacheToReuse(nsRange& aInstance);
+template bool AbstractRange::MaybeCacheToReuse(Range& aInstance);
 template bool AbstractRange::MaybeCacheToReuse(StaticRange& aInstance);
 template bool AbstractRange::MaybeCacheToReuse(
     CrossShadowBoundaryRange& aInstance);
@@ -80,7 +80,6 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(AbstractRange)
   // mStart and mEnd may depend on or be depended on some other members in
   // concrete classes so that they should be unlinked in sub classes.
   NS_IMPL_CYCLE_COLLECTION_UNLINK_PRESERVED_WRAPPER
-  tmp->mSelections.Clear();
   // Unregistering of the common inclusive ancestors would by design
   // also happen when the actual implementations unlink `mStart`/`mEnd`.
   // This may introduce additional overhead which is not needed when unlinking,
@@ -88,6 +87,7 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(AbstractRange)
   if (tmp->mRegisteredClosestCommonInclusiveAncestor) {
     tmp->UnregisterClosestCommonInclusiveAncestor(IsUnlinking::Yes);
   }
+  tmp->mSelections.Clear();
   MOZ_DIAGNOSTIC_ASSERT(!tmp->isInList(),
                         "Shouldn't be registered now that we're unlinking");
 
@@ -119,11 +119,11 @@ void AbstractRange::UpdateDescendantsInFlattenedTree(nsINode& aNode,
     }
   }
 
-  if (!target || !target->IsContent()) {
+  if (!target->IsContent()) {
     return;
   }
 
-  TreeIterator<FlattenedChildIterator> iter(*target->AsContent());
+  TreeIterator<FlattenedChildIteratorForSelection> iter(*target->AsContent());
   iter.GetNext();  // Skip aNode itself.
   while (nsIContent* curNode = iter.GetCurrent()) {
     UpdateDescendant(curNode);
@@ -159,9 +159,33 @@ void AbstractRange::UnmarkDescendants(nsINode& aNode) {
   }
 }
 
+// static
+void AbstractRange::MarkInsertedContent(nsIContent& aFirstNewContent,
+                                        const nsIContent* aEndOfNewContent) {
+  MOZ_ASSERT(aFirstNewContent.GetParentNode()->IsMaybeSelected());
+  for (nsIContent* child = &aFirstNewContent; child != aEndOfNewContent;
+       child = child->GetNextSibling()) {
+    if (!child
+             ->IsDescendantOfClosestCommonInclusiveAncestorForRangeInSelection()) {
+      MarkDescendants(*child);
+      child->SetDescendantOfClosestCommonInclusiveAncestorForRangeInSelection();
+    }
+  }
+}
+
+// static
+void AbstractRange::UnmarkContentWillBeRemoved(nsIContent& aChild) {
+  MOZ_ASSERT(aChild.GetParentNode()->IsMaybeSelected());
+  if (aChild
+          .IsDescendantOfClosestCommonInclusiveAncestorForRangeInSelection()) {
+    aChild.ClearDescendantOfClosestCommonInclusiveAncestorForRangeInSelection();
+    UnmarkDescendants(aChild);
+  }
+}
+
 // NOTE: If you need to change default value of members of AbstractRange,
-//       update nsRange::Create(nsINode* aNode) and ClearForReuse() too.
-AbstractRange::AbstractRange(nsINode* aNode, bool aIsDynamicRange,
+//       update Range::Create(nsINode* aNode) and ClearForReuse() too.
+AbstractRange::AbstractRange(nsINode* aNode, bool aIsRange,
                              TreeKind aBoundaryTreeKind)
     : mStart(aBoundaryTreeKind),
       mEnd(aBoundaryTreeKind),
@@ -169,7 +193,7 @@ AbstractRange::AbstractRange(nsINode* aNode, bool aIsDynamicRange,
       mIsPositioned(false),
       mIsGenerated(false),
       mCalledByJS(false),
-      mIsDynamicRange(aIsDynamicRange) {
+      mIsRange(aIsRange) {
   mRefCnt.SetIsOnMainThread();
   Init(aNode);
 }
@@ -184,8 +208,8 @@ void AbstractRange::Init(nsINode* aNode) {
 // static
 void AbstractRange::Shutdown() {
   sHasShutDown = true;
-  if (nsTArray<RefPtr<nsRange>>* cachedRanges = nsRange::sCachedRanges) {
-    nsRange::sCachedRanges = nullptr;
+  if (nsTArray<RefPtr<Range>>* cachedRanges = Range::sCachedRanges) {
+    Range::sCachedRanges = nullptr;
     cachedRanges->Clear();
     delete cachedRanges;
   }
@@ -336,8 +360,8 @@ nsresult AbstractRange::SetStartAndEndInternal(
       // accordingly
       aRange->DoSetRange(aStartBoundary, aEndBoundary, newEndRoot);
     } else {
-      MOZ_ASSERT(aRange->IsDynamicRange());
-      // In contrast, nsRange keeps both. It has a pair of start and end
+      MOZ_ASSERT(aRange->IsRange());
+      // In contrast, Range keeps both. It has a pair of start and end
       // which they have been collapsed to one end, and it also may have a pair
       // of start and end which are the original value.
       aRange->DoSetRange(aEndBoundary, aEndBoundary, newEndRoot);
@@ -369,9 +393,8 @@ nsresult AbstractRange::SetStartAndEndInternal(
                   .get());
           return NS_ERROR_FAILURE;
         }
-        aRange->AsDynamicRange()
-            ->CreateOrUpdateCrossShadowBoundaryRangeIfNeeded(startInFlat,
-                                                             endInFlat);
+        aRange->AsRange()->CreateOrUpdateCrossShadowBoundaryRangeIfNeeded(
+            startInFlat, endInFlat);
       }
     }
     return NS_OK;
@@ -419,7 +442,7 @@ nsresult AbstractRange::SetStartAndEndInternal(
   }
 
   if (aAllowCrossShadowBoundary == AllowRangeCrossShadowBoundary::Yes &&
-      aRange->IsDynamicRange()) {
+      aRange->IsRange()) {
     const bool isCollapsing = aStartBoundary == aEndBoundary;
     const auto startInFlat = aStartBoundary
                                  .AsRangeBoundaryInFlatTreeOrNonFlattenedNode(
@@ -448,7 +471,7 @@ nsresult AbstractRange::SetStartAndEndInternal(
       return NS_ERROR_FAILURE;
     }
 
-    aRange->AsDynamicRange()->CreateOrUpdateCrossShadowBoundaryRangeIfNeeded(
+    aRange->AsRange()->CreateOrUpdateCrossShadowBoundaryRangeIfNeeded(
         startInFlat, endInFlat);
   }
 
@@ -481,9 +504,14 @@ nsresult AbstractRange::RegisterSelection(Selection& aSelection) {
     MOZ_ASSERT_UNREACHABLE("The boundaries must be connected");
     return NS_ERROR_FAILURE;
   }
-  mSelections.AppendElement(&aSelection);
   if (commonAncestor.isSome()) {
     RegisterClosestCommonInclusiveAncestor(commonAncestor.value());
+  }
+  mSelections.AppendElement(&aSelection);
+  if (mRegisteredClosestCommonInclusiveAncestor) {
+    mRegisteredClosestCommonInclusiveAncestor
+        ->GetExistingClosestCommonInclusiveAncestorSelectionData()
+        ->AddRangeOf(aSelection);
   }
   return NS_OK;
 }
@@ -494,7 +522,12 @@ const nsTArray<WeakPtr<Selection>>& AbstractRange::GetSelections() const {
 
 void AbstractRange::UnregisterSelection(const Selection& aSelection,
                                         IsUnlinking aIsUnlinking) {
-  mSelections.RemoveElement(&aSelection);
+  if (mSelections.RemoveElement(&aSelection) &&
+      mRegisteredClosestCommonInclusiveAncestor) {
+    mRegisteredClosestCommonInclusiveAncestor
+        ->GetExistingClosestCommonInclusiveAncestorSelectionData()
+        ->RemoveRangeOf(aSelection);
+  }
   if (mSelections.IsEmpty() && mRegisteredClosestCommonInclusiveAncestor) {
     UnregisterClosestCommonInclusiveAncestor(aIsUnlinking);
     MOZ_DIAGNOSTIC_ASSERT(
@@ -511,22 +544,27 @@ void AbstractRange::UnregisterSelection(const Selection& aSelection,
 void AbstractRange::RegisterClosestCommonInclusiveAncestor(nsINode* aNode) {
   MOZ_ASSERT(aNode, "bad arg");
 
-  MOZ_DIAGNOSTIC_ASSERT(IsInAnySelection(),
-                        "registering range not in selection");
-
   mRegisteredClosestCommonInclusiveAncestor = aNode;
 
   MarkDescendants(*aNode);
 
-  UniquePtr<LinkedList<AbstractRange>>& ranges =
-      aNode->GetClosestCommonInclusiveAncestorRangesPtr();
-  if (!ranges) {
-    ranges = MakeUnique<LinkedList<AbstractRange>>();
+  UniquePtr<ClosestCommonInclusiveAncestorSelectionData>& data =
+      aNode->GetClosestCommonInclusiveAncestorSelectionDataPtr();
+  if (!data) {
+    data = std::make_unique<ClosestCommonInclusiveAncestorSelectionData>();
   }
 
   MOZ_DIAGNOSTIC_ASSERT(!isInList());
-  ranges->insertBack(this);
+  data->mRanges.insertBack(this);
+  for (const WeakPtr<Selection>& selection : mSelections) {
+    if (selection) {
+      data->AddRangeOf(*selection);
+    }
+  }
   aNode->SetClosestCommonInclusiveAncestorForRangeInSelection();
+  if (IsRange()) {
+    AsRange()->UpdateEnabledCallbacks();
+  }
 }
 
 void AbstractRange::UnregisterClosestCommonInclusiveAncestor(
@@ -537,14 +575,14 @@ void AbstractRange::UnregisterClosestCommonInclusiveAncestor(
   nsCOMPtr oldClosestCommonInclusiveAncestor =
       mRegisteredClosestCommonInclusiveAncestor;
   mRegisteredClosestCommonInclusiveAncestor = nullptr;
-  LinkedList<AbstractRange>* ranges =
+  ClosestCommonInclusiveAncestorSelectionData* data =
       oldClosestCommonInclusiveAncestor
-          ->GetExistingClosestCommonInclusiveAncestorRanges();
-  MOZ_ASSERT(ranges);
+          ->GetExistingClosestCommonInclusiveAncestorSelectionData();
+  MOZ_ASSERT(data);
 
 #ifdef DEBUG
   bool found = false;
-  for (AbstractRange* range : *ranges) {
+  for (AbstractRange* range : data->mRanges) {
     if (range == this) {
       found = true;
       break;
@@ -555,15 +593,23 @@ void AbstractRange::UnregisterClosestCommonInclusiveAncestor(
 #endif  // DEBUG
 
   remove();
+  for (const WeakPtr<Selection>& selection : mSelections) {
+    if (selection) {
+      data->RemoveRangeOf(*selection);
+    }
+  }
 
   // We don't want to waste time unmarking flags on nodes that are
   // being unlinked anyway.
-  if (aIsUnlinking == IsUnlinking::No && ranges->isEmpty()) {
+  if (aIsUnlinking == IsUnlinking::No && data->mRanges.isEmpty()) {
     oldClosestCommonInclusiveAncestor
         ->ClearClosestCommonInclusiveAncestorForRangeInSelection();
     UnmarkDescendants(*oldClosestCommonInclusiveAncestor);
   }
   oldClosestCommonInclusiveAncestor = nullptr;
+  if (IsRange()) {
+    AsRange()->UpdateEnabledCallbacks();
+  }
 }
 
 void AbstractRange::UpdateCommonAncestorIfNecessary() {
@@ -590,56 +636,47 @@ void AbstractRange::UpdateCommonAncestorIfNecessary() {
 }
 
 const RangeBoundary& AbstractRange::MayCrossShadowBoundaryStartRef() const {
-  return IsDynamicRange() ? AsDynamicRange()->MayCrossShadowBoundaryStartRef()
-                          : mStart;
+  return IsRange() ? AsRange()->MayCrossShadowBoundaryStartRef() : mStart;
 }
 
 const RangeBoundary& AbstractRange::MayCrossShadowBoundaryEndRef() const {
-  return IsDynamicRange() ? AsDynamicRange()->MayCrossShadowBoundaryEndRef()
-                          : mEnd;
+  return IsRange() ? AsRange()->MayCrossShadowBoundaryEndRef() : mEnd;
 }
 
 nsIContent* AbstractRange::GetMayCrossShadowBoundaryChildAtStartOffset() const {
-  return IsDynamicRange()
-             ? AsDynamicRange()->GetMayCrossShadowBoundaryChildAtStartOffset()
-             : mStart.GetChildAtOffset();
+  return IsRange() ? AsRange()->GetMayCrossShadowBoundaryChildAtStartOffset()
+                   : mStart.GetChildAtOffset();
 }
 
 nsIContent* AbstractRange::GetMayCrossShadowBoundaryChildAtEndOffset() const {
-  return IsDynamicRange()
-             ? AsDynamicRange()->GetMayCrossShadowBoundaryChildAtEndOffset()
-             : mEnd.GetChildAtOffset();
+  return IsRange() ? AsRange()->GetMayCrossShadowBoundaryChildAtEndOffset()
+                   : mEnd.GetChildAtOffset();
 }
 
 nsINode* AbstractRange::GetMayCrossShadowBoundaryStartContainer() const {
-  return IsDynamicRange()
-             ? AsDynamicRange()->GetMayCrossShadowBoundaryStartContainer()
-             : mStart.GetContainer();
+  return IsRange() ? AsRange()->GetMayCrossShadowBoundaryStartContainer()
+                   : mStart.GetContainer();
 }
 
 nsINode* AbstractRange::GetMayCrossShadowBoundaryEndContainer() const {
-  return IsDynamicRange()
-             ? AsDynamicRange()->GetMayCrossShadowBoundaryEndContainer()
-             : mEnd.GetContainer();
+  return IsRange() ? AsRange()->GetMayCrossShadowBoundaryEndContainer()
+                   : mEnd.GetContainer();
 }
 
 bool AbstractRange::MayCrossShadowBoundary() const {
-  return IsDynamicRange() ? !!AsDynamicRange()->GetCrossShadowBoundaryRange()
-                          : false;
+  return IsRange() ? !!AsRange()->GetCrossShadowBoundaryRange() : false;
 }
 
 uint32_t AbstractRange::MayCrossShadowBoundaryStartOffset() const {
-  return IsDynamicRange()
-             ? AsDynamicRange()->MayCrossShadowBoundaryStartOffset()
-             : static_cast<uint32_t>(*mStart.Offset(
-                   RangeBoundary::OffsetFilter::kValidOrInvalidOffsets));
+  return IsRange() ? AsRange()->MayCrossShadowBoundaryStartOffset()
+                   : static_cast<uint32_t>(*mStart.Offset(
+                         RangeBoundary::OffsetFilter::kValidOrInvalidOffsets));
 }
 
 uint32_t AbstractRange::MayCrossShadowBoundaryEndOffset() const {
-  return IsDynamicRange()
-             ? AsDynamicRange()->MayCrossShadowBoundaryEndOffset()
-             : static_cast<uint32_t>(*mEnd.Offset(
-                   RangeBoundary::OffsetFilter::kValidOrInvalidOffsets));
+  return IsRange() ? AsRange()->MayCrossShadowBoundaryEndOffset()
+                   : static_cast<uint32_t>(*mEnd.Offset(
+                         RangeBoundary::OffsetFilter::kValidOrInvalidOffsets));
 }
 
 nsINode* AbstractRange::GetParentObject() const { return mOwner; }
@@ -660,7 +697,7 @@ bool AbstractRange::AreNormalRangeAndCrossShadowBoundaryRangeCollapsed() const {
   }
 
   if (const CrossShadowBoundaryRange* crossShadowBoundaryRange =
-          AsDynamicRange()->GetCrossShadowBoundaryRange()) {
+          AsRange()->GetCrossShadowBoundaryRange()) {
     return crossShadowBoundaryRange->Collapsed();
   }
 
@@ -1054,5 +1091,73 @@ void AbstractRange::GetClientRectsAndTexts(
       mEnd.GetContainer(),
       *mEnd.Offset(RangeBoundary::OffsetFilter::kValidOffsets), true, true);
 }
+
+void ClosestCommonInclusiveAncestorSelectionData::AddRangeOf(
+    Selection& aSelection) {
+  for (SelectionEntry& entry : mSelections) {
+    if (entry.mSelection == &aSelection) {
+      ++entry.mRegisteredRangeCount;
+      return;
+    }
+  }
+  // Drop the entries of Selections which died, so that they don't pile up.
+  mSelections.RemoveElementsBy(
+      [](const SelectionEntry& aEntry) { return !aEntry.mSelection; });
+  mSelections.AppendElement(SelectionEntry{&aSelection, 1});
+}
+
+void ClosestCommonInclusiveAncestorSelectionData::RemoveRangeOf(
+    const Selection& aSelection) {
+  for (size_t i = 0; i < mSelections.Length(); ++i) {
+    SelectionEntry& entry = mSelections[i];
+    if (entry.mSelection == &aSelection) {
+      MOZ_ASSERT(entry.mRegisteredRangeCount);
+      if (!--entry.mRegisteredRangeCount) {
+        mSelections.RemoveElementAt(i);
+      }
+      return;
+    }
+  }
+  MOZ_ASSERT_UNREACHABLE("Removing a range of a Selection with no range here");
+}
+
+#ifdef DEBUG
+void ClosestCommonInclusiveAncestorSelectionData::
+    AssertRegisteredRangeCountsAreValid() const {
+  // Keep debug builds from going quadratic with many ranges.
+  constexpr size_t kMaxRangesToCheck = 1000;
+  ClosestCommonInclusiveAncestorSelectionData expected;
+  size_t rangeCount = 0;
+  for (const AbstractRange* range = mRanges.getFirst(); range;
+       range = range->getNext()) {
+    if (++rangeCount > kMaxRangesToCheck) {
+      return;
+    }
+    for (const WeakPtr<Selection>& selection : range->GetSelections()) {
+      if (selection) {
+        expected.AddRangeOf(*selection);
+      }
+    }
+  }
+  size_t liveEntries = 0;
+  for (const SelectionEntry& entry : mSelections) {
+    if (!entry.mSelection) {
+      continue;
+    }
+    ++liveEntries;
+    bool matches = false;
+    for (const SelectionEntry& expectedEntry : expected.mSelections) {
+      if (expectedEntry.mSelection == entry.mSelection) {
+        matches =
+            expectedEntry.mRegisteredRangeCount == entry.mRegisteredRangeCount;
+        break;
+      }
+    }
+    MOZ_ASSERT(matches, "Registered range count out of sync with the ranges");
+  }
+  MOZ_ASSERT(liveEntries == expected.mSelections.Length(),
+             "A Selection with ranges here has no entry");
+}
+#endif
 
 }  // namespace mozilla::dom

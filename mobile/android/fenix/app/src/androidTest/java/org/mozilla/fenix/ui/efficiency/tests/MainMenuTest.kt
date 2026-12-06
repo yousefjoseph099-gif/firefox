@@ -9,20 +9,23 @@ import mozilla.components.support.ktx.util.PromptAbuserDetector
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
+import org.mozilla.fenix.customannotations.Critical
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.helpers.Constants
 import org.mozilla.fenix.helpers.Constants.PackageName.PRINT_SPOOLER
-import org.mozilla.fenix.helpers.MockBrowserDataHelper
+import org.mozilla.fenix.helpers.TestAssetHelper.articleSummaryAsset
 import org.mozilla.fenix.helpers.TestAssetHelper.firstForeignWebPageAsset
 import org.mozilla.fenix.helpers.TestAssetHelper.getGenericAsset
 import org.mozilla.fenix.helpers.TestAssetHelper.pdfFormAsset
+import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
 import org.mozilla.fenix.ui.efficiency.helpers.BaseTest
+import org.mozilla.fenix.ui.efficiency.navigation.NavigationOptions
 import org.mozilla.fenix.ui.efficiency.selectors.AddToHomeScreenSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.BookmarksSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.BookmarksSelectors.DELETE_BOOKMARK_BUTTON
 import org.mozilla.fenix.ui.efficiency.selectors.BrowserPageSelectors
-import org.mozilla.fenix.ui.efficiency.selectors.CollectionsSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.DownloadsSelectors
+import org.mozilla.fenix.ui.efficiency.selectors.HistorySelectors
 import org.mozilla.fenix.ui.efficiency.selectors.HistorySelectors.NAVIGATE_BACK_BUTTON
 import org.mozilla.fenix.ui.efficiency.selectors.HomeSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.MainMenuSelectors
@@ -34,14 +37,13 @@ import org.mozilla.fenix.ui.efficiency.selectors.MainMenuSelectors.DESKTOP_SITE_
 import org.mozilla.fenix.ui.efficiency.selectors.MainMenuSelectors.EDIT_BOOKMARK_BUTTON
 import org.mozilla.fenix.ui.efficiency.selectors.MainMenuSelectors.FORWARD_BUTTON
 import org.mozilla.fenix.ui.efficiency.selectors.SettingsAddonsManagerSelectors
+import org.mozilla.fenix.ui.efficiency.selectors.SettingsHomepageSelectors
+import org.mozilla.fenix.ui.efficiency.selectors.SettingsSavedPasswordsSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.SettingsSelectors
+import org.mozilla.fenix.ui.efficiency.selectors.ShareOverlaySelectors
 import org.mozilla.fenix.ui.efficiency.selectors.TabHistorySelectors
-import org.mozilla.fenix.ui.efficiency.selectors.WebCompatReporterSelectors
 
-class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
-
-    private val mockWebServer
-        get() = fenixTestRule.mockWebServer
+class MainMenuTest : BaseTest() {
 
     @Before
     fun disablePromptAbuserDetector() {
@@ -53,7 +55,6 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         PromptAbuserDetector.validationsEnabled = true
     }
 
-    // Converted from legacy MainMenuTest.verifyTheBookmarksMainMenuItemTest
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080137
     @SmokeTest
     @Test
@@ -71,7 +72,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
     @SmokeTest
     @Test
     fun verifyMainMenuItemsTest() {
-        on.mainMenu.navigateToPage().mozVerifyElementsByGroup("homePageMainMenuItems")
+        on.mainMenu.navigateToPage().mozVerifyElementsByGroup(MainMenuSelectors.Group.HOME_PAGE_MAIN_MENU_ITEMS)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080124
@@ -81,7 +82,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         val website = mockWebServer.getGenericAsset(1)
 
         on.browserPage.navigateToPage(website.url.toString())
-        on.mainMenu.navigateToPage().mozVerifyElementsByGroup("browserViewMainMenuItems")
+        on.mainMenu.navigateToPage().mozVerifyElementsByGroup(MainMenuSelectors.Group.BROWSER_VIEW_MAIN_MENU_ITEMS)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080110
@@ -94,14 +95,14 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.mainMenu
             .navigateToPage()
             .mozClick(MainMenuSelectors.MORE_BUTTON)
-            .mozVerifyElementsByGroup("moreMainMenuSubList")
+            .mozVerifyElementsByGroup(MainMenuSelectors.Group.MORE_MAIN_MENU_SUB_LIST)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080172
     @SmokeTest
     @Test
     fun verifyTheExtensionsMenuOptionTest() {
-        on.settingsAddonsManager.navigateToPage().mozVerifyElementsByGroup("addOns")
+        on.settingsAddonsManager.navigateToPage().mozVerifyElementsByGroup(SettingsAddonsManagerSelectors.Group.ADD_ONS)
         on.home.navigateToPage()
     }
 
@@ -124,11 +125,13 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.browserPage
             .navigateToPage(testPage.url.toString())
             .mozClick(HomeSelectors.MAIN_MENU_BUTTON_UIAUTOMATOR)
-            .mozClick(MainMenuSelectors.BOOKMARK_THIS_PAGE_BUTTON)
+            .mozClick(BOOKMARK_THIS_PAGE_BUTTON)
             .mozClick(BrowserPageSelectors.SNACKBAR_ACTION_BUTTON)
-        on.bookmarks.mozVerifyElementsByGroup("bookmarkEdit").mozClick(BookmarksSelectors.DELETE_BOOKMARK_BUTTON)
+        on.bookmarks
+            .mozVerifyElementsByGroup(BookmarksSelectors.Group.EDIT_BOOKMARKS_VIEW)
+            .mozClick(DELETE_BOOKMARK_BUTTON)
         on.browserPage.mozClick(HomeSelectors.MAIN_MENU_BUTTON_UIAUTOMATOR)
-        on.mainMenu.mozVerifyElementsByGroup("bookmarkActions")
+        on.mainMenu.mozVerifyElementsByGroup(MainMenuSelectors.Group.BOOKMARK_ACTIONS)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080138
@@ -138,7 +141,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         val testPage = mockWebServer.getGenericAsset(1)
 
         on.browserPage.navigateToPage(testPage.url.toString())
-        on.downloads.navigateToPage().mozVerifyElementsByGroup("emptyDownloads")
+        on.downloads.navigateToPage().mozVerifyElementsByGroup(DownloadsSelectors.Group.EMPTY_DOWNLOADS)
         on.browserPage.navigateToPage().verifyPageContent(testPage.content)
     }
 
@@ -152,9 +155,13 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.mainMenu.navigateToPage().mozClick(BOOKMARK_THIS_PAGE_BUTTON)
         on.browserPage.navigateToPage()
         on.mainMenu.navigateToPage().mozClick(EDIT_BOOKMARK_BUTTON)
-        on.bookmarks.mozVerifyElementsByGroup("editBookmarksView").mozClick(DELETE_BOOKMARK_BUTTON)
-        on.browserPage.navigateToPage()
-        on.mainMenu.navigateToPage().mozVerify(BOOKMARK_THIS_PAGE_BUTTON)
+        on.bookmarks
+            .mozVerifyElementsByGroup(BookmarksSelectors.Group.EDIT_BOOKMARKS_VIEW)
+            .mozClick(DELETE_BOOKMARK_BUTTON)
+        // Deleting the bookmark drops back onto the browser, but PageStateTracker still reads
+        // MainMenuPage, so navigateToPage() would flake on a stale start state. Click the menu directly.
+        on.browserPage.mozClick(HomeSelectors.MAIN_MENU_BUTTON_UIAUTOMATOR)
+        on.mainMenu.mozVerify(BOOKMARK_THIS_PAGE_BUTTON)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080136
@@ -166,7 +173,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.browserPage.navigateToPage(testPage.url.toString())
         on.history
             .navigateToPage()
-            .mozVerifyElementsByGroup("historyMenuViewWithHistoryItems")
+            .mozVerifyElementsByGroup(HistorySelectors.Group.HISTORY_MENU_VIEW_WITH_HISTORY_ITEMS)
             .mozClick(NAVIGATE_BACK_BUTTON)
         on.browserPage.verifyPageContent(testPage.content)
     }
@@ -178,7 +185,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         val pdfPage = mockWebServer.pdfFormAsset
 
         on.browserPage.navigateToPage(pdfPage.url.toString())
-        on.mainMenu.navigateToPage().mozVerifyElementIsNotEnabled(MainMenuSelectors.DESKTOP_SITE_BUTTON)
+        on.mainMenu.navigateToPage().mozVerifyElementIsNotEnabled(DESKTOP_SITE_BUTTON)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080139
@@ -188,7 +195,9 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         val testPage = mockWebServer.getGenericAsset(1)
 
         on.browserPage.navigateToPage(testPage.url.toString())
-        on.settingsSavedPasswords.navigateToPage().mozVerifyElementsByGroup("emptySavedPasswordsList")
+        on.settingsSavedPasswords
+            .navigateToPage()
+            .mozVerifyElementsByGroup(SettingsSavedPasswordsSelectors.Group.EMPTY_SAVED_PASSWORDS_LIST)
         on.browserPage.navigateToPage().verifyPageContent(testPage.content)
     }
 
@@ -242,38 +251,6 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.mainMenu.navigateToPage().mozVerify(DESKTOP_SITE_OFF)
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080115
-    @SmokeTest
-    @Test
-    fun verifyTheSaveToCollectionSubMenuOptionTest() {
-        val collectionTitle = "First Collection"
-        val firstTestPage = mockWebServer.getGenericAsset(1)
-        val secondTestPage = mockWebServer.getGenericAsset(2)
-
-        composeRule.activityRule.applySettingsExceptions {
-            // Disabling these features to have better visibility of the Collections view
-            it.isRecentlyVisitedFeatureEnabled = false
-            it.isRecentTabsFeatureEnabled = false
-        }
-
-        MockBrowserDataHelper.createCollection(
-            Pair(firstTestPage.url.toString(), firstTestPage.title),
-            title = collectionTitle,
-        )
-
-        on.browserPage
-            .navigateToPage(secondTestPage.url.toString())
-            .mozClick(BrowserPageSelectors.MAIN_MENU_BUTTON)
-            .mozClick(MainMenuSelectors.MORE_BUTTON)
-            .mozClick(MainMenuSelectors.SAVE_TO_COLLECTIONS_BUTTON)
-            .mozClick(CollectionsSelectors.EXISTING_COLLECTION_WITH_TITLE(collectionTitle))
-        on.home
-            .navigateToPage()
-            .mozClick(CollectionsSelectors.COLLECTION_WITH_TITLE(collectionTitle))
-            .mozVerify(CollectionsSelectors.COLLECTION_TAB_WITH_TITLE(firstTestPage.title))
-            .mozVerify(CollectionsSelectors.COLLECTION_TAB_WITH_TITLE(secondTestPage.title))
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080111
     @SmokeTest
     @Test
@@ -290,8 +267,8 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
             .openMainMenu()
             .mozClick(MainMenuSelectors.MORE_BUTTON)
             .mozClick(MainMenuSelectors.TRANSLATED_BUTTON)
-            .mozClickIfPresent(BrowserPageSelectors.TRANSLATION_SHEET_SHOW_ORIGINAL_BUTTON)
-            .mozWaitUntilAbsent(BrowserPageSelectors.TRANSLATION_SHEET_SHOW_ORIGINAL_BUTTON)
+            .mozClickIfPresent(BrowserPageSelectors.TRANSLATED_SHEET_SHOW_ORIGINAL_BUTTON)
+            .mozWaitUntilAbsent(BrowserPageSelectors.TRANSLATED_SHEET_SHOW_ORIGINAL_BUTTON)
         on.browserPage
             .verifyPageContent(testPage.content)
             .openMainMenu()
@@ -310,7 +287,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
             .navigateToPage()
             .mozClick(MainMenuSelectors.MORE_BUTTON)
             .mozClick(MainMenuSelectors.ADD_TO_SHORTCUTS_BUTTON)
-        on.browserPage.navigateToPage().mozVerifyElementsByGroup("addedToShortcutsSnackbar")
+        on.browserPage.navigateToPage().mozVerifyElementsByGroup(BrowserPageSelectors.Group.ADDED_TO_SHORTCUTS_SNACKBAR)
         on.home
             .navigateToPage()
             .mozVerify(HomeSelectors.TOP_SITE_ITEM(testPage.title))
@@ -338,7 +315,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
             .mozClickIfPresent(AddToHomeScreenSelectors.ADD_DIALOG_BUTTON)
             .mozClick(AddToHomeScreenSelectors.SYSTEM_PROMPT_ADD_TO_HOME_SCREEN_BUTTON)
             .mozClickIfPresent(AddToHomeScreenSelectors.HOME_SCREEN_SHORTCUT(testPage.title))
-        on.browserPage.navigateToPage().verifyPageContent(testPage.content)
+        on.browserPage.verifyPageContent(testPage.content)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080118
@@ -353,7 +330,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
             .mozClick(MainMenuSelectors.MORE_BUTTON)
             .mozClick(MainMenuSelectors.SAVE_AS_PDF_BUTTON)
         on.downloads
-            .mozVerifyElementsByGroup("downloadDialog")
+            .mozVerifyElementsByGroup(DownloadsSelectors.Group.DOWNLOAD_DIALOG)
             .mozClick(DownloadsSelectors.DOWNLOAD_DIALOG_CONFIRM_BUTTON)
             .mozVerify(DownloadsSelectors.DOWNLOAD_COMPLETE_SNACKBAR, timeout = 15_000)
             .mozClick(DownloadsSelectors.DOWNLOAD_SNACK_BAR_OPEN_BUTTON)
@@ -368,7 +345,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
 
         on.browserPage.navigateToPage(testPage.url.toString())
         on.mainMenu.navigateToPage().mozClick(MainMenuSelectors.SHARE_BUTTON)
-        on.shareOverlay.mozVerifyElementsByGroup("shareTabLayout")
+        on.shareOverlay.mozVerifyElementsByGroup(ShareOverlaySelectors.Group.SHARE_TAB_LAYOUT)
         on.shareOverlay.verifySharingWithSelectedApp(
             appName = Constants.GMAIL_APP_NAME,
             appPackageName = Constants.PackageName.GMAIL_APP,
@@ -402,7 +379,7 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
             .navigateToPage(firstWebPage.url.toString())
             .navigateToPage(nextWebPage.url.toString(), forceNavigation = true)
 
-        on.mainMenu.navigateToPage().mozLongClick(MainMenuSelectors.BACK_BUTTON)
+        on.mainMenu.navigateToPage().mozLongClick(BACK_BUTTON)
 
         on.tabHistory
             .mozVerify(TabHistorySelectors.TAB_HISTORY_LIST)
@@ -421,31 +398,15 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
             .navigateToPage(firstWebPage.url.toString())
             .navigateToPage(nextWebPage.url.toString(), forceNavigation = true)
 
-        on.mainMenu.navigateToPage().mozClick(MainMenuSelectors.BACK_BUTTON)
+        on.mainMenu.navigateToPage().mozClick(BACK_BUTTON)
 
         on.browserPage.navigateToPage()
 
-        on.mainMenu.navigateToPage().mozLongClick(MainMenuSelectors.FORWARD_BUTTON)
+        on.mainMenu.navigateToPage().mozLongClick(FORWARD_BUTTON)
         on.tabHistory
             .mozVerify(TabHistorySelectors.TAB_HISTORY_LIST)
             .mozVerify(TabHistorySelectors.TAB_HISTORY_ITEM(nextWebPage.url.toString()))
             .mozVerify(TabHistorySelectors.TAB_HISTORY_ITEM(firstWebPage.url.toString()))
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080112
-    // Converted from legacy MainMenuTest.verifyTheReportBrokenSiteSubMenuOptionTest
-    @SmokeTest
-    @Test
-    fun verifyTheReportBrokenSiteSubMenuOptionTest() {
-        val defaultWebPage = mockWebServer.getGenericAsset(1)
-
-        on.browserPage.navigateToPage(defaultWebPage.url.toString())
-        on.webCompatReporter
-            .navigateToPage()
-            .mozVerify(WebCompatReporterSelectors.URL_LABEL)
-            .mozVerify(WebCompatReporterSelectors.REPORTED_SITE_URL(defaultWebPage.url.toString()))
-            .mozVerify(WebCompatReporterSelectors.WHATS_BROKEN_LABEL)
-            .mozVerify(WebCompatReporterSelectors.DESCRIPTION)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080151
@@ -459,12 +420,11 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.mainMenu
             .navigateToPage()
             .mozVerify(MainMenuSelectors.TRY_RECOMMENDED_EXTENSION_BUTTON)
-            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_UIAUTOMATOR)
-            .mozVerifyElementsByGroup("expandedExtensionsMenuItems")
+            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON)
+            .mozVerifyElementsByGroup(MainMenuSelectors.Group.EXPANDED_EXTENSIONS_MENU_ITEMS)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080134
-    // Converted from legacy MainMenuTest.verifyTheExtensionsMainMenuListTest
     @SmokeTest
     @Test
     fun verifyTheExtensionsMainMenuListTest() {
@@ -474,9 +434,9 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.mainMenu
             .navigateToPage()
             .mozVerify(MainMenuSelectors.TRY_RECOMMENDED_EXTENSION_BUTTON)
-            .mozClick(MainMenuSelectors.EXTENSIONS_CHEVRON)
-            .mozVerifyElementsByGroup("expandedExtensionsMenuItems")
-            .mozClick(MainMenuSelectors.EXTENSIONS_CHEVRON)
+            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON)
+            .mozVerifyElementsByGroup(MainMenuSelectors.Group.EXPANDED_EXTENSIONS_MENU_ITEMS)
+            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON)
             .mozVerifyElementAbsent(MainMenuSelectors.DISCOVER_MORE_EXTENSIONS_BUTTON)
         // Parity gap: legacy verifyTheRecommendedAddons asserted three named addons, each with its own
         // "Add <addon>" install button, retrying against a hardcoded candidate list. The port asserts a
@@ -495,18 +455,13 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.mainMenu
             .navigateToPage()
             .mozVerify(MainMenuSelectors.TRY_RECOMMENDED_EXTENSION_BUTTON)
-            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_UIAUTOMATOR)
-        val addonTitle = on.mainMenu.installFirstRecommendedExtension()
+            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON)
+        val extension = on.mainMenu.installKnownRecommendedExtension()
 
         // Remove it through Manage extensions -> the add-ons manager.
         on.browserPage.navigateToPage(genericURL.url.toString(), forceNavigation = true)
-        on.mainMenu
-            .navigateToPage()
-            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_UIAUTOMATOR)
-            .mozClick(MainMenuSelectors.MANAGE_EXTENSIONS_BUTTON)
-        on.settingsAddonsManager
-            .removeInstalledExtension(addonTitle)
-            .mozClick(SettingsAddonsManagerSelectors.NAVIGATE_BACK_TOOLBAR_BUTTON)
+        on.mainMenu.navigateToPage()
+        on.settingsAddonsManager.navigateToPage().removeInstalledExtension(extension.name)
 
         // With no extensions installed, the "Try a recommended extension" entry point is shown again.
         on.browserPage.navigateToPage(genericURL.url.toString(), forceNavigation = true)
@@ -524,21 +479,19 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.mainMenu
             .navigateToPage()
             .mozVerify(MainMenuSelectors.TRY_RECOMMENDED_EXTENSION_BUTTON)
-            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_UIAUTOMATOR)
-        val addonTitle = on.mainMenu.installFirstRecommendedExtension()
+            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON)
+        val extension = on.mainMenu.installKnownRecommendedExtension()
 
         // Manage extensions opens the add-ons manager, where the extension is listed under Enabled.
         // Parity: legacy verifyAddonIsInstalled asserted the addon's install (+) button was invisible;
         // the extension appearing under the Enabled section is the equivalent "installed & enabled" signal.
         on.browserPage.navigateToPage(genericURL.url.toString(), forceNavigation = true)
-        on.mainMenu
-            .navigateToPage()
-            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_UIAUTOMATOR)
-            .mozClick(MainMenuSelectors.MANAGE_EXTENSIONS_BUTTON)
+        on.mainMenu.navigateToPage()
         on.settingsAddonsManager
+            .navigateToPage()
             .mozVerify(SettingsAddonsManagerSelectors.ADD_ONS_LIST)
             .mozVerify(SettingsAddonsManagerSelectors.ENABLED_SECTION_TITLE)
-            .mozVerify(SettingsAddonsManagerSelectors.INSTALLED_ADDON_ITEM(addonTitle))
+            .mozVerify(SettingsAddonsManagerSelectors.INSTALLED_ADDON_ITEM(extension.name))
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080156
@@ -552,8 +505,8 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.mainMenu
             .navigateToPage()
             .mozVerify(MainMenuSelectors.TRY_RECOMMENDED_EXTENSION_BUTTON)
-            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_UIAUTOMATOR)
-        val addonTitle = on.mainMenu.installFirstRecommendedExtension()
+            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON)
+        val extension = on.mainMenu.installKnownRecommendedExtension()
 
         // Re-open the Extensions submenu: the collapsed Extensions row now advertises the installed
         // extension, the extension is listed in the submenu, and "Discover more" has been replaced by
@@ -561,11 +514,11 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.browserPage.navigateToPage(genericURL.url.toString(), forceNavigation = true)
         on.mainMenu
             .navigateToPage()
-            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_UIAUTOMATOR)
-            .mozVerify(MainMenuSelectors.EXTENSIONS_BUTTON_WITH_INSTALLED_EXTENSION(addonTitle))
+            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON)
+            .mozVerify(MainMenuSelectors.EXTENSIONS_BUTTON_WITH_INSTALLED_EXTENSION(extension.menuLabel))
             .mozVerifyElementAbsent(MainMenuSelectors.DISCOVER_MORE_EXTENSIONS_BUTTON)
             .mozVerify(MainMenuSelectors.MANAGE_EXTENSIONS_BUTTON)
-            .mozVerify(MainMenuSelectors.INSTALLED_EXTENSION_ITEM(addonTitle))
+            .mozVerify(MainMenuSelectors.INSTALLED_EXTENSION_ITEM(extension.menuLabel))
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080162
@@ -579,19 +532,15 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
         on.mainMenu
             .navigateToPage()
             .mozVerify(MainMenuSelectors.TRY_RECOMMENDED_EXTENSION_BUTTON)
-            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_UIAUTOMATOR)
-        val addonTitle = on.mainMenu.installFirstRecommendedExtension()
+            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON)
+        val extension = on.mainMenu.installKnownRecommendedExtension()
 
         // Open the installed extension's detail from Manage extensions and disable it.
         on.browserPage.navigateToPage(genericURL.url.toString(), forceNavigation = true)
         on.mainMenu
             .navigateToPage()
-            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_UIAUTOMATOR)
-            .mozVerify(MainMenuSelectors.EXTENSIONS_BUTTON_WITH_INSTALLED_EXTENSION(addonTitle))
-            .mozClick(MainMenuSelectors.MANAGE_EXTENSIONS_BUTTON)
-        on.settingsAddonsManager
-            .disableInstalledExtension(addonTitle)
-            .mozClick(SettingsAddonsManagerSelectors.NAVIGATE_BACK_TOOLBAR_BUTTON)
+            .mozVerify(MainMenuSelectors.EXTENSIONS_BUTTON_WITH_INSTALLED_EXTENSION(extension.menuLabel))
+        on.settingsAddonsManager.navigateToPage().disableInstalledExtension(extension.name)
 
         // With the only extension disabled, the menu advertises the "no extensions enabled" entry point.
         on.browserPage.navigateToPage(genericURL.url.toString(), forceNavigation = true)
@@ -611,5 +560,78 @@ class MainMenuTest : BaseTest(isPageLoadTranslationsPromptEnabled = false) {
             .mozVerifyElementIsEnabled(MainMenuSelectors.OPEN_IN_APP_NAME_BUTTON("YouTube"))
             .mozClick(MainMenuSelectors.OPEN_IN_APP_NAME_BUTTON("YouTube"))
             .mozVerifyFileOpensInExternalApp(Constants.PackageName.YOUTUBE_APP)
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4036009
+    @SmokeTest
+    @Test
+    fun verifyTheMoreMainMenuSummarizePageButtonTest() {
+        composeRule.activityRule.applySettingsExceptions {
+            it.hasSeenShakeToSummarizeToolbarCfr = true
+        }
+
+        val articlePage = mockWebServer.articleSummaryAsset
+
+        on.browserPage.navigateToPage(articlePage.url.toString())
+        on.mainMenu
+            .navigateToPage()
+            .mozClick(MainMenuSelectors.MORE_BUTTON)
+            .mozVerify(MainMenuSelectors.SUMMARIZE_PAGE_BUTTON)
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4105720
+    @Critical
+    @Test
+    fun verifyTheCustomizeHomepageMenuItemTest() {
+        // The test harness forces the Bookmarks and Recently visited homepage sections on (LaunchConfig defaults),
+        // but bug 2066206 made both default off in the product. Override them here so this test asserts the real
+        // shipped default state.
+        composeRule.activityRule.applySettingsExceptions {
+            it.isBookmarksHomeFeatureEnabled = false
+            it.isRecentlyVisitedFeatureEnabled = false
+        }
+
+        on.settingsHomepage
+            .navigateToPage(
+                navigationOptions =
+                    NavigationOptions(via = listOf("MainMenuPage"), excludedPages = setOf("SettingsPage"))
+            )
+            .mozVerify(SettingsHomepageSelectors.WALLPAPERS_BUTTON)
+            .mozVerifyOptionSwitchIsChecked(SettingsHomepageSelectors.SHORTCUTS_SWITCH)
+            .mozVerifyOptionCheckBoxIsChecked(SettingsHomepageSelectors.SPONSORED_SHORTCUTS_CHECKBOX)
+            .mozVerifyOptionSwitchIsChecked(SettingsHomepageSelectors.PRIVACY_REPORT_SWITCH)
+            .mozVerifyOptionSwitchIsChecked(SettingsHomepageSelectors.CONTINUE_SWITCH)
+            .mozVerifyOptionSwitchIsNotChecked(SettingsHomepageSelectors.BOOKMARKS_SWITCH)
+            .mozVerifyOptionSwitchIsNotChecked(SettingsHomepageSelectors.RECENTLY_VISITED_SWITCH)
+            .mozVerifyOptionSwitchIsChecked(SettingsHomepageSelectors.STORIES_SWITCH)
+            .mozVerifyOptionCheckBoxIsChecked(SettingsHomepageSelectors.SPONSORED_STORIES_CHECKBOX)
+            .mozVerify(SettingsHomepageSelectors.OPENING_SCREEN_OPTION("Homepage"))
+            .mozVerify(SettingsHomepageSelectors.OPENING_SCREEN_OPTION("Last tab"))
+            .mozVerifyElementIsChecked(
+                SettingsHomepageSelectors.OPENING_SCREEN_OPTION("Homepage after four hours of inactivity")
+            )
+
+        on.home.navigateToPage().mozVerify(HomeSelectors.HOMEPAGE_VIEW)
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080157
+    @Critical
+    @Test
+    fun verifyTheExtensionSettingPageAccessedFromTheExtensionsMenuTest() {
+        val genericURL = mockWebServer.getGenericAsset(1)
+        val addonName = "uBlock Origin"
+
+        // Install by name from the add-ons manager, not the random main-menu "recommended" list: uBlock Origin has a
+        // browser-action popup, so clicking its menu entry deterministically opens the settings engine view.
+        on.settingsAddonsManager.navigateToPage().installAddon(addonName)
+        on.home.navigateToPage()
+        on.browserPage
+            .navigateToPage(genericURL.url.toString())
+            .openMainMenu()
+            .mozVerify(MainMenuSelectors.EXTENSIONS_BUTTON_WITH_INSTALLED_EXTENSION(addonName))
+            .mozClick(MainMenuSelectors.EXTENSIONS_BUTTON_WITH_INSTALLED_EXTENSION(addonName))
+            .mozVerify(MainMenuSelectors.INSTALLED_EXTENSION_ITEM(addonName))
+            .mozClick(MainMenuSelectors.INSTALLED_EXTENSION_ITEM(addonName))
+        on.browserPage.mozVerify(BrowserPageSelectors.EXTENSIONS_SETTINGS_ENGINE_VIEW, timeout = waitingTime)
     }
 }

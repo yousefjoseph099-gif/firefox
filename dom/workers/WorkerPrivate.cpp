@@ -57,7 +57,6 @@
 #include "mozilla/dom/DocumentInlines.h"
 #include "mozilla/dom/Event.h"
 #include "mozilla/dom/Exceptions.h"
-#include "mozilla/dom/FeaturePolicyUtils.h"
 #include "mozilla/dom/FunctionBinding.h"
 #include "mozilla/dom/IndexedDatabaseManager.h"
 #include "mozilla/dom/JSExecutionManager.h"
@@ -69,6 +68,7 @@
 #include "mozilla/dom/PRemoteWorkerDebuggerParent.h"
 #include "mozilla/dom/Performance.h"
 #include "mozilla/dom/PerformanceStorageWorker.h"
+#include "mozilla/dom/PermissionsPolicyUtils.h"
 #include "mozilla/dom/PolicyContainer.h"
 #include "mozilla/dom/PromiseDebugging.h"
 #include "mozilla/dom/ReferrerInfo.h"
@@ -176,26 +176,6 @@ const nsIID kDEBUGWorkerEventTargetIID = {
     {0xba, 0x87, 0x3b, 0x3b, 0x5b, 0x1d, 0x5, 0xfb}};
 
 #endif
-
-template <class T>
-class UniquePtrComparator {
-  using A = UniquePtr<T>;
-  using B = T*;
-
- public:
-  bool Equals(const A& a, const A& b) const {
-    return (a && b) ? (*a == *b) : (!a && !b);
-  }
-  bool LessThan(const A& a, const A& b) const {
-    return (a && b) ? (*a < *b) : !!b;
-  }
-};
-
-template <class T>
-inline UniquePtrComparator<T> GetUniquePtrComparator(
-    const nsTArray<UniquePtr<T>>&) {
-  return UniquePtrComparator<T>();
-}
 
 // This class is used to wrap any runnables that the worker receives via the
 // nsIEventTarget::Dispatch() method (either from NS_DispatchToCurrentThread or
@@ -612,6 +592,29 @@ class ReportErrorToConsoleRunnable final : public WorkerParentThreadRunnable {
                      const nsCString& aMessageName,
                      const nsTArray<nsString>& aParams,
                      const mozilla::SourceLocation& aLocation) {
+    ReportImpl(aWorkerPrivate, aErrorFlags, aCategory, AsVariant(aFile),
+               aMessageName, aParams, {}, aLocation);
+  }
+
+  static void Report(WorkerPrivate* aWorkerPrivate, uint32_t aErrorFlags,
+                     const nsCString& aCategory, FluentResourceFile aFile,
+                     const nsCString& aL10nId,
+                     const nsTArray<intl::FluentArg>& aArgs,
+                     const mozilla::SourceLocation& aLocation) {
+    ReportImpl(aWorkerPrivate, aErrorFlags, aCategory, AsVariant(aFile),
+               aL10nId, {}, aArgs, aLocation);
+  }
+
+ private:
+  using File = Variant<PropertiesFile, FluentResourceFile>;
+
+  // aParams are used for properties files, aArgs for Fluent resources.
+  static void ReportImpl(WorkerPrivate* aWorkerPrivate, uint32_t aErrorFlags,
+                         const nsCString& aCategory, const File& aFile,
+                         const nsCString& aMessageName,
+                         const nsTArray<nsString>& aParams,
+                         const nsTArray<intl::FluentArg>& aArgs,
+                         const mozilla::SourceLocation& aLocation) {
     if (aWorkerPrivate) {
       aWorkerPrivate->AssertIsOnWorkerThread();
     } else {
@@ -623,22 +626,30 @@ class ReportErrorToConsoleRunnable final : public WorkerParentThreadRunnable {
       RefPtr<ReportErrorToConsoleRunnable> runnable =
           new ReportErrorToConsoleRunnable(aWorkerPrivate, aErrorFlags,
                                            aCategory, aFile, aMessageName,
-                                           aParams, aLocation);
+                                           aParams, aArgs, aLocation);
       runnable->Dispatch(aWorkerPrivate);
       return;
     }
 
     // Log a warning to the console.
-    nsContentUtils::ReportToConsole(aErrorFlags, aCategory, nullptr, aFile,
-                                    aMessageName.get(), aParams, aLocation);
+    aFile.match(
+        [&](PropertiesFile aPropertiesFile) {
+          nsContentUtils::ReportToConsole(aErrorFlags, aCategory, nullptr,
+                                          aPropertiesFile, aMessageName.get(),
+                                          aParams, aLocation);
+        },
+        [&](FluentResourceFile aFluentFile) {
+          nsContentUtils::ReportToConsole(aErrorFlags, aCategory, nullptr,
+                                          aFluentFile, aMessageName, aArgs,
+                                          aLocation);
+        });
   }
 
- private:
   ReportErrorToConsoleRunnable(WorkerPrivate* aWorkerPrivate,
                                uint32_t aErrorFlags, const nsCString& aCategory,
-                               PropertiesFile aFile,
-                               const nsCString& aMessageName,
+                               const File& aFile, const nsCString& aMessageName,
                                const nsTArray<nsString>& aParams,
+                               const nsTArray<intl::FluentArg>& aArgs,
                                const mozilla::SourceLocation& aLocation)
       : WorkerParentThreadRunnable("ReportErrorToConsoleRunnable"),
         mErrorFlags(aErrorFlags),
@@ -646,6 +657,7 @@ class ReportErrorToConsoleRunnable final : public WorkerParentThreadRunnable {
         mFile(aFile),
         mMessageName(aMessageName),
         mParams(aParams.Clone()),
+        mArgs(aArgs.Clone()),
         mLocation(aLocation) {}
 
   virtual void PostDispatch(WorkerPrivate* aWorkerPrivate,
@@ -660,16 +672,17 @@ class ReportErrorToConsoleRunnable final : public WorkerParentThreadRunnable {
                          WorkerPrivate* aWorkerPrivate) override {
     WorkerPrivate* parent = aWorkerPrivate->GetParent();
     MOZ_ASSERT_IF(!parent, NS_IsMainThread());
-    Report(parent, mErrorFlags, mCategory, mFile, mMessageName, mParams,
-           mLocation);
+    ReportImpl(parent, mErrorFlags, mCategory, mFile, mMessageName, mParams,
+               mArgs, mLocation);
     return true;
   }
 
   const uint32_t mErrorFlags;
   const nsCString mCategory;
-  const PropertiesFile mFile;
+  const File mFile;
   const nsCString mMessageName;
   const nsTArray<nsString> mParams;
+  const nsTArray<intl::FluentArg> mArgs;
   const mozilla::SourceLocation mLocation;
 };
 
@@ -1174,10 +1187,15 @@ class WorkerPrivate::MemoryReporter final : public nsIMemoryReporter {
 
   SharedMutex mMutex;
   WorkerPrivate* mWorkerPrivate;
+  // Outlives mWorkerPrivate and rejects dispatches once the worker has been
+  // destroyed, so CollectReports never has to keep the worker alive itself.
+  const nsCOMPtr<nsISerialEventTarget> mControlEventTarget;
 
  public:
   explicit MemoryReporter(WorkerPrivate* aWorkerPrivate)
-      : mMutex(aWorkerPrivate->mMutex), mWorkerPrivate(aWorkerPrivate) {
+      : mMutex(aWorkerPrivate->mMutex),
+        mWorkerPrivate(aWorkerPrivate),
+        mControlEventTarget(aWorkerPrivate->ControlEventTarget()) {
     aWorkerPrivate->AssertIsOnWorkerThread();
   }
 
@@ -1188,19 +1206,22 @@ class WorkerPrivate::MemoryReporter final : public nsIMemoryReporter {
  private:
   class FinishCollectRunnable;
 
-  class CollectReportsRunnable final : public MainThreadWorkerControlRunnable {
+  // Dispatched through mControlEventTarget, which wraps it in a control
+  // runnable. Cancel is a no-op so that draining the control queue of a dead
+  // worker only releases it, and the destructor still finishes the report.
+  class CollectReportsRunnable final : public CancelableRunnable {
     RefPtr<FinishCollectRunnable> mFinishCollectRunnable;
     const bool mAnonymize;
 
    public:
-    CollectReportsRunnable(WorkerPrivate* aWorkerPrivate,
-                           nsIHandleReportCallback* aHandleReport,
+    CollectReportsRunnable(nsIHandleReportCallback* aHandleReport,
                            nsISupports* aHandlerData, bool aAnonymize,
                            const nsACString& aPath);
 
-   private:
-    bool WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override;
+    NS_IMETHOD Run() override;
+    nsresult Cancel() override { return NS_OK; }
 
+   private:
     ~CollectReportsRunnable() {
       if (NS_IsMainThread()) {
         mFinishCollectRunnable->Run();
@@ -1302,11 +1323,15 @@ WorkerPrivate::MemoryReporter::CollectReports(
     }
     path.AppendPrintf(", 0x%p)/", static_cast<void*>(mWorkerPrivate));
 
-    runnable = new CollectReportsRunnable(mWorkerPrivate, aHandleReport, aData,
-                                          aAnonymize, path);
+    runnable =
+        new CollectReportsRunnable(aHandleReport, aData, aAnonymize, path);
   }
 
-  if (!runnable->Dispatch(mWorkerPrivate)) {
+  // The worker may be destroyed by its parent thread at any point from here
+  // on. The event target checks for that atomically with the dispatch, and a
+  // failed dispatch releases the runnable here, which finishes the report.
+  if (NS_FAILED(mControlEventTarget->Dispatch(runnable.forget(),
+                                              NS_DISPATCH_NORMAL))) {
     return NS_ERROR_UNEXPECTED;
   }
 
@@ -1314,18 +1339,21 @@ WorkerPrivate::MemoryReporter::CollectReports(
 }
 
 WorkerPrivate::MemoryReporter::CollectReportsRunnable::CollectReportsRunnable(
-    WorkerPrivate* aWorkerPrivate, nsIHandleReportCallback* aHandleReport,
-    nsISupports* aHandlerData, bool aAnonymize, const nsACString& aPath)
-    : MainThreadWorkerControlRunnable("CollectReportsRunnable"),
+    nsIHandleReportCallback* aHandleReport, nsISupports* aHandlerData,
+    bool aAnonymize, const nsACString& aPath)
+    : CancelableRunnable(
+          "dom::WorkerPrivate::MemoryReporter::CollectReportsRunnable"),
       mFinishCollectRunnable(new FinishCollectRunnable(
           aHandleReport, aHandlerData, aAnonymize, aPath)),
       mAnonymize(aAnonymize) {}
 
-bool WorkerPrivate::MemoryReporter::CollectReportsRunnable::WorkerRun(
-    JSContext* aCx, WorkerPrivate* aWorkerPrivate) {
-  aWorkerPrivate->AssertIsOnWorkerThread();
+NS_IMETHODIMP
+WorkerPrivate::MemoryReporter::CollectReportsRunnable::Run() {
+  WorkerPrivate* workerPrivate = GetCurrentThreadWorkerPrivate();
+  MOZ_ASSERT(workerPrivate);
+  workerPrivate->AssertIsOnWorkerThread();
 
-  RefPtr<WorkerGlobalScope> scope = aWorkerPrivate->GlobalScope();
+  RefPtr<WorkerGlobalScope> scope = workerPrivate->GlobalScope();
   RefPtr<Performance> performance =
       scope ? scope->GetPerformanceIfExists() : nullptr;
   if (performance) {
@@ -1335,10 +1363,10 @@ bool WorkerPrivate::MemoryReporter::CollectReportsRunnable::WorkerRun(
     mFinishCollectRunnable->SetPerformanceSizes(userEntries, resourceEntries);
   }
 
-  mFinishCollectRunnable->SetSuccess(aWorkerPrivate->CollectRuntimeStats(
+  mFinishCollectRunnable->SetSuccess(workerPrivate->CollectRuntimeStats(
       &mFinishCollectRunnable->mCxStats, mAnonymize));
 
-  return true;
+  return NS_OK;
 }
 
 WorkerPrivate::MemoryReporter::FinishCollectRunnable::FinishCollectRunnable(
@@ -1445,33 +1473,10 @@ void WorkerPrivate::EvictFromBFCache() {
   runnable->Dispatch(this);
 }
 
-nsresult WorkerPrivate::SetCsp(nsIContentSecurityPolicy* aCSP) {
+nsresult WorkerPrivate::SetPolicyContainerFromHeaders(
+    const PolicyContainer::Headers& aHeaders) {
   AssertIsOnMainThread();
-  if (!aCSP) {
-    return NS_OK;
-  }
-  aCSP->EnsureEventTarget(mMainThreadEventTarget);
-
-  mLoadInfo.mCSP = aCSP;
-  auto ctx = OffThreadCSPContext::CreateFromCSP(aCSP);
-  if (NS_WARN_IF(ctx.isErr())) {
-    return ctx.unwrapErr();
-  }
-  mLoadInfo.mCSPContext = ctx.unwrap();
-  return NS_OK;
-}
-
-nsresult WorkerPrivate::SetCSPFromHeaderValues(
-    const nsACString& aCSPHeaderValue,
-    const nsACString& aCSPReportOnlyHeaderValue) {
-  AssertIsOnMainThread();
-  MOZ_DIAGNOSTIC_ASSERT(!mLoadInfo.mCSP);
-
-  NS_ConvertASCIItoUTF16 cspHeaderValue(aCSPHeaderValue);
-  NS_ConvertASCIItoUTF16 cspROHeaderValue(aCSPReportOnlyHeaderValue);
-
-  nsresult rv;
-  nsCOMPtr<nsIContentSecurityPolicy> csp = new nsCSPContext();
+  MOZ_DIAGNOSTIC_ASSERT(!mLoadInfo.mPolicyContainer);
 
   // First, we try to query the URI from the Principal, but
   // in case selfURI remains empty (e.g in case the Principal
@@ -1489,44 +1494,11 @@ nsresult WorkerPrivate::SetCSPFromHeaderValues(
   }
   MOZ_ASSERT(selfURI, "need a self URI for CSP");
 
-  rv = csp->SetRequestContextWithPrincipal(mLoadInfo.mPrincipal, selfURI, ""_ns,
-                                           0);
-  NS_ENSURE_SUCCESS(rv, rv);
+  RefPtr<PolicyContainer> policyContainer =
+      MOZ_TRY(PolicyContainer::CreateForNonDocument(mLoadInfo.mPrincipal,
+                                                    selfURI, aHeaders));
 
-  csp->EnsureEventTarget(mMainThreadEventTarget);
-
-  // If there's a CSP header, apply it.
-  if (!cspHeaderValue.IsEmpty()) {
-    rv = CSP_AppendCSPFromHeader(csp, cspHeaderValue, false);
-    NS_ENSURE_SUCCESS(rv, rv);
-  }
-  // If there's a report-only CSP header, apply it.
-  if (!cspROHeaderValue.IsEmpty()) {
-    rv = CSP_AppendCSPFromHeader(csp, cspROHeaderValue, true);
-    NS_ENSURE_SUCCESS(rv, rv);
-  }
-
-  RefPtr<extensions::WebExtensionPolicy> addonPolicy;
-
-  if (basePrin) {
-    addonPolicy = basePrin->AddonPolicy();
-  }
-
-  // For extension workers there aren't any csp header values,
-  // instead it will inherit the Extension CSP.
-  if (addonPolicy) {
-    csp->AppendPolicy(addonPolicy->BaseCSP(), false, false);
-    csp->AppendPolicy(addonPolicy->ExtensionPageCSP(), false, false);
-  }
-
-  mLoadInfo.mCSP = csp;
-
-  auto ctx = OffThreadCSPContext::CreateFromCSP(csp);
-  if (NS_WARN_IF(ctx.isErr())) {
-    return ctx.unwrapErr();
-  }
-  mLoadInfo.mCSPContext = ctx.unwrap();
-  return NS_OK;
+  return SetPolicyContainerOnMainThread(policyContainer);
 }
 
 bool WorkerPrivate::IsFrozenForWorkerThread() const {
@@ -1546,14 +1518,12 @@ void WorkerPrivate::StorePolicyContainerArgsOnClient() {
 
   mozilla::ipc::PolicyContainerArgs policyContainerArgs;
 
-  if (mLoadInfo.mCSPContext) {
-    policyContainerArgs.csp() = Some(mLoadInfo.mCSPContext->CSPInfo());
+  if (mLoadInfo.mPolicyContainerArgs) {
+    policyContainerArgs = *mLoadInfo.mPolicyContainerArgs;
   }
 
   policyContainerArgs.ipAddressSpace() =
       static_cast<nsILoadInfo::IPAddressSpace>(mLoadInfo.mIPAddressSpace);
-  // TODO(Bug 2017654): Check if integrity policy args need to be propagated
-  // to workers as well. Currently not set explicitly here.
 
   clientSource.SetPolicyContainerArgs(policyContainerArgs);
 }
@@ -1661,11 +1631,10 @@ nsresult WorkerPrivate::DispatchLockHeld(
     return NS_ERROR_UNEXPECTED;
   }
 
-  // Postpone the debuggee runnable dispatching while remote debugger
-  // registration
-  if (runnable->IsDebuggeeRunnable() && !mDebuggerReady &&
-      !mRemoteDebuggerReady &&
-      (!mRemoteDebuggerRegistered && XRE_IsParentProcess())) {
+  // Suspend the debuggee while the debugger has asked us to, through either the
+  // local or the remote mechanism.
+  if (runnable->IsDebuggeeRunnable() &&
+      !(mDebuggerReady && mRemoteDebuggerReady)) {
     MOZ_RELEASE_ASSERT(!aSyncLoopTarget);
     mDelayedDebuggeeRunnables.AppendElement(runnable);
     return NS_OK;
@@ -1782,6 +1751,7 @@ void WorkerPrivate::BindRemoteWorkerDebuggerChild() {
     MutexAutoLock lock(mMutex);
     MOZ_ASSERT_DEBUG_OR_FUZZING(!mRemoteDebugger);
     mRemoteDebugger = std::move(debugger);
+    mRemoteDebuggerBindingDone = true;
     mDebuggerBindingCondVar.Notify();
   }
 }
@@ -1798,6 +1768,11 @@ void WorkerPrivate::CreateRemoteDebuggerEndpoints() {
                               !mDebuggerParentEp.IsValid() &&
                               !mDebuggerChildEp.IsValid());
 
+  // A fresh endpoint pair means the worker thread has to bind again, so
+  // EnableRemoteDebugger must wait for it again. This runs on both the
+  // construction and the Thaw path.
+  mRemoteDebuggerBindingDone = false;
+
   (void)NS_WARN_IF(NS_FAILED(PRemoteWorkerDebugger::CreateEndpoints(
       &mDebuggerParentEp, &mDebuggerChildEp)));
 }
@@ -1810,8 +1785,7 @@ void WorkerPrivate::SetIsRemoteDebuggerRegistered(const bool& aRegistered) {
     MOZ_ASSERT(mRemoteDebuggerRegistered != aRegistered);
 
     mRemoteDebuggerRegistered = aRegistered;
-    bool debuggerRegistered = mDebuggerRegistered && mRemoteDebuggerRegistered;
-    if (mRemoteDebuggerReady && mDebuggerReady && debuggerRegistered) {
+    if (mRemoteDebuggerReady && mDebuggerReady) {
       LOGV(
           ("WorkerPrivate::SetIsRemoteDebuggerRegistered [%p] dispatching "
            "the delayed debuggee runnables",
@@ -1841,6 +1815,7 @@ void WorkerPrivate::SetIsRemoteDebuggerRegistered(const bool& aRegistered) {
     // here since Worker quickly shutdown or initialization fails in
     // WorkerThreadPrimaryRunnable::Run().
     mRemoteDebuggerRegistered = aRegistered;
+    mRemoteDebuggerBindingDone = true;
   }
   if (unregisteredDebugger) {
     unregisteredDebugger->Close();
@@ -1869,7 +1844,7 @@ void WorkerPrivate::SetIsRemoteDebuggerReady(const bool& aReady) {
 
   mRemoteDebuggerReady = aReady;
 
-  if (mRemoteDebuggerReady && mDebuggerReady && debuggerRegistered) {
+  if (mRemoteDebuggerReady && mDebuggerReady) {
     LOGV(
         ("WorkerPrivate::SetIsRemoteDebuggerReady [%p] dispatching "
          "the delayed debuggee runnables",
@@ -1908,7 +1883,9 @@ void WorkerPrivate::EnableRemoteDebugger() {
   mozilla::ipc::Endpoint<PRemoteWorkerDebuggerParent> parentEp;
   {
     MutexAutoLock lock(mMutex);
-    if (!mRemoteDebugger) {
+    // CondVar::Wait may wake spuriously; falling through would skip the
+    // registration below and leave this worker permanently undebuggable.
+    while (!mRemoteDebuggerBindingDone) {
       mDebuggerBindingCondVar.Wait();
     }
     // If Worker Thread never run the event loop, i.e. JSContext initilaization
@@ -1968,7 +1945,9 @@ void WorkerPrivate::EnableRemoteDebugger() {
     // loop that needs this (parent) thread would deadlock, since a sync loop
     // does not otherwise drain the debugger queue (bug 2053827).
     mProcessDebuggerIPCHandshake = true;
-    if (!mRemoteDebuggerRegistered) {
+    // mRemoteDebugger is cleared and the condvar notified when the worker
+    // finishes, so this terminates whether or not registration succeeds.
+    while (!mRemoteDebuggerRegistered && mRemoteDebugger) {
       mDebuggerBindingCondVar.Wait();
     }
     mProcessDebuggerIPCHandshake = false;
@@ -2567,6 +2546,10 @@ void WorkerPrivate::OfflineStatusChangeEventInternal(bool aIsOffline) {
 
   data->mOnLine = !aIsOffline;
   WorkerGlobalScope* globalScope = GlobalScope();
+  if (!globalScope) {
+    // A navigator created later will use the updated mOnLine.
+    return;
+  }
   RefPtr<WorkerNavigator> nav = globalScope->GetExistingNavigator();
   if (nav) {
     nav->SetOnLine(data->mOnLine);
@@ -2635,65 +2618,35 @@ void WorkerPrivate::SetBaseURI(nsIURI* aBaseURI) {
   }
 
   mLoadInfo.mBaseURI = aBaseURI;
-
-  if (NS_FAILED(aBaseURI->GetSpec(mLocationInfo.mHref))) {
-    mLocationInfo.mHref.Truncate();
-  }
-
-  mLocationInfo.mHostname.Truncate();
-  nsContentUtils::GetHostOrIPv6WithBrackets(aBaseURI, mLocationInfo.mHostname);
-
-  nsCOMPtr<nsIURL> url(do_QueryInterface(aBaseURI));
-  if (!url || NS_FAILED(url->GetFilePath(mLocationInfo.mPathname))) {
-    mLocationInfo.mPathname.Truncate();
-  }
-
-  nsCString temp;
-
-  if (url && NS_SUCCEEDED(url->GetQuery(temp)) && !temp.IsEmpty()) {
-    mLocationInfo.mSearch.Assign('?');
-    mLocationInfo.mSearch.Append(temp);
-  }
-
-  if (NS_SUCCEEDED(aBaseURI->GetRef(temp)) && !temp.IsEmpty()) {
-    if (mLocationInfo.mHash.IsEmpty()) {
-      mLocationInfo.mHash.Assign('#');
-      mLocationInfo.mHash.Append(temp);
-    }
-  }
-
-  if (NS_SUCCEEDED(aBaseURI->GetScheme(mLocationInfo.mProtocol))) {
-    mLocationInfo.mProtocol.Append(':');
-  } else {
-    mLocationInfo.mProtocol.Truncate();
-  }
-
-  int32_t port;
-  if (NS_SUCCEEDED(aBaseURI->GetPort(&port)) && port != -1) {
-    mLocationInfo.mPort.AppendInt(port);
-
-    nsAutoCString host(mLocationInfo.mHostname);
-    host.Append(':');
-    host.Append(mLocationInfo.mPort);
-
-    mLocationInfo.mHost.Assign(host);
-  } else {
-    mLocationInfo.mHost.Assign(mLocationInfo.mHostname);
-  }
-
-  nsContentUtils::GetWebExposedOriginSerialization(aBaseURI,
-                                                   mLocationInfo.mOrigin);
 }
 
-nsresult WorkerPrivate::SetPrincipalsAndCSPOnMainThread(
+nsresult WorkerPrivate::SetPrincipalsOnMainThread(
     nsIPrincipal* aPrincipal, nsIPrincipal* aPartitionedPrincipal,
-    nsILoadGroup* aLoadGroup, nsIContentSecurityPolicy* aCsp) {
-  return mLoadInfo.SetPrincipalsAndCSPOnMainThread(
-      aPrincipal, aPartitionedPrincipal, aLoadGroup, aCsp);
+    nsILoadGroup* aLoadGroup) {
+  return mLoadInfo.SetPrincipalsOnMainThread(aPrincipal, aPartitionedPrincipal,
+                                             aLoadGroup);
 }
 
-nsresult WorkerPrivate::SetPrincipalsAndCSPFromChannel(nsIChannel* aChannel) {
-  return mLoadInfo.SetPrincipalsAndCSPFromChannel(aChannel);
+nsresult WorkerPrivate::SetPolicyContainerOnMainThread(
+    PolicyContainer* aPolicyContainer) {
+  MOZ_TRY(mLoadInfo.SetPolicyContainerOnMainThread(aPolicyContainer));
+
+  if (nsIContentSecurityPolicy* csp = GetCsp()) {
+    csp->EnsureEventTarget(mMainThreadEventTarget);
+  }
+
+  return NS_OK;
+}
+
+nsresult WorkerPrivate::SetPrincipalsAndPolicyContainerFromChannel(
+    nsIChannel* aChannel) {
+  MOZ_TRY(mLoadInfo.SetPrincipalsAndPolicyContainerFromChannel(aChannel));
+
+  if (nsIContentSecurityPolicy* csp = GetCsp()) {
+    csp->EnsureEventTarget(mMainThreadEventTarget);
+  }
+
+  return NS_OK;
 }
 
 bool WorkerPrivate::FinalChannelPrincipalIsValid(nsIChannel* aChannel) {
@@ -2756,6 +2709,8 @@ void WorkerPrivate::UpdateIsOnContentBlockingAllowList(
             shouldResistFingerprinting;
         ref->Private()->mLoadInfo.mShouldResistFingerprinting =
             shouldResistFingerprinting;
+        ref->Private()->mFontVisibilityProvider->SetShouldResistFingerprinting(
+            shouldResistFingerprinting);
       }));
 
   /* From:
@@ -2907,6 +2862,7 @@ WorkerPrivate::WorkerPrivate(
       mChildEp(std::move(aChildEp)),
       mRemoteDebuggerRegistered(false),
       mRemoteDebuggerReady(true),
+      mRemoteDebuggerBindingDone(false),
       mProcessDebuggerIPCHandshake(false),
       mIsQueued(false),
       // Route the worker through the RemoteWorkerDebugger, including top-level
@@ -2957,7 +2913,7 @@ WorkerPrivate::WorkerPrivate(
       mIsPrivilegedAddonGlobal(false),
       mTopLevelWorkerFinishedRunnableCount(0),
       mWorkerFinishedRunnableCount(0),
-      mFontVisibility(ComputeFontVisibility()) {
+      mFontVisibilityProvider(new WorkerFontVisibilityProvider(*this)) {
   LOG(WorkerLog(), ("WorkerPrivate::WorkerPrivate [%p]", this));
   MOZ_ASSERT_IF(!IsDedicatedWorker(), NS_IsMainThread());
 
@@ -3237,6 +3193,21 @@ already_AddRefed<WorkerPrivate> WorkerPrivate::Constructor(
     aLoadInfo = stackLoadInfo.ptr();
   }
 
+  // Until the worker is registered and holds mSelfRef, a failure destroys it
+  // on this thread. For a nested worker that is the parent's worker thread, so
+  // the main-thread-only load info members have to be proxy released.
+  RefPtr<WorkerPrivate> worker;
+  auto releaseLoadInfoOnFailure = MakeScopeExit([&] {
+    if (!parent) {
+      return;
+    }
+    if (worker) {
+      worker->ProxyReleaseMainThreadObjects();
+    } else if (stackLoadInfo) {
+      MOZ_ALWAYS_TRUE(stackLoadInfo->ProxyReleaseMainThreadObjects(parent));
+    }
+  });
+
   // NB: This has to be done before creating the WorkerPrivate, because it will
   // attempt to use static variables that are initialized in the RuntimeService
   // constructor.
@@ -3263,7 +3234,7 @@ already_AddRefed<WorkerPrivate> WorkerPrivate::Constructor(
   AgentClusterIdAndCoop idAndCoop = ComputeAgentClusterIdAndCoop(
       parent, aWorkerKind, aLoadInfo, aIsChromeWorker);
 
-  RefPtr<WorkerPrivate> worker = new WorkerPrivate(
+  worker = new WorkerPrivate(
       parent, aScriptURL, aIsChromeWorker, aWorkerKind, aRequestCredentials,
       aWorkerType, aWorkerName, aServiceWorkerScope, *aLoadInfo, std::move(aId),
       idAndCoop.mId, idAndCoop.mCoop, std::move(aCancellationCallback),
@@ -3295,6 +3266,7 @@ already_AddRefed<WorkerPrivate> WorkerPrivate::Constructor(
   // ClearSelfAndParentEventTargetRef().
   worker->mSelfRef = worker;
   worker->mParentRef = MakeRefPtr<WorkerParentRef>(worker);
+  releaseLoadInfoOnFailure.release();
 
   // The remote and local debugger mechanisms are mutually exclusive. Enable the
   // remote worker debugger once the worker is really scheduled; otherwise
@@ -3392,10 +3364,7 @@ nsresult WorkerPrivate::SetIsDebuggerReady(bool aReady) {
 
   mDebuggerReady = aReady;
 
-  bool debuggerRegistered = mDebuggerRegistered && (mRemoteDebuggerRegistered ||
-                                                    XRE_IsParentProcess());
-
-  if (aReady && debuggerRegistered) {
+  if (mDebuggerReady && mRemoteDebuggerReady) {
     // Dispatch all the delayed runnables without releasing the lock, to ensure
     // that the order in which debuggee runnables execute is the same as the
     // order in which they were originally dispatched.
@@ -3653,7 +3622,7 @@ nsresult WorkerPrivate::GetLoadInfo(
       loadInfo.mUseRegularPrincipal = document->UseRegularPrincipal();
       loadInfo.mUsingStorageAccess = document->UsingStorageAccess();
       loadInfo.mSerialAllowed =
-          FeaturePolicyUtils::IsFeatureAllowed(document, u"serial"_ns);
+          PermissionsPolicyUtils::IsFeatureAllowed(document, u"serial"_ns);
       loadInfo.mShouldResistFingerprinting =
           document->ShouldResistFingerprinting(
               RFPTarget::IsAlwaysEnabledForPrecompute);
@@ -3778,7 +3747,7 @@ nsresult WorkerPrivate::GetLoadInfo(
                                      : nsILoadInfo::NoStoragePermission);
     NS_ENSURE_SUCCESS(rv, rv);
 
-    rv = loadInfo.SetPrincipalsAndCSPFromChannel(loadInfo.mChannel);
+    rv = loadInfo.SetPrincipalsAndPolicyContainerFromChannel(loadInfo.mChannel);
     NS_ENSURE_SUCCESS(rv, rv);
   }
 
@@ -5125,7 +5094,6 @@ bool WorkerPrivate::ChangePeerConnectionsInternal(bool aHasPeerConnections) {
 void WorkerPrivate::PropagateStorageAccessPermissionGrantedInternal() {
   auto data = mWorkerThreadAccessible.Access();
 
-  mLoadInfo.mUseRegularPrincipal = true;
   mLoadInfo.mUsingStorageAccess = true;
 
   WorkerGlobalScope* globalScope = GlobalScope();
@@ -5580,6 +5548,10 @@ nsresult WorkerPrivate::RunCurrentSyncLoop() {
   loopInfo->mHasRun = true;
 #endif
 
+  // Direct tasks queued by the task that spun this sync loop must not run
+  // inside it; they run once that task finishes instead.
+  thread->PushDirectTaskQueue(WorkerThreadFriendKey());
+
   {
     while (!loopInfo->mCompleted) {
       bool normalRunnablesPending = false;
@@ -5659,6 +5631,8 @@ nsresult WorkerPrivate::RunCurrentSyncLoop() {
       }
     }
   }
+
+  thread->PopDirectTaskQueue(WorkerThreadFriendKey());
 
   // Make sure that the stack didn't change underneath us.
   MOZ_ASSERT(mSyncLoopStack[currentLoopIndex].get() == loopInfo);
@@ -6181,7 +6155,7 @@ void WorkerPrivate::ReportError(JSContext* aCx,
                    data->mErrorHandlerRecursionCount == 1,
                "Bad recursion logic!");
 
-  UniquePtr<WorkerErrorReport> report = MakeUnique<WorkerErrorReport>();
+  auto report = std::make_unique<WorkerErrorReport>();
   if (aReport) {
     report->AssignErrorReport(aReport);
   }
@@ -6250,6 +6224,20 @@ void WorkerPrivate::ReportErrorToConsole(
 
   ReportErrorToConsoleRunnable::Report(wp, aErrorFlags, aCategory, aFile,
                                        aMessageName, aParams, aLocation);
+}
+
+// static
+void WorkerPrivate::ReportErrorToConsole(
+    uint32_t aErrorFlags, const nsCString& aCategory, FluentResourceFile aFile,
+    const nsCString& aL10nId, const nsTArray<intl::FluentArg>& aArgs,
+    const mozilla::SourceLocation& aLocation) {
+  WorkerPrivate* wp = nullptr;
+  if (!NS_IsMainThread()) {
+    wp = GetCurrentThreadWorkerPrivate();
+  }
+
+  ReportErrorToConsoleRunnable::Report(wp, aErrorFlags, aCategory, aFile,
+                                       aL10nId, aArgs, aLocation);
 }
 
 int32_t WorkerPrivate::SetTimeout(JSContext* aCx, TimeoutHandler* aHandler,
@@ -6730,7 +6718,10 @@ WorkerGlobalScope* WorkerPrivate::GetOrCreateGlobalScope(JSContext* aCx) {
   }
 
   JS::Rooted<JSObject*> global(aCx);
-  NS_ENSURE_TRUE(data->mScope->WrapGlobalObject(aCx, &global), nullptr);
+  if (NS_WARN_IF(!data->mScope->WrapGlobalObject(aCx, &global))) {
+    data->mScope = nullptr;
+    return nullptr;
+  }
 
   JSAutoRealm ar(aCx, global);
 
@@ -6764,7 +6755,10 @@ WorkerDebuggerGlobalScope* WorkerPrivate::CreateDebuggerGlobalScope(
       new WorkerDebuggerGlobalScope(this, std::move(clientSource));
 
   JS::Rooted<JSObject*> global(aCx);
-  NS_ENSURE_TRUE(data->mDebuggerScope->WrapGlobalObject(aCx, &global), nullptr);
+  if (NS_WARN_IF(!data->mDebuggerScope->WrapGlobalObject(aCx, &global))) {
+    data->mDebuggerScope = nullptr;
+    return nullptr;
+  }
 
   JSAutoRealm ar(aCx, global);
 
@@ -6808,7 +6802,7 @@ void WorkerPrivate::DumpCrashInformation(nsACString& aString) {
     if (workerRef->IsPreventingShutdown()) {
       aString.Append("|");
       aString.Append(workerRef->Name());
-      const nsCString status = GET_WORKERREF_DEBUG_STATUS(workerRef);
+      const nsCString& status = GET_WORKERREF_DEBUG_STATUS(workerRef);
       if (!status.IsEmpty()) {
         aString.Append("[");
         aString.Append(status);
@@ -7151,35 +7145,14 @@ WorkerPrivate::AutoPushEventLoopGlobal::~AutoPushEventLoopGlobal() {
   data->mCurrentEventLoopGlobal = std::move(mOldEventLoopGlobal);
 }
 
-// FontVisibilityProvider implementation
-FontVisibility WorkerPrivate::GetFontVisibility() const {
-  return mFontVisibility;
-}
-
-void WorkerPrivate::ReportBlockedFontFamily(const nsCString& aMsg) const {
-  MOZ_LOG(gFingerprinterDetection, mozilla::LogLevel::Info, ("%s", aMsg.get()));
-  nsContentUtils::ReportToConsoleByWindowID(NS_ConvertUTF8toUTF16(aMsg),
-                                            nsIScriptError::warningFlag,
-                                            "Security"_ns, WindowID());
-}
-
-bool WorkerPrivate::IsChrome() const { return IsChromeWorker(); }
-
-bool WorkerPrivate::IsPrivateBrowsing() const {
-  return mLoadInfo.mOriginAttributes.IsPrivateBrowsing();
-}
-
-nsICookieJarSettings* WorkerPrivate::GetCookieJarSettings() const {
-  return CookieJarSettings();
-}
-
-Maybe<FontVisibility> WorkerPrivate::MaybeInheritFontVisibility() const {
-  if (mParent) {
+static Maybe<FontVisibility> InheritedWorkerFontVisibility(
+    const WorkerPrivate& aWorkerPrivate) {
+  if (WorkerPrivate* parent = aWorkerPrivate.GetParent()) {
     // If we have a parent, we inherit the parent's font visibility.
-    return Some(mParent->GetFontVisibility());
+    return Some(parent->GetFontVisibility());
   }
 
-  dom::Document* doc = GetDocument();
+  dom::Document* doc = aWorkerPrivate.GetDocument();
   if (!doc) {
     return Nothing();
   }
@@ -7190,7 +7163,55 @@ Maybe<FontVisibility> WorkerPrivate::MaybeInheritFontVisibility() const {
   return Some(presContext->GetFontVisibility());
 }
 
-void WorkerPrivate::UserFontSetUpdated(gfxUserFontEntry*) {}
+WorkerFontVisibilityProvider::WorkerFontVisibilityProvider(
+    const WorkerPrivate& aWorkerPrivate)
+    : mShouldResistFingerprinting(
+          aWorkerPrivate.mLoadInfo.mShouldResistFingerprinting),
+      mOverriddenFingerprintingSettings(
+          aWorkerPrivate.mLoadInfo.mOverriddenFingerprintingSettings),
+      mIsChrome(aWorkerPrivate.IsChromeWorker()),
+      mIsPrivateBrowsing(aWorkerPrivate.IsPrivateBrowsing()),
+      mWindowID(aWorkerPrivate.WindowID()),
+      mCookieJarSettings(aWorkerPrivate.CookieJarSettings()),
+      mInheritedFontVisibility(InheritedWorkerFontVisibility(aWorkerPrivate)),
+      mFontVisibility(ComputeFontVisibility()) {}
+
+FontVisibility WorkerFontVisibilityProvider::GetFontVisibility() const {
+  return mFontVisibility;
+}
+
+bool WorkerFontVisibilityProvider::ShouldResistFingerprinting(
+    RFPTarget aTarget) const {
+  return mShouldResistFingerprinting &&
+         nsRFPService::IsRFPEnabledFor(mIsPrivateBrowsing, aTarget,
+                                       mOverriddenFingerprintingSettings);
+}
+
+void WorkerFontVisibilityProvider::ReportBlockedFontFamily(
+    const nsCString& aMsg) const {
+  MOZ_LOG(gFingerprinterDetection, mozilla::LogLevel::Info, ("%s", aMsg.get()));
+  nsContentUtils::ReportToConsoleByWindowID(NS_ConvertUTF8toUTF16(aMsg),
+                                            nsIScriptError::warningFlag,
+                                            "Security"_ns, mWindowID);
+}
+
+bool WorkerFontVisibilityProvider::IsChrome() const { return mIsChrome; }
+
+bool WorkerFontVisibilityProvider::IsPrivateBrowsing() const {
+  return mIsPrivateBrowsing;
+}
+
+nsICookieJarSettings* WorkerFontVisibilityProvider::GetCookieJarSettings()
+    const {
+  return mCookieJarSettings;
+}
+
+Maybe<FontVisibility> WorkerFontVisibilityProvider::MaybeInheritFontVisibility()
+    const {
+  return mInheritedFontVisibility;
+}
+
+void WorkerFontVisibilityProvider::UserFontSetUpdated(gfxUserFontEntry*) {}
 
 // -----------------------------------------------------------------------------
 // AutoSyncLoopHolder

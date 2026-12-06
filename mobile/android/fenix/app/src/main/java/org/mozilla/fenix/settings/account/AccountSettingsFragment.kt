@@ -11,39 +11,45 @@ import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputFilter
+import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.view.View
+import androidx.annotation.StringRes
+import androidx.appcompat.content.res.AppCompatResources
 import androidx.core.content.edit
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
-import androidx.preference.CheckBoxPreference
 import androidx.preference.EditTextPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceFragmentCompat
-import com.google.android.material.R as materialR
+import androidx.preference.TwoStatePreference
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers.Main
 import kotlinx.coroutines.launch
 import mozilla.appservices.syncmanager.SyncTelemetry
 import mozilla.components.concept.sync.AccountObserver
+import mozilla.components.concept.sync.AuthType
 import mozilla.components.concept.sync.ConstellationState
 import mozilla.components.concept.sync.DeviceConstellationObserver
+import mozilla.components.concept.sync.OAuthAccount
+import mozilla.components.concept.sync.Profile
 import mozilla.components.concept.sync.SyncEngine
 import mozilla.components.lib.state.ext.consumeFrom
 import mozilla.components.lib.state.helpers.StoreProvider.Companion.fragmentStore
 import mozilla.components.service.fxa.manager.FxaAccountManager
 import mozilla.components.service.fxa.manager.SyncEnginesStorage
+import mozilla.components.service.fxa.store.SyncStatus
 import mozilla.components.service.fxa.sync.SyncReason
 import mozilla.components.service.fxa.sync.SyncStatusObserver
 import mozilla.components.service.fxa.sync.getLastSynced
 import mozilla.components.service.fxa.sync.setLastSynced
-import mozilla.components.support.ktx.android.content.getColorFromAttr
 import mozilla.components.support.utils.ext.pixelSizeFor
 import mozilla.components.ui.widgets.withCenterAlignedButtons
 import mozilla.telemetry.glean.private.NoExtras
 import org.mozilla.fenix.GleanMetrics.SyncAccount
+import org.mozilla.fenix.NavGraphDirections
 import org.mozilla.fenix.R
 import org.mozilla.fenix.components.accounts.FenixFxAEntryPoint
 import org.mozilla.fenix.compose.snackbar.Snackbar
@@ -51,6 +57,7 @@ import org.mozilla.fenix.compose.snackbar.SnackbarState
 import org.mozilla.fenix.e2e.SystemInsetsPaddedFragment
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.ext.getPreferenceKey
+import org.mozilla.fenix.ext.nav
 import org.mozilla.fenix.ext.requireComponents
 import org.mozilla.fenix.ext.secure
 import org.mozilla.fenix.ext.showToolbar
@@ -65,14 +72,47 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
     private lateinit var accountManager: FxaAccountManager
     private lateinit var accountSettingsStore: AccountSettingsFragmentStore
     private lateinit var accountSettingsInteractor: AccountSettingsInteractor
+
+    private val deviceConstellation by lazy {
+        accountManager.authenticatedAccount()?.deviceConstellation()
+    }
     private val args by navArgs<AccountSettingsFragmentArgs>()
+
+    private val isNewUiEnabled: Boolean
+        get() = requireComponents.settings.accountSettingsNewUi
+
+    private val isSyncDecouplingEnabled: Boolean
+        get() = requireComponents.settings.syncDecouplingEnabled
+
+    private val isAutofillSupported by lazy { requireComponents.settings.isAutofillSupported }
 
     // Navigate away from this fragment when we encounter auth problems or logout events.
     private val accountStateObserver =
         object : AccountObserver {
+            override fun onReady(authenticatedAccount: OAuthAccount?) {
+                viewLifecycleOwner.lifecycleScope.launch {
+                    updateAccountErrorPreference()
+                }
+            }
+
             override fun onAuthenticationProblems() {
                 viewLifecycleOwner.lifecycleScope.launch {
-                    findNavController().popBackStack()
+                    if (isNewUiEnabled) {
+                        requirePreference<Preference>(R.string.pref_key_sync_now).apply {
+                            title = getString(R.string.preferences_sync_now)
+                            isEnabled = true
+                        }
+                        setDisabledWhileSyncing(false)
+                        updateAccountErrorPreference()
+                    } else {
+                        findNavController().popBackStack()
+                    }
+                }
+            }
+
+            override fun onAuthenticated(account: OAuthAccount, authType: AuthType) {
+                viewLifecycleOwner.lifecycleScope.launch {
+                    updateAccountErrorPreference()
                 }
             }
 
@@ -87,11 +127,32 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
                     }
                 }
             }
+
+            override fun onProfileUpdated(profile: Profile) {
+                if (!isNewUiEnabled) return
+                viewLifecycleOwner.lifecycleScope.launch {
+                    context?.let { accountPreferenceUpdater?.update(it, profile) }
+                    updateAccountErrorPreference()
+                }
+            }
         }
+
+    private val accountPreferenceUpdater by lazy {
+        if (isNewUiEnabled) {
+            AccountPreferenceUpdater(
+                requirePreference(R.string.pref_key_account),
+                lifecycleScope,
+                requireComponents.core.client,
+            )
+        } else {
+            null
+        }
+    }
 
     override fun onResume() {
         super.onResume()
-        showToolbar(getString(R.string.preferences_account_settings))
+        showToolbar(getString(R.string.preferences_account_and_sync_settings))
+        updateAccountErrorPreference()
         args.preferenceToScrollTo?.let {
             scrollToPreferenceWithHighlight(it)
         }
@@ -135,6 +196,15 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
+        if (isNewUiEnabled) {
+            listView.itemAnimator = null
+            accountPreferenceUpdater?.update(
+                requireContext(),
+                accountManager.accountProfile(),
+            )
+        }
+
+        @Suppress("DEPRECATION") // getLastSynced / setLastSynced is deprecated see bug 2067060
         accountSettingsStore =
             fragmentStore(
                     AccountSettingsFragmentState(
@@ -144,7 +214,9 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
                             } else {
                                 LastSyncTime.Success(getLastSynced(requireContext()))
                             },
-                        deviceName = requireComponents.backgroundServices.defaultDeviceName(requireContext()),
+                        deviceName =
+                            deviceConstellation?.state()?.currentDevice?.displayName
+                                ?: requireComponents.backgroundServices.defaultDeviceName(requireContext()),
                     )
                 ) {
                     AccountSettingsFragmentStore(it)
@@ -165,11 +237,50 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
             )
 
         setupPreferenceListeners()
+        if (isNewUiEnabled) {
+            consumeFrom(requireComponents.backgroundServices.syncStore) {
+                updateSyncErrorPreference(isVisible = it.status == SyncStatus.Error)
+            }
+        }
     }
 
-    @Suppress("LongMethod", "CyclomaticComplexMethod")
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
-        setPreferencesFromResource(R.xml.account_settings_preferences, rootKey)
+        val isNewUiEnabled = requireComponents.settings.accountSettingsNewUi
+        val layout =
+            if (isNewUiEnabled) {
+                R.xml.account_settings_preferences
+            } else {
+                R.xml.account_settings_preferences_old_ui
+            }
+        setPreferencesFromResource(layout, rootKey)
+        setPreferencesVisibility()
+        if (isNewUiEnabled) {
+            initializeAccountAndSyncPreferences()
+        }
+    }
+
+    private fun initializeAccountAndSyncPreferences() {
+        val services = requireComponents.backgroundServices
+        val needsReauth = services.accountManager.accountNeedsReauth()
+        requirePreference<AccountErrorPreference>(R.string.pref_key_account_error_card_auth).isVisible = needsReauth
+        requirePreference<PreferenceCategory>(R.string.preferences_sync_category).isVisible = !needsReauth
+        updateDeviceSyncPreference(needsReauth)
+        updateSyncErrorPreference(isVisible = services.syncStore.state.status == SyncStatus.Error)
+    }
+
+    private fun setPreferencesVisibility() {
+        requirePreference<TwoStatePreference>(R.string.pref_key_sync_address).isVisible =
+            requireComponents.settings.isAddressSyncEnabled
+
+        SyncEngineUiData.entries
+            .filter { it.needsPinWarning }
+            .forEach { engineUiData ->
+                requirePreference<TwoStatePreference>(engineUiData.prefId).isVisible = isAutofillSupported
+            }
+
+        if (isNewUiEnabled) {
+            requirePreference<Preference>(R.string.pref_key_sync_enable_sync).isVisible = isSyncDecouplingEnabled
+        }
     }
 
     override fun onDisplayPreferenceDialog(preference: Preference) {
@@ -185,12 +296,14 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
     }
 
     private fun setupPreferenceListeners() {
+        setupAccountErrorPreferences()
         val preferenceManageAccount = requirePreference<Preference>(R.string.pref_key_sync_manage_account)
         preferenceManageAccount.onPreferenceClickListener = getClickListenerForManageAccount()
 
         setupSignInOutPreferenceListeners()
         setupDeviceNamePreferenceListeners()
         setupSyncCategoriesPreferenceListeners()
+        setupDeviceSyncPreferenceListener()
 
         // NB: ObserverRegistry will take care of cleaning up internal references to 'observer' and
         // 'owner' when appropriate.
@@ -199,6 +312,56 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
             owner = this,
             autoPause = true,
         )
+    }
+
+    private fun setupAccountErrorPreferences() {
+        if (!isNewUiEnabled) return
+
+        requirePreference<AccountErrorPreference>(R.string.pref_key_account_error_card_sync).apply {
+            onCardClick = ::syncNow
+        }
+
+        requirePreference<AccountErrorPreference>(R.string.pref_key_account_error_card_auth).apply {
+            state = AccountErrorPreference.State.AccountError
+            onCardClick = {
+                findNavController()
+                    .nav(
+                        R.id.accountSettingsFragment,
+                        NavGraphDirections.actionGlobalAccountProblemFragment(
+                            entrypoint = FenixFxAEntryPoint.SettingsMenu
+                        ),
+                    )
+            }
+        }
+    }
+
+    private fun updateAccountErrorPreference() {
+        if (!isNewUiEnabled || !::accountManager.isInitialized || preferenceScreen == null) return
+
+        val needsReauth = accountManager.accountNeedsReauth()
+        requirePreference<AccountErrorPreference>(R.string.pref_key_account_error_card_auth).isVisible = needsReauth
+        requirePreference<PreferenceCategory>(R.string.preferences_sync_category).isVisible = !needsReauth
+        updateDeviceSyncPreference(needsReauth)
+    }
+
+    @Suppress("DEPRECATION") // getLastSynced is deprecated; see bug 2067060.
+    private fun updateSyncErrorPreference(isVisible: Boolean) {
+        if (!isNewUiEnabled) return
+
+        requirePreference<AccountErrorPreference>(R.string.pref_key_account_error_card_sync).apply {
+            if (isVisible) {
+                val lastSynced = getLastSynced(requireContext())
+                val date =
+                    if (lastSynced == 0L) {
+                        getString(R.string.account_error_never_synced)
+                    } else {
+                        DateFormat.getDateFormat(requireContext()).format(lastSynced)
+                    }
+                val summary = context.getString(R.string.account_error_last_sync, date)
+                state = AccountErrorPreference.State.SyncError(summary)
+            }
+            this.isVisible = isVisible
+        }
     }
 
     private fun setupSignInOutPreferenceListeners() {
@@ -210,13 +373,7 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
         val preferenceSyncNow = requirePreference<Preference>(R.string.pref_key_sync_now)
         preferenceSyncNow.apply {
             onPreferenceClickListener = getClickListenerForSyncNow()
-
-            icon?.let {
-                icon =
-                    it.mutate().apply {
-                        setTint(context.getColorFromAttr(materialR.attr.colorOnSurface))
-                    }
-            }
+            tintIcon()
 
             // Current sync state
             if (requireComponents.backgroundServices.accountManager.isSyncActive()) {
@@ -229,15 +386,8 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
     }
 
     private fun setupDeviceNamePreferenceListeners() {
-        val deviceConstellation = accountManager.authenticatedAccount()?.deviceConstellation()
-
         requirePreference<EditTextPreference>(R.string.pref_key_sync_device_name).apply {
             onPreferenceChangeListener = getChangeListenerForDeviceName()
-            deviceConstellation?.state()?.currentDevice?.let { device ->
-                summary = device.displayName
-                text = device.displayName
-                accountSettingsStore.dispatch(AccountSettingsFragmentAction.UpdateDeviceName(device.displayName))
-            }
             setOnBindEditTextListener { editText ->
                 editText.filters = arrayOf(InputFilter.LengthFilter(DEVICE_NAME_MAX_LENGTH))
                 editText.minHeight = pixelSizeFor(R.dimen.account_settings_device_name_min_height)
@@ -251,50 +401,125 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
         )
     }
 
+    private fun setupDeviceSyncPreferenceListener() {
+        if (isNewUiEnabled && isSyncDecouplingEnabled) {
+            requirePreference<TwoStatePreference>(R.string.pref_key_sync_enable_sync).apply {
+                updateDeviceSyncState(isChecked)
+
+                setOnPreferenceChangeListener { _, checked ->
+                    updateDeviceSyncState(checked as Boolean)
+                    true
+                }
+            }
+        }
+    }
+
+    private fun updateDeviceSyncPreference(needsReauth: Boolean) {
+        requirePreference<TwoStatePreference>(R.string.pref_key_sync_enable_sync).apply {
+            val syncEnabled = sharedPreferences?.getBoolean(key, true) ?: true
+            val wasPersistent = isPersistent
+            isPersistent = false
+            isChecked = !needsReauth && syncEnabled
+            isPersistent = wasPersistent
+            isEnabled = !needsReauth
+            if (isSyncDecouplingEnabled) {
+                updateDeviceSyncState(isChecked)
+            } else {
+                setDeviceSyncSummary(isChecked)
+            }
+        }
+    }
+
+    private fun updateDeviceSyncState(isChecked: Boolean) {
+        setDeviceSyncSummary(isChecked)
+        requirePreference<Preference>(R.string.pref_key_sync_now).isVisible = isChecked
+        requirePreference<Preference>(R.string.preferences_sync_category).isVisible = isChecked
+    }
+
+    private fun setDeviceSyncSummary(checked: Boolean) {
+        requirePreference<TwoStatePreference>(R.string.pref_key_sync_enable_sync).apply {
+            summary =
+                if (checked) {
+                    getString(R.string.preferences_enable_sync_summary_sync_enabled)
+                } else {
+                    getString(R.string.preferences_enable_sync_summary_sync_disabled_2)
+                }
+        }
+    }
+
+    /**
+     * UI configuration for a sync engine preference in account settings.
+     *
+     * Associates each [SyncEngine] with its preference resource and whether changing it requires showing the PIN
+     * protection warning.
+     */
+    enum class SyncEngineUiData(
+        val engine: SyncEngine,
+        @StringRes val prefId: Int,
+        val needsPinWarning: Boolean,
+    ) {
+        HISTORY(SyncEngine.History, R.string.pref_key_sync_history, false),
+        BOOKMARKS(SyncEngine.Bookmarks, R.string.pref_key_sync_bookmarks, false),
+        PASSWORDS(SyncEngine.Passwords, R.string.pref_key_sync_logins, true),
+        TABS(SyncEngine.Tabs, R.string.pref_key_sync_tabs, false),
+        CREDIT_CARDS(SyncEngine.CreditCards, R.string.pref_key_sync_credit_cards, true),
+        ADDRESS(SyncEngine.Addresses, R.string.pref_key_sync_address, false),
+    }
+
     private fun setupSyncCategoriesPreferenceListeners() {
         // Make sure out sync engine checkboxes are up-to-date and disabled if currently syncing
         updateSyncEngineStates()
         setDisabledWhileSyncing(accountManager.isSyncActive())
 
-        fun SyncEngine.prefId(): Int =
-            when (this) {
-                SyncEngine.History -> R.string.pref_key_sync_history
-                SyncEngine.Bookmarks -> R.string.pref_key_sync_bookmarks
-                SyncEngine.Passwords -> R.string.pref_key_sync_logins
-                SyncEngine.Tabs -> R.string.pref_key_sync_tabs
-                SyncEngine.CreditCards -> R.string.pref_key_sync_credit_cards
-                SyncEngine.Addresses -> R.string.pref_key_sync_address
-                else -> throw IllegalStateException("Accessing internal sync engines")
-            }
+        SyncEngineUiData.entries
+            .filter { !it.needsPinWarning || isAutofillSupported }
+            .forEach { engineUiData ->
+                requirePreference<TwoStatePreference>(engineUiData.prefId).apply {
+                    tintIcon()
 
-        listOf(
-                SyncEngine.History,
-                SyncEngine.Bookmarks,
-                SyncEngine.Tabs,
-                SyncEngine.Addresses,
-            )
-            .forEach {
-                requirePreference<CheckBoxPreference>(it.prefId()).apply {
                     setOnPreferenceChangeListener { _, newValue ->
-                        updateSyncEngineState(it, newValue as Boolean)
+                        if (engineUiData.needsPinWarning) {
+                            // 'Passwords' and 'Credit card' listeners are special, since we also display a pin
+                            // protection
+                            // warning.
+                            updateSyncEngineStateWithPinWarning(engineUiData.engine, newValue as Boolean)
+                        } else {
+                            updateSyncEngineState(engineUiData.engine, newValue as Boolean)
+                        }
                         true
                     }
                 }
             }
+    }
 
-        // 'Passwords' and 'Credit card' listeners are special, since we also display a pin protection warning.
-        listOf(
-                SyncEngine.Passwords,
-                SyncEngine.CreditCards,
-            )
-            .forEach {
-                requirePreference<CheckBoxPreference>(it.prefId()).apply {
-                    setOnPreferenceChangeListener { _, newValue ->
-                        updateSyncEngineStateWithPinWarning(it, newValue as Boolean)
-                        true
-                    }
+    private fun updateSyncedDataSectionDescription() {
+        val settings = requireComponents.settings
+        val syncEnginesStatus: Map<SyncEngine, Boolean> = SyncEnginesStorage(requireContext()).getStatus()
+
+        val isAnyEngineEnabled =
+            SyncEngineUiData.entries
+                .filterNot { it.engine == SyncEngine.Addresses && !settings.isAddressSyncEnabled }
+                .filterNot { it.needsPinWarning && !isAutofillSupported }
+                .any {
+                    syncEnginesStatus.getOrElse(it.engine) { false }
                 }
+
+        val summary =
+            if (isAnyEngineEnabled || syncEnginesStatus.isEmpty()) {
+                R.string.preferences_sync_category_summary
+            } else {
+                R.string.preferences_sync_category_no_engine_selected_summary
             }
+        requirePreference<PreferenceCategory>(R.string.preferences_sync_category).setSummary(summary)
+    }
+
+    private fun Preference.tintIcon() {
+        icon?.let {
+            icon =
+                it.mutate().apply {
+                    setTintList(AppCompatResources.getColorStateList(context, R.color.state_list_text_color))
+                }
+        }
     }
 
     /**
@@ -329,6 +554,7 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
     private fun updateSyncEngineState(engine: SyncEngine, newValue: Boolean) {
         viewLifecycleOwner.lifecycleScope.launch {
             requireContext().components.backgroundServices.accountManager.setEngineEnabled(engine, newValue)
+            updateSyncedDataSectionDescription()
         }
     }
 
@@ -367,33 +593,15 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
 
     /** Updates the status of all [SyncEngine] states. */
     private fun updateSyncEngineStates() {
-        val settings = requireComponents.settings
         val syncEnginesStatus = SyncEnginesStorage(requireContext()).getStatus()
-        requirePreference<CheckBoxPreference>(R.string.pref_key_sync_bookmarks).apply {
-            isEnabled = syncEnginesStatus.containsKey(SyncEngine.Bookmarks)
-            isChecked = syncEnginesStatus.getOrElse(SyncEngine.Bookmarks) { true }
+
+        SyncEngineUiData.entries.forEach { engineUiData ->
+            requirePreference<TwoStatePreference>(engineUiData.prefId).apply {
+                isEnabled = syncEnginesStatus.containsKey(engineUiData.engine)
+                isChecked = syncEnginesStatus.getOrElse(engineUiData.engine) { true }
+            }
         }
-        requirePreference<CheckBoxPreference>(R.string.pref_key_sync_credit_cards).apply {
-            isEnabled = syncEnginesStatus.containsKey(SyncEngine.CreditCards)
-            isChecked = syncEnginesStatus.getOrElse(SyncEngine.CreditCards) { true }
-        }
-        requirePreference<CheckBoxPreference>(R.string.pref_key_sync_history).apply {
-            isEnabled = syncEnginesStatus.containsKey(SyncEngine.History)
-            isChecked = syncEnginesStatus.getOrElse(SyncEngine.History) { true }
-        }
-        requirePreference<CheckBoxPreference>(R.string.pref_key_sync_logins).apply {
-            isEnabled = syncEnginesStatus.containsKey(SyncEngine.Passwords)
-            isChecked = syncEnginesStatus.getOrElse(SyncEngine.Passwords) { true }
-        }
-        requirePreference<CheckBoxPreference>(R.string.pref_key_sync_tabs).apply {
-            isEnabled = syncEnginesStatus.containsKey(SyncEngine.Tabs)
-            isChecked = syncEnginesStatus.getOrElse(SyncEngine.Tabs) { true }
-        }
-        requirePreference<CheckBoxPreference>(R.string.pref_key_sync_address).apply {
-            isVisible = settings.isAddressSyncEnabled
-            isEnabled = syncEnginesStatus.containsKey(SyncEngine.Addresses)
-            isChecked = syncEnginesStatus.getOrElse(SyncEngine.Addresses) { true }
-        }
+        updateSyncedDataSectionDescription()
     }
 
     /** Manual sync triggered by the user. This also checks account authentication and refreshes the device list. */
@@ -403,7 +611,7 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
             // Trigger a sync.
             requireComponents.backgroundServices.accountManager.syncNow(SyncReason.User)
             // Poll for device events & update devices.
-            accountManager.authenticatedAccount()?.deviceConstellation()?.run {
+            deviceConstellation?.run {
                 refreshDevices()
                 pollForCommands()
             }
@@ -422,9 +630,8 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
         // This may fail, and we'll have a disparity in the UI until `updateDeviceName` is called.
         viewLifecycleOwner.lifecycleScope.launch(Main) {
             context?.let {
-                accountManager.authenticatedAccount()?.deviceConstellation()?.setDeviceName(newDeviceName, it)
+                deviceConstellation?.setDeviceName(newDeviceName, it)
             }
-            accountSettingsStore.dispatch(AccountSettingsFragmentAction.UpdateDeviceName(newDeviceName))
         }
         return true
     }
@@ -522,6 +729,7 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
             // Returns the last saved sync time (in millis)
             // If the corresponding shared preference doesn't have a value yet,
             // it is initialized with the current time (in millis)
+            @Suppress("DEPRECATION") // getLastSynced / setLastSynced is deprecated see bug 2067060
             private fun lastSavedSyncTime(): Long {
                 val lastSyncedTime = getLastSynced(requireContext())
                 return if (lastSyncedTime != 0L) {
@@ -542,8 +750,9 @@ class AccountSettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFr
         }
 
     private fun updateDeviceName(state: AccountSettingsFragmentState) {
-        val preferenceDeviceName = requirePreference<Preference>(R.string.pref_key_sync_device_name)
+        val preferenceDeviceName = requirePreference<EditTextPreference>(R.string.pref_key_sync_device_name)
         preferenceDeviceName.summary = state.deviceName
+        preferenceDeviceName.text = state.deviceName
     }
 
     private fun updateLastSyncTimePref(state: AccountSettingsFragmentState) {

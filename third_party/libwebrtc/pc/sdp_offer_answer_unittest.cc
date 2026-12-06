@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
@@ -27,6 +28,7 @@
 #include "api/create_peerconnection_factory.h"
 #include "api/crypto/crypto_options.h"
 #include "api/jsep.h"
+#include "api/make_ref_counted.h"
 #include "api/media_types.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtc_error.h"
@@ -34,6 +36,11 @@
 #include "api/rtp_transceiver_direction.h"
 #include "api/rtp_transceiver_interface.h"
 #include "api/scoped_refptr.h"
+#include "api/set_local_description_observer_interface.h"
+#include "api/set_remote_description_observer_interface.h"
+#include "api/sframe/sframe_decryptor_interface.h"
+#include "api/sframe/sframe_encryptor_interface.h"
+#include "api/sframe/sframe_types.h"
 #include "api/video_codecs/sdp_video_format.h"
 #include "api/video_codecs/video_decoder_factory_template.h"
 #include "api/video_codecs/video_decoder_factory_template_dav1d_adapter.h"
@@ -48,12 +55,16 @@
 #include "media/base/codec.h"
 #include "media/base/media_constants.h"
 #include "media/base/stream_params.h"
+#include "p2p/base/p2p_constants.h"
 #include "pc/peer_connection_wrapper.h"
 #include "pc/rtp_transceiver.h"
+#include "pc/sdp_utils.h"
 #include "pc/session_description.h"
 #include "pc/test/fake_audio_capture_module.h"
 #include "pc/test/integration_test_helpers.h"
 #include "pc/test/mock_peer_connection_observers.h"
+#include "rtc_base/ssl_stream_adapter.h"
+#include "rtc_base/task_queue_for_test.h"
 #include "rtc_base/thread.h"
 #include "system_wrappers/include/metrics.h"
 #include "test/create_test_field_trials.h"
@@ -71,6 +82,7 @@ namespace webrtc {
 
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::IsEmpty;
 using ::testing::IsTrue;
 using ::testing::NotNull;
 using ::testing::Optional;
@@ -100,6 +112,36 @@ void EnableSframeOnTransceiver(
   });
 }
 
+class CallbackSetLocalDescriptionObserver
+    : public SetLocalDescriptionObserverInterface {
+ public:
+  explicit CallbackSetLocalDescriptionObserver(
+      absl::AnyInvocable<void(RTCError) &&> callback)
+      : callback_(std::move(callback)) {}
+
+  void OnSetLocalDescriptionComplete(RTCError error) override {
+    std::move(callback_)(std::move(error));
+  }
+
+ private:
+  absl::AnyInvocable<void(RTCError) &&> callback_;
+};
+
+class CallbackSetRemoteDescriptionObserver
+    : public SetRemoteDescriptionObserverInterface {
+ public:
+  explicit CallbackSetRemoteDescriptionObserver(
+      absl::AnyInvocable<void(RTCError) &&> callback)
+      : callback_(std::move(callback)) {}
+
+  void OnSetRemoteDescriptionComplete(RTCError error) override {
+    std::move(callback_)(std::move(error));
+  }
+
+ private:
+  absl::AnyInvocable<void(RTCError) &&> callback_;
+};
+
 }  // namespace
 
 class SdpOfferAnswerTest : public ::testing::Test {
@@ -109,7 +151,6 @@ class SdpOfferAnswerTest : public ::testing::Test {
       // signaling thread, so that thread handling can be tested.
       : signaling_thread_(CreateAndStartThread()),
         pc_factory_(CreatePeerConnectionFactory(
-            nullptr,
             nullptr,
             signaling_thread_.get(),
             FakeAudioCaptureModule::Create(),
@@ -151,6 +192,48 @@ class SdpOfferAnswerTest : public ::testing::Test {
     observer->SetPeerConnectionInterface(result.value().get());
     return std::make_unique<PeerConnectionWrapper>(
         pc_factory_, result.MoveValue(), std::move(observer));
+  }
+
+  std::unique_ptr<PeerConnectionWrapper>
+  CreatePeerConnectionWithSharedNetworkAndSignalingThread(
+      Thread* shared_thread,
+      absl::string_view field_trials) {
+    scoped_refptr<PeerConnectionFactoryInterface> shared_thread_factory =
+        CreatePeerConnectionFactory(
+            /*network_thread=*/shared_thread,
+            /*signaling_thread=*/shared_thread,
+            FakeAudioCaptureModule::Create(),
+            CreateBuiltinAudioEncoderFactory(),
+            CreateBuiltinAudioDecoderFactory(),
+            std::make_unique<VideoEncoderFactoryTemplate<
+                LibvpxVp8EncoderTemplateAdapter,
+                LibvpxVp9EncoderTemplateAdapter, OpenH264EncoderTemplateAdapter,
+                LibaomAv1EncoderTemplateAdapter>>(),
+            std::make_unique<VideoDecoderFactoryTemplate<
+                LibvpxVp8DecoderTemplateAdapter,
+                LibvpxVp9DecoderTemplateAdapter, OpenH264DecoderTemplateAdapter,
+                Dav1dDecoderTemplateAdapter>>(),
+            /*audio_mixer=*/nullptr, /*audio_processing=*/nullptr,
+            /*audio_frame_processor=*/nullptr, CreateTestFieldTrialsPtr());
+    if (shared_thread_factory == nullptr) {
+      return nullptr;
+    }
+    std::unique_ptr<MockPeerConnectionObserver> observer =
+        std::make_unique<MockPeerConnectionObserver>();
+    PeerConnectionDependencies pc_deps(observer.get());
+    pc_deps.trials = CreateTestFieldTrialsPtr(field_trials);
+    RTCConfiguration config;
+    config.sdp_semantics = SdpSemantics::kUnifiedPlan;
+    RTCErrorOr<scoped_refptr<PeerConnectionInterface>> result =
+        shared_thread_factory->CreatePeerConnectionOrError(config,
+                                                           std::move(pc_deps));
+    if (!result.ok()) {
+      return nullptr;
+    }
+    observer->SetPeerConnectionInterface(result.value().get());
+    return std::make_unique<PeerConnectionWrapper>(
+        std::move(shared_thread_factory), result.MoveValue(),
+        std::move(observer));
   }
 
   std::optional<RtpCodecCapability> FindFirstSendCodecWithName(
@@ -750,22 +833,38 @@ TEST_F(SdpOfferAnswerTest, AlwaysNegotiateDataChannelsNegotiationNeeded) {
       caller->observer()->latest_negotiation_needed_event()));
 }
 
-TEST_F(SdpOfferAnswerTest, AlwaysNegotiateDataChannelsSetConfiguration) {
+TEST_F(SdpOfferAnswerTest, AlwaysNegotiateDataChannelsCanNotBeEnabledLater) {
   RTCConfiguration config;
   config.always_negotiate_data_channels = false;
   auto caller = CreatePeerConnection(config, /*field_trials=*/"");
 
   RTCConfiguration pc_config = caller->pc()->GetConfiguration();
   pc_config.always_negotiate_data_channels = true;
-  EXPECT_TRUE(caller->pc()->SetConfiguration(pc_config).ok());
+  EXPECT_EQ(caller->pc()->SetConfiguration(pc_config).type(),
+            RTCErrorType::INVALID_MODIFICATION);
 
-  // No data channels are created.
+  // No data channels are created and none are negotiated.
+  auto offer = caller->CreateOffer();
+  ASSERT_THAT(offer, NotNull());
+  EXPECT_THAT(offer->description()->contents(), IsEmpty());
+}
+
+TEST_F(SdpOfferAnswerTest, AlwaysNegotiateDataChannelsCanNotBeDisabledLater) {
+  RTCConfiguration config;
+  config.always_negotiate_data_channels = true;
+  auto caller = CreatePeerConnection(config, /*field_trials=*/"");
+
+  RTCConfiguration pc_config = caller->pc()->GetConfiguration();
+  pc_config.always_negotiate_data_channels = false;
+  EXPECT_EQ(caller->pc()->SetConfiguration(pc_config).type(),
+            RTCErrorType::INVALID_MODIFICATION);
+
+  // No data channels are created but one is negotiated.
   auto offer = caller->CreateOffer();
   ASSERT_THAT(offer, NotNull());
 
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
-  // SCTP is negotiated.
   EXPECT_EQ(MediaProtocolType::kSctp, contents[0].type);
 }
 #endif  // WEBRTC_HAVE_SCTP
@@ -1963,6 +2062,100 @@ TEST_F(SdpOfferAnswerTest, PayloadTypeMatchingWithSubsequentOfferAnswer) {
   EXPECT_EQ(codecs[1].id, av1.id);
 }
 
+// A media section that a re-offer adds uses the payload types that the bundled
+// media sections got from a remote offer, not the default ones.
+TEST_F(SdpOfferAnswerTest, ReofferAddsMediaSectionWithRemotePayloadType) {
+  auto pc = CreatePeerConnection();
+  std::string sdp =
+      "v=0\r\n"
+      "o=- 0 3 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "a=group:BUNDLE 0\r\n"
+      "a=fingerprint:sha-1 "
+      "4A:AD:B9:B1:3F:82:18:3B:54:02:12:DF:3E:5D:49:6B:19:E5:7C:AB\r\n"
+      "a=setup:actpass\r\n"
+      "a=ice-ufrag:ETEn\r\n"
+      "a=ice-pwd:OtSK0WpNtpUjkY4+86js7Z/l\r\n"
+      "m=audio 9 UDP/TLS/RTP/SAVPF 109\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=rtcp-mux\r\n"
+      "a=sendonly\r\n"
+      "a=mid:0\r\n"
+      "a=rtpmap:109 opus/48000/2\r\n";
+  auto opus_payload_types = [](const SessionDescriptionInterface& desc) {
+    std::vector<int> payload_types;
+    for (const ContentInfo& content : desc.description()->contents()) {
+      for (const Codec& codec : content.media_description()->codecs()) {
+        if (codec.name == "opus") {
+          payload_types.push_back(codec.id.value());
+        }
+      }
+    }
+    return payload_types;
+  };
+
+  ASSERT_TRUE(
+      pc->SetRemoteDescription(CreateSessionDescription(SdpType::kOffer, sdp)));
+  std::unique_ptr<SessionDescriptionInterface> answer =
+      pc->CreateAnswerAndSetAsLocal();
+  ASSERT_THAT(answer, NotNull());
+  EXPECT_THAT(opus_payload_types(*answer), ElementsAre(109));
+
+  pc->AddTransceiver(MediaType::AUDIO);
+  std::unique_ptr<SessionDescriptionInterface> reoffer =
+      pc->CreateOfferAndSetAsLocal();
+  ASSERT_THAT(reoffer, NotNull());
+  EXPECT_THAT(opus_payload_types(*reoffer), ElementsAre(109, 109));
+}
+
+// Same as above for a video codec, whose default payload type is not reserved.
+// The remote offer has ulpfec, so that ulpfec does not take the default payload
+// type of VP8.
+TEST_F(SdpOfferAnswerTest, ReofferAddsMediaSectionWithRemoteVideoPayloadType) {
+  auto pc = CreatePeerConnection();
+  std::string sdp =
+      "v=0\r\n"
+      "o=- 0 3 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "a=group:BUNDLE 0\r\n"
+      "a=fingerprint:sha-1 "
+      "4A:AD:B9:B1:3F:82:18:3B:54:02:12:DF:3E:5D:49:6B:19:E5:7C:AB\r\n"
+      "a=setup:actpass\r\n"
+      "a=ice-ufrag:ETEn\r\n"
+      "a=ice-pwd:OtSK0WpNtpUjkY4+86js7Z/l\r\n"
+      "m=video 9 UDP/TLS/RTP/SAVPF 120 122 123\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=rtcp-mux\r\n"
+      "a=sendonly\r\n"
+      "a=mid:0\r\n"
+      "a=rtpmap:120 VP8/90000\r\n"
+      "a=rtpmap:122 red/90000\r\n"
+      "a=rtpmap:123 ulpfec/90000\r\n";
+  auto vp8_payload_types = [](const SessionDescriptionInterface& desc) {
+    std::vector<int> payload_types;
+    for (const ContentInfo& content : desc.description()->contents()) {
+      for (const Codec& codec : content.media_description()->codecs()) {
+        if (codec.name == "VP8") {
+          payload_types.push_back(codec.id.value());
+        }
+      }
+    }
+    return payload_types;
+  };
+
+  ASSERT_TRUE(
+      pc->SetRemoteDescription(CreateSessionDescription(SdpType::kOffer, sdp)));
+  ASSERT_THAT(pc->CreateAnswerAndSetAsLocal(), NotNull());
+
+  pc->AddTransceiver(MediaType::VIDEO);
+  std::unique_ptr<SessionDescriptionInterface> reoffer =
+      pc->CreateOfferAndSetAsLocal();
+  ASSERT_THAT(reoffer, NotNull());
+  EXPECT_THAT(vp8_payload_types(*reoffer), ElementsAre(120, 120));
+}
+
 TEST_F(SdpOfferAnswerTest, TransceiverReceptive) {
   auto caller = CreatePeerConnection();
   auto callee = CreatePeerConnection();
@@ -2112,6 +2305,22 @@ TEST_F(SdpOfferAnswerTest,
   EXPECT_FALSE(callee_transceiver->receptive());
   EXPECT_TRUE(callee->SetRemoteDescription(caller->CreateRollback()));
   EXPECT_TRUE(callee_transceiver->receptive());
+}
+
+TEST_F(SdpOfferAnswerTest, IceOptionsDtlsInStun) {
+  if (!SSLStreamAdapter::IsBoringSsl()) {
+    GTEST_SKIP() << "DTLS-in-STUN requires BoringSSL.";
+  }
+  auto pc1 = CreatePeerConnection("WebRTC-IceHandshakeDtls/Enabled/");
+  pc1->AddAudioTrack("audio_track", {});
+
+  auto offer = pc1->CreateOfferAndSetAsLocal();
+  ASSERT_NE(offer, nullptr);
+
+  const auto& transport_infos = offer->description()->transport_infos();
+  ASSERT_THAT(transport_infos, SizeIs(1));
+  const auto& transport_description = transport_infos[0].description;
+  EXPECT_TRUE(transport_description.HasOption("sped"));
 }
 
 #ifdef WEBRTC_HAVE_SCTP
@@ -2305,6 +2514,107 @@ TEST_F(SdpOfferAnswerTest,
   auto answer3 = pc3->CreateAnswerAndSetAsLocal();
   ASSERT_THAT(answer3, NotNull());
   EXPECT_FALSE(pc1->SetRemoteDescription(std::move(answer3)));
+}
+
+// Verifies that a stopped transceiver does not get a channel.
+TEST_F(SdpOfferAnswerTest, StoppedTransceiverHasNoChannel) {
+  auto caller = CreatePeerConnection();
+  auto callee = CreatePeerConnection();
+
+  caller->AddTransceiver(MediaType::AUDIO);
+  scoped_refptr<RtpTransceiverInterface> stopped_transceiver =
+      caller->AddTransceiver(MediaType::AUDIO);
+  ASSERT_TRUE(stopped_transceiver);
+
+  auto offer = caller->CreateOfferAndSetAsLocal();
+  ASSERT_THAT(offer, NotNull());
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  auto answer = callee->CreateAnswerAndSetAsLocal();
+  ASSERT_THAT(answer, NotNull());
+
+  auto pranswer =
+      CloneSessionDescriptionAsType(answer.get(), SdpType::kPrAnswer);
+  ASSERT_THAT(pranswer, NotNull());
+  SessionDescription* pranswer_desc = pranswer->description();
+  ASSERT_THAT(pranswer_desc->contents(), SizeIs(2));
+  ContentInfo& rejected_content = pranswer_desc->contents()[1];
+  rejected_content.rejected = true;
+  const ContentGroup* bundle = pranswer_desc->GetGroupByName(GROUP_TYPE_BUNDLE);
+  ASSERT_THAT(bundle, NotNull());
+  ContentGroup new_bundle = *bundle;
+  new_bundle.RemoveContentName(rejected_content.mid());
+  pranswer_desc->RemoveGroupByName(GROUP_TYPE_BUNDLE);
+  pranswer_desc->AddGroup(new_bundle);
+
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(pranswer)));
+  EXPECT_TRUE(stopped_transceiver->stopped());
+
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+  EXPECT_TRUE(stopped_transceiver->stopped());
+
+  bool has_channel = signaling_thread_->BlockingCall([&] {
+    return static_cast<RtpTransceiverProxyWithInternal<RtpTransceiver>*>(
+               stopped_transceiver.get())
+        ->internal()
+        ->HasChannel();
+  });
+  EXPECT_FALSE(has_channel);
+}
+
+// Verifies that a munged local re-offer can not change the MID of a
+// transceiver that is already associated with an m= section.
+TEST_F(SdpOfferAnswerTest, RejectsMidChangeOfAssociatedTransceiver) {
+  auto caller = CreatePeerConnection();
+  auto callee = CreatePeerConnection();
+
+  // Negotiate without BUNDLE so that each m= section gets its own transport.
+  auto negotiate = [&] {
+    auto offer = caller->CreateOffer();
+    ASSERT_THAT(offer, NotNull());
+    offer->description()->RemoveGroupByName(GROUP_TYPE_BUNDLE);
+    ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+    ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+    auto answer = callee->CreateAnswerAndSetAsLocal();
+    ASSERT_THAT(answer, NotNull());
+    ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+  };
+
+  auto set_mid = [](SessionDescriptionInterface* sdesc, size_t index,
+                    absl::string_view mid) {
+    SessionDescription* desc = sdesc->description();
+    desc->contents()[index].set_mid(mid);
+    desc->transport_infos()[index].content_name = std::string(mid);
+  };
+
+  caller->AddTransceiver(MediaType::AUDIO);
+  scoped_refptr<RtpTransceiverInterface> stopped_transceiver =
+      caller->AddTransceiver(MediaType::AUDIO);
+  ASSERT_NO_FATAL_FAILURE(negotiate());
+
+  // Reject the second m= section in both the local and remote descriptions.
+  ASSERT_TRUE(stopped_transceiver->StopStandard().ok());
+  ASSERT_NO_FATAL_FAILURE(negotiate());
+  ASSERT_THAT(caller->pc()->GetTransceivers(), SizeIs(1));
+
+  // A new transceiver recycles the rejected m= section and gets associated
+  // with it (and gets a channel) by a local offer.
+  scoped_refptr<RtpTransceiverInterface> recycled_transceiver =
+      caller->AddTransceiver(MediaType::AUDIO);
+  auto offer = caller->CreateOffer();
+  ASSERT_THAT(offer, NotNull());
+  ASSERT_THAT(offer->description()->contents(), SizeIs(2));
+  offer->description()->RemoveGroupByName(GROUP_TYPE_BUNDLE);
+  ASSERT_TRUE(caller->SetLocalDescription(std::move(offer)));
+  const std::optional<std::string> recycled_mid = recycled_transceiver->mid();
+  ASSERT_TRUE(recycled_mid.has_value());
+
+  // Munged re-offer that changes the MID of the recycled m= section.
+  auto renamed_offer = caller->CreateOffer();
+  ASSERT_THAT(renamed_offer, NotNull());
+  renamed_offer->description()->RemoveGroupByName(GROUP_TYPE_BUNDLE);
+  set_mid(renamed_offer.get(), 1, "renamed");
+  EXPECT_FALSE(caller->SetLocalDescription(std::move(renamed_offer)));
+  EXPECT_EQ(recycled_transceiver->mid(), recycled_mid);
 }
 
 TEST_F(SdpOfferAnswerTest, SubsequentOfferDoesNotAddSctpInit) {
@@ -2811,6 +3121,123 @@ TEST_F(SdpOfferAnswerTest, NegotiatesTransportCcWhenCcfbMissingInBothSections) {
   EXPECT_TRUE(found_transport_cc);
 }
 
+TEST_F(SdpOfferAnswerTest,
+       ClosingInSetLocalAnswerCallbackOnSharedThreadDoesNotCrash) {
+  std::unique_ptr<Thread> shared_thread = Thread::CreateWithSocketServer();
+  ASSERT_TRUE(shared_thread->Start());
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnectionWithSharedNetworkAndSignalingThread(
+          shared_thread.get(),
+          "WebRTC-RFC8888CongestionControlFeedback/Enabled/");
+  ASSERT_THAT(pc, NotNull());
+
+  std::string sdp_offer =
+      "v=0\r\n"
+      "o=- 0 0 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "a=group:BUNDLE 0 1\r\n"
+      "a=ice-ufrag:TESTUFRAG\r\n"
+      "a=ice-pwd:ThisIsATestIcePasswordThatIsLongEnough\r\n"
+      "a=fingerprint:sha-256 "
+      "AD:52:52:E0:B1:37:34:21:0E:15:8E:B7:56:56:7B:B4:39:0E:6D:1C:F5:84:A7:EE:"
+      "B5:27:3E:30:B1:7D:69:42\r\n"
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=mid:0\r\n"
+      "a=sendrecv\r\n"
+      "a=rtcp-mux\r\n"
+      "a=rtpmap:111 opus/48000/2\r\n"
+      "a=rtcp-fb:* ack ccfb\r\n"
+      "a=rtcp-fb:111 transport-cc\r\n"
+      "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=mid:1\r\n"
+      "a=sendrecv\r\n"
+      "a=rtcp-mux\r\n"
+      "a=rtpmap:96 VP8/90000\r\n"
+      "a=rtcp-fb:* ack ccfb\r\n"
+      "a=rtcp-fb:96 transport-cc\r\n";
+
+  std::unique_ptr<SessionDescriptionInterface> offer =
+      CreateSessionDescription(SdpType::kOffer, sdp_offer);
+  ASSERT_THAT(offer, NotNull());
+  ASSERT_TRUE(pc->SetRemoteDescription(std::move(offer)));
+
+  std::unique_ptr<SessionDescriptionInterface> answer = pc->CreateAnswer();
+  ASSERT_THAT(answer, NotNull());
+
+  bool callback_called = false;
+  RTCError sld_error;
+  scoped_refptr<CallbackSetLocalDescriptionObserver> sld_observer =
+      make_ref_counted<CallbackSetLocalDescriptionObserver>(
+          [&](RTCError error) {
+            callback_called = true;
+            sld_error = std::move(error);
+            pc->pc()->Close();
+          });
+
+  shared_thread->BlockingCall(
+      [&] { pc->pc()->SetLocalDescription(std::move(answer), sld_observer); });
+  // Drain any tasks posted to the shared network/signaling thread while
+  // applying the answer.
+  shared_thread->BlockingCall([] {});
+
+  EXPECT_TRUE(callback_called);
+  EXPECT_TRUE(sld_error.ok());
+  EXPECT_EQ(pc->signaling_state(), PeerConnectionInterface::kClosed);
+}
+
+TEST_F(SdpOfferAnswerTest,
+       ClosingInSetRemoteAnswerCallbackOnSharedThreadDoesNotCrash) {
+  std::unique_ptr<Thread> shared_thread = Thread::CreateWithSocketServer();
+  ASSERT_TRUE(shared_thread->Start());
+  std::unique_ptr<PeerConnectionWrapper> caller =
+      CreatePeerConnectionWithSharedNetworkAndSignalingThread(
+          shared_thread.get(),
+          "WebRTC-RFC8888CongestionControlFeedback/Enabled,offer:true/");
+  ASSERT_THAT(caller, NotNull());
+  std::unique_ptr<PeerConnectionWrapper> callee =
+      CreatePeerConnection("WebRTC-RFC8888CongestionControlFeedback/Enabled/");
+
+  caller->AddTransceiver(MediaType::AUDIO);
+  caller->AddTransceiver(MediaType::VIDEO);
+
+  std::unique_ptr<SessionDescriptionInterface> offer =
+      caller->CreateOfferAndSetAsLocal();
+  ASSERT_THAT(offer, NotNull());
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+
+  std::unique_ptr<SessionDescriptionInterface> answer =
+      callee->CreateAnswerAndSetAsLocal();
+  ASSERT_THAT(answer, NotNull());
+  ASSERT_THAT(answer->description()->contents(), SizeIs(2));
+  for (const ContentInfo& content : answer->description()->contents()) {
+    EXPECT_TRUE(content.media_description()->rtcp_fb_ack_ccfb());
+  }
+
+  bool callback_called = false;
+  RTCError srd_error;
+  scoped_refptr<CallbackSetRemoteDescriptionObserver> srd_observer =
+      make_ref_counted<CallbackSetRemoteDescriptionObserver>(
+          [&](RTCError error) {
+            callback_called = true;
+            srd_error = std::move(error);
+            caller->pc()->Close();
+          });
+
+  shared_thread->BlockingCall([&] {
+    caller->pc()->SetRemoteDescription(std::move(answer), srd_observer);
+  });
+  // Drain any tasks posted to the shared network/signaling thread while
+  // applying the answer.
+  shared_thread->BlockingCall([] {});
+
+  EXPECT_TRUE(callback_called);
+  EXPECT_TRUE(srd_error.ok());
+  EXPECT_EQ(caller->signaling_state(), PeerConnectionInterface::kClosed);
+}
+
 TEST_F(SdpOfferAnswerTest, StopsTransceiverWhenAnswerLacksSframe) {
   auto caller = CreatePeerConnection();
   auto callee = CreatePeerConnection();
@@ -2994,6 +3421,34 @@ TEST_F(SdpOfferAnswerTest,
                   ->contents()[0]
                   .media_description()
                   ->sframe_enabled());
+}
+
+// Rolling back the initial offer removes the media channel, so new Sframe
+// handles can't be created until the next negotiation creates a new one.
+TEST_F(SdpOfferAnswerTest,
+       CreatingSframeHandlesFailsAfterRollbackOfFirstOffer) {
+  constexpr SframeEncryptorInit kEncryptorInit = {
+      .mode = SframeMode::kPerFrame,
+      .cipher_suite = SframeCipherSuite::kAes128GcmSha256_128};
+  auto caller = CreatePeerConnection();
+
+  auto transceiver = caller->AddTransceiver(MediaType::AUDIO);
+  RTCErrorOr<scoped_refptr<SframeEncryptorInterface>> first_encryptor =
+      transceiver->sender()->CreateSframeEncryptorOrError(kEncryptorInit);
+  ASSERT_TRUE(first_encryptor.ok());
+  // The encryptor must be released on the signaling thread.
+  SendTask(signaling_thread_.get(), [&] { first_encryptor.value() = nullptr; });
+  caller->CreateOfferAndSetAsLocal();
+  ASSERT_TRUE(caller->SetLocalDescription(caller->CreateRollback()));
+
+  RTCErrorOr<scoped_refptr<SframeEncryptorInterface>> encryptor =
+      transceiver->sender()->CreateSframeEncryptorOrError(kEncryptorInit);
+  EXPECT_EQ(encryptor.error().type(), RTCErrorType::INVALID_STATE);
+
+  RTCErrorOr<scoped_refptr<SframeDecryptorInterface>> decryptor =
+      transceiver->receiver()->CreateSframeDecryptorOrError(
+          SframeCipherSuite::kAes128GcmSha256_128, [](SframeDecryptError) {});
+  EXPECT_EQ(decryptor.error().type(), RTCErrorType::INVALID_STATE);
 }
 
 // Verify that after a full negotiation with SFrame enabled, the state

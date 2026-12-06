@@ -8,15 +8,56 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 let lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
+  ContextualIdentityService:
+    "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
   FaviconUtils: "moz-src:///toolkit/modules/FaviconUtils.sys.mjs",
   ShellService: "moz-src:///browser/components/shell/ShellService.sys.mjs",
 });
 
 XPCOMUtils.defineLazyServiceGetters(lazy, {
   Favicons: ["@mozilla.org/browser/favicon-service;1", Ci.nsIFaviconService],
+  WinTaskbar: ["@mozilla.org/windows-taskbar;1", Ci.nsIWinTaskbar],
 });
 
+ChromeUtils.defineLazyGetter(
+  lazy,
+  "l10n",
+  () =>
+    new Localization(["browser/taskbartabs.ftl", "branding/brand.ftl"], true)
+);
+
 export const TaskbarTabsUtils = {
+  /**
+   * Builds the part of a window title that identifies a Taskbar Tab: its
+   * name, its container and the current profile.
+   *
+   * @param {{name: string, userContextId: number}} aInfo - The name and
+   * container of the Taskbar Tab, from TaskbarTabs.getTaskbarTabTitleInfo.
+   * @param {string} [aProfile] - Name of the current profile, if it should
+   * appear in the title.
+   * @returns {string} The localized title.
+   */
+  createTaskbarTabTitle(aInfo, aProfile) {
+    let containerLabel = aInfo.userContextId
+      ? lazy.ContextualIdentityService.getUserContextLabel(aInfo.userContextId)
+      : "";
+
+    let stringName = "taskbar-tab-title-default";
+    if (containerLabel && aProfile) {
+      stringName = "taskbar-tab-title-container-profile";
+    } else if (containerLabel && !aProfile) {
+      stringName = "taskbar-tab-title-container";
+    } else if (!containerLabel && aProfile) {
+      stringName = "taskbar-tab-title-profile";
+    }
+
+    return lazy.l10n.formatValueSync(stringName, {
+      name: aInfo.name,
+      container: containerLabel,
+      profile: aProfile,
+    });
+  },
+
   /**
    * Checks if Taskbar Tabs has been enabled.
    *
@@ -47,6 +88,27 @@ export const TaskbarTabsUtils = {
   },
 
   /**
+   * Returns the file where the icon of a Taskbar Tab is saved.
+   *
+   * @param {string} aTaskbarTabId - The ID of the Taskbar Tab.
+   * @returns {?nsIFile} The icon file, which might not exist yet, or null if
+   * the platform doesn't support shortcut icons.
+   */
+  getTaskbarTabIconFile(aTaskbarTabId) {
+    let extension;
+    try {
+      extension = lazy.ShellService.shortcutIconType.extension;
+    } catch {
+      return null;
+    }
+
+    let iconFile = this.getTaskbarTabsFolder();
+    iconFile.append("icons");
+    iconFile.append(aTaskbarTabId + "." + extension);
+    return iconFile;
+  },
+
+  /**
    * Checks if the window is a Taskbar Tabs window.
    *
    * @param {Window} aWin - The window to inspect.
@@ -64,6 +126,34 @@ export const TaskbarTabsUtils = {
    */
   getTaskbarTabIdFromWindow(aWin) {
     return aWin.document.documentElement.getAttribute("taskbartab");
+  },
+
+  /**
+   * Sets a Taskbar Tab window's AUMID. Does nothing outside Windows.
+   *
+   * Must be called before the window is first shown: Windows ignores an AUMID
+   * change made shortly after the taskbar button appears.
+   *
+   * @param {DOMWindow} aWin - The Taskbar Tab window.
+   * @param {string} aTaskbarTabId - The ID of the Taskbar Tab it belongs to.
+   */
+  setWindowGroupId(aWin, aTaskbarTabId) {
+    if (AppConstants.platform !== "win") {
+      return;
+    }
+
+    // On MSIX, match the secondary tile ID from TaskbarTabsPinMsix.sys.mjs;
+    // otherwise use the shortcut's AUMID, which is just the ID.
+    let aumid = aTaskbarTabId;
+    if (this.isMSIX()) {
+      let pfn = Services.sysinfo.getProperty("winPackageFamilyName");
+      aumid = `${pfn}!App:taskbartab-${aTaskbarTabId}`;
+    }
+    try {
+      lazy.WinTaskbar.setGroupIdForWindow(aWin, aumid);
+    } catch (e) {
+      console.error("Failed to set the Taskbar Tab window's AUMID:", e);
+    }
   },
 
   /**

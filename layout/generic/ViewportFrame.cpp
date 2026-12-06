@@ -12,6 +12,7 @@
 #include "MobileViewportManager.h"
 #include "mozilla/AbsoluteContainingBlock.h"
 #include "mozilla/ComputedStyleInlines.h"
+#include "mozilla/DisplayPortUtils.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/ReflowInput.h"
@@ -43,7 +44,7 @@ enum class TopLayerIndex : uint16_t {
 
 ViewportFrame* NS_NewViewportFrame(PresShell* aPresShell,
                                    ComputedStyle* aStyle) {
-  return new (aPresShell) ViewportFrame(aStyle, aPresShell->GetPresContext());
+  return new ViewportFrame(aStyle, aPresShell->GetPresContext());
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(ViewportFrame)
@@ -115,6 +116,9 @@ static void BuildDisplayListForTopLayerFrame(nsDisplayListBuilder* aBuilder,
   nsDisplayListBuilder::AutoCurrentActiveScrolledRootSetter asrSetter(aBuilder);
   if (auto* savedOutOfFlowData =
           nsDisplayListBuilder::GetOutOfFlowData(aFrame)) {
+#ifdef DEBUG
+    savedOutOfFlowData->CheckASR(aBuilder, aFrame);
+#endif
     visible =
         savedOutOfFlowData->GetVisibleRectForFrame(aBuilder, aFrame, &dirty);
     // If we are in the top layer, our containing block is the viewport, which
@@ -133,8 +137,11 @@ static void BuildDisplayListForTopLayerFrame(nsDisplayListBuilder* aBuilder,
       // root scroll frame.
       clipState.SetClipChainForContainingBlockDescendants(
           savedOutOfFlowData->mCombinedClipChain);
+
       asrSetter.SetCurrentActiveScrolledRoot(
-          savedOutOfFlowData->mContainingBlockActiveScrolledRoot);
+          DisplayPortUtils::GetASRForAbsPosFrame(
+              aFrame, savedOutOfFlowData->mContainingBlockActiveScrolledRoot,
+              aBuilder));
       asrSetter.SetCurrentScrollParentId(savedOutOfFlowData->mScrollParentId);
     }
   }
@@ -142,7 +149,14 @@ static void BuildDisplayListForTopLayerFrame(nsDisplayListBuilder* aBuilder,
   nsDisplayListBuilder::AutoBuildingDisplayList buildingForChild(
       aBuilder, aFrame, visible, dirty);
 
-  nsDisplayList list(aBuilder);
+  // Like nsIFrame::BuildDisplayListForChild does for other frames, mark the
+  // top layer frame as visible since we're painting it.
+  if (aBuilder->IsPaintingToWindow() && aFrame->TrackingVisibility() &&
+      aFrame->IsVisibleForPainting()) {
+    aFrame->PresShell()->EnsureFrameInApproximatelyVisibleList(aFrame);
+  }
+
+  nsDisplayList list;
   aFrame->BuildDisplayListForStackingContext(aBuilder, &list);
   aList->AppendToTop(&list);
 }
@@ -212,24 +226,18 @@ nsDisplayWrapList* ViewportFrame::BuildDisplayListForContentTopLayer(
     return nullptr;
   }
 
-  nsDisplayList topLayerList(aBuilder);
+  nsDisplayList topLayerList;
   auto* doc = PresContext()->Document();
 
   nsTArray<dom::Element*> topLayer = doc->GetTopLayer();
   for (dom::Element* elem : topLayer) {
-    nsIFrame* frame = elem->GetPrimaryFrame();
+    nsIFrame* frame = GetTopLayerFrameFor(elem);
     if (!frame) {
       continue;
     }
-    if (frame->GetContent() != elem->AsContent()) {
-      // area elements in image maps point to the image frame as their primary
-      // frame but we should treat them like they don't have their own frame
-      // here. See also bug 135040.
-      continue;
-    }
-
     if (frame->IsHiddenByContentVisibilityOnAnyAncestor(
-            nsIFrame::IncludeContentVisibility::Hidden)) {
+            nsIFrame::IncludeContentVisibility::Hidden) ||
+        frame->HasAnyStateBits(NS_FRAME_POSITION_VISIBILITY_HIDDEN)) {
       continue;
     }
 
@@ -272,6 +280,24 @@ nsDisplayWrapList* ViewportFrame::BuildDisplayListForContentTopLayer(
                                topLayerList);
 }
 
+nsIFrame* ViewportFrame::GetTopLayerFrameFor(dom::Element* aElement) const {
+  nsIFrame* primary = aElement->GetPrimaryFrame();
+  if (!primary || !IsPageContentFrame()) [[likely]] {
+    return primary;
+  }
+  if (nsLayoutUtils::IsProperAncestorFrame(this, primary)) {
+    // This is needed for absolute frames.
+    return primary;
+  }
+  // When paginated, fixed-pos top layer frames get replicated on each page.
+  for (nsIFrame* f : GetChildList(FrameChildListID::Absolute)) {
+    if (f->GetContent() == aElement) {
+      return f;
+    }
+  }
+  return nullptr;
+}
+
 nsDisplayWrapList*
 ViewportFrame::BuildDisplayListForViewTransitionsAndNACTopLayer(
     nsDisplayListBuilder* aBuilder) {
@@ -279,7 +305,7 @@ ViewportFrame::BuildDisplayListForViewTransitionsAndNACTopLayer(
     return nullptr;
   }
 
-  nsDisplayList topLayerList(aBuilder);
+  nsDisplayList topLayerList;
   auto* doc = PresContext()->Document();
   if (dom::ViewTransition* vt = doc->GetActiveViewTransition()) {
     if (dom::Element* root = vt->GetSnapshotContainingBlock()) {
@@ -293,7 +319,7 @@ ViewportFrame::BuildDisplayListForViewTransitionsAndNACTopLayer(
   }
 
   if (dom::Element* container = doc->GetCustomContentContainer()) {
-    if (nsIFrame* frame = container->GetPrimaryFrame()) {
+    if (nsIFrame* frame = GetTopLayerFrameFor(container)) {
       MOZ_ASSERT(frame->StyleDisplay()->mTopLayer != StyleTopLayer::None,
                  "ua.css should ensure this");
       MOZ_ASSERT(frame->HasAnyStateBits(NS_FRAME_OUT_OF_FLOW));
@@ -344,12 +370,43 @@ nscoord ViewportFrame::IntrinsicISize(const IntrinsicSizeInput& aInput,
              : mFrames.FirstChild()->IntrinsicISize(aInput, aType);
 }
 
+bool ViewportFrame::ShouldCoverScrollbars(const nsIFrame* aKidFrame) {
+  const nsStyleDisplay* disp = aKidFrame->StyleDisplay();
+  if (disp->mTopLayer == StyleTopLayer::None ||
+      disp->mPosition != StylePositionProperty::Fixed) {
+    return false;
+  }
+
+  MOZ_ASSERT(nsLayoutUtils::MayBeReallyFixedPos(aKidFrame),
+             "aKidFrame should be a real fixed-pos frame!");
+
+  // FIXME(Bug 1874091): All the fixed-pos top-layer frames should cover the
+  // root scrollbars and scrollbar-gutter. The code below fixes only the
+  // fullscreen element and its ::backdrop.
+
+  // Get the originating element if aKidFrame is a ::backdrop.
+  const nsIContent* content = aKidFrame->GetContent();
+  const dom::Element* element =
+      content->IsGeneratedContentContainerForBackdrop()
+          ? content->GetParentElement()
+          : dom::Element::FromNode(content);
+  return element && element->State().HasState(dom::ElementState::FULLSCREEN);
+}
+
 nsRect ViewportFrame::GetContainingBlockAdjustedForScrollbars(
-    const ReflowInput& aReflowInput) const {
+    const ReflowInput& aReflowInput, const nsIFrame* aKidFrame) const {
+  MOZ_ASSERT(aReflowInput.mFrame == this,
+             "Caller should pass ViewportFrame's ReflowInput!");
+  MOZ_ASSERT(aKidFrame->GetParent() == this,
+             "aKidFrame should be ViewportFrame's child!");
+
   const WritingMode wm = aReflowInput.GetWritingMode();
 
   LogicalSize computedSize = aReflowInput.ComputedSize();
   const nsPoint& origin = [&]() {
+    if (ShouldCoverScrollbars(aKidFrame)) {
+      return nsPoint();
+    }
     // Get our prinicpal child frame and see if we're scrollable
     nsIFrame* kidFrame = mFrames.FirstChild();
     if (ScrollContainerFrame* scrollContainerFrame = do_QueryFrame(kidFrame)) {
@@ -365,7 +422,7 @@ nsRect ViewportFrame::GetContainingBlockAdjustedForScrollbars(
           std::max(0, aReflowInput.ComputedBSize() - scrollbars.BStartEnd(wm));
       return nsPoint(scrollbars.Left(wm), scrollbars.Top(wm));
     }
-    return nsPoint(0, 0);
+    return nsPoint();
   }();
 
   nsRect rect(origin, computedSize.GetPhysicalSize(wm));

@@ -15,9 +15,11 @@ import android.view.ViewConfiguration.getLongPressTimeout
 import androidx.test.espresso.intent.rule.IntentsTestRule
 import androidx.test.rule.ActivityTestRule
 import mozilla.components.feature.sitepermissions.SitePermissionsRules
+import mozilla.components.lib.crash.store.CrashReportOption
 import mozilla.components.support.base.log.logger.Logger
 import org.mozilla.fenix.HomeActivity
 import org.mozilla.fenix.components.initializeGlean
+import org.mozilla.fenix.crashes.crashReportOption
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.helpers.Constants.TAG
 import org.mozilla.fenix.helpers.FeatureSettingsHelper.Companion.settings
@@ -31,6 +33,7 @@ import org.mozilla.fenix.settings.PhoneFeature
  *
  * @param initialTouchMode See [ActivityTestRule]
  * @param launchActivity See [ActivityTestRule]
+ * @param skipOnboarding Whether onboarding is skipped before the activity launches.
  */
 class HomeActivityTestRule(
     initialTouchMode: Boolean = false,
@@ -47,7 +50,9 @@ class HomeActivityTestRule(
         initialTouchMode: Boolean = false,
         launchActivity: Boolean = true,
         skipOnboarding: Boolean = true,
+        isHomepageAsNewTabEnabled: Boolean = false,
         isPocketEnabled: Boolean = settings.showPocketRecommendationsFeature,
+        isBookmarksHomeFeatureEnabled: Boolean = settings.showBookmarksHomeFeature,
         isRecentTabsFeatureEnabled: Boolean = settings.showRecentTabsFeature,
         isRecentlyVisitedFeatureEnabled: Boolean = settings.historyMetadataUIFeature,
         isWallpaperOnboardingEnabled: Boolean = settings.showWallpaperOnboarding,
@@ -64,15 +69,26 @@ class HomeActivityTestRule(
         isTermsOfServiceAccepted: Boolean = true,
         openLinksInExternalApp: OpenLinksInApp = getOpenLinksInApp(settings),
         hasSeenShakeToSummarizeToolbarCfr: Boolean = true,
-        shakeToSummarizeFeatureFlagEnabled: Boolean = settings.shakeToSummarizeFeatureFlagEnabled,
-        isPrivateModeAndStoriesEntryPointEnabled: Boolean = false,
         shouldUseExpandedToolbar: Boolean = false,
         isTabStripEnabled: Boolean = false,
+        isTabGroupsStripEnabled: Boolean = false,
         nativeShareSheetEnabled: Boolean = false,
         showVoiceSearchInDisplayToolbar: Boolean = false,
         isHomepageTrendingRecentSearchEnabled: Boolean = false,
+        isHomepageCustomizationEnabled: Boolean = false,
+        isCollectionsToTabGroupsMigrationEnabled: Boolean = false,
+        isCollectionsUiHidden: Boolean = false,
+        isGoogleLensIntegrationEnabled: Boolean = true,
+        isGoogleLensIntegrationUserEnabled: Boolean = true,
+        isFxSuggestEnabled: Boolean = true,
+        showAddressBarInFocusMode: Boolean = false,
+        isTrendingSearchSuggestionsEnabled: Boolean = settings.trendingSearchSuggestionsEnabled,
+        shouldShowSearchSuggestionsInPrivate: Boolean = settings.shouldShowSearchSuggestionsInPrivate,
+        crashReportOption: CrashReportOption = settings.crashReportOption(),
     ) : this(initialTouchMode, launchActivity, skipOnboarding) {
+        this.isHomepageAsNewTabEnabled = isHomepageAsNewTabEnabled
         this.isPocketEnabled = isPocketEnabled
+        this.isBookmarksHomeFeatureEnabled = isBookmarksHomeFeatureEnabled
         this.isRecentTabsFeatureEnabled = isRecentTabsFeatureEnabled
         this.isRecentlyVisitedFeatureEnabled = isRecentlyVisitedFeatureEnabled
         this.isWallpaperOnboardingEnabled = isWallpaperOnboardingEnabled
@@ -88,13 +104,22 @@ class HomeActivityTestRule(
         this.isTermsOfServiceAccepted = isTermsOfServiceAccepted
         this.openLinksInExternalApp = openLinksInExternalApp
         this.hasSeenShakeToSummarizeToolbarCfr = hasSeenShakeToSummarizeToolbarCfr
-        this.shakeToSummarizeFeatureFlagEnabled = shakeToSummarizeFeatureFlagEnabled
-        this.isPrivateModeAndStoriesEntryPointEnabled = isPrivateModeAndStoriesEntryPointEnabled
         this.shouldUseExpandedToolbar = shouldUseExpandedToolbar
         this.isTabStripEnabled = isTabStripEnabled
+        this.isTabGroupsStripEnabled = isTabGroupsStripEnabled
         this.nativeShareSheetEnabled = nativeShareSheetEnabled
         this.showVoiceSearchInDisplayToolbar = showVoiceSearchInDisplayToolbar
         this.isHomepageTrendingRecentSearchEnabled = isHomepageTrendingRecentSearchEnabled
+        this.isHomepageCustomizationEnabled = isHomepageCustomizationEnabled
+        this.isCollectionsToTabGroupsMigrationEnabled = isCollectionsToTabGroupsMigrationEnabled
+        this.isCollectionsUiHidden = isCollectionsUiHidden
+        this.isGoogleLensIntegrationEnabled = isGoogleLensIntegrationEnabled
+        this.isGoogleLensIntegrationUserEnabled = isGoogleLensIntegrationUserEnabled
+        this.isFxSuggestEnabled = isFxSuggestEnabled
+        this.showAddressBarInFocusMode = showAddressBarInFocusMode
+        this.isTrendingSearchSuggestionsEnabled = isTrendingSearchSuggestionsEnabled
+        this.shouldShowSearchSuggestionsInPrivate = shouldShowSearchSuggestionsInPrivate
+        this.crashReportOption = crashReportOption
     }
 
     /** Update settings after the activity was created. */
@@ -141,12 +166,12 @@ class HomeActivityTestRule(
             initialTouchMode: Boolean = false,
             launchActivity: Boolean = true,
             skipOnboarding: Boolean = true,
-            useNewCrashReporterFlow: Boolean = false,
         ) =
             HomeActivityTestRule(
                 initialTouchMode = initialTouchMode,
                 launchActivity = launchActivity,
                 skipOnboarding = skipOnboarding,
+                isHomepageAsNewTabEnabled = false,
                 isWallpaperOnboardingEnabled = false,
                 isOpenInAppBannerEnabled = false,
                 isMicrosurveyEnabled = false,
@@ -158,8 +183,8 @@ class HomeActivityTestRule(
                 isTabSwipeCFREnabled = true,
                 hasSeenShakeToSummarizeToolbarCfr = true,
                 isTermsOfServiceAccepted = true,
-                isPrivateModeAndStoriesEntryPointEnabled = false,
                 isTabStripEnabled = false,
+                isTabGroupsStripEnabled = false,
             )
     }
 }
@@ -170,6 +195,7 @@ class HomeActivityTestRule(
  *
  * @param initialTouchMode See [IntentsTestRule]
  * @param launchActivity See [IntentsTestRule]
+ * @param skipOnboarding Whether onboarding is skipped before the activity launches.
  */
 class HomeActivityIntentTestRule
 internal constructor(
@@ -186,7 +212,9 @@ internal constructor(
         initialTouchMode: Boolean = false,
         launchActivity: Boolean = true,
         skipOnboarding: Boolean = true,
+        isHomepageAsNewTabEnabled: Boolean = false,
         isPocketEnabled: Boolean = settings.showPocketRecommendationsFeature,
+        isBookmarksHomeFeatureEnabled: Boolean = settings.showBookmarksHomeFeature,
         isRecentTabsFeatureEnabled: Boolean = settings.showRecentTabsFeature,
         isRecentlyVisitedFeatureEnabled: Boolean = settings.historyMetadataUIFeature,
         isWallpaperOnboardingEnabled: Boolean = settings.showWallpaperOnboarding,
@@ -205,15 +233,26 @@ internal constructor(
         openLinksInExternalApp: OpenLinksInApp = getOpenLinksInApp(settings),
         tabManagerOpeningAnimationEnabled: Boolean = false,
         hasSeenShakeToSummarizeToolbarCfr: Boolean = true,
-        shakeToSummarizeFeatureFlagEnabled: Boolean = settings.shakeToSummarizeFeatureFlagEnabled,
-        isPrivateModeAndStoriesEntryPointEnabled: Boolean = false,
         shouldUseExpandedToolbar: Boolean = false,
         isTabStripEnabled: Boolean = false,
+        isTabGroupsStripEnabled: Boolean = false,
         nativeShareSheetEnabled: Boolean = false,
         showVoiceSearchInDisplayToolbar: Boolean = false,
         isHomepageTrendingRecentSearchEnabled: Boolean = false,
+        isHomepageCustomizationEnabled: Boolean = false,
+        isCollectionsToTabGroupsMigrationEnabled: Boolean = false,
+        isCollectionsUiHidden: Boolean = false,
+        isGoogleLensIntegrationEnabled: Boolean = true,
+        isGoogleLensIntegrationUserEnabled: Boolean = true,
+        isFxSuggestEnabled: Boolean = true,
+        showAddressBarInFocusMode: Boolean = false,
+        isTrendingSearchSuggestionsEnabled: Boolean = settings.trendingSearchSuggestionsEnabled,
+        shouldShowSearchSuggestionsInPrivate: Boolean = settings.shouldShowSearchSuggestionsInPrivate,
+        crashReportOption: CrashReportOption = settings.crashReportOption(),
     ) : this(initialTouchMode, launchActivity, skipOnboarding) {
+        this.isHomepageAsNewTabEnabled = isHomepageAsNewTabEnabled
         this.isPocketEnabled = isPocketEnabled
+        this.isBookmarksHomeFeatureEnabled = isBookmarksHomeFeatureEnabled
         this.isRecentTabsFeatureEnabled = isRecentTabsFeatureEnabled
         this.isRecentlyVisitedFeatureEnabled = isRecentlyVisitedFeatureEnabled
         this.isWallpaperOnboardingEnabled = isWallpaperOnboardingEnabled
@@ -231,13 +270,22 @@ internal constructor(
         this.openLinksInExternalApp = openLinksInExternalApp
         this.tabManagerOpeningAnimationEnabled = tabManagerOpeningAnimationEnabled
         this.hasSeenShakeToSummarizeToolbarCfr = hasSeenShakeToSummarizeToolbarCfr
-        this.shakeToSummarizeFeatureFlagEnabled = shakeToSummarizeFeatureFlagEnabled
-        this.isPrivateModeAndStoriesEntryPointEnabled = isPrivateModeAndStoriesEntryPointEnabled
         this.shouldUseExpandedToolbar = shouldUseExpandedToolbar
         this.isTabStripEnabled = isTabStripEnabled
+        this.isTabGroupsStripEnabled = isTabGroupsStripEnabled
         this.nativeShareSheetEnabled = nativeShareSheetEnabled
         this.showVoiceSearchInDisplayToolbar = showVoiceSearchInDisplayToolbar
         this.isHomepageTrendingRecentSearchEnabled = isHomepageTrendingRecentSearchEnabled
+        this.isHomepageCustomizationEnabled = isHomepageCustomizationEnabled
+        this.isCollectionsToTabGroupsMigrationEnabled = isCollectionsToTabGroupsMigrationEnabled
+        this.isCollectionsUiHidden = isCollectionsUiHidden
+        this.isGoogleLensIntegrationEnabled = isGoogleLensIntegrationEnabled
+        this.isGoogleLensIntegrationUserEnabled = isGoogleLensIntegrationUserEnabled
+        this.isFxSuggestEnabled = isFxSuggestEnabled
+        this.showAddressBarInFocusMode = showAddressBarInFocusMode
+        this.isTrendingSearchSuggestionsEnabled = isTrendingSearchSuggestionsEnabled
+        this.shouldShowSearchSuggestionsInPrivate = shouldShowSearchSuggestionsInPrivate
+        this.crashReportOption = crashReportOption
     }
 
     private val longTapUserPreference = getLongPressTimeout()
@@ -292,7 +340,9 @@ internal constructor(
      * initial settings and override any changes made in the meantime.
      */
     fun updateCachedSettings() {
+        isHomepageAsNewTabEnabled = settings.enableHomepageAsNewTab
         isPocketEnabled = settings.showPocketRecommendationsFeature
+        isBookmarksHomeFeatureEnabled = settings.showBookmarksHomeFeature
         isRecentTabsFeatureEnabled = settings.showRecentTabsFeature
         isRecentlyVisitedFeatureEnabled = settings.historyMetadataUIFeature
         isWallpaperOnboardingEnabled = settings.showWallpaperOnboarding
@@ -307,10 +357,20 @@ internal constructor(
         openLinksInExternalApp = getOpenLinksInApp(settings)
         tabManagerOpeningAnimationEnabled = settings.tabManagerOpeningAnimationEnabled
         hasSeenShakeToSummarizeToolbarCfr = settings.shakeToSummarizeToolbarCfrShown
-        isPrivateModeAndStoriesEntryPointEnabled = settings.privateModeAndStoriesEntryPointEnabled
         nativeShareSheetEnabled = settings.nativeShareSheetEnabled
         isHomepageTrendingRecentSearchEnabled = settings.enableHomepageTrendingRecentSearch
+        isHomepageCustomizationEnabled = settings.enableHomepageCustomization
+        isCollectionsToTabGroupsMigrationEnabled = settings.migrateCollectionsToTabGroupsEnabled
+        isCollectionsUiHidden = settings.hideCollectionsUi
         isTabStripEnabled = settings.isTabStripEnabled
+        isTabGroupsStripEnabled = settings.tabGroupsStripEnabled
+        isGoogleLensIntegrationEnabled = settings.googleLensIntegrationEnabled
+        isGoogleLensIntegrationUserEnabled = settings.googleLensIntegrationUserEnabled
+        isFxSuggestEnabled = settings.enableFxSuggest
+        showAddressBarInFocusMode = settings.showAddressBarInFocusMode
+        isTrendingSearchSuggestionsEnabled = settings.trendingSearchSuggestionsEnabled
+        shouldShowSearchSuggestionsInPrivate = settings.shouldShowSearchSuggestionsInPrivate
+        crashReportOption = settings.crashReportOption()
     }
 
     companion object {
@@ -331,6 +391,9 @@ internal constructor(
                 initialTouchMode = initialTouchMode,
                 launchActivity = launchActivity,
                 skipOnboarding = skipOnboarding,
+                isBookmarksHomeFeatureEnabled = true,
+                isRecentlyVisitedFeatureEnabled = true,
+                isHomepageAsNewTabEnabled = false,
                 isWallpaperOnboardingEnabled = false,
                 isOpenInAppBannerEnabled = false,
                 isMicrosurveyEnabled = false,
@@ -343,8 +406,8 @@ internal constructor(
                 hasSeenShakeToSummarizeToolbarCfr = true,
                 isTermsOfServiceAccepted = true,
                 tabManagerOpeningAnimationEnabled = false,
-                isPrivateModeAndStoriesEntryPointEnabled = false,
                 isTabStripEnabled = false,
+                isTabGroupsStripEnabled = false,
             )
     }
 }
@@ -360,8 +423,7 @@ fun setLongTapTimeout(delay: Int) {
             Log.i(TAG, "setLongTapTimeout: Executed command \"settings put secure long_press_timeout $delay\"")
             break
         } catch (e: RuntimeException) {
-            Log.i(TAG, "setLongTapTimeout: RuntimeException caught, executing fallback methods")
-            e.printStackTrace()
+            Log.e(TAG, "setLongTapTimeout: RuntimeException caught, executing fallback methods", e)
         }
     }
 }

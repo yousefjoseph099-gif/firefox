@@ -7,10 +7,12 @@
 #include "mozAutoDocUpdate.h"
 #include "mozilla/AsyncEventDispatcher.h"
 #include "mozilla/EventDispatcher.h"
+#include "mozilla/FocusModel.h"
 #include "mozilla/MappedDeclarationsBuilder.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/PresState.h"
 #include "mozilla/TextControlState.h"
+#include "mozilla/dom/DirectionalityUtils.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/FormData.h"
 #include "mozilla/dom/HTMLTextAreaElementBinding.h"
@@ -147,7 +149,7 @@ bool HTMLTextAreaElement::IsHTMLFocusable(IsFocusableFlags aFlags,
   }
 
   // disabled textareas are not focusable
-  *aIsFocusable = !IsDisabled();
+  *aIsFocusable = (aFlags & IsFocusableFlags::IgnoreDisabled) || !IsDisabled();
   return false;
 }
 
@@ -354,8 +356,8 @@ nsChangeHint HTMLTextAreaElement::GetAttributeChangeHint(
   return retval;
 }
 
-NS_IMETHODIMP_(bool)
-HTMLTextAreaElement::IsAttributeMapped(const nsAtom* aAttribute) const {
+bool HTMLTextAreaElement::IsNoNamespaceAttrMapped(
+    const nsAtom* aAttribute) const {
   static const MappedAttributeEntry attributes[] = {{nsGkAtoms::wrap},
                                                     {nullptr}};
 
@@ -393,6 +395,7 @@ void HTMLTextAreaElement::GetEventTargetParent(EventChainPreVisitor& aVisitor) {
   // Don't dispatch a second select event if we are already handling
   // one.
   if (aVisitor.mEvent->mMessage == eFormSelect) {
+    aVisitor.mWantsPostHandleEvent = true;
     if (mHandlingSelect) {
       return;
     }
@@ -437,13 +440,15 @@ void HTMLTextAreaElement::FireChangeEventIfNeeded() {
 
   // Dispatch the change event.
   mFocusedValue = std::move(value);
-  nsContentUtils::DispatchTrustedEvent(OwnerDoc(), this, u"change"_ns,
-                                       CanBubble::eYes, Cancelable::eNo);
+  nsContentUtils::DispatchTrustedEvent(this, u"change"_ns, CanBubble::eYes,
+                                       Cancelable::eNo);
 }
 
 nsresult HTMLTextAreaElement::PostHandleEvent(EventChainPostVisitor& aVisitor) {
   if (aVisitor.mEvent->mMessage == eFormSelect) {
     mHandlingSelect = false;
+  } else {
+    MOZ_ASSERT_UNREACHABLE("Didn't want post handle");
   }
   return NS_OK;
 }
@@ -959,39 +964,23 @@ nsresult HTMLTextAreaElement::GetValidationMessage(
   switch (aType) {
     case VALIDITY_STATE_TOO_LONG: {
       nsAutoString message;
-      int32_t maxLength = MaxLength();
-      int32_t textLength = GetTextLength();
-      nsAutoString strMaxLength;
-      nsAutoString strTextLength;
-
-      strMaxLength.AppendInt(maxLength);
-      strTextLength.AppendInt(textLength);
-
-      rv = nsContentUtils::FormatMaybeLocalizedString(
-          message, PropertiesFile::DOM_PROPERTIES, "FormValidationTextTooLong",
-          OwnerDoc(), strMaxLength, strTextLength);
+      rv =
+          GetTextLengthValidationMessage(OwnerDoc(), TextLengthLimit::Max,
+                                         MaxLength(), GetTextLength(), message);
       aValidationMessage = std::move(message);
     } break;
     case VALIDITY_STATE_TOO_SHORT: {
       nsAutoString message;
-      int32_t minLength = MinLength();
-      int32_t textLength = GetTextLength();
-      nsAutoString strMinLength;
-      nsAutoString strTextLength;
-
-      strMinLength.AppendInt(minLength);
-      strTextLength.AppendInt(textLength);
-
-      rv = nsContentUtils::FormatMaybeLocalizedString(
-          message, PropertiesFile::DOM_PROPERTIES, "FormValidationTextTooShort",
-          OwnerDoc(), strMinLength, strTextLength);
+      rv =
+          GetTextLengthValidationMessage(OwnerDoc(), TextLengthLimit::Min,
+                                         MinLength(), GetTextLength(), message);
       aValidationMessage = std::move(message);
     } break;
     case VALIDITY_STATE_VALUE_MISSING: {
       nsAutoString message;
-      rv = nsContentUtils::GetMaybeLocalizedString(
-          PropertiesFile::DOM_PROPERTIES, "FormValidationValueMissing",
-          OwnerDoc(), message);
+      rv = nsContentUtils::FormatMaybeLocalizedFluentString(
+          FluentResourceFile::DOM_FORM_VALIDATION,
+          "dom-form-validation-value-missing"_ns, {}, OwnerDoc(), message);
       aValidationMessage = std::move(message);
     } break;
     default:

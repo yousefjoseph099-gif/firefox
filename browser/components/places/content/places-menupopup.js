@@ -41,13 +41,14 @@ function closingPopupEndsDrag(popup) {
         "dragover",
         "dragleave",
         "dragend",
+        "popuphidden",
       ];
       for (let event_name of event_names) {
         this.addEventListener(event_name, this);
       }
     }
 
-    get markup() {
+    static get markup() {
       return `
       <html:link rel="stylesheet" href="chrome://global/skin/global.css" />
       <hbox part="drop-indicator-container">
@@ -429,7 +430,8 @@ function closingPopupEndsDrag(popup) {
 
       // Force a copy action if parent node is a query or we are dragging a
       // not-removable node.
-      if (!this._rootView.controller.canMoveNode(draggedElt)) {
+      let canMove = this._rootView.controller.canMoveNode(draggedElt);
+      if (!canMove) {
         event.dataTransfer.effectAllowed = "copyLink";
       }
 
@@ -437,6 +439,12 @@ function closingPopupEndsDrag(popup) {
       this._rootView._draggedElt = draggedElt;
       this._rootView.controller.setDataTransfer(event);
       this.setAttribute("dragstart", "true");
+      if (canMove) {
+        // Keep the popup from shrinking until it closes, since open submenus
+        // stay where they were anchored. The dragged item only leaves the
+        // popup once the drop's asynchronous move completes, after dragend.
+        this.style.minWidth = this.getBoundingClientRect().width + "px";
+      }
       event.stopPropagation();
     }
 
@@ -582,6 +590,12 @@ function closingPopupEndsDrag(popup) {
       event.stopPropagation();
     }
 
+    on_popuphidden(event) {
+      if (event.target == this) {
+        this.style.removeProperty("min-width");
+      }
+    }
+
     on_dragend() {
       this._cleanupDragDetails();
     }
@@ -598,7 +612,9 @@ function closingPopupEndsDrag(popup) {
   /**
    * Custom element for the places popup arrow.
    */
-  class MozPlacesPopupArrow extends MozPlacesPopup {
+  class MozPlacesPopupArrow extends MozElements.MozAnchoredPopupMixin(
+    MozPlacesPopup
+  ) {
     constructor() {
       super();
 
@@ -625,33 +641,6 @@ function closingPopupEndsDrag(popup) {
       this.setAttribute("flip", "both");
       this.setAttribute("side", "top");
       this.setAttribute("position", "bottomright topright");
-    }
-
-    _setSideAttribute(event) {
-      if (!this.anchorNode) {
-        return;
-      }
-
-      var position = event.alignmentPosition;
-      if (position.indexOf("start_") == 0 || position.indexOf("end_") == 0) {
-        // The assigned side stays the same regardless of direction.
-        let isRTL = this.matches(":-moz-locale-dir(rtl)");
-
-        if (position.indexOf("start_") == 0) {
-          this.setAttribute("side", isRTL ? "left" : "right");
-        } else {
-          this.setAttribute("side", isRTL ? "right" : "left");
-        }
-      } else if (
-        position.indexOf("before_") == 0 ||
-        position.indexOf("after_") == 0
-      ) {
-        if (position.indexOf("before_") == 0) {
-          this.setAttribute("side", "bottom");
-        } else {
-          this.setAttribute("side", "top");
-        }
-      }
     }
 
     on_popupshowing(event) {
@@ -683,6 +672,7 @@ function closingPopupEndsDrag(popup) {
     }
 
     on_popuphidden(event) {
+      super.on_popuphidden(event);
       if (event.target == this) {
         this.removeAttribute("panelopen");
         this.removeAttribute("animate");

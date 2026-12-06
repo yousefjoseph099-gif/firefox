@@ -11,6 +11,7 @@
 #include "AccAttributes.h"
 #include "AccessibleWrap.h"
 #include "ApplicationAccessible.h"
+#include "DocAccessible.h"
 #include "LocalAccessible-inl.h"
 #include "MsaaAccessible.h"
 #include "MsaaRootAccessible.h"
@@ -22,7 +23,10 @@
 #include "UiaTextRange.h"
 #include "mozilla/DynamicallyLinkedFunctionPtr.h"
 #include "mozilla/a11y/Compatibility.h"
+#include "mozilla/a11y/DocAccessibleParent.h"
 #include "mozilla/a11y/RemoteAccessible.h"
+#include "mozilla/dom/CanonicalBrowsingContext.h"
+#include "mozilla/dom/Document.h"
 #include "nsAccUtils.h"
 #include "nsAccessibilityService.h"
 #include "nsIAccessibleAnnouncementEvent.h"
@@ -825,6 +829,17 @@ uiaRawElmProvider::GetPropertyValue(PROPERTYID aPropertyId,
       aPropertyValue->lVal = GetLiveSetting();
       return S_OK;
 
+    case UIA_LocalizedControlTypePropertyId: {
+      nsAutoString localized;
+      GetLocalizedControlType(localized);
+      if (!localized.IsEmpty()) {
+        aPropertyValue->vt = VT_BSTR;
+        aPropertyValue->bstrVal = ::SysAllocString(localized.get());
+        return S_OK;
+      }
+      break;
+    }
+
     case UIA_LocalizedLandmarkTypePropertyId: {
       nsAutoString landmark;
       GetLocalizedLandmarkType(landmark);
@@ -864,6 +879,32 @@ uiaRawElmProvider::GetPropertyValue(PROPERTYID aPropertyId,
       if (aPropertyId == registrations.mAccessibleActions) {
         aPropertyValue->vt = VT_UNKNOWN | VT_ARRAY;
         aPropertyValue->parray = AccRelationsToUiaArray({RelationType::ACTION});
+        return S_OK;
+      }
+      if (aPropertyId == registrations.mIsWebContentRoot) {
+        aPropertyValue->vt = VT_BOOL;
+        aPropertyValue->boolVal =
+            IsWebContentRoot() ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+      }
+      if (aPropertyId == registrations.mMathML) {
+        if (acc->TagName() != nsGkAtoms::math) {
+          break;
+        }
+        nsAutoString innerHTML;
+        static_cast<MsaaAccessible*>(this)->GetInnerHTML(innerHTML);
+        if (innerHTML.IsEmpty()) {
+          break;
+        }
+        // We only cache innerHTML, so wrap it in a bare <math> element.
+        // Chromium does the same.
+        nsAutoString mathML;
+        mathML.AppendLiteral("<math>");
+        mathML.Append(innerHTML);
+        mathML.AppendLiteral("</math>");
+        aPropertyValue->vt = VT_BSTR;
+        aPropertyValue->bstrVal =
+            ::SysAllocStringLen(mathML.get(), mathML.Length());
         return S_OK;
       }
     }
@@ -1087,12 +1128,11 @@ uiaRawElmProvider::get_ExpandCollapseState(
 // IScrollItemProvider methods
 
 MOZ_CAN_RUN_SCRIPT_BOUNDARY STDMETHODIMP uiaRawElmProvider::ScrollIntoView() {
-  Accessible* acc = Acc();
-  if (!acc) {
-    return CO_E_OBJNOTCONNECTED;
+  if (RefPtr<Accessible> acc = Acc()) {
+    acc->ScrollTo(nsIAccessibleScrollType::SCROLL_TYPE_ANYWHERE);
+    return S_OK;
   }
-  acc->ScrollTo(nsIAccessibleScrollType::SCROLL_TYPE_ANYWHERE);
-  return S_OK;
+  return CO_E_OBJNOTCONNECTED;
 }
 
 // IValueProvider methods
@@ -1612,6 +1652,19 @@ long uiaRawElmProvider::GetLandmarkType() const {
   return UIA_CustomLandmarkTypeId;
 }
 
+void uiaRawElmProvider::GetLocalizedControlType(nsAString& aLocalized) const {
+  Accessible* acc = Acc();
+  MOZ_ASSERT(acc);
+  // The system computes this from ControlType and role, but it doesn't
+  // know about some newer roles.
+  const role accRole = acc->Role();
+  if (accRole == roles::SECTION_FOOTER) {
+    Accessible::TranslateString("a11y-role-section-footer"_ns, aLocalized);
+  } else if (accRole == roles::SECTION_HEADER) {
+    Accessible::TranslateString("a11y-role-section-header"_ns, aLocalized);
+  }
+}
+
 void uiaRawElmProvider::GetLocalizedLandmarkType(nsAString& aLocalized) const {
   Accessible* acc = Acc();
   MOZ_ASSERT(acc);
@@ -1621,11 +1674,14 @@ void uiaRawElmProvider::GetLocalizedLandmarkType(nsAString& aLocalized) const {
   // provide strings for landmarks considered custom by UIA. For now, we only
   // support landmarks in the core ARIA specification, not other ARIA modules
   // such as DPub.
-  if (landmark == nsGkAtoms::banner || landmark == nsGkAtoms::complementary ||
-      landmark == nsGkAtoms::contentinfo || landmark == nsGkAtoms::region) {
-    nsAutoString unlocalized;
-    landmark->ToString(unlocalized);
-    Accessible::TranslateString(unlocalized, aLocalized);
+  if (landmark == nsGkAtoms::banner) {
+    Accessible::TranslateString("a11y-landmark-banner"_ns, aLocalized);
+  } else if (landmark == nsGkAtoms::complementary) {
+    Accessible::TranslateString("a11y-landmark-complementary"_ns, aLocalized);
+  } else if (landmark == nsGkAtoms::contentinfo) {
+    Accessible::TranslateString("a11y-landmark-content-info"_ns, aLocalized);
+  } else if (landmark == nsGkAtoms::region) {
+    Accessible::TranslateString("a11y-landmark-region"_ns, aLocalized);
   }
 }
 
@@ -1641,6 +1697,21 @@ long uiaRawElmProvider::GetLiveSetting() const {
     return LiveSetting::Assertive;
   }
   return LiveSetting::Off;
+}
+
+bool uiaRawElmProvider::IsWebContentRoot() const {
+  Accessible* acc = Acc();
+  MOZ_ASSERT(acc);
+  if (!acc->IsDoc()) {
+    return false;
+  }
+  dom::BrowsingContext* bc;
+  if (LocalAccessible* localAcc = acc->AsLocal()) {
+    bc = localAcc->AsDoc()->DocumentNode()->GetBrowsingContext();
+  } else {
+    bc = acc->AsRemote()->AsDoc()->GetBrowsingContext();
+  }
+  return bc && bc->IsTopContent();
 }
 
 SAFEARRAY* a11y::AccessibleArrayToUiaArray(const nsTArray<Accessible*>& aAccs) {
@@ -1682,6 +1753,27 @@ const UiaRegistrations& a11y::GetUiaRegistrations() {
       L"AccessibleActions",
       UIAutomationType_ElementArray};
   registrar->RegisterProperty(&actionsInfo, &sRegistrations.mAccessibleActions);
+  UIAutomationPropertyInfo isWebContentRootInfo = {
+      // https://source.chromium.org/chromium/chromium/src/+/main:docs/accessibility/browser/custom_uia_properties.md;l=13
+      // {C5FDC049-4EEC-4299-87BB-CA9FC718A681}
+      {0xC5FDC049,
+       0x4EEC,
+       0x4299,
+       {0x87, 0xBB, 0xCA, 0x9F, 0xC7, 0x18, 0xA6, 0x81}},
+      L"IsWebContentRoot",
+      UIAutomationType_Bool};
+  registrar->RegisterProperty(&isWebContentRootInfo,
+                              &sRegistrations.mIsWebContentRoot);
+  UIAutomationPropertyInfo mathMLInfo = {
+      // https://learn.microsoft.com/en-us/office/uia/word/wordcustomproperties
+      // {FA170AB3-3229-4E7C-827F-DD05EE0481D9}
+      {0xFA170AB3,
+       0x3229,
+       0x4E7C,
+       {0x82, 0x7F, 0xDD, 0x05, 0xEE, 0x04, 0x81, 0xD9}},
+      L"MathML",
+      UIAutomationType_String};
+  registrar->RegisterProperty(&mathMLInfo, &sRegistrations.mMathML);
   sRegistered = true;
   return sRegistrations;
 }

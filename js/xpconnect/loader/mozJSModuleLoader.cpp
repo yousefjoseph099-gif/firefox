@@ -640,6 +640,9 @@ nsresult mozJSModuleLoader::CreateTextModuleFromSource(
 
   auto str = JS_NewStringCopyUTF8N(
       aCx, JS::UTF8Chars(aSource.Data(), aSource.Length()));
+  if (!str) {
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
   JS::RootedValue defaultExport(aCx, JS::StringValue(str));
   JSObject* module = JS::CreateDefaultExportSyntheticModule(aCx, defaultExport);
   if (!module) {
@@ -673,7 +676,6 @@ nsresult mozJSModuleLoader::LoadSingleModuleOnWorker(
       //       Accessing the source requires the synchronous communication with
       //       the main thread, and supporting it requires too much complexity
       //       compared to the benefit.
-      options.setNoScriptRval(true);
       options.setFileAndLine(location.get(), 1);
       SetModuleOptions(options);
 
@@ -1066,7 +1068,7 @@ nsresult mozJSModuleLoader::IsESModuleLoaded(const nsACString& aLocation,
   NS_ENSURE_SUCCESS(rv, rv);
 
   if (mModuleLoader->IsModuleFetched(
-          JS::loader::ModuleMapKey(info.URI(), ModuleType::JavaScript))) {
+          JS::loader::ModuleMapKey(info.URI(), ModuleType::JavaScriptOrWasm))) {
     *retval = true;
     return NS_OK;
   }
@@ -1202,7 +1204,7 @@ nsresult mozJSModuleLoader::ImportESModule(
   RefPtr<SyncLoadContext> context = new SyncLoadContext();
 
   RefPtr<ModuleLoadRequest> request = new ModuleLoadRequest(
-      JS::ModuleType::JavaScript, dom::SRIMetadata(),
+      JS::ModuleType::JavaScriptOrWasm, dom::SRIMetadata(),
       /* aReferrer = */ nullptr, context, ModuleLoadRequest::Kind::TopLevel,
       mModuleLoader, nullptr);
 

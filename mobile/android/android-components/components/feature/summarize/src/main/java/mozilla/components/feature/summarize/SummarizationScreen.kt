@@ -44,6 +44,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.rememberNestedScrollInteropConnection
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.tooling.preview.PreviewParameter
 import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.dp
@@ -54,6 +57,7 @@ import mozilla.components.compose.base.theme.AcornTheme
 import mozilla.components.concept.llm.AttestationFailure
 import mozilla.components.concept.llm.LlmProvider
 import mozilla.components.concept.llm.RequestTooLarge
+import mozilla.components.feature.summarize.content.PaywalledContentException
 import mozilla.components.feature.summarize.settings.SettingsAppBar
 import mozilla.components.feature.summarize.settings.SummarizeSettingsContent
 import mozilla.components.feature.summarize.settings.SummarizeSettingsState
@@ -63,6 +67,7 @@ import mozilla.components.feature.summarize.ui.FxaSignInContent
 import mozilla.components.feature.summarize.ui.InfoError
 import mozilla.components.feature.summarize.ui.OffDeviceSummarizationConsent
 import mozilla.components.feature.summarize.ui.OnDeviceSummarizationConsent
+import mozilla.components.feature.summarize.ui.PaywalledContentError
 import mozilla.components.feature.summarize.ui.SummarizingContent
 import mozilla.components.feature.summarize.ui.SummaryContentLoaded
 import mozilla.components.feature.summarize.ui.gradient.summaryLoadingGradient
@@ -202,6 +207,8 @@ private fun SummarizationScreenContent(
                 info = state.info,
                 document = state.document,
                 onSettingsClicked = { store.dispatch(SettingsClicked) },
+                feedback = state.feedback,
+                onFeedbackClicked = { store.dispatch(SummaryFeedbackProvided(it)) },
             )
 
         is SummarizationState.Settings -> {
@@ -244,9 +251,14 @@ private fun SummarizationErrorContent(
         is SummarizationError.SummarizationFailed ->
             when (error.exception) {
                 is RequestTooLarge -> ContentTooLongError(onDismiss = { dispatch(ErrorAction.ErrorDismissed) })
+
+                is PaywalledContentException ->
+                    PaywalledContentError(onDismiss = { dispatch(ErrorAction.ErrorDismissed) })
+
                 is AttestationFailure -> {
                     FxaSignInContent(dispatchAction = { dispatch(it) })
                 }
+
                 else ->
                     InfoError(
                         errorCode = errorCodeFor(error.exception),
@@ -319,7 +331,13 @@ private fun SummarizationScreenScaffold(
             modifier =
                 Modifier.fillMaxWidth().wrapContentHeight().padding(horizontal = AcornTheme.layout.space.static200)
         ) {
-            DragHandle(modifier = Modifier.fillMaxWidth())
+            DragHandle(
+                modifier =
+                    Modifier.fillMaxWidth().semantics {
+                        testTagsAsResourceId = true
+                        testTag = "shake.to.summarize.bottom.sheet.drag.handle"
+                    }
+            )
             Spacer(Modifier.height(AcornTheme.layout.space.static200))
             content()
             Spacer(Modifier.height(AcornTheme.layout.space.static400))

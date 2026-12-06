@@ -1147,7 +1147,6 @@ class GeckoEngine(
     }
 
     /** See [BrowserPreferencesRuntime.registerPrefForObservation]. */
-    @OptIn(ExperimentalGeckoViewApi::class)
     override fun registerPrefForObservation(
         pref: String,
         onSuccess: () -> Unit,
@@ -1168,7 +1167,6 @@ class GeckoEngine(
     }
 
     /** See [BrowserPreferencesRuntime.registerPrefsForObservation]. */
-    @OptIn(ExperimentalGeckoViewApi::class)
     override fun registerPrefsForObservation(
         prefs: List<String>,
         onSuccess: () -> Unit,
@@ -1189,7 +1187,6 @@ class GeckoEngine(
     }
 
     /** See [BrowserPreferencesRuntime.unregisterPrefForObservation]. */
-    @OptIn(ExperimentalGeckoViewApi::class)
     override fun unregisterPrefForObservation(
         pref: String,
         onSuccess: () -> Unit,
@@ -1210,7 +1207,6 @@ class GeckoEngine(
     }
 
     /** See [BrowserPreferencesRuntime.unregisterPrefsForObservation]. */
-    @OptIn(ExperimentalGeckoViewApi::class)
     override fun unregisterPrefsForObservation(
         prefs: List<String>,
         onSuccess: () -> Unit,
@@ -1353,7 +1349,6 @@ class GeckoEngine(
 
     /** See [Engine.setBrowserPref]. */
     @ExperimentalAndroidComponentsApi
-    @OptIn(ExperimentalGeckoViewApi::class)
     @Suppress("TooGenericExceptionCaught")
     override fun setBrowserPrefs(
         prefs: List<SetBrowserPreference<*>>,
@@ -1509,6 +1504,10 @@ class GeckoEngine(
                                 }
                             }
 
+                            // A null value leaves the pref untouched so a Nimbus rollout can own it.
+                            fingerprintingProtection = policy.fingerprintingProtection
+                            fingerprintingProtectionPrivateBrowsing = policy.fingerprintingProtectionPrivateBrowsing
+
                             defaultSettings?.trackingProtectionPolicy = value
                             field = value
                         }
@@ -1615,6 +1614,12 @@ class GeckoEngine(
                         defaultSettings?.suspendMediaWhenInactive = value
                     }
 
+                override var pictureInPictureWindowAvailable: Boolean
+                    get() = defaultSettings?.pictureInPictureWindowAvailable ?: false
+                    set(value) {
+                        defaultSettings?.pictureInPictureWindowAvailable = value
+                    }
+
                 override var clearColor: Int?
                     get() = defaultSettings?.clearColor
                     set(value) {
@@ -1654,6 +1659,13 @@ class GeckoEngine(
                         runtime.settings.loginAutofillEnabled = value
                     }
 
+                override var creditCardSecurityCodeEnabled: Boolean
+                    @OptIn(ExperimentalGeckoViewApi::class) get() = runtime.settings.creditCardSecurityCodeEnabled
+                    @OptIn(ExperimentalGeckoViewApi::class)
+                    set(value) {
+                        runtime.settings.creditCardSecurityCodeEnabled = value
+                    }
+
                 @ExperimentalAndroidComponentsApi
                 override var firefoxRelay: Engine.FirefoxRelayMode?
                     @OptIn(ExperimentalGeckoViewApi::class)
@@ -1677,14 +1689,6 @@ class GeckoEngine(
                                 }
                             runtime.settings.setFirefoxRelay(mode)
                         }
-                    }
-
-                @ExperimentalAndroidComponentsApi
-                override var ipProtectionAuthProvider: String?
-                    @OptIn(ExperimentalGeckoViewApi::class) get() = runtime.settings.ipProtectionAuthProvider
-                    @OptIn(ExperimentalGeckoViewApi::class)
-                    set(value) {
-                        value?.let { runtime.settings.setIpProtectionAuthProvider(it) }
                     }
 
                 override var forceUserScalableContent: Boolean
@@ -2010,8 +2014,8 @@ class GeckoEngine(
                     this.forceUserScalableContent = it.forceUserScalableContent
                     this.clearColor = it.clearColor
                     this.loginAutofillEnabled = it.loginAutofillEnabled
+                    this.creditCardSecurityCodeEnabled = it.creditCardSecurityCodeEnabled
                     this.firefoxRelay = it.firefoxRelay
-                    this.ipProtectionAuthProvider = it.ipProtectionAuthProvider
                     this.enterpriseRootsEnabled = it.enterpriseRootsEnabled
                     this.httpsOnlyMode = it.httpsOnlyMode
                     this.dohSettingsMode = it.dohSettingsMode
@@ -2055,7 +2059,7 @@ class GeckoEngine(
                 }
             }
 
-    internal fun ContentBlockingController.LogEntry.BlockingData.getLoadedCategory(): TrackingCategory {
+    internal fun BlockingData.getLoadedCategory(): TrackingCategory {
         val socialTrackingProtectionEnabled = settings.trackingProtectionPolicy?.strictSocialTrackingProtection ?: false
 
         return when (category) {
@@ -2162,7 +2166,7 @@ class GeckoEngine(
     }
 }
 
-internal fun ContentBlockingController.LogEntry.BlockingData.hasBlockedCookies(): Boolean {
+internal fun BlockingData.hasBlockedCookies(): Boolean {
     return category == Event.COOKIES_BLOCKED_BY_PERMISSION ||
         category == Event.COOKIES_BLOCKED_TRACKER ||
         category == Event.COOKIES_BLOCKED_ALL ||
@@ -2172,11 +2176,11 @@ internal fun ContentBlockingController.LogEntry.BlockingData.hasBlockedCookies()
         category == Event.COOKIES_BLOCKED_SOCIALTRACKER
 }
 
-internal fun ContentBlockingController.LogEntry.BlockingData.unBlockedBySmartBlock(): Boolean {
+internal fun BlockingData.unBlockedBySmartBlock(): Boolean {
     return category == Event.ALLOWED_TRACKING_CONTENT
 }
 
-internal fun ContentBlockingController.LogEntry.BlockingData.getBlockedCategory(): TrackingCategory {
+internal fun BlockingData.getBlockedCategory(): TrackingCategory {
     return when (category) {
         Event.BLOCKED_FINGERPRINTING_CONTENT,
         Event.BLOCKED_SUSPICIOUS_FINGERPRINTING,

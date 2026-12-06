@@ -4,6 +4,8 @@
 
 #include "mozilla/gfx/gfxConfigManager.h"
 
+#include <algorithm>
+
 #include "gfxConfig.h"
 #include "gfxPlatform.h"
 #include "mozilla/Components.h"
@@ -27,6 +29,7 @@ void gfxConfigManager::Init() {
   MOZ_ASSERT(XRE_IsParentProcess());
 
   EmplaceUserPref("gfx.webrender.compositor", mWrCompositorEnabled);
+  mWrLayerCompositorEnabled = StaticPrefs::gfx_webrender_layer_compositor();
   mWrForceEnabled = gfxPlatform::WebRenderPrefEnabled();
   mWrSoftwareForceEnabled = StaticPrefs::gfx_webrender_software_AtStartup();
   mWrCompositorForceEnabled =
@@ -45,10 +48,11 @@ void gfxConfigManager::Init() {
       gfx_webrender_scissored_cache_clears_force_enabled_AtStartup();
   EmplaceUserPref(StaticPrefs::GetPrefName_gfx_webrender_enable_angle(),
                   mWrAngleEnabled);
+  EmplaceUserPref(StaticPrefs::GetPrefName_gfx_angle_vulkan_enabled(),
+                  mAngleVulkanEnabled);
 #ifdef XP_WIN
   mWrRequireAngle = StaticPrefs::gfx_webrender_require_angle_AtStartup();
-  mWrDCompWinEnabled =
-      Preferences::GetBool("gfx.webrender.dcomp-win.enabled", false);
+  mWrDCompWinEnabled = StaticPrefs::gfx_webrender_dcomp_win_enabled_AtStartup();
 #endif
 
   mWrEnvForceEnabled = gfxPlatform::WebRenderEnvvarEnabled();
@@ -67,9 +71,6 @@ void gfxConfigManager::Init() {
 
 #ifdef NIGHTLY_BUILD
   mIsNightly = true;
-#endif
-#ifdef EARLY_BETA_OR_EARLIER
-  mIsEarlyBetaOrEarlier = true;
 #endif
   mSafeMode = gfxPlatform::InSafeMode();
 
@@ -90,11 +91,15 @@ void gfxConfigManager::Init() {
   mFeatureHwCompositing = &gfxConfig::GetFeature(Feature::HW_COMPOSITING);
 #ifdef XP_WIN
   mFeatureD3D11HwAngle = &gfxConfig::GetFeature(Feature::D3D11_HW_ANGLE);
-  mFeatureWrAngleBackend = mFeatureD3D11HwAngle;
+  mFeatureWrAngleBackends = {mFeatureD3D11HwAngle};
   mFeatureD3D11Compositing = &gfxConfig::GetFeature(Feature::D3D11_COMPOSITING);
 #elif defined(XP_MACOSX)
   mFeatureMetalAngle = &gfxConfig::GetFeature(Feature::WEBRENDER_ANGLE_METAL);
-  mFeatureWrAngleBackend = mFeatureMetalAngle;
+  mFeatureWrAngleBackends = {mFeatureMetalAngle};
+#elif defined(MOZ_WIDGET_ANDROID)
+  mFeatureGlAngle = &gfxConfig::GetFeature(Feature::WEBRENDER_ANGLE_GL);
+  mFeatureVulkanAngle = &gfxConfig::GetFeature(Feature::WEBRENDER_ANGLE_VULKAN);
+  mFeatureWrAngleBackends = {mFeatureGlAngle, mFeatureVulkanAngle};
 #endif
   mFeatureGPUProcess = &gfxConfig::GetFeature(Feature::GPU_PROCESS);
   mFeatureGLNorm16Textures =
@@ -166,7 +171,9 @@ void gfxConfigManager::ConfigureWebRender() {
   // Disable native compositor when hardware stretching is not supported. It is
   // for avoiding a problem like Bug 1618370.
   // XXX Is there a better check for Bug 1618370?
-  if (!mHwStretchingSupport.IsFullySupported() && mScaledResolution) {
+  // Skip this restriction when the layer compositor is enabled.
+  if (!mWrLayerCompositorEnabled && !mHwStretchingSupport.IsFullySupported() &&
+      mScaledResolution) {
     nsPrintfCString failureId(
         "FEATURE_FAILURE_NO_HARDWARE_STRETCHING_B%uW%uF%uN%uE%u",
         mHwStretchingSupport.mBoth, mHwStretchingSupport.mWindowOnly,
@@ -212,17 +219,31 @@ void gfxConfigManager::ConfigureWebRender() {
                            mFeatureMetalAngle);
   }
 
+  if (mFeatureGlAngle) {
+    mFeatureGlAngle->EnableByDefault();
+    ConfigureFromBlocklist(nsIGfxInfo::FEATURE_WEBRENDER_ANGLE_GL,
+                           mFeatureGlAngle);
+  }
+
+  if (mFeatureVulkanAngle) {
+    mFeatureVulkanAngle->SetDefaultFromPref(
+        StaticPrefs::GetPrefName_gfx_angle_vulkan_enabled(), true,
+        StaticPrefs::GetPrefDefault_gfx_angle_vulkan_enabled(),
+        mAngleVulkanEnabled);
+    ConfigureFromBlocklist(nsIGfxInfo::FEATURE_WEBRENDER_ANGLE_VULKAN,
+                           mFeatureVulkanAngle);
+  }
+
   mFeatureWrAngle->SetDefaultFromPref(
       StaticPrefs::GetPrefName_gfx_webrender_enable_angle(), true,
       StaticPrefs::GetPrefDefault_gfx_webrender_enable_angle(),
       mWrAngleEnabled);
-  if (!mFeatureWrAngleBackend) {
-    mFeatureWrAngle->Disable(FeatureStatus::Unavailable, "OS not supported",
-                             "FEATURE_FAILURE_OS_NOT_SUPPORTED"_ns);
-  } else if (!mFeatureWrAngleBackend->IsEnabled()) {
-    mFeatureWrAngle->ForceDisable(FeatureStatus::UnavailableNoAngle,
-                                  "ANGLE backend is disabled",
-                                  mFeatureWrAngleBackend->GetFailureId());
+  if (std::none_of(
+          mFeatureWrAngleBackends.begin(), mFeatureWrAngleBackends.end(),
+          [](FeatureState* aBackend) { return aBackend->IsEnabled(); })) {
+    mFeatureWrAngle->ForceDisable(FeatureStatus::Unavailable,
+                                  "No ANGLE backend is enabled",
+                                  "FEATURE_FAILURE_NO_ANGLE_BACKEND"_ns);
   }
 
   if (mWrRequireAngle && mFeatureWr->IsEnabled() &&
@@ -272,7 +293,8 @@ void gfxConfigManager::ConfigureWebRender() {
   }
 
   // Initialize WebRender partial present config.
-  // Partial present is used only when WebRender compositor is not used.
+  // Partial present applies to the window and to OS layer swapchains, but not
+  // to the tiles of the native compositor.
   mFeatureWrPartial->SetDefault(mWrPartialPresent, FeatureStatus::Disabled,
                                 "User disabled via pref");
   if (mWrForcePartialPresent) {

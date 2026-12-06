@@ -108,15 +108,7 @@ void pattern_vertex(PrimitiveInfo prim_info) {
     vClipLocalPos = clip_transform.m * vec4(prim_info.local_pos, 0.0, 1.0);
 
 #ifndef WR_FEATURE_FAST_PATH
-    if (clip.space == CLIP_SPACE_DEVICE) {
-        vTransformBounds = vec4(clip.rect.p0, clip.rect.p1);
-    } else {
-        RectWithEndpoint xf_bounds = RectWithEndpoint(
-            max(clip.rect.p0, prim_info.bounds.p0),
-            min(clip.rect.p1, prim_info.bounds.p1)
-        );
-        vTransformBounds = vec4(xf_bounds.p0, xf_bounds.p1);
-    }
+    vTransformBounds = vec4(clip.rect.p0, clip.rect.p1);
 #endif
 
     vClipMode.x = clip.mode;
@@ -320,8 +312,26 @@ void swgl_drawSpanR8() {
     vec4 clip_dist =
         mix(clip_rect, clip_rect.zwxy, lessThan(local_step, vec2(0.0)).xyxy)
             - local_pos0.xyxy;
+
+    // Half-width, in local units, of the band around an edge over which
+    // distance_aa() produces partial coverage.
+    float aa_band = 0.5 * recip(aa_range);
+    // An axis the span does not step along has the same distance to its two
+    // edges for every pixel of the span, so the inside/outside test below
+    // cannot resolve an edge that runs parallel to the span and coverage ends
+    // up quantized to whole spans. Grow the rect by the AA band so that a span
+    // landing inside the band counts as inside, which leaves the corner
+    // selection below unchanged, and remember that the span is only partially
+    // covered so the opaque run can be dropped further down.
+    // `inset` is the distance from the span to the nearer of an axis' two
+    // edges, positive when the span is between them.
+    vec2 inset = min(-clip_dist.xy, clip_dist.zw);
+    bvec2 flat_axis = equal(local_step, vec2(0.0));
+    bvec2 partial = lessThan(inset, vec2(aa_band));
+    bool aa_span = (flat_axis.x && partial.x) || (flat_axis.y && partial.y);
+
     clip_dist =
-        mix(1.0e6 * step(0.0, clip_dist),
+        mix(1.0e6 * step(0.0, clip_dist - vec4(aa_band, aa_band, -aa_band, -aa_band)),
             clip_dist * recip(local_step).xyxy,
             notEqual(local_step, vec2(0.0)).xyxy);
 
@@ -405,6 +415,12 @@ void swgl_drawSpanR8() {
     aa_margin = max(aa_margin - max(aa_start - aa_end, 0.0), 0.0);
     aa_start -= aa_margin;
     aa_end += aa_margin;
+
+    if (aa_span) {
+        // No pixel of the span is fully covered, so collapse the opaque run and
+        // let the anti-aliased runs on either side of it cover the whole span.
+        opaque_end = min(opaque_end, opaque_start);
+    }
 
     ivec4 steps = ivec4(clamp(
         swgl_SpanLength -

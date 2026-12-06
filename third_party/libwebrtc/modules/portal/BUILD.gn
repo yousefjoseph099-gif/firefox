@@ -19,31 +19,37 @@ if (!build_with_mozilla) {
     ]
   }
 
-  pkg_config("pipewire") {
-    packages = [ "libpipewire-0.3" ]
-    if (!rtc_link_pipewire) {
-      ignore_libs = true
+  if (rtc_link_pipewire) {
+    pkg_config("pipewire") {
+      packages = [ "libpipewire-0.3" ]
+    }
+  } else {
+    config("pipewire") {
+      configs = [ "//third_party/pipewire:pipewire_public_config" ]
     }
   }
 
   pkg_config("gbm") {
     packages = [ "gbm" ]
   }
+
   pkg_config("gl") {
     packages = [ "gl" ]
     ignore_libs = true
   }
+
   pkg_config("egl") {
     packages = [ "egl" ]
     ignore_libs = true
   }
+
   pkg_config("libdrm") {
     packages = [ "libdrm" ]
   }
 
   if (!rtc_link_pipewire) {
-    # When libpipewire is not directly linked, use stubs to allow for dlopening of
-    # the binary.
+    # When libpipewire is not directly linked, use stubs to allow for dlopening
+    # of the binary.
     generate_stubs("pipewire_stubs") {
       configs = [
         "../../:common_config",
@@ -105,6 +111,7 @@ if (!build_with_mozilla) {
       "portal_request_response.h",
       "scoped_glib.cc",
       "scoped_glib.h",
+      "screencast_persist_mode.h",
       "xdg_desktop_portal_utils.cc",
       "xdg_desktop_portal_utils.h",
       "xdg_session_details.h",
@@ -146,6 +153,17 @@ if (!build_with_mozilla) {
         "../../third_party/libepoxy"
       ]
       defines += [ "WEBRTC_USE_PIPEWIRE" ]
+    }
+  }
+
+  if (rtc_include_tests && !build_with_chromium) {
+    rtc_cc_test("pipewire_buffer_checks_unittest") {
+      sources = [ "pipewire_buffer_checks_unittest.cc" ]
+      configs += [ ":pipewire_base" ]
+      deps = [
+        ":portal",
+        "../../test:test_support",
+      ]
     }
   }
 }

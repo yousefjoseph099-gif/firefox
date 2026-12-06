@@ -7,8 +7,8 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AboutWelcomeTelemetry:
     "resource:///modules/aboutwelcome/AboutWelcomeTelemetry.sys.mjs",
-  MessagingSystemAllowlists:
-    "resource://messaging-system/lib/MessagingSystemAllowlists.sys.mjs",
+  ASRouterScreenUtils:
+    "resource:///modules/asrouter/ASRouterScreenUtils.sys.mjs",
 });
 
 ChromeUtils.defineLazyGetter(
@@ -75,12 +75,13 @@ export const Spotlight = {
       return false;
     }
 
-    // Warm the Remote Settings-backed SET_PREF allowlist cache as early as
-    // possible as a spotlight dialog can be opened directly via the SET_PREF
-    // action's own handleAction dispatch (SHOW_SPOTLIGHT), which does not go
-    // through ASRouter's own init sequence. This isn't awaited, so it only
-    // shrinks the window for a possible race condition.
-    lazy.MessagingSystemAllowlists.ensureInit();
+    const renderedContent =
+      await lazy.ASRouterScreenUtils.prepareContentForFirstPaint(
+        message.content
+      );
+    if (!renderedContent || win.closed || !browser.isConnected) {
+      return false;
+    }
 
     if (message.trigger?.id === "lastWindowClose") {
       win.gDialogBox.replaceDialogIfOpen();
@@ -112,7 +113,7 @@ export const Spotlight = {
     win.addEventListener("unload", unloadHandler, { once: true });
 
     try {
-      if (message.content?.modal === "tab") {
+      if (renderedContent?.modal === "tab") {
         let { closedPromise, dialog } = win.gBrowser
           .getTabDialogBox(browser)
           .open(
@@ -121,13 +122,13 @@ export const Spotlight = {
               features: "resizable=no",
               allowDuplicateDialogs: false,
             },
-            message.content
+            renderedContent
           );
         this._dialog = dialog;
         this._dialogWindow = win;
         await closedPromise;
       } else {
-        let closedPromise = win.gDialogBox.open(spotlight_url, message.content);
+        let closedPromise = win.gDialogBox.open(spotlight_url, renderedContent);
         this._dialog = win.gDialogBox.dialog;
         this._dialogWindow = win;
         await closedPromise;

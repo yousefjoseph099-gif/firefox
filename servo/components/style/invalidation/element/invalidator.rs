@@ -15,7 +15,7 @@ use selectors::matching::matches_compound_selector_from;
 use selectors::matching::{CompoundSelectorMatchingResult, MatchingContext};
 use selectors::parser::{Combinator, Component, Selector, SelectorVisitor};
 use selectors::{OpaqueElement, SelectorImpl};
-use smallvec::{smallvec, SmallVec};
+use smallvec::{SmallVec, smallvec};
 use std::fmt;
 use std::fmt::Write;
 
@@ -70,20 +70,20 @@ where
 
     /// Get the element's previous sibling element.
     pub fn next_sibling_for(&self, element: &E) -> Option<E> {
-        if let Some(ref info) = self.info {
-            if *element == info.affected {
-                return info.next_sibling;
-            }
+        if let Some(ref info) = self.info
+            && *element == info.affected
+        {
+            return info.next_sibling;
         }
         element.next_sibling_element()
     }
 
     /// Get the element's previous sibling element.
     pub fn prev_sibling_for(&self, element: &E) -> Option<E> {
-        if let Some(ref info) = self.info {
-            if *element == info.affected {
-                return info.prev_sibling;
-            }
+        if let Some(ref info) = self.info
+            && *element == info.affected
+        {
+            return info.prev_sibling;
         }
         element.prev_sibling_element()
     }
@@ -165,9 +165,9 @@ where
     /// Executes an action when `Self` is invalidated.
     fn invalidated_self(&mut self, element: E);
 
-    /// Executes an action when `sibling` is invalidated as a sibling of
-    /// `of`.
-    fn invalidated_sibling(&mut self, sibling: E, of: E);
+    /// Executes an action when `sibling` or a descendant is invalidated as a sibling of `of`.
+    /// if `invalidated_sibling` is true, the `sibling` itself is invalid.
+    fn invalidated_sibling_subtree(&mut self, sibling: E, of: E, invalidated_sibling: bool);
 
     /// Called when a highlight pseudo-element (::selection, ::highlight,
     /// ::target-text) style is invalidated. These pseudos have their styles
@@ -499,13 +499,8 @@ impl SelectorVisitor for NegationScopeVisitor {
     }
 
     fn visit_simple_selector(&mut self, component: &Component<Self::Impl>) -> bool {
-        if self.in_negation {
-            match component {
-                Component::Scope => {
-                    self.found_scope_in_negation = true;
-                },
-                _ => {},
-            }
+        if self.in_negation && component == &Component::Scope {
+            self.found_scope_in_negation = true;
         }
         true
     }
@@ -587,7 +582,7 @@ pub struct InvalidationResult {
     /// Whether the element's descendants were invalidated.
     invalidated_descendants: bool,
     /// Whether the element's siblings were invalidated.
-    invalidated_siblings: bool,
+    invalidated_siblings_or_sibling_descendants: bool,
 }
 
 impl InvalidationResult {
@@ -596,23 +591,23 @@ impl InvalidationResult {
         Self {
             invalidated_self: false,
             invalidated_descendants: false,
-            invalidated_siblings: false,
+            invalidated_siblings_or_sibling_descendants: false,
         }
     }
 
-    /// Whether the invalidation has invalidate the element itself.
+    /// Whether the invalidation has invalidated the element itself.
     pub fn has_invalidated_self(&self) -> bool {
         self.invalidated_self
     }
 
-    /// Whether the invalidation has invalidate desendants.
+    /// Whether the invalidation has invalidated descendants.
     pub fn has_invalidated_descendants(&self) -> bool {
         self.invalidated_descendants
     }
 
-    /// Whether the invalidation has invalidate siblings.
-    pub fn has_invalidated_siblings(&self) -> bool {
-        self.invalidated_siblings
+    /// Whether the invalidation has invalidated siblings or their descendants.
+    pub fn has_invalidated_siblings_or_sibling_descendants(&self) -> bool {
+        self.invalidated_siblings_or_sibling_descendants
     }
 }
 
@@ -678,12 +673,13 @@ where
         }
 
         let invalidated_descendants = self.invalidate_descendants(&descendant_invalidations);
-        let invalidated_siblings = self.invalidate_siblings(&mut sibling_invalidations);
+        let invalidated_siblings_or_sibling_descendants =
+            self.invalidate_siblings(&mut sibling_invalidations);
 
         InvalidationResult {
             invalidated_self,
             invalidated_descendants,
-            invalidated_siblings,
+            invalidated_siblings_or_sibling_descendants,
         }
     }
 
@@ -713,16 +709,16 @@ where
                 sibling_invalidations,
             );
 
-            if invalidated_sibling {
-                sibling_invalidator
-                    .processor
-                    .invalidated_sibling(sibling, self.element);
-            }
-
-            any_invalidated |= invalidated_sibling;
-
-            any_invalidated |=
+            let invalidated_sibling_descendants =
                 sibling_invalidator.invalidate_descendants(&invalidations_for_descendants);
+            if invalidated_sibling || invalidated_sibling_descendants {
+                sibling_invalidator.processor.invalidated_sibling_subtree(
+                    sibling,
+                    self.element,
+                    invalidated_sibling,
+                );
+                any_invalidated = true;
+            }
 
             if sibling_invalidations.is_empty() {
                 break;
@@ -744,13 +740,6 @@ where
     ) -> bool {
         let mut sibling_invalidations = InvalidationVector::new();
 
-        let result = self.invalidate_child(
-            child,
-            invalidations,
-            &mut sibling_invalidations,
-            DescendantInvalidationKind::Dom,
-        );
-
         // Roots of NAC subtrees can indeed generate sibling invalidations, but
         // they can be just ignored, since they have no siblings.
         //
@@ -758,7 +747,12 @@ where
         // matching due to this being NAC, like those coming from document
         // rules, but we overinvalidate instead of checking this.
 
-        result
+        self.invalidate_child(
+            child,
+            invalidations,
+            &mut sibling_invalidations,
+            DescendantInvalidationKind::Dom,
+        )
     }
 
     /// Invalidate a child and recurse down invalidating its descendants if
@@ -879,10 +873,10 @@ where
                 );
             }
 
-            if let Some(shadow) = element.shadow_root() {
-                if element.exports_any_part() {
-                    any |= self.invalidate_parts_in_shadow_tree(shadow, invalidations)
-                }
+            if let Some(shadow) = element.shadow_root()
+                && element.exports_any_part()
+            {
+                any |= self.invalidate_parts_in_shadow_tree(shadow, invalidations)
             }
         }
 
@@ -997,11 +991,11 @@ where
             return false;
         }
 
-        if let Some(checker) = self.stack_limit_checker {
-            if checker.limit_exceeded() {
-                self.processor.recursion_limit_exceeded(self.element);
-                return true;
-            }
+        if let Some(checker) = self.stack_limit_checker
+            && checker.limit_exceeded()
+        {
+            self.processor.recursion_limit_exceeded(self.element);
+            return true;
         }
 
         let mut any_descendant = false;
@@ -1217,7 +1211,7 @@ where
                 ));
             }
         }
-        return (result, next_invalidations);
+        (result, next_invalidations)
     }
 
     /// Processes a given invalidation, potentially invalidating the style of
@@ -1247,7 +1241,7 @@ where
                     &invalidation.dependency.selector,
                     invalidation.offset,
                     ctx,
-                    &self.element,
+                    self.element,
                 )
             })
         };
@@ -1257,7 +1251,7 @@ where
                 return ProcessInvalidationResult {
                     invalidated_self: false,
                     matched: false,
-                }
+                };
             },
             CompoundSelectorMatchingResult::FullyMatched => self.handle_fully_matched(invalidation),
             CompoundSelectorMatchingResult::Matched {

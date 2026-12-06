@@ -251,30 +251,36 @@ mod tests {
 
     #[test]
     fn test_incoming_params_derived() {
-        assert!(serde_json::from_value::<Message>(
-            json!([0,42,"WebDriver:FindElement",{"using":"foo","value":"foo"}])
-        )
-        .is_err());
-        assert!(serde_json::from_value::<Message>(
-            json!([0,42,"Marionette:AcceptConnections",{"value":"foo"}])
-        )
-        .is_err());
+        assert!(
+            serde_json::from_value::<Message>(
+                json!([0,42,"WebDriver:FindElement",{"using":"foo","value":"foo"}])
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Message>(
+                json!([0,42,"Marionette:AcceptConnections",{"value":"foo"}])
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn test_incoming_no_params() {
-        assert!(serde_json::from_value::<Message>(
-            json!([0,42,"WebDriver:GetTimeouts",{"value":true}])
-        )
-        .is_err());
-        assert!(serde_json::from_value::<Message>(
-            json!([0,42,"Marionette:Context",{"value":"foo"}])
-        )
-        .is_err());
-        assert!(serde_json::from_value::<Message>(
-            json!([0,42,"Marionette:GetScreenOrientation",{"value":true}])
-        )
-        .is_err());
+        assert!(
+            serde_json::from_value::<Message>(json!([0,42,"WebDriver:GetTimeouts",{"value":true}]))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Message>(json!([0,42,"Marionette:Context",{"value":"foo"}]))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Message>(
+                json!([0,42,"Marionette:GetScreenOrientation",{"value":true}])
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -331,7 +337,7 @@ mod tests {
 
     #[test]
     fn test_message_id_bounds() {
-        let overflow = i64::from(std::u32::MAX) + 1;
+        let overflow = i64::from(u32::MAX) + 1;
         let underflow = -1;
 
         fn get_timeouts(message_id: i64) -> Value {

@@ -6,16 +6,28 @@ import {
   html,
   LitElement,
   classMap,
+  keyed,
+  styleMap,
 } from "chrome://global/content/vendor/lit.all.mjs";
+import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
 import { tokensTable, variableLookupTable } from "../dist/tokens-table.mjs";
 import styles from "./tokens-table.css";
 
+// eslint-disable-next-line import-x/no-unassigned-import
+import "chrome://global/content/elements/moz-button.mjs";
+
 export default {
   title: "Docs/Tokens Table",
+  component: "tokens-table",
   parameters: {
     options: {
       showPanel: false,
     },
+    fluent: `
+motion-tokens-run-all =
+  .label = Run all
+  .aria-label = Run all visible motion token animations
+`,
   },
 };
 
@@ -59,7 +71,7 @@ const THEMED_TABLES = [
 /**
  *
  */
-class TablesPage extends LitElement {
+class TablesPage extends MozLitElement {
   #query = "";
 
   static properties = {
@@ -248,12 +260,12 @@ class TokensTable extends LitElement {
     link: this.linkTemplate,
     margin: this.spaceAndSizeTemplate,
     "min-height": this.spaceAndSizeTemplate,
+    motion: this.motionTemplate,
     outline: this.outlineTemplate,
     padding: this.paddingTemplate,
     "box-shadow": this.shadowTemplate,
     size: this.spaceAndSizeTemplate,
     space: this.spaceAndSizeTemplate,
-    dimension: this.spaceAndSizeTemplate,
     "text-color": this.fontTemplate,
   };
 
@@ -265,6 +277,15 @@ class TokensTable extends LitElement {
 
   createRenderRoot() {
     return this;
+  }
+
+  runAllMotionPreviews() {
+    for (let animation of this.querySelector("tbody").getAnimations({
+      subtree: true,
+    })) {
+      animation.currentTime = 0;
+      animation.play();
+    }
   }
 
   getDisplayValues(theme, token) {
@@ -343,7 +364,9 @@ class TokensTable extends LitElement {
     return html`
       <div
         class="default-preview"
-        style="${this.getDisplayProperty(category)}: ${HCM_MAP[value] ?? value}"
+        style=${styleMap({
+          [this.getDisplayProperty(category)]: HCM_MAP[value] ?? value,
+        })}
       ></div>
     `;
   }
@@ -356,7 +379,7 @@ class TokensTable extends LitElement {
     return html`
       <div
         class="outline-preview"
-        style="${property}: ${HCM_MAP[value] ?? value};"
+        style=${styleMap({ [property]: HCM_MAP[value] ?? value })}
       ></div>
     `;
   }
@@ -365,8 +388,9 @@ class TokensTable extends LitElement {
     return html`
       <div class="text-wrapper">
         <p
-          style="${this.getDisplayProperty(category)}: ${HCM_MAP[value] ??
-          value};"
+          style=${styleMap({
+            [this.getDisplayProperty(category)]: HCM_MAP[value] ?? value,
+          })}
         >
           The quick brown fox jumps over the lazy dog
         </p>
@@ -380,7 +404,7 @@ class TokensTable extends LitElement {
     return html`
       <div
         class="icon-preview"
-        style="${property}: ${HCM_MAP[value] ?? value};"
+        style=${styleMap({ [property]: HCM_MAP[value] ?? value })}
       ></div>
     `;
   }
@@ -390,7 +414,7 @@ class TokensTable extends LitElement {
     return html`
       <a
         class=${classMap({ "link-preview": true, outline: hasOutline })}
-        style="color: ${HCM_MAP[value] ?? value};"
+        style=${styleMap({ color: HCM_MAP[value] ?? value })}
       >
         Click me!
       </a>
@@ -405,7 +429,10 @@ class TokensTable extends LitElement {
     let isSize = tokenName.includes("size") || tokenName.includes("height");
     let items = isSize
       ? html`
-          <div class="item" style="height: ${value};width: ${value};"></div>
+          <div
+            class="item"
+            style=${styleMap({ height: value, width: value })}
+          ></div>
         `
       : html`
           <div class="item"></div>
@@ -415,17 +442,48 @@ class TokensTable extends LitElement {
     return html`
       <div
         class="space-size-preview space-size-background"
-        style="gap: ${value};"
+        style=${styleMap({ gap: value })}
       >
         ${items}
       </div>
     `;
   }
 
+  motionTemplate(_, value, tokenName) {
+    // The category holds durations, easing curves and the transforms panels
+    // animate from, which preview as different parts of the same animation.
+    let animatedPreview;
+    if (tokenName.includes("scale") || tokenName.includes("translate")) {
+      let transform = tokenName.includes("scale")
+        ? `scale(${value})`
+        : `translateY(${value})`;
+      animatedPreview = html`
+        <div
+          class="surface"
+          style=${styleMap({ "--motion-preview-transform": transform })}
+        ></div>
+      `;
+    } else {
+      let property = /^[\d.]+m?s$/.test(value)
+        ? "animation-duration"
+        : "animation-timing-function";
+      animatedPreview = html`
+        <div class="item" style=${styleMap({ [property]: value })}></div>
+      `;
+    }
+
+    return keyed(
+      `${this.surface}:${tokenName}:${value}`,
+      html`<div class="motion-preview" aria-hidden="true">
+        ${animatedPreview}
+      </div>`
+    );
+  }
+
   paddingTemplate(_, value) {
     return html`
       <div class="space-size-background">
-        <div class="padding-item outer" style="padding: ${value}">
+        <div class="padding-item outer" style=${styleMap({ padding: value })}>
           <div class="padding-item inner"></div>
         </div>
       </div>
@@ -436,7 +494,7 @@ class TokensTable extends LitElement {
     return html`
       <div
         class="shadow-preview"
-        style="box-shadow: ${HCM_MAP[value] ?? value};"
+        style=${styleMap({ "box-shadow": HCM_MAP[value] ?? value })}
       ></div>
     `;
   }
@@ -483,11 +541,23 @@ class TokensTable extends LitElement {
 
   render() {
     let themedTable = THEMED_TABLES.includes(this.name);
+    let isMotionTable = this.name == "motion";
     return html`
       <details class="table-wrapper" open="">
         <summary class="table-heading">
           <h3>${this.name}</h3>
         </summary>
+        ${isMotionTable
+          ? html`
+              <div class="motion-controls">
+                <moz-button
+                  data-l10n-id="motion-tokens-run-all"
+                  data-l10n-attrs="label,aria-label"
+                  @click=${this.runAllMotionPreviews}
+                ></moz-button>
+              </div>
+            `
+          : ""}
         <table>
           <thead>
             <tr>

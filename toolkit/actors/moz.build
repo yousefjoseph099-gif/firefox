@@ -29,7 +29,7 @@ TESTING_JS_MODULES += [
     "TestWindowParent.sys.mjs",
 ]
 
-FINAL_TARGET_FILES.actors += [
+MOZ_SRC_FILES += [
     "AboutHttpsOnlyErrorChild.sys.mjs",
     "AboutHttpsOnlyErrorParent.sys.mjs",
     "AboutPDFChild.sys.mjs",
@@ -84,7 +84,7 @@ FINAL_TARGET_FILES.actors += [
 ]
 
 if CONFIG["MOZ_WIDGET_TOOLKIT"] != "android":
-    FINAL_TARGET_FILES.actors += [
+    MOZ_SRC_FILES += [
         "WebChannelChild.sys.mjs",
         "WebChannelParent.sys.mjs",
     ]
@@ -94,6 +94,8 @@ MOZ_SRC_FILES += [
     "ColorPickerParent.sys.mjs",
     "DateTimePickerChild.sys.mjs",
     "DateTimePickerParent.sys.mjs",
+    "EyeDropperChild.sys.mjs",
+    "EyeDropperParent.sys.mjs",
     "InputPickerChildCommon.sys.mjs",
     "InputPickerParentCommon.sys.mjs",
 ]

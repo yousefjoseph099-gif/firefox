@@ -13,6 +13,7 @@
 #include "mozIStorageRow.h"
 #include "mozIStorageResultSet.h"
 #include "nsQueryObject.h"
+#include "nsCharSeparatedTokenizer.h"
 #include "mozilla/dom/PlacesObservers.h"
 #include "mozilla/dom/PlacesVisit.h"
 #include "mozilla/dom/PlacesVisitRemoved.h"
@@ -2765,14 +2766,22 @@ nsresult nsNavHistoryFolderResultNode::FillChildrenInternal(
   // by mDBGetURLPageInfo, and additionally contains columns for position,
   // item_child, and folder_child from moz_bookmarks.
   bool isAsync = !!aPendingStmt;
+  // Tags are fetched per child, as pre-aggregating all the tags of the profile
+  // would be expensive for the common small folders.
+  bool fetchTags = !isAsync && !mOptions->ExcludeItems();
   nsCString sql =
       "SELECT "
       "  h.id, h.url, b.title, h.rev_host, h.visit_count, h.last_visit_date, "
       "  null, b.id, b.dateAdded, b.lastModified, b.parent, "_ns +
-      nsCString(
-          isAsync
-              ? " null, "
-              : " (SELECT tags FROM tagged WHERE place_id = h.id) AS tags, ") +
+      nsCString(fetchTags ? " (SELECT group_concat(p.title ORDER BY p.title) "
+                            "  FROM moz_bookmarks bt "
+                            "  JOIN moz_bookmarks p ON p.id = bt.parent "
+                            "  WHERE bt.fk = h.id AND p.parent = ( "
+                            "    SELECT id FROM moz_bookmarks "
+                            "    WHERE guid = " SQL_QUOTE(TAGS_ROOT_GUID) " "
+                            "  ) "
+                            " ) AS tags, "
+                          : " null, ") +
       "  h.frecency, h.hidden, h.guid, null, null, null, b.guid, b.position, "
       "  b.type, b.fk, t.guid, t.id, t.title "
       "FROM moz_bookmarks b "
@@ -2794,10 +2803,7 @@ nsresult nsNavHistoryFolderResultNode::FillChildrenInternal(
     stmt = db->GetAsyncStatement(sql);
     NS_ENSURE_STATE(stmt);
   } else {
-    stmt = db->GetStatement(nsNavHistory::GetTagsSqlFragment(
-                                nsINavHistoryQueryOptions::QUERY_TYPE_BOOKMARKS,
-                                mOptions->ExcludeItems()) +
-                            sql);
+    stmt = db->GetStatement(sql);
     NS_ENSURE_STATE(stmt);
   }
 
@@ -3508,6 +3514,11 @@ nsresult nsNavHistoryFolderResultNode::OnItemMoved(
     // getting moved within the same folder, we don't want to do a remove and
     // an add because that will lose your tree state.
 
+    MOZ_ASSERT(node, "Can't find folder that is moving!");
+    if (!node) {
+      return NS_ERROR_FAILURE;
+    }
+
     // adjust bookmark indices
     int32_t maxIndex = std::max(node->mBookmarkIndex, aNewIndex);
     // When moving multiple bookmarks, we are notified one bookmark at a time.
@@ -3516,10 +3527,6 @@ nsresult nsNavHistoryFolderResultNode::OnItemMoved(
     ReindexRange(node->mBookmarkIndex + 1, maxIndex, -1);
     ReindexRange(aNewIndex, maxIndex, 1);
 
-    MOZ_ASSERT(node, "Can't find folder that is moving!");
-    if (!node) {
-      return NS_ERROR_FAILURE;
-    }
     MOZ_ASSERT(index < mChildren.Count(), "Invalid index!");
     node->mBookmarkIndex = aNewIndex;
 

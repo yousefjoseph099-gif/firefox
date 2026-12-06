@@ -191,28 +191,18 @@ hb_cairo_fill_glyph (hb_paint_funcs_t *pfuncs HB_UNUSED,
 
 static hb_bool_t
 hb_cairo_paint_color_glyph (hb_paint_funcs_t *pfuncs HB_UNUSED,
-			    void *paint_data,
-			    hb_codepoint_t glyph,
-			    hb_font_t *font,
+			    void *paint_data HB_UNUSED,
+			    hb_codepoint_t glyph HB_UNUSED,
+			    hb_font_t *font HB_UNUSED,
 			    void *user_data HB_UNUSED)
 {
-  hb_cairo_context_t *c = (hb_cairo_context_t *) paint_data;
-  cairo_t *cr = c->cr;
-
-  cairo_save (cr);
-
-  hb_position_t x_scale, y_scale;
-  hb_font_get_scale (font, &x_scale, &y_scale);
-  cairo_scale (cr, x_scale, -y_scale);
-
-  cairo_glyph_t cairo_glyph = { glyph, 0, 0 };
-  cairo_set_scaled_font (cr, c->scaled_font);
-  cairo_set_font_size (cr, 1);
-  cairo_show_glyphs (cr, &cairo_glyph, 1);
-
-  cairo_restore (cr);
-
-  return true;
+  /* Showing the nested glyph through cairo_show_glyphs() would re-enter
+   * hb_font_paint_glyph() on a scaled font of its own, with a fresh paint
+   * context: the glyph decycler and nesting depth of the walk in progress
+   * do not carry over, so two glyphs painting each other recurse until
+   * the stack is exhausted.  Decline, and let the caller paint the nested
+   * glyph inline under the limits of the current walk. */
+  return false;
 }
 
 static void
@@ -244,6 +234,7 @@ hb_cairo_push_clip_rectangle (hb_paint_funcs_t *pfuncs HB_UNUSED,
   cairo_t *cr = c->cr;
 
   cairo_save (cr);
+  cairo_new_path (cr);
   cairo_rectangle (cr,
                    (double) xmin, (double) ymin,
                    (double) (xmax - xmin), (double) (ymax - ymin));
@@ -515,7 +506,11 @@ hb_cairo_init_scaled_font (cairo_scaled_font_t  *scaled_font,
   hb_font_t *font = (hb_font_t *) cairo_font_face_get_user_data (font_face,
 								 &hb_cairo_font_user_data_key);
 
-  if (!font)
+  if (font)
+    /* Shared font owned by the cairo font face (the font-based
+     * constructor).  Take our own reference to hand to the scaled font. */
+    hb_font_reference (font);
+  else
   {
     hb_face_t *face = (hb_face_t *) cairo_font_face_get_user_data (font_face,
 								   &hb_cairo_face_user_data_key);
@@ -549,8 +544,8 @@ hb_cairo_init_scaled_font (cairo_scaled_font_t  *scaled_font,
       cairo_matrix_t font_matrix;
       cairo_scaled_font_get_scale_matrix (scaled_font, &font_matrix);
       hb_font_set_scale (font,
-			 round (font_matrix.xx * scale_factor),
-			 round (font_matrix.yy * scale_factor));
+			 hb_clamp_to<int32_t> (round (font_matrix.xx * scale_factor)),
+			 hb_clamp_to<int32_t> (round (font_matrix.yy * scale_factor)));
     }
 
     auto *init_func = (hb_cairo_font_init_func_t)
@@ -560,16 +555,28 @@ hb_cairo_init_scaled_font (cairo_scaled_font_t  *scaled_font,
     {
       void *user_data = cairo_font_face_get_user_data (font_face,
 						       &hb_cairo_font_init_user_data_user_data_key);
-      font = init_func (font, scaled_font, user_data);
+      hb_font_t *new_font = init_func (font, scaled_font, user_data);
+      /* Preserve the historical ownership behavior for a callback that
+       * returns a different font: reference it, rather than assuming it
+       * transfers ownership.  The font we created is the callback's to
+       * release, as before. */
+      if (new_font != font)
+	hb_font_reference (new_font);
+      font = new_font;
     }
 
     hb_font_make_immutable (font);
   }
 
-  cairo_scaled_font_set_user_data (scaled_font,
-				   &hb_cairo_font_user_data_key,
-				   (void *) hb_font_reference (font),
-				   hb_cairo_font_destroy);
+  /* The scaled font takes over our one reference to font. */
+  if (unlikely (CAIRO_STATUS_SUCCESS != cairo_scaled_font_set_user_data (scaled_font,
+									 &hb_cairo_font_user_data_key,
+									 (void *) font,
+									 hb_cairo_font_destroy)))
+  {
+    hb_font_destroy (font);
+    return CAIRO_STATUS_NO_MEMORY;
+  }
 
   hb_position_t x_scale, y_scale;
   hb_font_get_scale (font, &x_scale, &y_scale);
@@ -578,7 +585,7 @@ hb_cairo_init_scaled_font (cairo_scaled_font_t  *scaled_font,
   hb_font_get_h_extents (font, &hb_extents);
 
   extents->ascent  = (double)  hb_extents.ascender  / y_scale;
-  extents->descent = (double) -hb_extents.descender / y_scale;
+  extents->descent = -(double) hb_extents.descender / y_scale;
   extents->height  = extents->ascent + extents->descent;
 
 #ifdef HAVE_CAIRO_USER_FONT_FACE_SET_RENDER_COLOR_GLYPH_FUNC
@@ -967,6 +974,10 @@ hb_cairo_font_face_get_scale_factor (cairo_font_face_t *font_face)
  * If the value @clusters points at has changed after the call, the caller
  * will free the allocated cluster array using cairo_text_cluster_free().
  *
+ * Cairo can only represent monotone clusters.  If the cluster values in
+ * @buffer are not monotone in the buffer's direction, a single cluster
+ * mapping all of @utf8 to all of the glyphs is returned.
+ *
  * See hb_cairo_font_face_set_scale_factor() for the details of
  * the @scale_factor argument.
  *
@@ -1001,28 +1012,41 @@ hb_cairo_glyphs_from_buffer (hb_buffer_t *buffer,
   if (orig_num_glyphs < *num_glyphs + 1)
     *glyphs = cairo_glyph_allocate (*num_glyphs + 1);
 
+  hb_bool_t backward = HB_DIRECTION_IS_BACKWARD (hb_buffer_get_direction (buffer));
+  bool monotone = true;
   if (clusters && utf8)
   {
     unsigned orig_num_clusters = *num_clusters;
     *num_clusters = *num_glyphs ? 1 : 0;
     for (unsigned int i = 1; i < *num_glyphs; i++)
       if (hb_glyph[i].cluster != hb_glyph[i-1].cluster)
+      {
+	if (unlikely ((hb_glyph[i].cluster < hb_glyph[i-1].cluster) != (bool) backward))
+	{
+	  /* Cairo can only represent monotone clusters.  Non-monotone
+	   * cluster levels, shaper bugs, or shaping that failed midway
+	   * can all get us here.  Map all of the text to all of the glyphs. */
+	  monotone = false;
+	  *num_clusters = 1;
+	  break;
+	}
 	(*num_clusters)++;
+      }
     if (orig_num_clusters < *num_clusters)
       *clusters = cairo_text_cluster_allocate (*num_clusters);
   }
 
   double x_scale = x_scale_factor ? 1. / x_scale_factor : 0.;
   double y_scale = y_scale_factor ? 1. / y_scale_factor : 0.;
-  hb_position_t hx = 0, hy = 0;
+  double hx = 0, hy = 0;
   int i;
   for (i = 0; i < (int) *num_glyphs; i++)
   {
     (*glyphs)[i].index = hb_glyph[i].codepoint;
-    (*glyphs)[i].x = x + (+hb_position->x_offset + hx) * x_scale;
-    (*glyphs)[i].y = y + (-hb_position->y_offset + hy) * y_scale;
+    (*glyphs)[i].x = x + ((double) hb_position->x_offset + hx) * x_scale;
+    (*glyphs)[i].y = y + (-(double) hb_position->y_offset + hy) * y_scale;
     hx +=  hb_position->x_advance;
-    hy += -hb_position->y_advance;
+    hy -= hb_position->y_advance;
 
     hb_position++;
   }
@@ -1033,24 +1057,30 @@ hb_cairo_glyphs_from_buffer (hb_buffer_t *buffer,
   if (clusters && *num_clusters && utf8)
   {
     hb_memset ((void *) *clusters, 0, *num_clusters * sizeof ((*clusters)[0]));
-    hb_bool_t backward = HB_DIRECTION_IS_BACKWARD (hb_buffer_get_direction (buffer));
     *cluster_flags = backward ? CAIRO_TEXT_CLUSTER_FLAG_BACKWARD : (cairo_text_cluster_flags_t) 0;
     unsigned int cluster = 0;
     const char *start = utf8, *end;
     (*clusters)[cluster].num_glyphs++;
-    if (backward)
+    if (unlikely (!monotone))
+    {
+      (*clusters)[cluster].num_glyphs = *num_glyphs;
+      (*clusters)[cluster].num_bytes = utf8_len;
+    }
+    else if (backward)
     {
       for (i = *num_glyphs - 2; i >= 0; i--)
       {
 	if (hb_glyph[i].cluster != hb_glyph[i+1].cluster)
 	{
 	  assert (hb_glyph[i].cluster > hb_glyph[i+1].cluster);
+	  unsigned delta = hb_min ((unsigned) (hb_glyph[i].cluster - hb_glyph[i+1].cluster),
+				   (unsigned) (utf8 + utf8_len - start));
 	  if (utf8_clusters)
-	    end = start + hb_glyph[i].cluster - hb_glyph[i+1].cluster;
+	    end = start + delta;
 	  else
 	    end = (const char *) hb_utf_offset_to_pointer<hb_utf8_t> ((const uint8_t *) start,
 								      (const uint8_t *) utf8, utf8_len,
-								      (signed) (hb_glyph[i].cluster - hb_glyph[i+1].cluster));
+								      (signed) delta);
 	  (*clusters)[cluster].num_bytes = end - start;
 	  start = end;
 	  cluster++;
@@ -1066,12 +1096,14 @@ hb_cairo_glyphs_from_buffer (hb_buffer_t *buffer,
 	if (hb_glyph[i].cluster != hb_glyph[i-1].cluster)
 	{
 	  assert (hb_glyph[i].cluster > hb_glyph[i-1].cluster);
+	  unsigned delta = hb_min ((unsigned) (hb_glyph[i].cluster - hb_glyph[i-1].cluster),
+				   (unsigned) (utf8 + utf8_len - start));
 	  if (utf8_clusters)
-	    end = start + hb_glyph[i].cluster - hb_glyph[i-1].cluster;
+	    end = start + delta;
 	  else
 	    end = (const char *) hb_utf_offset_to_pointer<hb_utf8_t> ((const uint8_t *) start,
 								      (const uint8_t *) utf8, utf8_len,
-								      (signed) (hb_glyph[i].cluster - hb_glyph[i-1].cluster));
+								      (signed) delta);
 	  (*clusters)[cluster].num_bytes = end - start;
 	  start = end;
 	  cluster++;

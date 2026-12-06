@@ -17,7 +17,7 @@
 #include "nsTHashMap.h"
 #if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
 #  include "FFmpegVideoFramePool.h"
-#  if LIBAVCODEC_VERSION_MAJOR >= 60 && !defined(FFVPX_VERSION)
+#  ifdef MOZ_USE_HWDECODE_VULKAN
 #    include "VulkanDeviceHolder.h"
 #  endif
 #endif
@@ -55,13 +55,13 @@ typedef struct _VADRMPRIMESurfaceDescriptor VADRMPRIMESurfaceDescriptor;
 
 struct AVHWFramesContext;
 struct AVFrame;
-#if LIBAVCODEC_VERSION_MAJOR >= 60 && !defined(FFVPX_VERSION)
+#ifdef MOZ_USE_HWDECODE_VULKAN
 #  include <vulkan/vulkan.h>
 #endif
 
 namespace mozilla {
 namespace layers {
-class AndroidImageReader;
+class AndroidImageReaderClient;
 class BufferRecycleBin;
 }  // namespace layers
 
@@ -100,6 +100,7 @@ class FFmpegVideoDecoder<LIBAV_VER>
   ~FFmpegVideoDecoder();
 
   RefPtr<InitPromise> Init() override;
+  RefPtr<PlatformDecoderModule::CreateDecoderPromise> InitHWDecoderIfAllowed();
   void InitCodecContext() MOZ_REQUIRES(sMutex) override;
   nsCString GetDescriptionName() const override {
 #ifdef USING_MOZFFVPX
@@ -128,9 +129,23 @@ class FFmpegVideoDecoder<LIBAV_VER>
 #ifdef MOZ_WIDGET_ANDROID
   Maybe<MediaDataDecoder::PropertyValue> GetDecodeProperty(
       MediaDataDecoder::PropertyName aName) const override;
+  bool SupportDecoderRecycling() const override;
 #endif
+  void SetSeekThreshold(const media::TimeUnit& aTime) override;
 
   static AVCodecID GetCodecId(const nsACString& aMimeType);
+
+#ifdef MOZ_WIDGET_ANDROID
+  // Returns true if MediaCodec can decode aCodec with aColorDepth.
+  static bool MediaCodecSupportsColorDepth(AVCodecID aCodec,
+                                           const nsACString& aMimeType,
+                                           gfx::ColorDepth aColorDepth);
+
+  // Whether or not platform decoding must be performed in the GPU process
+  // instead of this process. We only fallback to the RDD process if the GPU
+  // process is disabled.
+  static bool ShouldDecodeInGPUProcess();
+#endif
 
 #ifdef CUSTOMIZED_BUFFER_ALLOCATION
   int GetVideoBuffer(struct AVCodecContext* aCodecContext, AVFrame* aFrame,
@@ -148,6 +163,21 @@ class FFmpegVideoDecoder<LIBAV_VER>
 
  private:
   RefPtr<FlushPromise> ProcessFlush() override;
+#if LIBAVCODEC_VERSION_MAJOR >= 58
+  // Creates the image for mFrame with the current decoding backend.
+  MediaResult CreateImageForFrame(int64_t aOffset, int64_t aPts,
+                                  int64_t aDuration, int64_t aTimecode,
+                                  const gfx::IntSize& aDisplay,
+                                  MediaDataDecoder::DecodedData& aResults);
+#endif
+  // Returns true if mFrame should not be output, such as when it ends before
+  // mSeekTarget. A dropped frame is reported as NullData in aResults, so that
+  // the caller still sees one output for it.
+  bool MaybeDropFrame(int64_t aOffset, int64_t aPts, int64_t aDuration,
+                      MediaDataDecoder::DecodedData& aResults);
+
+  // Only accessed on the task queue.
+  Maybe<media::TimeUnit> mSeekTarget;
   void ProcessShutdown() override;
   MediaResult DoDecode(MediaRawData* aSample, uint8_t* aData, int aSize,
                        bool* aGotFrame, DecodedData& aResults) override;
@@ -166,6 +196,7 @@ class FFmpegVideoDecoder<LIBAV_VER>
   gfx::ColorDepth GetColorDepth(const AVPixelFormat& aFormat) const;
   gfx::YUVColorSpace GetFrameColorSpace() const;
   gfx::ColorSpace2 GetFrameColorPrimaries() const;
+  Maybe<gfx::TransferFunction> GetFrameTransferFunction() const;
   gfx::ColorRange GetFrameColorRange() const;
   gfx::SurfaceFormat GetSurfaceFormat() const;
 
@@ -194,8 +225,7 @@ class FFmpegVideoDecoder<LIBAV_VER>
       AVHWDeviceType aDeviceType = AV_HWDEVICE_TYPE_NONE);
 
  private:
-  // This will be called inside the ctor.
-  void InitHWDecoderIfAllowed();
+  MediaResult ProcessInitHWDecoder();
 
   enum class ContextType {
     D3D11VA,     // Windows
@@ -235,36 +265,46 @@ class FFmpegVideoDecoder<LIBAV_VER>
   MediaResult InitMediaCodecDecoder();
   MediaResult CreateImageMediaCodec(int64_t aOffset, int64_t aPts,
                                     int64_t aTimecode, int64_t aDuration,
+                                    const gfx::IntSize& aDisplay,
                                     MediaDataDecoder::DecodedData& aResults);
+  struct MediaCodecFrame {
+    AVFrame* mFrame;
+    // For ImageReader output, the buffer timestamp that carries the frame ID.
+    Maybe<int64_t> mRenderTimestamp;
+  };
+  // Returns false if the frame has no codec buffer or a release failed.
+  bool ReleaseMediaCodecBuffers(const MediaCodecFrame& aEntry, bool aRender);
   bool ReleaseFrameMediaCodec(void* aKey, bool aRender);
   void ReleaseFramesMediaCodec();
+  void ReleaseSurfaceMediaCodec();
   int32_t mTextureAlignment;
   AVBufferRef* mMediaCodecDeviceContext = nullptr;
+  // True if MediaCodec was configured for adaptive playback, so it can change
+  // resolution without being recreated. Only written during initialization.
+  bool mMediaCodecAdaptivePlayback = false;
   // Only used for the SurfaceTexture case
   java::GeckoSurface::GlobalRef mSurfaceTextureSurface;
   // Only used for the ImageReader case
   java::sdk::Surface::GlobalRef mImageReaderSurface;
   AndroidSurfaceTextureHandle mSurfaceHandle{};
-  SimpleMap<void*, AVFrame*, ThreadSafePolicy> mFrameMap;
-  RefPtr<layers::AndroidImageReader> mAndroidImageReader;
+  SimpleMap<void*, MediaCodecFrame, ThreadSafePolicy> mFrameMap;
+  // Codec-side client shared by local GPU and remote RDD decoding.
+  RefPtr<layers::AndroidImageReaderClient> mAndroidImageReaderClient;
 #endif
 
 #if defined(MOZ_USE_HWDECODE) && defined(MOZ_WIDGET_GTK)
-  bool UploadSWDecodeToDMABuf() const;
   bool IsLinuxHDR() const;
   MediaResult InitVAAPIDecoder();
   MediaResult InitV4L2Decoder();
-#  if LIBAVCODEC_VERSION_MAJOR >= 60 && !defined(FFVPX_VERSION)
-  MediaResult InitVulkanDecoder();
-
+#  ifdef MOZ_USE_HWDECODE_VULKAN
 #    include "FFmpegVulkanVideoDecoder.h"
-#  endif
-  bool CreateVAAPIDeviceContext();
-#  if LIBAVCODEC_VERSION_MAJOR >= 60 && !defined(FFVPX_VERSION)
+  MediaResult InitVulkanDecoder();
+  bool VulkanDirectDecodeExportEnabled();
   bool CreateVulkanDeviceContext(const StaticMutexAutoLock& aProofOfLock);
   void PrepareVulkanDrmModifiersForSwFormat(int aSwFormat,
                                             VkImageUsageFlags aImageUsages);
 #  endif
+  bool CreateVAAPIDeviceContext();
   bool GetVAAPISurfaceDescriptor(VADRMPRIMESurfaceDescriptor* aVaDesc);
   void AddAcceleratedFormats(nsTArray<AVCodecID>& aCodecList,
                              AVCodecID aCodecID, AVVAAPIHWConfig* hwconfig);
@@ -275,7 +315,7 @@ class FFmpegVideoDecoder<LIBAV_VER>
                                MediaDataDecoder::DecodedData& aResults);
   MediaResult CreateImageV4L2(int64_t aOffset, int64_t aPts, int64_t aDuration,
                               MediaDataDecoder::DecodedData& aResults);
-#  if LIBAVCODEC_VERSION_MAJOR >= 60 && !defined(FFVPX_VERSION)
+#  ifdef MOZ_USE_HWDECODE_VULKAN
  public:
   int ChooseVulkanPixelFormatFromContext(struct AVCodecContext* aCodecContext,
                                          const int* aFormats);
@@ -289,7 +329,7 @@ class FFmpegVideoDecoder<LIBAV_VER>
 
   AVBufferRef* mVAAPIDeviceContext = nullptr;
   AVBufferRef* mVulkanDeviceContext = nullptr;
-#  if LIBAVCODEC_VERSION_MAJOR >= 60 && !defined(FFVPX_VERSION)
+#  ifdef MOZ_USE_HWDECODE_VULKAN
   RefPtr<VulkanDeviceHolder> mVulkanDeviceHolder;
   FFmpegVulkanVideoDecoder mVulkanDecoder;
   VkImageDrmFormatModifierListCreateInfoEXT mVulkanDrmModifierList = {};
@@ -299,9 +339,6 @@ class FFmpegVideoDecoder<LIBAV_VER>
   bool mVulkanTilingSettled = false;
 #  endif
   bool mUsingV4L2 = false;
-  // If video overlay is used we want to upload SW decoded frames to
-  // DMABuf and present it as a external texture to rendering pipeline.
-  bool mUploadSWDecodeToDMABuf = false;
   VADisplay mDisplay = nullptr;
   UniquePtr<VideoFramePool<LIBAV_VER>> mVideoFramePool;
   static nsTArray<AVCodecID> mAcceleratedFormats;
@@ -340,7 +377,8 @@ class FFmpegVideoDecoder<LIBAV_VER>
         : mDuration(aSample->mDuration.ToMicroseconds())
 #  ifdef MOZ_WIDGET_ANDROID
           ,
-          mTimecode(aSample->mTimecode.ToMicroseconds())
+          mTimecode(aSample->mTimecode.ToMicroseconds()),
+          mDisplay(GetDisplay(aSample))
 #  endif
     {
     }
@@ -348,6 +386,18 @@ class FFmpegVideoDecoder<LIBAV_VER>
     int64_t mDuration;
 #  ifdef MOZ_WIDGET_ANDROID
     int64_t mTimecode;
+    // The display size from the sample's track info, which changes when a
+    // recycled decoder is given a new resolution.
+    Maybe<gfx::IntSize> mDisplay;
+
+    static Maybe<gfx::IntSize> GetDisplay(const MediaRawData* aSample) {
+      if (aSample->mTrackInfo) {
+        if (const VideoInfo* info = aSample->mTrackInfo->GetAsVideoInfo()) {
+          return Some(info->mDisplay);
+        }
+      }
+      return Nothing();
+    }
 #  endif
   };
 
@@ -405,7 +455,7 @@ class FFmpegVideoDecoder<LIBAV_VER>
   bool MaybeQueueDrain(const MediaDataDecoder::DecodedData& aData);
 #ifdef MOZ_WIDGET_ANDROID
   void QueueResumeDrain();
-  void ResumeDrain();
+  void ResumeDrain() override;
 
   Atomic<bool> mShouldResumeDrain{false};
 #endif

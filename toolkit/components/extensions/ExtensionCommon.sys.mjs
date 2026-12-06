@@ -256,6 +256,17 @@ export class EventEmitter {
   }
 
   /**
+   * Returns the number of listeners currently registered for the given event.
+   *
+   * @param {string} event
+   *       The name of the event to count the listeners of.
+   * @returns {number}
+   */
+  count(event) {
+    return this[LISTENERS].get(event)?.size ?? 0;
+  }
+
+  /**
    * Adds the given function as a listener for the given event.
    *
    * The listener function may optionally return a Promise which
@@ -701,7 +712,7 @@ export class BaseContext {
     fileName,
     lineNumber,
     columnNumber,
-    flags = Ci.nsIScriptError.errorFlag,
+    flags = /** @type {number} */ (Ci.nsIScriptError.errorFlag),
     innerWindowID = this.innerWindowID,
   }) {
     if (innerWindowID) {
@@ -823,7 +834,7 @@ export class BaseContext {
    *        The optional caller frame which triggered this callback, to be used
    *        in error reporting.
    * @param {Function} callback The callback to call.
-   * @returns {*} The return value of callback.
+   * @returns {any} The return value of callback.
    */
   withLastError(error, caller, callback) {
     this.lastError = this.normalizeError(error);
@@ -998,7 +1009,7 @@ export class SchemaAPIInterface {
    *
    * @abstract
    * @param {Array} _args The parameters for the function.
-   * @returns {*} The return value of the invoked function.
+   * @returns {any} The return value of the invoked function.
    */
   callFunction(_args) {
     throw new Error("Not implemented");
@@ -1034,7 +1045,7 @@ export class SchemaAPIInterface {
    * Retrieves the value of this as a property.
    *
    * @abstract
-   * @returns {*} The value of the property.
+   * @returns {any} The value of the property.
    */
   getProperty() {
     throw new Error("Not implemented");
@@ -1311,7 +1322,7 @@ class CanOfAPIs {
    *
    * @param {string} path
    *        The "."-separated path to find.
-   * @returns {*}
+   * @returns {any}
    */
   findAPIPath(path) {
     if (this.apiPaths.has(path)) {
@@ -1463,6 +1474,8 @@ class SchemaAPIManager extends EventEmitter {
     this._scriptScopes = [];
   }
 
+  lazyInit() {}
+
   onStartup(extension) {
     let promises = [];
     for (let apiName of this.eventModules.get("startup")) {
@@ -1581,7 +1594,7 @@ class SchemaAPIManager extends EventEmitter {
    * @param {string} entry
    *        The name of the top-level manifest entry.
    *
-   * @returns {*}
+   * @returns {any}
    */
   emitManifestEntry(extension, entry) {
     let apiName = this.manifestKeys.get(entry);
@@ -1696,6 +1709,7 @@ class SchemaAPIManager extends EventEmitter {
     }
 
     this._checkLoadModule(module, name);
+    this._checkExecuteModule(module, name);
 
     this.initGlobal();
 
@@ -1728,12 +1742,16 @@ class SchemaAPIManager extends EventEmitter {
     }
 
     this._checkLoadModule(module, name);
+    this._checkExecuteModule(module, name);
 
     module.asyncLoaded = ChromeUtils.compileScript(module.url).then(script => {
       // In some rare cases, loadModule() may have been called since we started
       // the async compileScript call. In that case, return the result that we
       // already got from loadModule.
       if (!module.loaded) {
+        // Check again, because async.
+        this._checkExecuteModule(module, name);
+
         this.initGlobal();
         script.executeInGlobal(this.global);
 
@@ -1815,6 +1833,14 @@ class SchemaAPIManager extends EventEmitter {
   }
 
   /**
+   * Checks whether the given API module's script may be executed. Unlike
+   * `_checkLoadModule`, the result may change while a module is being loaded
+   * asynchronously, so callers must check again immediately before executing
+   * the script.
+   */
+  _checkExecuteModule(_module, _name) {}
+
+  /**
    * Create a global object that is used as the shared global for all ext-*.js
    * scripts that are loaded via `loadScript`.
    *
@@ -1847,6 +1873,7 @@ class SchemaAPIManager extends EventEmitter {
       IOUtils,
       L10nFileSource,
       L10nRegistry,
+      Localization,
       MatchGlob,
       MatchPattern,
       MatchPatternSet,
@@ -1903,9 +1930,27 @@ class LazyAPIManager extends SchemaAPIManager {
     this.initModuleData(moduleData);
 
     this.schemaURLs = schemaURLs;
+    this.newScriptsDisabled = false;
   }
 
-  lazyInit() {}
+  /**
+   * Prevents any module scripts that have not already been executed from
+   * being loaded or executed, including those still being loaded
+   * asynchronously. Called when the extension that declared the modules shuts
+   * down, so that none of its scripts start running afterwards.
+   */
+  disableNewScripts() {
+    this.newScriptsDisabled = true;
+  }
+
+  _checkExecuteModule(module, name) {
+    super._checkExecuteModule(module, name);
+    if (this.newScriptsDisabled) {
+      throw new Error(
+        `Cannot load module '${name}' because new scripts are disabled`
+      );
+    }
+  }
 }
 
 defineLazyGetter(LazyAPIManager.prototype, "schema", function () {
@@ -2385,6 +2430,7 @@ class EventManager {
    *
    * - the value stored in the Map or persistent listeners we keep in memory
    *   is a plain object with:
+   *
    *   - a property called `params` that is the original (ie, not uneval()ed)
    *     extra arguments to addListener()
    *   - and a property called `listeners` that is an array of plain object
@@ -3080,38 +3126,6 @@ function updateAllowedOrigins(policy, origins, isAdd) {
   policy.allowedOrigins = new MatchPatternSet(Array.from(patternMap.values()));
 }
 
-var GuardSets = {
-  _inits: null,
-  _defaults: [],
-
-  init(inits) {
-    this._inits = inits ?? Services.cpmm.sharedData.get("extensions/guards");
-    let def = this._inits?.get("*");
-    this._defaults = def ? [new ExtensionGuardSet(def)] : [];
-  },
-
-  /**
-   * Update enterprise guards cache and apply to all active extension.
-   */
-  updateAll(inits) {
-    this.init(inits);
-    WebExtensionPolicy.getActiveExtensions().forEach(p => this.updateFor(p));
-  },
-
-  /**
-   * Apply the current enterprise guards to a single policy.
-   *
-   * @param {WebExtensionPolicy} policy
-   */
-  updateFor(policy) {
-    if (this._inits === null) {
-      this.init();
-    }
-    let init = this._inits?.get(policy.id);
-    policy.guardSets = init ? [new ExtensionGuardSet(init)] : this._defaults;
-  },
-};
-
 export var ExtensionCommon = {
   BaseContext,
   CanOfAPIs,
@@ -3119,7 +3133,6 @@ export var ExtensionCommon = {
   ExtensionAPI,
   ExtensionAPIPersistent,
   EventEmitter,
-  GuardSets,
   LocalAPIImplementation,
   LocaleData,
   NoCloneSpreadArgs,

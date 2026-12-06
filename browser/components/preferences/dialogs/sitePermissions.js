@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 /* import-globals-from ../extensionControlled.js */
+/* import-globals-from permissionContainers.js */
 
 var { AppConstants } = ChromeUtils.importESModule(
   "resource://gre/modules/AppConstants.sys.mjs"
@@ -13,6 +14,15 @@ const { SitePermissions } = ChromeUtils.importESModule(
 var { XPCOMUtils } = ChromeUtils.importESModule(
   "resource://gre/modules/XPCOMUtils.sys.mjs"
 );
+
+const lazy = {};
+
+ChromeUtils.defineESModuleGetters(lazy, {
+  isTrailingDotPolicyDuplicate:
+    "resource://gre/modules/PoliciesHelpers.sys.mjs",
+  PushNotificationHelper:
+    "resource://gre/modules/PushNotificationHelper.sys.mjs",
+});
 
 XPCOMUtils.defineLazyServiceGetter(
   this,
@@ -39,6 +49,10 @@ const sitePermissionsL10n = {
     description: "permissions-site-xr-desc",
     disableLabel: "permissions-site-xr-disable-label",
     disableDescription: "permissions-site-xr-disable-desc",
+  },
+  "register-protocol-handler": {
+    window: "permissions-site-app-links-window",
+    description: "permissions-site-app-links-desc",
   },
   camera: {
     window: "permissions-site-camera-window2",
@@ -120,6 +134,14 @@ class PermissionGroup {
   revert() {
     this.#changedCapability = null;
   }
+  // The origin to show in the website column, which leaves out the container
+  // it is isolated in.
+  get displayOrigin() {
+    return gPermissionContainers.displayOriginFor(this.principal);
+  }
+  get containerLabel() {
+    return gPermissionContainers.labelFor(this.principal);
+  }
   get savedCapability() {
     // This logic to present a single capability for permissions of different
     // keys and capabilities caters for speaker-selection, where a block
@@ -152,6 +174,11 @@ const NOTIFICATIONS_PERMISSION_PREF =
 
 const AUTOPLAY_PREF = "media.autoplay.default";
 
+const CLOSED_DELIVERY_AVAILABLE_PREF =
+  "app.backgroundNotifications.helper.available";
+const CLOSED_DELIVERY_ENABLED_PREF =
+  "app.backgroundNotifications.helper.enabled";
+
 var gSitePermissionsManager = {
   _type: "",
   _isObserving: false,
@@ -165,6 +192,7 @@ var gSitePermissionsManager = {
   _checkbox: null,
   _currentDefaultPermissionsState: null,
   _defaultPermissionStatePrefName: null,
+  _showContainerColumn: false,
 
   onLoad() {
     let params = window.arguments[0];
@@ -191,6 +219,11 @@ var gSitePermissionsManager = {
       .addEventListener("click", event =>
         this.buildPermissionsList(event.target)
       );
+    document
+      .getElementById("containerCol")
+      .addEventListener("click", event =>
+        this.buildPermissionsList(event.target)
+      );
 
     this._type = params.permissionType;
     this._list = document.getElementById("permissionsBox");
@@ -208,6 +241,10 @@ var gSitePermissionsManager = {
       "permissionsDisableDescription"
     );
     this._setAutoplayPref = document.getElementById("setAutoplayPref");
+    this._closedDeliveryBox = document.getElementById("closedDeliveryBox");
+    this._closedDeliveryCheckbox = document.getElementById(
+      "closedDeliveryCheckbox"
+    );
 
     this._list.addEventListener("keypress", event =>
       this.onPermissionKeyPress(event)
@@ -221,6 +258,9 @@ var gSitePermissionsManager = {
     document.l10n.setAttributes(permissionsText, l10n.description);
     if (l10n.disableLabel) {
       document.l10n.setAttributes(this._checkbox, l10n.disableLabel);
+    } else {
+      this._checkbox.hidden = true;
+      this._permissionsDisableDescription.hidden = true;
     }
     if (l10n.disableDescription) {
       document.l10n.setAttributes(
@@ -242,6 +282,9 @@ var gSitePermissionsManager = {
     // when it is disabled by an extension.
     this._defaultPermissionStatePrefName = "permissions.default." + this._type;
     this._watchPermissionPrefChange();
+    if (this._type == "desktop-notification") {
+      this._watchClosedDeliveryPrefs();
+    }
 
     this._loadPermissions();
     this.buildPermissionsList();
@@ -266,6 +309,15 @@ var gSitePermissionsManager = {
 
   observe(subject, topic, data) {
     if (topic !== "perm-changed") {
+      return;
+    }
+
+    if (data === "cleared") {
+      this._permissionGroups.clear();
+      this._permissionsToChange.clear();
+      this._permissionsToDelete.clear();
+      this._loadPermissions();
+      this.buildPermissionsList();
       return;
     }
 
@@ -384,6 +436,48 @@ var gSitePermissionsManager = {
   },
 
   /**
+   * Shows the closed-browser delivery checkbox only on Windows, where
+   * PushNotificationHelper is packaged, and where Nimbus has made the feature
+   * available. Keeps it in step with writes made elsewhere, such as from
+   * messaging, while the dialog is open.
+   */
+  _watchClosedDeliveryPrefs() {
+    if (AppConstants.platform != "win") {
+      return;
+    }
+    let updateVisibility = () => {
+      this._closedDeliveryBox.hidden = !Services.prefs.getBoolPref(
+        CLOSED_DELIVERY_AVAILABLE_PREF,
+        false
+      );
+    };
+    let updateChecked = () => {
+      this._closedDeliveryCheckbox.checked = Services.prefs.getBoolPref(
+        CLOSED_DELIVERY_ENABLED_PREF,
+        false
+      );
+    };
+    updateVisibility();
+    updateChecked();
+
+    Services.prefs.addObserver(
+      CLOSED_DELIVERY_AVAILABLE_PREF,
+      updateVisibility
+    );
+    Services.prefs.addObserver(CLOSED_DELIVERY_ENABLED_PREF, updateChecked);
+    window.addEventListener("unload", () => {
+      Services.prefs.removeObserver(
+        CLOSED_DELIVERY_AVAILABLE_PREF,
+        updateVisibility
+      );
+      Services.prefs.removeObserver(
+        CLOSED_DELIVERY_ENABLED_PREF,
+        updateChecked
+      );
+    });
+  },
+
+  /**
    * Handles the UI update for web notifications disable by extensions.
    */
   async _handleWebNotificationsDisable() {
@@ -440,6 +534,8 @@ var gSitePermissionsManager = {
       type !== this._type ||
       !PERMISSION_STATES.includes(perm.capability) ||
       !SitePermissions.isSupportedPrincipal(perm.principal) ||
+      (perm.expireType === Services.perms.EXPIRE_POLICY &&
+        lazy.isTrailingDotPolicyDuplicate(perm)) ||
       // Skip private browsing session permissions
       (perm.principal.privateBrowsingId !==
         Services.scriptSecurityManager.DEFAULT_PRIVATE_BROWSING_ID &&
@@ -478,10 +574,18 @@ var gSitePermissionsManager = {
   _createPermissionListItem(permissionGroup) {
     let richlistitem = document.createXULElement("richlistitem");
     richlistitem.setAttribute("origin", permissionGroup.origin);
+    richlistitem.setAttribute("displayorigin", permissionGroup.displayOrigin);
+    richlistitem.setAttribute("containerlabel", permissionGroup.containerLabel);
     let row = document.createXULElement("hbox");
 
+    if (this._showContainerColumn) {
+      row.appendChild(
+        gPermissionContainers.createCell(document, permissionGroup.principal)
+      );
+    }
+
     let website = document.createXULElement("label");
-    website.textContent = permissionGroup.origin;
+    website.textContent = permissionGroup.displayOrigin;
     website.className = "website-name";
 
     let states = SitePermissions.getAvailableStates(this._type).filter(
@@ -638,6 +742,19 @@ var gSitePermissionsManager = {
         SitePermissions.UNKNOWN
       );
     }
+
+    if (
+      this._type == "desktop-notification" &&
+      !this._closedDeliveryBox.hidden
+    ) {
+      let { checked } = this._closedDeliveryCheckbox;
+      if (
+        checked !=
+        Services.prefs.getBoolPref(CLOSED_DELIVERY_ENABLED_PREF, false)
+      ) {
+        lazy.PushNotificationHelper.setEnabled(checked);
+      }
+    }
   },
 
   buildPermissionsList(sortCol) {
@@ -650,9 +767,17 @@ var gSitePermissionsManager = {
 
     let permissionGroups = Array.from(this._permissionGroups.values());
 
+    this._showContainerColumn =
+      gPermissionContainers.anyInContainer(permissionGroups);
+    document.getElementById("containerCol").hidden = !this._showContainerColumn;
+
     let keyword = this._searchBox.value.toLowerCase().trim();
     for (let permissionGroup of permissionGroups) {
-      if (keyword && !permissionGroup.origin.includes(keyword)) {
+      if (
+        keyword &&
+        !permissionGroup.displayOrigin.includes(keyword) &&
+        !permissionGroup.containerLabel.toLowerCase().includes(keyword)
+      ) {
         continue;
       }
 
@@ -711,12 +836,8 @@ var gSitePermissionsManager = {
     let sortFunc = null;
     switch (column.id) {
       case "siteCol":
-        sortFunc = (a, b) => {
-          return comp.compare(
-            a.getAttribute("origin"),
-            b.getAttribute("origin")
-          );
-        };
+      case "containerCol":
+        sortFunc = gPermissionContainers.sortFunctionFor(column.id);
         break;
 
       case "statusCol":
@@ -728,10 +849,6 @@ var gSitePermissionsManager = {
         };
         break;
     }
-
-    let comp = new Services.intl.Collator(undefined, {
-      usage: "sort",
-    });
 
     let items = Array.from(frag.querySelectorAll("richlistitem"));
 

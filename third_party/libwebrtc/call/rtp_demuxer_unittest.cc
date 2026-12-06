@@ -21,7 +21,6 @@
 #include "call/test/mock_rtp_packet_sink_interface.h"
 #include "modules/rtp_rtcp/source/rtp_header_extensions.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
-#include "rtc_base/checks.h"
 #include "rtc_base/numerics/safe_conversions.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
@@ -175,8 +174,6 @@ class RtpDemuxerTest : public ::testing::Test {
   std::set<RtpPacketSinkInterface*> sinks_to_tear_down_;
   uint16_t next_sequence_number_ = 1;
 };
-
-class RtpDemuxerDeathTest : public RtpDemuxerTest {};
 
 MATCHER_P(SamePacketAs, other, "") {
   return arg.Ssrc() == other.Ssrc() &&
@@ -1423,6 +1420,23 @@ TEST_F(RtpDemuxerTest, RemoveAllSinksClearsMatchAnySink) {
   EXPECT_FALSE(demuxer_.OnRtpPacket(*packet));
 }
 
+TEST_F(RtpDemuxerTest, RemoveSinkRemovesMatchAnySink) {
+  MockRtpPacketSink match_any_sink;
+  auto match_any_criteria = RtpDemuxerCriteria::MatchAny();
+  ASSERT_TRUE(AddSink(match_any_criteria, &match_any_sink));
+
+  EXPECT_TRUE(RemoveSink(&match_any_sink));
+  EXPECT_TRUE(demuxer_.IsEmpty());
+
+  auto packet = CreatePacketWithSsrc(123);
+  EXPECT_CALL(match_any_sink, OnRtpPacket(_)).Times(0);
+  EXPECT_FALSE(demuxer_.OnRtpPacket(*packet));
+
+  // Another sink can be added once the match-any sink is gone.
+  MockRtpPacketSink specific_sink;
+  EXPECT_TRUE(AddSinkOnlySsrc(123, &specific_sink));
+}
+
 TEST_F(RtpDemuxerTest, RemoveAllSinksClearsLearnedBindings) {
   const std::string mid = "v";
   const std::string rsid = "1";
@@ -1485,37 +1499,72 @@ TEST_F(RtpDemuxerTest, ResolveSinkReturnsCorrectSink) {
   EXPECT_EQ(demuxer_.ResolveSink(*unknown_packet), nullptr);
 }
 
-#if RTC_DCHECK_IS_ON && GTEST_HAS_DEATH_TEST && !defined(WEBRTC_ANDROID)
-
-TEST_F(RtpDemuxerDeathTest, MidMustNotExceedMaximumLength) {
+TEST_F(RtpDemuxerTest, MidMustNotExceedMaximumLength) {
   MockRtpPacketSink sink1;
   std::string mid1(BaseRtpStringExtension::kMaxValueSizeBytes + 1, 'a');
-  EXPECT_DEATH(AddSinkOnlyMid(mid1, &sink1), "");
+  EXPECT_FALSE(AddSinkOnlyMid(mid1, &sink1));
 }
 
-TEST_F(RtpDemuxerDeathTest, CriteriaMustBeNonEmpty) {
+TEST_F(RtpDemuxerTest, CriteriaMustBeNonEmpty) {
   MockRtpPacketSink sink;
   RtpDemuxerCriteria criteria;
-  EXPECT_DEATH(AddSink(criteria, &sink), "");
+  EXPECT_FALSE(AddSink(criteria, &sink));
 }
 
-TEST_F(RtpDemuxerDeathTest, RsidMustBeAlphaNumeric) {
+TEST_F(RtpDemuxerTest, RsidMustBeAlphaNumeric) {
   MockRtpPacketSink sink;
-  EXPECT_DEATH(AddSinkOnlyRsid("a_3", &sink), "");
+  EXPECT_FALSE(AddSinkOnlyRsid("a_3", &sink));
 }
 
-TEST_F(RtpDemuxerDeathTest, MidMustBeToken) {
+TEST_F(RtpDemuxerTest, MidMustBeToken) {
   MockRtpPacketSink sink;
-  EXPECT_DEATH(AddSinkOnlyMid("a(3)", &sink), "");
+  EXPECT_FALSE(AddSinkOnlyMid("a(3)", &sink));
 }
 
-TEST_F(RtpDemuxerDeathTest, RsidMustNotExceedMaximumLength) {
+TEST_F(RtpDemuxerTest, RsidMustNotExceedMaximumLength) {
   MockRtpPacketSink sink;
   std::string rsid(BaseRtpStringExtension::kMaxValueSizeBytes + 1, 'a');
-  EXPECT_DEATH(AddSinkOnlyRsid(rsid, &sink), "");
+  EXPECT_FALSE(AddSinkOnlyRsid(rsid, &sink));
 }
 
-#endif
+TEST_F(RtpDemuxerTest, CapsLatchedMidMappings) {
+  MockRtpPacketSink sink_mid_unused;
+  MockRtpPacketSink sink_mid_late;
+  MockRtpPacketSink sink_mid_other;
+  ASSERT_TRUE(AddSinkBothMidRsid("v", "r1", &sink_mid_unused));
+  ASSERT_TRUE(AddSinkOnlyMid("a", &sink_mid_other));
+  for (int i = 0; i < RtpDemuxer::kMaxSsrcBindings + 10; ++i) {
+    auto pkt = CreatePacketWithSsrcMid(1000 + i, "v");
+    EXPECT_EQ(demuxer_.ResolveSink(*pkt), nullptr);
+  }
+  EXPECT_TRUE(RemoveSink(&sink_mid_unused));
+  ASSERT_TRUE(AddSinkOnlyMid("v", &sink_mid_late));
+  EXPECT_EQ(demuxer_.ResolveSink(*CreatePacketWithSsrc(1000)), &sink_mid_late);
+  EXPECT_EQ(demuxer_.ResolveSink(
+                *CreatePacketWithSsrc(1000 + RtpDemuxer::kMaxSsrcBindings)),
+            nullptr);
+  // Existing latched SSRCs can still update their MID when at cap, and
+  // unlatched SSRCs still route when carrying an explicit MID extension.
+  EXPECT_EQ(demuxer_.ResolveSink(*CreatePacketWithSsrcMid(1000, "a")),
+            &sink_mid_other);
+  EXPECT_EQ(demuxer_.ResolveSink(*CreatePacketWithSsrc(1000)), &sink_mid_other);
+  EXPECT_EQ(demuxer_.ResolveSink(*CreatePacketWithSsrcMid(
+                1000 + RtpDemuxer::kMaxSsrcBindings, "a")),
+            &sink_mid_other);
+}
+
+TEST_F(RtpDemuxerTest, CapsLatchedRsidMappings) {
+  MockRtpPacketSink sink_rsid_late;
+  for (int i = 0; i < RtpDemuxer::kMaxSsrcBindings + 10; ++i) {
+    auto pkt = CreatePacketWithSsrcRsid(5000 + i, "unmatched");
+    EXPECT_EQ(demuxer_.ResolveSink(*pkt), nullptr);
+  }
+  ASSERT_TRUE(AddSinkOnlyRsid("unmatched", &sink_rsid_late));
+  EXPECT_EQ(demuxer_.ResolveSink(*CreatePacketWithSsrc(5000)), &sink_rsid_late);
+  EXPECT_EQ(demuxer_.ResolveSink(
+                *CreatePacketWithSsrc(5000 + RtpDemuxer::kMaxSsrcBindings)),
+            nullptr);
+}
 
 }  // namespace
 }  // namespace webrtc

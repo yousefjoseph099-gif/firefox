@@ -2,8 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-/* stylelint-disable stylelint-plugin-mozilla/use-design-tokens */
-
 .crossword {
   @include widget-base-style;
 
@@ -29,12 +27,6 @@
     min-inline-size: 0;
   }
 
-  h3 {
-    margin-block: 0;
-    font-weight: var(--font-weight);
-    font-size: var(--font-size-root);
-  }
-
   // moz-badge renders its visible content in shadow DOM, so it can only be
   // styled here via its token custom properties (padding/background) plus
   // inherited properties (text-transform). The green "filled" look normally
@@ -49,14 +41,20 @@
 
     --badge-padding-block: 1px;
     --badge-padding-inline: var(--space-small);
-    --badge-background-color-filled: var(--color-green-40);
+
+    @media (forced-colors: none) {
+      --badge-background-color-filled: var(--color-green-40);
+    }
     --badge-text-color: var(--badge-text-color-filled);
-    --badge-border-color: transparent;
+
+    @media (forced-colors: none) {
+      --badge-border-color: transparent;
+    }
   }
 }
 
 // Keep the badge readable in High Contrast Mode by using the system accent.
-@media (forced-colors: active) {
+@media (forced-colors) {
   .crossword-new-badge {
     --badge-background-color-filled: AccentColor;
   }

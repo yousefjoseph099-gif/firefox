@@ -175,11 +175,6 @@ clipboardTypes.forEach(function (clipboardType) {
     });
 
     add_task(function test_web_custom_format() {
-      // Web custom format clipboard support is not yet implemented on Android.
-      if (navigator.userAgent.includes("Android")) {
-        info("Skipping: Android does not yet support web custom formats");
-        return;
-      }
       let inputFormats = [
         "text/plain",
         "web text/plain",
@@ -333,23 +328,13 @@ clipboardTypes.forEach(function (clipboardType) {
   }
 });
 
-// Verify that web custom formats Firefox wrote are always readable through
-// the system-clipboard path regardless of
-// clipboard.readCustomFormatsFromClipboard.enabled. The pref only gates web
-// custom flavors written by other applications, and the gate detects "our
-// own write" via the clipboard cache's sequence number (which is populated
-// independently of widget.clipboard.use-cached-data.enabled). The in-process
-// cache is disabled here so reads exercise the system-clipboard path.
-// HeadlessClipboard doesn't support web custom formats, so this test
-// requires a real platform pasteboard.
-add_task(async function test_read_custom_formats_from_clipboard_pref() {
+// Verify that web custom formats Firefox wrote are readable through the
+// system-clipboard path. The in-process cache is disabled here so reads
+// exercise the system-clipboard path. HeadlessClipboard doesn't support web
+// custom formats, so this test requires a real platform pasteboard.
+add_task(async function test_read_custom_formats_from_clipboard() {
   if (SpecialPowers.isHeadless) {
     info("Skipping: HeadlessClipboard does not support web custom formats");
-    return;
-  }
-  // Web custom format clipboard support is not yet implemented on Android.
-  if (navigator.userAgent.includes("Android")) {
-    info("Skipping: Android does not yet support web custom formats");
     return;
   }
 
@@ -360,20 +345,14 @@ add_task(async function test_read_custom_formats_from_clipboard_pref() {
   let inputFormats = ["web text/plain"];
   writeMultipleDataToClipboard(inputFormats, clipboard.kGlobalClipboard);
 
-  for (let prefValue of [true, false]) {
-    await SpecialPowers.pushPrefEnv({
-      set: [["clipboard.readCustomFormatsFromClipboard.enabled", prefValue]],
-    });
-    let request = clipboard.getDataSnapshotSync(
-      ["application/x-moz-web-custom-format-map"],
-      clipboard.kGlobalClipboard
-    );
-    ok(
-      request.flavorList.includes("web text/plain"),
-      `Own web custom format should be exposed when pref is ${prefValue}`
-    );
-    await SpecialPowers.popPrefEnv();
-  }
+  let request = clipboard.getDataSnapshotSync(
+    ["application/x-moz-web-custom-format-map"],
+    clipboard.kGlobalClipboard
+  );
+  ok(
+    request.flavorList.includes("web text/plain"),
+    "Own web custom format should be exposed"
+  );
 
   await SpecialPowers.popPrefEnv();
 });
@@ -389,11 +368,6 @@ add_task(async function test_read_custom_formats_from_clipboard_pref() {
 add_task(async function test_web_custom_format_empty_payload() {
   if (SpecialPowers.isHeadless) {
     info("Skipping: HeadlessClipboard does not support web custom formats");
-    return;
-  }
-  // Web custom format clipboard support is not yet implemented on Android.
-  if (navigator.userAgent.includes("Android")) {
-    info("Skipping: Android does not yet support web custom formats");
     return;
   }
 
@@ -418,7 +392,12 @@ add_task(async function test_web_custom_format_empty_payload() {
   clipboard.setData(trans, null, clipboard.kGlobalClipboard);
 
   // XXX gtk doesn't preserve empty data through the clipboard, bug 1852983.
-  if (navigator.platform.includes("Linux")) {
+  // Android's navigator.platform also matches "Linux"; exclude it explicitly
+  // since Android's URI-backed ClipData preserves zero-length payloads.
+  if (
+    navigator.platform.includes("Linux") &&
+    !navigator.userAgent.includes("Android")
+  ) {
     todo_is(
       getClipboardData(flavor, clipboard.kGlobalClipboard),
       "",

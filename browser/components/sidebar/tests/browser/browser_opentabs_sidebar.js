@@ -12,13 +12,7 @@ add_setup(async () => {
 async function showOpenTabsPanel() {
   await SidebarTestUtils.showPanel(window, "viewOpenTabsSidebar");
   const { contentDocument } = SidebarController.browser;
-  const component = contentDocument.querySelector("sidebar-opentabs");
-  Assert.ok(component, "Open tabs panel element exists.");
-  Assert.ok(
-    BrowserTestUtils.isVisible(SidebarController.sidebarContainer),
-    "Open tabs panel is shown."
-  );
-  return component;
+  return contentDocument.querySelector("sidebar-opentabs");
 }
 
 function getTabList(component) {
@@ -61,6 +55,28 @@ add_task(async function test_opentabs_lists_current_window_tabs() {
 
   BrowserTestUtils.removeTab(tab1);
   BrowserTestUtils.removeTab(tab2);
+  SidebarTestUtils.closePanel(window);
+});
+
+add_task(async function test_opentabs_row_tooltip() {
+  const tab = await BrowserTestUtils.openNewForegroundTab(
+    gBrowser,
+    "data:text/html,<title>Tooltip Test</title>"
+  );
+  const url = tab.linkedBrowser.currentURI.spec;
+
+  const component = await showOpenTabsPanel();
+  const tabList = getTabList(component);
+  await waitForRowCount(tabList, getVisibleTabCount());
+
+  const row = [...tabList.rowEls].find(rowEl => rowEl.tabElement === tab);
+  await assertRowTooltip(
+    row,
+    `Tooltip Test\n${url}`,
+    "Tooltip shows the tab title and URL."
+  );
+
+  BrowserTestUtils.removeTab(tab);
   SidebarTestUtils.closePanel(window);
 });
 
@@ -323,11 +339,7 @@ add_task(async function test_multiple_windows_render_separate_cards() {
   SidebarTestUtils.closePanel(window);
 });
 
-add_task(async function test_nova_current_tab_marker() {
-  await SpecialPowers.pushPrefEnv({
-    set: [["browser.nova.enabled", true]],
-  });
-
+add_task(async function test_current_tab_marker() {
   const tabA = await BrowserTestUtils.openNewForegroundTab(
     gBrowser,
     "about:blank"
@@ -372,7 +384,6 @@ add_task(async function test_nova_current_tab_marker() {
   BrowserTestUtils.removeTab(tabA);
   BrowserTestUtils.removeTab(tabB);
   SidebarTestUtils.closePanel(window);
-  await SpecialPowers.popPrefEnv();
 });
 
 add_task(async function test_window_card_collapse_state_persists() {
@@ -481,7 +492,7 @@ add_task(async function test_window_close_drops_pref_entry() {
   await SpecialPowers.pushPrefEnv({ set: [[PREF, "{}"]] });
 
   const secondWin = await BrowserTestUtils.openNewBrowserWindow();
-  const secondWindowId = secondWin.__SSi;
+  const secondWindowId = SessionStore.getWindowId(secondWin);
   Assert.ok(secondWindowId, "Second window has a SessionStore id.");
 
   // Collapse the second window via the module and confirm the pref records it.
@@ -633,7 +644,7 @@ add_task(async function test_medium_view_shows_domain_and_time() {
     "Time is hidden when the panel is narrow."
   );
 
-  tabList.style.width = "370px";
+  tabList.style.width = "420px";
   await TestUtils.waitForCondition(
     () => BrowserTestUtils.isVisible(domain),
     "Domain becomes visible past the first breakpoint."
@@ -660,10 +671,6 @@ add_task(async function test_medium_view_shows_domain_and_time() {
 });
 
 add_task(async function test_pinned_tab_selected_marker() {
-  await SpecialPowers.pushPrefEnv({
-    set: [["browser.nova.enabled", true]],
-  });
-
   const nonPinnedTab = gBrowser.selectedTab;
   const tabA = await BrowserTestUtils.openNewForegroundTab(
     gBrowser,
@@ -725,14 +732,9 @@ add_task(async function test_pinned_tab_selected_marker() {
   BrowserTestUtils.removeTab(tabA);
   BrowserTestUtils.removeTab(tabB);
   SidebarTestUtils.closePanel(window);
-  await SpecialPowers.popPrefEnv();
 });
 
 add_task(async function test_inactive_window_deemphasizes_selected_border() {
-  await SpecialPowers.pushPrefEnv({
-    set: [["browser.nova.enabled", true]],
-  });
-
   const component = await showOpenTabsPanel();
   await BrowserTestUtils.waitForMutationCondition(
     component.shadowRoot,
@@ -790,7 +792,6 @@ add_task(async function test_inactive_window_deemphasizes_selected_border() {
 
   await BrowserTestUtils.closeWindow(secondWindow);
   SidebarTestUtils.closePanel(window);
-  await SpecialPowers.popPrefEnv();
 });
 
 add_task(async function test_context_menu_close_tab() {

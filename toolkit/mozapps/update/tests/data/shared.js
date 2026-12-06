@@ -17,9 +17,7 @@ const { XPCOMUtils } = ChromeUtils.importESModule(
 
 ChromeUtils.defineESModuleGetters(this, {
   UpdateUtils: "resource://gre/modules/UpdateUtils.sys.mjs",
-  ctypes: "resource://gre/modules/ctypes.sys.mjs",
-  TelemetryArchiveTesting:
-    "resource://testing-common/TelemetryArchiveTesting.sys.mjs",
+  ctypes: "moz-src:///toolkit/components/ctypes/ctypes.sys.mjs",
 });
 
 const PREF_APP_UPDATE_AUTO = "app.update.auto";
@@ -30,10 +28,12 @@ const PREF_APP_UPDATE_BACKGROUNDMAXERRORS = "app.update.backgroundMaxErrors";
 const PREF_APP_UPDATE_BADGEWAITTIME = "app.update.badgeWaitTime";
 const PREF_APP_UPDATE_BITS_ENABLED = "app.update.BITS.enabled";
 const PREF_APP_UPDATE_CANCELATIONS = "app.update.cancelations";
+const PREF_APP_UPDATE_CANCELATIONS_OSX = "app.update.cancelations.osx";
 const PREF_APP_UPDATE_CHANNEL = "app.update.channel";
 const PREF_APP_UPDATE_DOWNLOAD_MAXATTEMPTS = "app.update.download.maxAttempts";
 const PREF_APP_UPDATE_DOWNLOAD_ATTEMPTS = "app.update.download.attempts";
 const PREF_APP_UPDATE_DISABLEDFORTESTING = "app.update.disabledForTesting";
+const PREF_APP_UPDATE_ELEVATE_ATTEMPTS = "app.update.elevate.attempts";
 const PREF_APP_UPDATE_INTERVAL = "app.update.interval";
 const PREF_APP_UPDATE_LASTUPDATETIME =
   "app.update.lastUpdateTime.background-update-timer";
@@ -848,12 +848,7 @@ async function continueFileHandler(leafName) {
     }
     continueFile.append(leafName);
   } else {
-    continueFile = Services.dirsvc.get("CurWorkD", Ci.nsIFile);
-    let continuePath = REL_PATH_DATA + leafName;
-    let continuePathParts = continuePath.split("/");
-    for (let i = 0; i < continuePathParts.length; ++i) {
-      continueFile.append(continuePathParts[i]);
-    }
+    continueFile = getContinueFile(leafName);
   }
   if (continueFile.exists()) {
     logTestInfo(
@@ -887,27 +882,6 @@ async function continueFileHandler(leafName) {
         continueFile.path
     );
   });
-}
-
-async function waitForUpdatePing(archiveChecker, expectedProperties) {
-  // We cannot control when the ping will be generated/archived after we trigger
-  // an update, so let's make sure to have one before moving on with validation.
-  let updatePing;
-  await TestUtils.waitForCondition(
-    async function () {
-      // Check that the ping made it into the Telemetry archive.
-      // The test data is defined in ../data/sharedUpdateXML.js
-      updatePing = await archiveChecker.promiseFindPing(
-        "update",
-        expectedProperties
-      );
-      return !!updatePing;
-    },
-    "Wait for Update Ping to be generated",
-    500,
-    100
-  );
-  return updatePing;
 }
 
 /**

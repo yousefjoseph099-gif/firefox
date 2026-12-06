@@ -1,6 +1,5 @@
 #!/usr/bin/env python
 import json
-from collections import OrderedDict
 
 
 class Mod:
@@ -21,7 +20,7 @@ class Mod:
         Mod.active = None
 
 
-modules = OrderedDict()
+modules = {}
 
 # To add error code to your module, you need to do the following:
 #
@@ -123,7 +122,7 @@ def SUCCESS(code):
 # Errors is an ordered dictionary, so that we can recover the order in which
 # they were defined. This is important for determining which name is the
 # canonical name for an error code.
-errors = OrderedDict()
+errors = {}
 
 # Standard "it worked" return value
 errors["NS_OK"] = 0
@@ -207,6 +206,8 @@ with modules["BASE"]:
     #  For unichar streams
     errors["NS_BASE_STREAM_BAD_CONVERSION"] = FAILURE(6)
     errors["NS_BASE_STREAM_WOULD_BLOCK"] = FAILURE(7)
+    #  Stream ended before the expected amount of data was read
+    errors["NS_BASE_STREAM_INCOMPLETE"] = FAILURE(8)
 
 
 # =======================================================================
@@ -347,6 +348,10 @@ with modules["NETWORK"]:
     errors["NS_ERROR_NET_HTTP3_PROTOCOL_ERROR"] = FAILURE(84)
     # A timeout error code that can be used to cancel requests.
     errors["NS_ERROR_NET_TIMEOUT_EXTERNAL"] = FAILURE(85)
+    # An HTTP/2 or HTTP/3 session was closed without a clean shutdown (e.g. no
+    # GOAWAY) and no response bytes were received for the stream, so it is
+    # safe to retry on a new connection.
+    errors["NS_ERROR_NET_UNCLEAN_SHUTDOWN"] = FAILURE(101)
     # An error related to HTTPS-only mode
     errors["NS_ERROR_HTTPS_ONLY"] = FAILURE(86)
     # A WebSocket connection is failed.
@@ -361,6 +366,9 @@ with modules["NETWORK"]:
     # The user attempted basic HTTP authentication while
     # the basic_http_auth pref is disabled
     errors["NS_ERROR_BASIC_HTTP_AUTH_DISABLED"] = FAILURE(92)
+    # Every auth scheme offered by the server for this challenge is listed in
+    # network.http.auth.disabled-schemes
+    errors["NS_ERROR_HTTP_AUTH_SCHEME_DISABLED"] = FAILURE(102)
     errors["NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED"] = FAILURE(93)
     # Used to indicate cases where we need to fall back from HTTP/2
     # to HTTP/1.1.
@@ -373,6 +381,10 @@ with modules["NETWORK"]:
     # error means the connect itself never had a chance to succeed, so it
     # must not be routed through that (unrelated) content-permission flow.
     errors["NS_ERROR_OS_LOCAL_NETWORK_ACCESS_DENIED"] = FAILURE(95)
+    # The request body can only be sent once, so the request cannot be
+    # retried, resubmitted with credentials, or carried on a connection that
+    # would need its length up front.
+    errors["NS_ERROR_NET_BODY_NOT_REPLAYABLE"] = FAILURE(96)
 
     # XXX really need to better rationalize these error codes.  are consumers of
     # necko really expected to know how to discern the meaning of these??
@@ -460,6 +472,12 @@ with modules["NETWORK"]:
     # indicate that the authentication is finished and thus there's no need
     # to call getNextToken again.
     errors["NS_SUCCESS_AUTH_FINISHED"] = SUCCESS(40)
+
+    # This success code indicates that a send operation was successful, but the
+    # next one should wait until we are notified that sending can continue.
+    # This is similar in spirit to `NS_BASE_STREAM_WOULD_BLOCK`, except for the
+    # fact that the send actually succeeded and does not need to be retried.
+    errors["NS_SUCCESS_SENDING_PAUSED"] = SUCCESS(41)
 
     # These are really not "results", they're statuses, used by nsITransport and
     # friends.  This is abuse of nsresult, but we'll put up with it for now.
@@ -590,7 +608,6 @@ with modules["NETWORK"]:
 with modules["PLUGINS"]:
     errors["NS_ERROR_PLUGINS_PLUGINSNOTCHANGED"] = FAILURE(1000)
     errors["NS_ERROR_PLUGIN_DISABLED"] = FAILURE(1001)
-    errors["NS_ERROR_PLUGIN_BLOCKLISTED"] = FAILURE(1002)
     errors["NS_ERROR_PLUGIN_TIME_RANGE_NOT_SUPPORTED"] = FAILURE(1003)
     errors["NS_ERROR_PLUGIN_CLICKTOPLAY"] = FAILURE(1004)
 
@@ -929,6 +946,9 @@ with modules["SECURITY"]:
     errors["NS_ERROR_CSP_FORM_ACTION_VIOLATION"] = FAILURE(97)
     errors["NS_ERROR_CSP_FRAME_ANCESTOR_VIOLATION"] = FAILURE(98)
 
+    # Error code for Connection Allowlists
+    errors["NS_ERROR_CONNECTION_ALLOWLIST_VIOLATION"] = FAILURE(99)
+
     # Error code for Sub-Resource Integrity
     errors["NS_ERROR_SRI_CORRUPT"] = FAILURE(200)
     errors["NS_ERROR_SRI_NOT_ELIGIBLE"] = FAILURE(201)
@@ -1106,6 +1126,7 @@ with modules["DOM_INDEXEDDB"]:
     errors["NS_ERROR_DOM_INDEXEDDB_READ_ONLY_ERR"] = FAILURE(9)
     errors["NS_ERROR_DOM_INDEXEDDB_QUOTA_ERR"] = FAILURE(11)
     errors["NS_ERROR_DOM_INDEXEDDB_VERSION_ERR"] = FAILURE(12)
+    errors["NS_ERROR_DOM_INDEXEDDB_NOT_READABLE_ERR"] = FAILURE(13)
     errors["NS_ERROR_DOM_INDEXEDDB_KEY_ERR"] = FAILURE(1002)
     errors["NS_ERROR_DOM_INDEXEDDB_RENAME_OBJECT_STORE_ERR"] = FAILURE(1003)
     errors["NS_ERROR_DOM_INDEXEDDB_RENAME_INDEX_ERR"] = FAILURE(1004)

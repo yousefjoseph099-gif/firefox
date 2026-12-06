@@ -9,6 +9,7 @@ const { TelemetryTestUtils } = ChromeUtils.importESModule(
 );
 
 const SCALAR_NAME = "browser.ui.customized_widgets";
+let initialCounts;
 const bookmarksInfo = [
   {
     title: "firefox",
@@ -27,10 +28,7 @@ const bookmarksInfo = [
 // Setup.
 add_task(async function test_bookmarks_toolbar_telemetry() {
   await SpecialPowers.pushPrefEnv({
-    set: [
-      ["test.wait300msAfterTabSwitch", true],
-      ["browser.toolbars.bookmarks.visibility", "newtab"],
-    ],
+    set: [["browser.toolbars.bookmarks.visibility", "newtab"]],
   });
 
   // This is added during startup
@@ -44,6 +42,13 @@ add_task(async function test_bookmarks_toolbar_telemetry() {
     `Waiting for "bookmarks-bar_pinned_newtab" to appear in Telemetry snapshot`
   );
   ok(true, `"bookmarks-bar_pinned_newtab"=true found in Telemetry`);
+
+  // Keyed scalars aren't cleared between tests, so count from the values
+  // already recorded, e.g. by a previous run of this test.
+  initialCounts =
+    Services.telemetry.getSnapshotForKeyedScalars("main", false).parent[
+      SCALAR_NAME
+    ] ?? {};
 
   await changeToolbarVisibilityViaContextMenu("never");
   await assertUIChange(
@@ -119,6 +124,10 @@ add_task(async function test_bookmarks_toolbar_telemetry() {
   for (let win of extraWindows) {
     await BrowserTestUtils.closeWindow(win);
   }
+
+  // Popping the pref env doesn't update the toolbar state that
+  // BrowserUsageTelemetry remembers, so restore it through the UI.
+  await changeToolbarVisibilityViaContextMenu("newtab");
 });
 
 async function changeToolbarVisibilityViaContextMenu(nextState) {
@@ -144,6 +153,7 @@ async function changeToolbarVisibilityViaContextMenu(nextState) {
 }
 
 async function assertUIChange(key, value) {
+  value += initialCounts[key] ?? 0;
   await TestUtils.waitForCondition(
     () => keyedScalarExists(SCALAR_NAME, key, value),
     `Waiting for ${key} to appear in Telemetry snapshot`

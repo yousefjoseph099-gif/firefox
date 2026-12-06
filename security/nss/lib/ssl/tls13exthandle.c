@@ -84,8 +84,7 @@ tls13_SizeOfKeyShareEntry(const sslEphemeralKeyPair *keyPair)
 
     if (keyPair->kemKeys) {
         PORT_Assert(!keyPair->kemCt);
-        PORT_Assert(keyPair->group->name == ssl_grp_kem_xyber768d00 ||
-                    keyPair->group->name == ssl_grp_kem_mlkem768x25519 ||
+        PORT_Assert(keyPair->group->name == ssl_grp_kem_mlkem768x25519 ||
                     keyPair->group->name == ssl_grp_kem_secp256r1mlkem768 ||
                     keyPair->group->name == ssl_grp_kem_secp384r1mlkem1024 ||
                     keyPair->group->name == ssl_grp_kem_mlkem1024);
@@ -93,8 +92,7 @@ tls13_SizeOfKeyShareEntry(const sslEphemeralKeyPair *keyPair)
     }
     if (keyPair->kemCt) {
         PORT_Assert(!keyPair->kemKeys);
-        PORT_Assert(keyPair->group->name == ssl_grp_kem_xyber768d00 ||
-                    keyPair->group->name == ssl_grp_kem_mlkem768x25519 ||
+        PORT_Assert(keyPair->group->name == ssl_grp_kem_mlkem768x25519 ||
                     keyPair->group->name == ssl_grp_kem_secp256r1mlkem768 ||
                     keyPair->group->name == ssl_grp_kem_secp384r1mlkem1024 ||
                     keyPair->group->name == ssl_grp_kem_mlkem1024);
@@ -107,8 +105,7 @@ tls13_SizeOfKeyShareEntry(const sslEphemeralKeyPair *keyPair)
 static SECStatus
 tls13_WriteHybridECCKeyFirst(sslBuffer *buf, sslEphemeralKeyPair *keyPair)
 {
-    PORT_Assert(keyPair->group->name == ssl_grp_kem_xyber768d00 ||
-                keyPair->group->name == ssl_grp_kem_secp256r1mlkem768 ||
+    PORT_Assert(keyPair->group->name == ssl_grp_kem_secp256r1mlkem768 ||
                 keyPair->group->name == ssl_grp_kem_secp384r1mlkem1024);
     PORT_Assert(keyPair->keys->pubKey->keyType == ecKey);
 
@@ -227,7 +224,6 @@ tls13_EncodeKeyShareEntry(sslBuffer *buf, sslEphemeralKeyPair *keyPair)
             break;
         case ssl_grp_kem_secp256r1mlkem768:
         case ssl_grp_kem_secp384r1mlkem1024:
-        case ssl_grp_kem_xyber768d00:
             rv = tls13_WriteHybridECCKeyFirst(buf, keyPair);
             break;
         case ssl_grp_kem_mlkem1024:
@@ -770,7 +766,9 @@ tls13_ServerHandlePreSharedKeyXtn(const sslSocket *ss, TLSExtensionData *xtnData
         }
 
         if (!numBinders) {
-            xtnData->pskBinder = binder;
+            xtnData->msg.pskBinder.type = binder.type;
+            xtnData->msg.pskBinder.data = binder.data;
+            xtnData->msg.pskBinder.len = binder.len;
         }
         ++numBinders;
     }
@@ -1135,13 +1133,13 @@ tls13_ServerHandleCookieXtn(const sslSocket *ss, TLSExtensionData *xtnData,
     SSL_TRC(3, ("%d: TLS13[%d]: handle cookie extension",
                 SSL_GETPID(), ss->fd));
 
-    rv = ssl3_ExtConsumeHandshakeVariable(ss, &xtnData->cookie, 2,
+    rv = ssl3_ExtConsumeHandshakeVariable(ss, &xtnData->msg.cookie, 2,
                                           &data->data, &data->len);
     if (rv != SECSuccess) {
         return SECFailure;
     }
 
-    if (xtnData->cookie.len == 0) {
+    if (xtnData->msg.cookie.len == 0) {
         PORT_SetError(SSL_ERROR_RX_MALFORMED_CLIENT_HELLO);
         return SECFailure;
     }
@@ -1250,11 +1248,11 @@ tls13_ServerHandlePskModesXtn(const sslSocket *ss, TLSExtensionData *xtnData,
     /* IMPORTANT: We aren't copying these values, just setting pointers.
      * They will only be valid as long as the ClientHello is in memory. */
     rv = ssl3_ExtConsumeHandshakeVariable(ss,
-                                          &xtnData->psk_ke_modes, 1,
+                                          &xtnData->msg.psk_ke_modes, 1,
                                           &data->data, &data->len);
     if (rv != SECSuccess)
         return rv;
-    if (!xtnData->psk_ke_modes.len || data->len) {
+    if (!xtnData->msg.psk_ke_modes.len || data->len) {
         PORT_SetError(SSL_ERROR_MALFORMED_PSK_KEY_EXCHANGE_MODES);
         return SECFailure;
     }
@@ -1380,10 +1378,10 @@ tls13_ServerSendHrrCookieXtn(const sslSocket *ss, TLSExtensionData *xtnData,
     SECStatus rv;
 
     PORT_Assert(ss->version >= SSL_LIBRARY_VERSION_TLS_1_3);
-    PORT_Assert(xtnData->cookie.len > 0);
+    PORT_Assert(xtnData->msg.cookie.len > 0);
 
     rv = sslBuffer_AppendVariable(buf,
-                                  xtnData->cookie.data, xtnData->cookie.len, 2);
+                                  xtnData->msg.cookie.data, xtnData->msg.cookie.len, 2);
     if (rv != SECSuccess) {
         return SECFailure;
     }
@@ -1418,7 +1416,7 @@ tls13_ClientHandleHrrEchXtn(const sslSocket *ss, TLSExtensionData *xtnData,
     if (!xtnData->ech) {
         return SECFailure;
     }
-    xtnData->ech->hrrConfirmation = data->data;
+    xtnData->msg.echHrrConfirmation = data->data;
     return SECSuccess;
 }
 
@@ -1502,7 +1500,7 @@ tls13_ClientSendDelegatedCredentialsXtn(const sslSocket *ss,
      * schemes. */
     SSLSignatureScheme filtered[MAX_SIGNATURE_SCHEMES] = { 0 };
     unsigned int filteredCount = 0;
-    SECStatus rv = ssl3_FilterSigAlgs(ss, ss->vrange.max,
+    SECStatus rv = ssl3_FilterSigAlgs(ss, ss->vrange.max, ss->vrange.max,
                                       PR_TRUE /* disableRsae */,
                                       PR_FALSE /* forCert */,
                                       MAX_SIGNATURE_SCHEMES,
@@ -1850,7 +1848,7 @@ tls13_ServerHandleOuterEchXtn(const sslSocket *ss, TLSExtensionData *xtnData,
     }
 
     /* payload, which must be final and non-empty. */
-    xtnData->ech->payloadStart = data->data + 2; /* Move past length */
+    xtnData->msg.echPayloadStart = data->data + 2; /* Move past length */
     rv = ssl3_ExtConsumeHandshakeVariable(ss, &encryptedCh, 2,
                                           &data->data, &data->len);
     if (rv != SECSuccess) {

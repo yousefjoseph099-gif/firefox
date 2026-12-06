@@ -44,7 +44,7 @@ export default [
   ...(await convertConfigurationFile("accessible/tests/mochitest")),
   ...(await convertConfigurationFile("browser")),
   ...(await convertConfigurationFile(
-    "browser/base/content/test/webextensions"
+    "browser/base/content/test/browser-webextensions"
   )),
   ...(await convertConfigurationFile("browser/components")),
   ...(await convertConfigurationFile(
@@ -170,7 +170,6 @@ export default [
     "toolkit/components/extensions/test/xpcshell/webidl-api"
   )),
   ...(await convertConfigurationFile("toolkit/components/narrate")),
-  ...(await convertConfigurationFile("toolkit/components/normandy/test")),
   ...(await convertConfigurationFile(
     "toolkit/components/passwordmgr/test/browser"
   )),

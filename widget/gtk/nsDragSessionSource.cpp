@@ -8,39 +8,36 @@
 #include <gtk/gtk.h>
 
 #include "GRefPtr.h"
+#include "ScreenHelperGTK.h"
+#include "gfxPlatform.h"
 #include "mozilla/Logging.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_widget.h"
 #include "mozilla/WidgetUtilsGtk.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/gfx/2D.h"
+#include "mozilla/widget/nsGtkHtmlUtils.h"
 #include "nsAppShell.h"
 #include "nsArrayUtils.h"
 #include "nsCRT.h"
 #include "nsComponentManagerUtils.h"
-#include "nsICookieJarSettings.h"
-#include "nsIFileURL.h"
-#include "nsIIOService.h"
-#include "nsISupportsPrimitives.h"
-#include "nsNetUtil.h"
-#include "nsPrimitiveHelpers.h"
-#include "nsSystemInfo.h"
-#include "nsWidgetsCID.h"
-#include "nsWindow.h"
-#ifdef MOZ_X11
-#  include "gfxXlibSurface.h"
-#endif
-#include "ScreenHelperGTK.h"
-#include "gfxPlatform.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/widget/nsGtkHtmlUtils.h"
 #include "nsDirectoryServiceDefs.h"
 #include "nsEscape.h"
 #include "nsGtkUtils.h"
 #include "nsIContent.h"
+#include "nsICookieJarSettings.h"
+#include "nsIFileURL.h"
+#include "nsIIOService.h"
+#include "nsISupportsPrimitives.h"
 #include "nsImageToPixbuf.h"
+#include "nsNetUtil.h"
 #include "nsPresContext.h"
+#include "nsPrimitiveHelpers.h"
 #include "nsStringStream.h"
+#include "nsSystemInfo.h"
+#include "nsWidgetsCID.h"
+#include "nsWindow.h"
 
 using namespace mozilla;
 using namespace mozilla::widget;
@@ -103,7 +100,7 @@ static constexpr nsLiteralString kDisallowedExportedSchemes[] = {
     u"chrome"_ns,         u"imap"_ns,        u"javascript"_ns,
     u"mailbox"_ns,        u"news"_ns,        u"page-icon"_ns,
     u"resource"_ns,       u"view-source"_ns, u"moz-extension"_ns,
-    u"moz-page-thumb"_ns,
+    u"moz-page-thumb"_ns, u"x-moz-ews"_ns,
 };
 
 // See https://docs.gtk.org/gtk3/enum.DragResult.html
@@ -325,7 +322,13 @@ nsresult nsDragSessionSource::InvokeDragSessionImpl(
   if (!aArrayTransferables) return NS_ERROR_INVALID_ARG;
   mSourceDataItems = aArrayTransferables;
 
-  GdkDevice* device = widget::GdkGetPointer();
+  // Use the device that pressed the button, which GTK also drags with.
+  //
+  // With several seats, another seat's pointer may not be over any of our
+  // windows, so asking it for the origin window would fail the drag.
+  GdkEvent* existingEvent = widget::GetLastPointerDownEvent();
+  GdkDevice* device = existingEvent ? gdk_event_get_device(existingEvent)
+                                    : widget::GdkGetPointer();
   GdkWindow* originGdkWindow = nullptr;
   if (widget::GdkIsWaylandDisplay() || widget::IsXWaylandProtocol()) {
     originGdkWindow =
@@ -361,7 +364,6 @@ nsresult nsDragSessionSource::InvokeDragSessionImpl(
   if (aActionType & nsIDragService::DRAGDROP_ACTION_LINK)
     action = (GdkDragAction)(action | GDK_ACTION_LINK);
 
-  GdkEvent* existingEvent = widget::GetLastPointerDownEvent();
   GdkEvent fakeEvent;
   if (!existingEvent) {
     memset(&fakeEvent, 0, sizeof(GdkEvent));
@@ -382,34 +384,32 @@ nsresult nsDragSessionSource::InvokeDragSessionImpl(
   GdkDragContext* context = gtk_drag_begin_with_coordinates(
       mHiddenWidget, sourceList, action, 1,
       existingEvent ? existingEvent : &fakeEvent, -1, -1);
+  gtk_target_list_unref(sourceList);
+  if (!context) {
+    LOGDRAGSERVICE("  gtk_drag_begin_with_coordinates() failed");
+    return NS_ERROR_FAILURE;
+  }
 
+  mSourceDragContext = context;
   if (originGdkWindow) {
     mSourceWindow = nsWindow::GetWindow(originGdkWindow);
     if (mSourceWindow) {
-      mSourceWindow->SetDragSource(context);
+      mSourceWindow->SetIsDragSource(true);
     }
   }
 
   LOGDRAGSERVICE("  GdkDragContext [%p] nsWindow [%p]", context,
                  mSourceWindow.get());
 
-  nsresult rv;
-  if (context) {
-    sGrabWidget = gtk_window_group_get_current_grab(window_group);
-    if (sGrabWidget) {
-      g_object_ref(sGrabWidget);
-      g_signal_connect(sGrabWidget, "event-after",
-                       G_CALLBACK(OnSourceGrabEventAfter), this);
-    }
-    mEndDragPoint = LayoutDeviceIntPoint(-1, -1);
-    rv = NS_OK;
-  } else {
-    rv = NS_ERROR_FAILURE;
+  sGrabWidget = gtk_window_group_get_current_grab(window_group);
+  if (sGrabWidget) {
+    g_object_ref(sGrabWidget);
+    g_signal_connect(sGrabWidget, "event-after",
+                     G_CALLBACK(OnSourceGrabEventAfter), this);
   }
+  mEndDragPoint = LayoutDeviceIntPoint(-1, -1);
 
-  gtk_target_list_unref(sourceList);
-
-  return rv;
+  return NS_OK;
 }
 
 nsresult nsDragSessionSource::EndDragSessionImpl(bool aDoneDrag,
@@ -442,11 +442,58 @@ nsresult nsDragSessionSource::EndDragSessionImpl(bool aDoneDrag,
 
   // We're done with the drag context.
   if (mSourceWindow) {
-    mSourceWindow->SetDragSource(nullptr);
+    mSourceWindow->SetIsDragSource(false);
     mSourceWindow = nullptr;
   }
 
-  return nsDragSession::EndDragSessionImpl(aDoneDrag, aKeyModifiers);
+  nsresult rv = nsDragSession::EndDragSessionImpl(aDoneDrag, aKeyModifiers);
+
+  // Ending the session mid-drag must end the GTK drag too.
+  //
+  // This must come after the base class ended the session: gtk_drag_cancel()
+  // runs SourceEndDragSession() synchronously, which would otherwise take this
+  // for a user cancel and report that in dragend.
+  if (mGtkSourceEnding) {
+    mSourceDragContext = nullptr;
+  } else if (mSourceDragContext) {
+    LOGDRAGSERVICE("  GTK drag is still running, cancel it");
+    // Nothing may read the drag data once the session has ended, so release
+    // it before cancelling the GTK drag.
+    mSourceDataItems = nullptr;
+    CancelGtkDrag();
+  }
+
+  return rv;
+}
+
+void nsDragSessionSource::CancelGtkDrag() {
+  RefPtr<GdkDragContext> context = std::move(mSourceDragContext);
+  if (!context) {
+    return;
+  }
+  // TODO(bug 1979296): Remove the dlsym once we require GTK 3.16.
+  static auto sGtkDragCancel =
+      (void (*)(GdkDragContext*))dlsym(RTLD_DEFAULT, "gtk_drag_cancel");
+  if (sGtkDragCancel) {
+    sGtkDragCancel(context);
+  }
+}
+
+/* static */
+already_AddRefed<nsDragSessionSource> nsDragSessionSource::GetForSourceWindow(
+    nsWindow* aWindow) {
+  RefPtr<nsDragService> dragService = nsDragService::GetInstance();
+  if (!dragService) {
+    return nullptr;
+  }
+  // Every parent-process session of the GTK drag service is one of ours.
+  RefPtr<nsDragSessionSource> session = static_cast<nsDragSessionSource*>(
+      dragService->GetCurrentSession(aWindow));
+  if (!session || !session->mSourceDragContext ||
+      session->mSourceWindow != aWindow) {
+    return nullptr;
+  }
+  return session.forget();
 }
 
 void nsDragSessionSource::EndDragSessionMainThread() {
@@ -485,12 +532,11 @@ void nsDragSessionSource::SourceEndDragSession(GdkDragContext* aContext,
   LOGDRAGSERVICE("SourceEndDragSession(%p) result %s\n", aContext,
                  kGtkDragResults[aResult]);
 
-  // GTK drops its last reference right after drag-end, so reset ours now.
-  //
-  // Clearing only from EndDragSessionImpl is not enough (bug 2058661): that
-  // runs from an async runnable, by which point the pointer already dangles.
+  // The GTK drag is over, so there is nothing left to cancel. Don't wait for
+  // EndDragSessionImpl(), which runs from an async runnable (bug 2058661).
+  mSourceDragContext = nullptr;
   if (mSourceWindow) {
-    mSourceWindow->SetDragSource(nullptr);
+    mSourceWindow->SetIsDragSource(false);
   }
 
   mSourceDataItems = nullptr;
@@ -500,21 +546,44 @@ void nsDragSessionSource::SourceEndDragSession(GdkDragContext* aContext,
 
   if (!mDoingDrag || mDragTaskSourceFinished) return;
 
-  if (mEndDragPoint.x < 0) {
-    gint x, y;
-    GdkDisplay* display = gdk_display_get_default();
-    GdkScreen* screen = gdk_display_get_default_screen(display);
-    GtkWindow* window = GetGtkWindow(mSourceDocument);
-    GdkWindow* gdkWindow = window ? gtk_widget_get_window(GTK_WIDGET(window))
-                                  : gdk_screen_get_root_window(screen);
-    if (!gdkWindow) {
-      return;
+  if (mEndDragPoint == LayoutDeviceIntPoint(-1, -1)) {
+    // Nothing took the drop, so no drag-drop signal set the end point.
+    //
+    // The end point is client-relative, while the positions available here are
+    // relative to the outer window, whose origin is the decoration corner, so
+    // both branches subtract the margin between the two.
+    auto margin = mSourceWindow ? mSourceWindow->GetClientOffset()
+                                : LayoutDeviceIntPoint();
+    if (GdkIsWaylandDisplay() && !mDragIsOverSourceWindow) {
+      // On Wayland gdk_window_get_device_position() doesn't handle a pointer
+      // outside the window correctly. Only inside versus outside matters
+      // here, so report a point outside (bug 2073336).
+      SetDragEndPoint(LayoutDeviceIntPoint(-100, -100) - margin);
+      LOGDRAGSERVICE("  drag end point outside the window %d %d",
+                     (int)mEndDragPoint.x, (int)mEndDragPoint.y);
+    } else {
+      gint x, y;
+      GdkDisplay* display = gdk_display_get_default();
+      GdkScreen* screen = gdk_display_get_default_screen(display);
+      GtkWindow* window = GetGtkWindow(mSourceDocument);
+      GdkWindow* gdkWindow = window ? gtk_widget_get_window(GTK_WIDGET(window))
+                                    : gdk_screen_get_root_window(screen);
+      if (!gdkWindow) {
+        return;
+      }
+      gdk_window_get_device_position(
+          gdkWindow, gdk_drag_context_get_device(aContext), &x, &y, nullptr);
+      gint scale = gdk_window_get_scale_factor(gdkWindow);
+      auto point = LayoutDeviceIntPoint(x * scale, y * scale);
+      if (window) {
+        // Skipped when we fell back to the root window above, where the
+        // position is relative to the screen and no margin applies.
+        point -= margin;
+      }
+      SetDragEndPoint(point);
+      LOGDRAGSERVICE("  guess drag end point %d %d (over source window %d)\n",
+                     (int)point.x, (int)point.y, mDragIsOverSourceWindow);
     }
-    gdk_window_get_device_position(
-        gdkWindow, gdk_drag_context_get_device(aContext), &x, &y, nullptr);
-    gint scale = gdk_window_get_scale_factor(gdkWindow);
-    SetDragEndPoint(x * scale, y * scale);
-    LOGDRAGSERVICE("  guess drag end point %d %d\n", x * scale, y * scale);
   }
 
   uint32_t dropEffect;

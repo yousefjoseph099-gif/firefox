@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "api/scoped_refptr.h"
 #include "api/video/video_common.h"
 #include "modules/desktop_capture/desktop_capture_types.h"
@@ -125,6 +126,7 @@ class SharedScreenCastStreamPrivate {
     shared_memory_factory_ = std::move(shared_memory_factory);
   }
   void StopScreenCastStream();
+  void ClearRenegotiateEventForTest();
   std::unique_ptr<SharedDesktopFrame> CaptureFrame();
   std::unique_ptr<MouseCursor> CaptureCursor();
   DesktopVector CaptureCursorPosition();
@@ -132,6 +134,11 @@ class SharedScreenCastStreamPrivate {
  private:
   // Stops the streams and cleans up any in-use elements.
   void StopAndCleanupStream();
+  bool HasDmaBufSupport() const {
+    return egl_dmabuf_ && pw_client_version_ >= kDmaBufModifierMinVersion &&
+           pw_server_version_ >= kDmaBufModifierMinVersion;
+  }
+  std::vector<const spa_pod*> BuildFormatParams(SpaPodDynamicBuilder& builder);
 
   SharedScreenCastStream::Observer* observer_ = nullptr;
 
@@ -159,12 +166,95 @@ class SharedScreenCastStreamPrivate {
   std::unique_ptr<SharedMemoryFactory> shared_memory_factory_;
 
   // PipeWire types
+  // Encapsulates the PipeWire thread loop and its associated context, core, and
+  // stream. Each SharedScreenCastStream owns its own PipeWireThreadLoop instance
+  // to provide isolation for multi-display capture.
+  struct PipeWireThreadLoop {
+    static std::unique_ptr<PipeWireThreadLoop> Create(
+        uint32_t stream_node_id) {
+      std::string loop_name =
+          absl::StrCat("pipewire-main-loop-", stream_node_id);
+      struct pw_thread_loop* main_loop =
+          pw_thread_loop_new(loop_name.c_str(), nullptr);
+      if (!main_loop) {
+        RTC_LOG(LS_ERROR) << "Failed to create PipeWire main loop";
+        return nullptr;
+      }
+
+      struct pw_context* context =
+          pw_context_new(pw_thread_loop_get_loop(main_loop), nullptr, 0);
+      if (!context) {
+        pw_thread_loop_destroy(main_loop);
+        RTC_LOG(LS_ERROR) << "Failed to create PipeWire context";
+        return nullptr;
+      }
+
+      if (pw_thread_loop_start(main_loop) < 0) {
+        pw_context_destroy(context);
+        pw_thread_loop_destroy(main_loop);
+        RTC_LOG(LS_ERROR) << "Failed to start main PipeWire loop";
+        return nullptr;
+      }
+
+      return std::make_unique<PipeWireThreadLoop>(main_loop, context);
+    }
+
+    PipeWireThreadLoop(struct pw_thread_loop* main_loop,
+                       struct pw_context* context)
+        : main_loop(main_loop), context(context) {
+      RTC_CHECK(main_loop);
+      RTC_CHECK(context);
+    }
+
+    PipeWireThreadLoop(const PipeWireThreadLoop&) = delete;
+    PipeWireThreadLoop(PipeWireThreadLoop&&) = delete;
+    PipeWireThreadLoop& operator=(const PipeWireThreadLoop&) = delete;
+    PipeWireThreadLoop& operator=(PipeWireThreadLoop&&) = delete;
+
+    ~PipeWireThreadLoop() {
+      pw_thread_loop_stop(main_loop);
+
+      // The stream must be destroyed before `renegotiate`, since an in-flight
+      // OnStreamProcess() may still signal `renegotiate` until the stream is
+      // disconnected from PipeWire's data loop.
+      DestroyStream();
+
+      if (renegotiate) {
+        pw_loop_destroy_source(pw_thread_loop_get_loop(main_loop), renegotiate);
+        renegotiate = nullptr;
+      }
+
+      if (core) {
+        pw_core_disconnect(core);
+      }
+
+      pw_context_destroy(context);
+      pw_thread_loop_destroy(main_loop);
+    }
+
+    // Disconnects and destroys `stream`, if any. OnStreamProcess() runs on
+    // PipeWire's data loop thread rather than on `main_loop`, so stopping
+    // `main_loop` does not stop it. pw_stream_disconnect() removes the stream
+    // from the data loop and blocks until any in-flight OnStreamProcess() call
+    // has returned.
+    void DestroyStream() {
+      if (!stream) {
+        return;
+      }
+      pw_stream_disconnect(stream);
+      pw_stream_destroy(stream);
+      stream = nullptr;
+    }
+
+    struct pw_thread_loop* const main_loop;
+    struct pw_context* const context;
+    struct pw_core* core = nullptr;
+    struct pw_stream* stream = nullptr;
+    struct spa_source* renegotiate = nullptr;
+  };
+
   std::unique_ptr<PipeWireInitializer> pw_initializer_;
-  struct pw_context* pw_context_ = nullptr;
-  struct pw_core* pw_core_ = nullptr;
-  struct pw_stream* pw_stream_ = nullptr;
-  struct pw_thread_loop* pw_main_loop_ = nullptr;
-  struct spa_source* renegotiate_ = nullptr;
+  std::unique_ptr<PipeWireThreadLoop> pw_;
 
   spa_hook spa_core_listener_;
   spa_hook spa_stream_listener_;
@@ -177,11 +267,12 @@ class SharedScreenCastStreamPrivate {
   // Version of the library used to run our code
   PipeWireVersion pw_client_version_;
 
+  Mutex params_lock_;
   // Resolution parameters.
-  uint32_t width_ = 0;
-  uint32_t height_ = 0;
+  uint32_t width_ RTC_GUARDED_BY(&params_lock_) = 0;
+  uint32_t height_ RTC_GUARDED_BY(&params_lock_) = 0;
   // Frame rate.
-  uint32_t frame_rate_ = 60;
+  uint32_t frame_rate_ RTC_GUARDED_BY(&params_lock_) = 60;
 
   bool use_damage_region_ = true;
 
@@ -241,7 +332,7 @@ void SharedScreenCastStreamPrivate::OnCoreError(void* data,
   RTC_DCHECK(stream);
 
   RTC_LOG(LS_ERROR) << "PipeWire remote error: " << message;
-  pw_thread_loop_signal(stream->pw_main_loop_, false);
+  pw_thread_loop_signal(stream->pw_->main_loop, false);
 }
 
 void SharedScreenCastStreamPrivate::OnCoreInfo(void* data,
@@ -263,7 +354,7 @@ void SharedScreenCastStreamPrivate::OnCoreDone(void* data,
   RTC_DCHECK(stream);
 
   if (id == PW_ID_CORE && stream->server_version_sync_ == seq) {
-    pw_thread_loop_signal(stream->pw_main_loop_, false);
+    pw_thread_loop_signal(stream->pw_->main_loop, false);
   }
 }
 
@@ -371,7 +462,7 @@ void SharedScreenCastStreamPrivate::OnStreamParamChanged(
        << that->spa_video_format_.size.height << "\n";
     sb << "    Framerate: " << that->spa_video_format_.framerate.num << "/"
        << that->spa_video_format_.framerate.denom;
-    RTC_LOG(LS_INFO) << sb.str();
+    RTC_LOG(LS_INFO) << sb.Release();
   }
 
   const int buffer_types = has_modifier && mozilla::gfx::IsDMABufEnabled()
@@ -407,7 +498,7 @@ void SharedScreenCastStreamPrivate::OnStreamParamChanged(
           sizeof(struct spa_meta_region) * 1,
           sizeof(struct spa_meta_region) * kVideoDamageRegionCount))));
 
-  pw_stream_update_params(that->pw_stream_, params.data(), params.size());
+  pw_stream_update_params(that->pw_->stream, params.data(), params.size());
 }
 
 // static
@@ -419,13 +510,13 @@ void SharedScreenCastStreamPrivate::OnStreamProcess(void* data) {
   struct pw_buffer* next_buffer;
   struct pw_buffer* buffer = nullptr;
 
-  next_buffer = pw_stream_dequeue_buffer(that->pw_stream_);
+  next_buffer = pw_stream_dequeue_buffer(that->pw_->stream);
   while (next_buffer) {
     buffer = next_buffer;
-    next_buffer = pw_stream_dequeue_buffer(that->pw_stream_);
+    next_buffer = pw_stream_dequeue_buffer(that->pw_->stream);
 
     if (next_buffer) {
-      pw_stream_queue_buffer(that->pw_stream_, buffer);
+      pw_stream_queue_buffer(that->pw_->stream, buffer);
     }
   }
 
@@ -442,13 +533,39 @@ void SharedScreenCastStreamPrivate::OnStreamProcess(void* data) {
       that->observer_->OnBufferCorruptedMetadata();
     }
     // Queue buffer for reuse; it will not be processed further.
-    pw_stream_queue_buffer(that->pw_stream_, buffer);
+    pw_stream_queue_buffer(that->pw_->stream, buffer);
     return;
   }
 
   that->ProcessBuffer(buffer);
 
-  pw_stream_queue_buffer(that->pw_stream_, buffer);
+  pw_stream_queue_buffer(that->pw_->stream, buffer);
+}
+
+std::vector<const spa_pod*> SharedScreenCastStreamPrivate::BuildFormatParams(
+    SpaPodDynamicBuilder& builder) {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t frame_rate_fps = 0;
+  {
+    MutexLock params_lock(&params_lock_);
+    width = width_;
+    height = height_;
+    frame_rate_fps = frame_rate_;
+  }
+
+  std::vector<const spa_pod*> params;
+  struct spa_rectangle resolution = SPA_RECTANGLE(width, height);
+  struct spa_fraction frame_rate = SPA_FRACTION(frame_rate_fps, 1);
+  if (HasDmaBufSupport()) {
+    BuildFullFormat(builder.get(), egl_dmabuf_->GetRenderDevice(),
+                    width && height ? &resolution : nullptr, &frame_rate,
+                    params);
+  } else {
+    BuildBaseFormat(builder.get(), width && height ? &resolution : nullptr,
+                    &frame_rate, params);
+  }
+  return params;
 }
 
 void SharedScreenCastStreamPrivate::OnRenegotiateFormat(void* data, uint64_t) {
@@ -457,21 +574,11 @@ void SharedScreenCastStreamPrivate::OnRenegotiateFormat(void* data, uint64_t) {
   RTC_DCHECK(that);
 
   {
-    PipeWireThreadLoopLock thread_loop_lock(that->pw_main_loop_);
+    PipeWireThreadLoopLock thread_loop_lock(that->pw_->main_loop);
 
-    uint8_t buffer[4096] = {};
-    spa_pod_builder builder =
-        spa_pod_builder{.data = buffer, .size = sizeof(buffer)};
-
-    std::vector<const spa_pod*> params;
-    struct spa_rectangle resolution =
-        SPA_RECTANGLE(that->width_, that->height_);
-    struct spa_fraction frame_rate = SPA_FRACTION(that->frame_rate_, 1);
-    BuildFullFormat(&builder, that->egl_dmabuf_->GetRenderDevice(),
-                    that->width_ && that->height_ ? &resolution : nullptr,
-                    &frame_rate, params);
-
-    pw_stream_update_params(that->pw_stream_, params.data(), params.size());
+    SpaPodDynamicBuilder builder;
+    std::vector<const spa_pod*> params = that->BuildFormatParams(builder);
+    pw_stream_update_params(that->pw_->stream, params.data(), params.size());
   }
 }
 
@@ -493,8 +600,11 @@ bool SharedScreenCastStreamPrivate::StartScreenCastStream(
     uint32_t height,
     bool is_cursor_embedded,
     DesktopCapturer::Callback* callback) {
-  width_ = width;
-  height_ = height;
+  if (width && height) {
+    MutexLock params_lock(&params_lock_);
+    width_ = width;
+    height_ = height;
+  }
   callback_ = callback;
   is_cursor_embedded_ = is_cursor_embedded;
   if (!InitializePipeWire()) {
@@ -509,23 +619,15 @@ bool SharedScreenCastStreamPrivate::StartScreenCastStream(
 
   pw_initializer_ = std::make_unique<PipeWireInitializer>();
 
-  pw_main_loop_ = pw_thread_loop_new("pipewire-main-loop", nullptr);
-
-  pw_context_ =
-      pw_context_new(pw_thread_loop_get_loop(pw_main_loop_), nullptr, 0);
-  if (!pw_context_) {
-    RTC_LOG(LS_ERROR) << "Failed to create PipeWire context";
-    return false;
-  }
-
-  if (pw_thread_loop_start(pw_main_loop_) < 0) {
-    RTC_LOG(LS_ERROR) << "Failed to start main PipeWire loop";
+  pw_ = PipeWireThreadLoop::Create(stream_node_id);
+  if (!pw_) {
     return false;
   }
 
   pw_client_version_ = PipeWireVersion::Parse(pw_get_library_version());
   RTC_LOG(LS_INFO) << "PipeWire client version: "
                    << pw_client_version_.ToStringView();
+  RTC_LOG(LS_INFO) << "PipeWire headers version: " << pw_get_headers_version();
 
   // Initialize event handlers, remote end and stream-related.
   pw_core_events_.version = PW_VERSION_CORE_EVENTS;
@@ -539,74 +641,55 @@ bool SharedScreenCastStreamPrivate::StartScreenCastStream(
   pw_stream_events_.process = &OnStreamProcess;
 
   {
-    PipeWireThreadLoopLock thread_loop_lock(pw_main_loop_);
+    PipeWireThreadLoopLock thread_loop_lock(pw_->main_loop);
 
     if (fd != kInvalidPipeWireFd) {
-      pw_core_ = pw_context_connect_fd(
-          pw_context_, fcntl(fd, F_DUPFD_CLOEXEC, 0), nullptr, 0);
+      pw_->core = pw_context_connect_fd(
+          pw_->context, fcntl(fd, F_DUPFD_CLOEXEC, 0), nullptr, 0);
     } else {
-      pw_core_ = pw_context_connect(pw_context_, nullptr, 0);
+      pw_->core = pw_context_connect(pw_->context, nullptr, 0);
     }
 
-    if (!pw_core_) {
+    if (!pw_->core) {
       RTC_LOG(LS_ERROR) << "Failed to connect PipeWire context";
       return false;
     }
 
-    pw_core_add_listener(pw_core_, &spa_core_listener_, &pw_core_events_, this);
+    pw_core_add_listener(pw_->core, &spa_core_listener_, &pw_core_events_,
+                         this);
 
     // Add an event that can be later invoked by pw_loop_signal_event()
-    renegotiate_ = pw_loop_add_event(pw_thread_loop_get_loop(pw_main_loop_),
-                                     OnRenegotiateFormat, this);
+    pw_->renegotiate = pw_loop_add_event(
+        pw_thread_loop_get_loop(pw_->main_loop), OnRenegotiateFormat, this);
+    if (!pw_->renegotiate) {
+      RTC_LOG(LS_ERROR) << "Failed to add renegotiate event source";
+    }
 
     server_version_sync_ =
-        pw_core_sync(pw_core_, PW_ID_CORE, server_version_sync_);
+        pw_core_sync(pw_->core, PW_ID_CORE, server_version_sync_);
 
-    pw_thread_loop_wait(pw_main_loop_);
+    pw_thread_loop_wait(pw_->main_loop);
 
     pw_properties* reuseProps =
         pw_properties_new_string("pipewire.client.reuse=1");
-    pw_stream_ = pw_stream_new(pw_core_, "webrtc-consume-stream", reuseProps);
+    pw_->stream = pw_stream_new(pw_->core, "webrtc-consume-stream", reuseProps);
 
-    if (!pw_stream_) {
+    if (!pw_->stream) {
       RTC_LOG(LS_ERROR) << "Failed to create PipeWire stream";
       return false;
     }
 
-    pw_stream_add_listener(pw_stream_, &spa_stream_listener_,
+    pw_stream_add_listener(pw_->stream, &spa_stream_listener_,
                            &pw_stream_events_, this);
 
     // Modifiers can be used with PipeWire >= 0.3.33
-    const bool has_dmabuf_support =
-        egl_dmabuf_ && pw_client_version_ >= kDmaBufModifierMinVersion &&
-        pw_server_version_ >= kDmaBufModifierMinVersion;
-
-    struct spa_fraction default_frame_rate = SPA_FRACTION(frame_rate_, 1);
-    struct spa_rectangle resolution;
-    bool set_resolution = false;
-    if (width && height) {
-      resolution = SPA_RECTANGLE(width, height);
-      set_resolution = true;
-    }
-
-    uint8_t buffer[4096] = {};
-    spa_pod_builder builder =
-        spa_pod_builder{.data = buffer, .size = sizeof(buffer)};
-
     RTC_LOG(LS_INFO) << "DMABufs are "
-                     << (has_dmabuf_support ? "supported" : "not supported");
+                     << (HasDmaBufSupport() ? "supported" : "not supported");
 
-    std::vector<const spa_pod*> params;
-    if (has_dmabuf_support) {
-      BuildFullFormat(&builder, egl_dmabuf_->GetRenderDevice(),
-                      set_resolution ? &resolution : nullptr,
-                      &default_frame_rate, params);
-    } else {
-      BuildBaseFormat(&builder, set_resolution ? &resolution : nullptr,
-                      &default_frame_rate, params);
-    }
+    SpaPodDynamicBuilder builder;
+    std::vector<const spa_pod*> params = BuildFormatParams(builder);
 
-    if (pw_stream_connect(pw_stream_, PW_DIRECTION_INPUT, pw_stream_node_id_,
+    if (pw_stream_connect(pw_->stream, PW_DIRECTION_INPUT, pw_stream_node_id_,
                           PW_STREAM_FLAG_AUTOCONNECT, params.data(),
                           params.size()) != 0) {
       RTC_LOG(LS_ERROR) << "Could not connect receiving stream";
@@ -625,63 +708,85 @@ void SharedScreenCastStreamPrivate::UpdateScreenCastStreamResolution(
                         << height;
     return;
   }
-  if (!pw_main_loop_) {
-    RTC_LOG(LS_WARNING) << "No main pipewire loop, ignoring resolution change";
+  {
+    MutexLock params_lock(&params_lock_);
+    if (width_ == width && height_ == height) {
+      return;
+    }
+    width_ = width;
+    height_ = height;
+  }
+  if (!pw_) {
+    RTC_LOG(LS_INFO) << "No main pipewire loop, caching resolution change";
     return;
   }
-  if (!renegotiate_) {
+  if (!pw_->renegotiate) {
     RTC_LOG(LS_WARNING) << "Can not renegotiate stream params, ignoring "
                         << "resolution change";
     return;
   }
-  if (width_ != width || height_ != height) {
-    width_ = width;
-    height_ = height;
-    pw_loop_signal_event(pw_thread_loop_get_loop(pw_main_loop_), renegotiate_);
-  }
+  pw_loop_signal_event(pw_thread_loop_get_loop(pw_->main_loop),
+                       pw_->renegotiate);
 }
 
 RTC_NO_SANITIZE("cfi-icall")
 void SharedScreenCastStreamPrivate::UpdateScreenCastStreamFrameRate(
     uint32_t frame_rate) {
-  if (!pw_main_loop_) {
-    RTC_LOG(LS_WARNING) << "No main pipewire loop, ignoring frame rate change";
+  {
+    MutexLock params_lock(&params_lock_);
+    if (frame_rate_ == frame_rate) {
+      return;
+    }
+    frame_rate_ = frame_rate;
+  }
+  if (!pw_) {
+    RTC_LOG(LS_INFO) << "No main pipewire loop, caching frame rate change";
     return;
   }
-  if (!renegotiate_) {
+  if (!pw_->renegotiate) {
     RTC_LOG(LS_WARNING) << "Can not renegotiate stream params, ignoring "
                         << "frame rate change";
     return;
   }
-  if (frame_rate_ != frame_rate) {
-    frame_rate_ = frame_rate;
-    pw_loop_signal_event(pw_thread_loop_get_loop(pw_main_loop_), renegotiate_);
-  }
+  pw_loop_signal_event(pw_thread_loop_get_loop(pw_->main_loop),
+                       pw_->renegotiate);
 }
 
 void SharedScreenCastStreamPrivate::StopScreenCastStream() {
   StopAndCleanupStream();
 }
 
+void SharedScreenCastStreamPrivate::ClearRenegotiateEventForTest() {
+  if (!pw_) {
+    return;
+  }
+  PipeWireThreadLoopLock thread_loop_lock(pw_->main_loop);
+  if (pw_->renegotiate) {
+    pw_loop_destroy_source(pw_thread_loop_get_loop(pw_->main_loop),
+                           pw_->renegotiate);
+    pw_->renegotiate = nullptr;
+  }
+}
+
 void SharedScreenCastStreamPrivate::StopAndCleanupStream() {
-  // We get buffers on the PipeWire thread, but this is called from the capturer
-  // thread, so we need to wait on and stop the pipewire thread before we
-  // disconnect the stream so that we can guarantee we aren't in the middle of
-  // processing a new frame.
+  // We get buffers on PipeWire's data loop thread, but this is called from the
+  // capturer thread. Stopping `pw_->main_loop` does not stop the data loop, so
+  // we must disconnect the stream (which blocks until any in-flight
+  // OnStreamProcess() has returned) before resetting the members it uses. In
+  // particular, `pw_` must stay valid until then, since OnStreamProcess()
+  // dereferences it.
 
   // Even if we *do* somehow have the other objects without a pipewire thread,
   // destroying them without a thread causes a crash.
-  if (!pw_main_loop_)
+  if (!pw_)
     return;
 
   // While we can stop the thread now, we cannot destroy it until we've cleaned
   // up the other members.
-  pw_thread_loop_stop(pw_main_loop_);
+  pw_thread_loop_stop(pw_->main_loop);
 
-  if (pw_stream_) {
-    pw_stream_disconnect(pw_stream_);
-    pw_stream_destroy(pw_stream_);
-    pw_stream_ = nullptr;
+  if (pw_->stream) {
+    pw_->DestroyStream();
 
     {
       MutexLock latest_frame_lock(&latest_frame_lock_);
@@ -693,25 +798,24 @@ void SharedScreenCastStreamPrivate::StopAndCleanupStream() {
     }
   }
 
-  if (pw_core_) {
-    pw_core_disconnect(pw_core_);
-    pw_core_ = nullptr;
-  }
+  pw_.reset();
 
-  if (pw_context_) {
-    pw_context_destroy(pw_context_);
-    pw_context_ = nullptr;
+  // Reset any session-specific resolution after tearing down the active session
+  // so a reused stream starting a new session with 0x0 falls back to
+  // negotiating the [1x1 .. max] range, while keeping `frame_rate_` sticky
+  // across restarts.
+  {
+    MutexLock params_lock(&params_lock_);
+    width_ = 0;
+    height_ = 0;
   }
-
-  pw_thread_loop_destroy(pw_main_loop_);
-  pw_main_loop_ = nullptr;
 }
 
 std::unique_ptr<SharedDesktopFrame>
 SharedScreenCastStreamPrivate::CaptureFrame() {
   MutexLock latest_frame_lock(&latest_frame_lock_);
 
-  if (!latest_available_frame_) {
+  if (!pw_ || !pw_->stream || !latest_available_frame_) {
     return std::unique_ptr<SharedDesktopFrame>{};
   }
 
@@ -834,6 +938,18 @@ void SharedScreenCastStreamPrivate::ProcessBuffer(pw_buffer* buffer) {
           mouse_frame->CopyPixelsFrom(
               bitmap_data, bitmap.stride,
               DesktopRect::MakeWH(bitmap.size.width, bitmap.size.height));
+          // TODO(bugs.webrtc.org/436974448): Remove this conversion when
+          // arbitrary pixel formats are supported.
+          if (bitmap.format == SPA_VIDEO_FORMAT_RGBx ||
+              bitmap.format == SPA_VIDEO_FORMAT_RGBA) {
+            // KWin sends the cursor as RGBA but MouseCursor
+            // expects BGRA like the rest of WebRTC.
+            uint8_t* tmp_src = mouse_frame->data();
+            for (uint32_t i = 0; i < bitmap.size.height; ++i) {
+              ConvertRGBxToBGRx(tmp_src, bitmap.size.width * kBytesPerPixel);
+              tmp_src += mouse_frame->stride();
+            }
+          }
           {
             MutexLock latest_frame_lock(&latest_frame_lock_);
             mouse_cursor_ = std::make_unique<MouseCursor>(
@@ -860,8 +976,7 @@ void SharedScreenCastStreamPrivate::ProcessBuffer(pw_buffer* buffer) {
     }
   }
 
-  if (spa_buffer->n_datas == 0 ||
-      spa_buffer->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) {
+  if (!PipeWireBufferHasUncorruptedChunk(*spa_buffer)) {
     RTC_LOG(LS_INFO) << "Dropping buffer with corrupted or missing data";
     if (observer_) {
       observer_->OnBufferCorruptedData();
@@ -1052,20 +1167,15 @@ bool SharedScreenCastStreamPrivate::ProcessMemFDBuffer(
   uint8_t* src = nullptr;
 
   const uint64_t maxsize = static_cast<uint64_t>(spa_buffer->datas[0].maxsize);
-  const uint64_t mapoffset =
-      static_cast<uint64_t>(spa_buffer->datas[0].mapoffset);
-
-  map.initialize(
-      static_cast<uint8_t*>(mmap(nullptr, maxsize + mapoffset, PROT_READ,
-                                 MAP_PRIVATE, spa_buffer->datas[0].fd, 0)),
-      maxsize + mapoffset, spa_buffer->datas[0].fd);
+  map.initialize(spa_buffer->datas[0].fd, maxsize,
+                 spa_buffer->datas[0].mapoffset, ScopedBuf::BufferType::kMemFd);
 
   if (!map) {
     RTC_LOG(LS_ERROR) << "Failed to mmap the memory: " << std::strerror(errno);
     return false;
   }
 
-  src = SPA_MEMBER(map.get(), mapoffset, uint8_t);
+  src = map.get();
 
   const uint64_t src_stride = spa_buffer->datas[0].chunk->stride;
 
@@ -1137,7 +1247,20 @@ bool SharedScreenCastStreamPrivate::ProcessDMABuffer(
                                         DRM_FORMAT_MOD_INVALID);
     }
 
-    pw_loop_signal_event(pw_thread_loop_get_loop(pw_main_loop_), renegotiate_);
+    if (!pw_) {
+      RTC_LOG(LS_WARNING)
+          << "No main pipewire loop, ignoring modifier renegotiation";
+      return false;
+    }
+    if (!pw_->renegotiate) {
+      RTC_LOG(LS_WARNING)
+          << "Can not renegotiate stream params, ignoring modifier "
+             "renegotiation";
+      return false;
+    }
+
+    pw_loop_signal_event(pw_thread_loop_get_loop(pw_->main_loop),
+                         pw_->renegotiate);
     return false;
   }
 
@@ -1218,6 +1341,10 @@ void SharedScreenCastStream::SetSharedMemoryFactory(
 
 void SharedScreenCastStream::StopScreenCastStream() {
   private_->StopScreenCastStream();
+}
+
+void SharedScreenCastStream::ClearRenegotiateEventForTest() {
+  private_->ClearRenegotiateEventForTest();
 }
 
 std::unique_ptr<SharedDesktopFrame> SharedScreenCastStream::CaptureFrame() {

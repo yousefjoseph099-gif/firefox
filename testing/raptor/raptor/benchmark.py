@@ -68,7 +68,7 @@ class Benchmark:
         self.host, self.port = webserver.split(":")
 
         class CustomHandler(SimpleHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"  # allow connection re-use
+            protocol_version = "HTTP/1.1"  # allow connection reuse
             doc_root = self.bench_dir
             verbose = self.debug_mode or self.config.get("verbose", False)
 
@@ -86,6 +86,17 @@ class Benchmark:
                 SimpleHTTPRequestHandler.end_headers(self)
 
         return ThreadingHTTPServer((self.host, int(self.port)), CustomHandler)
+
+    def get_source_path_mapping(self):
+        """Map the URLs of the benchmark server to the directory it serves.
+
+        profiler-edit uses this to embed the benchmark's JS sources and their
+        source maps into the profile, after the server has been stopped.
+        """
+        return {
+            "urlPrefix": f"http://{self.host}:{self.port}/",
+            "localPath": str(pathlib.Path(self.bench_dir).resolve()),
+        }
 
     def stop_http_server(self):
         try:
@@ -128,9 +139,8 @@ class Benchmark:
     def _sparse_clone(self, benchmark_repository, dest):
         """Get a partial clone of the repo.
 
-        This need git version 2.30+ so it's currently unused but it works.
-        See bug 1804694. This method should only be used in CI, locally we
-        can simply pull the whole repo.
+        This needs git version 2.30+. See bug 1804694. It is only used in CI
+        for tests that set sparse_checkout, locally we pull the whole repo.
         """
         subprocess.check_call([
             "git",
@@ -303,7 +313,7 @@ class Benchmark:
                 LOG.info(
                     "Removing repo with a different remote origin before installing new one"
                 )
-                mozfile.remove(external_repo_path)
+                mozfile.remove(str(external_repo_path))
                 self._full_clone(benchmark_repository, external_repo_path)
             else:
                 self._update_benchmark_repo(external_repo_path)
@@ -324,6 +334,42 @@ class Benchmark:
         )
 
         return benchmark_dest
+
+    def _setup_fetched_benchmark(self, benchmark_dest, run_local=True):
+        """Setup a benchmark downloaded by a taskcluster fetch task.
+
+        Returns None when the test doesn't declare a `fetch_path`, or when the
+        fetch isn't present (e.g. running locally), so the caller can fall back
+        to cloning the benchmark repository.
+        """
+        fetch_path = self.test.get("fetch_path", None)
+        if not fetch_path:
+            return None
+
+        fetches_dir = os.environ.get("MOZ_FETCHES_DIR", None)
+        if not fetches_dir:
+            LOG.info("MOZ_FETCHES_DIR is unset, falling back to cloning the benchmark")
+            return None
+
+        benchmark_path = pathlib.Path(fetches_dir, fetch_path)
+        if not benchmark_path.is_dir():
+            LOG.info(
+                f"No fetched benchmark at {benchmark_path}, "
+                f"falling back to cloning the benchmark"
+            )
+            return None
+
+        LOG.info(f"Using the fetched benchmark found at {benchmark_path}")
+        benchmark_dest = pathlib.Path(
+            self._get_benchmark_folder(benchmark_dest, run_local), self.test["name"]
+        )
+
+        return self._copy_or_link_files(
+            benchmark_path,
+            benchmark_dest,
+            skip_files_and_hidden=False,
+            host_from_parent=self.test.get("host_from_parent", True),
+        )
 
     def _setup_in_tree_benchmarks(self, topsrc_path, benchmark_dest, run_local=True):
         """Setup a benchmakr that is found in-tree.
@@ -355,7 +401,7 @@ class Benchmark:
         Benchmarks can either live in-tree or in an external repository. In the latter
         case also clone/update the repository if necessary.
         """
-        # bench_dir is where we will download all mitmproxy required files
+        # bench_dir is the root where benchmarks are fetched, cloned or linked
         # when running locally it comes from obj_path via mozharness/mach
         if self.config.get("obj_path", None) is not None:
             bench_dir = pathlib.Path(self.config.get("obj_path"))
@@ -364,7 +410,14 @@ class Benchmark:
             # 'here' is that path, we can start with that
             bench_dir = pathlib.Path(here)
 
-        if self.test.get("repository", None) is not None:
+        fetched_bench_dir = self._setup_fetched_benchmark(
+            bench_dir, run_local=run_local
+        )
+
+        if fetched_bench_dir is not None:
+            # Setup benchmarks that a fetch task already downloaded for us
+            bench_dir = fetched_bench_dir
+        elif self.test.get("repository", None) is not None:
             # Setup benchmarks that are found on Github
             bench_dir = self._setup_git_benchmarks(
                 mozbuild_path, bench_dir, run_local=run_local

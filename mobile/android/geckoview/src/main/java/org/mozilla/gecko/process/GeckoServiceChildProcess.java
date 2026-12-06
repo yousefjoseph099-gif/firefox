@@ -4,6 +4,7 @@
 
 package org.mozilla.gecko.process;
 
+import android.annotation.SuppressLint;
 import android.app.Application;
 import android.app.Service;
 import android.content.Intent;
@@ -42,15 +43,16 @@ public class GeckoServiceChildProcess extends Service {
   private static ProcessState sState = ProcessState.NEW;
 
   @WrapForJNI(calledFrom = "gecko")
-  private static void getEditableParent(
-      final IGeckoEditableChild child, final long contentId, final long tabId) {
+  private static void getEditableParent(final IGeckoEditableChild child, final long tabId) {
     try {
-      sProcessManager.getEditableParent(child, contentId, tabId);
+      sProcessManager.getEditableParent(child, tabId);
     } catch (final RemoteException e) {
       Log.e(LOGTAG, "Cannot get editable", e);
     }
   }
 
+  // Logs in release builds on purpose, to help read users' logs.
+  @SuppressLint("LogConditional")
   @Override
   public void onCreate() {
     super.onCreate();
@@ -123,16 +125,15 @@ public class GeckoServiceChildProcess extends Service {
             public void run() {
               if (crashHandlerService != null) {
                 try {
-                  @SuppressWarnings("unchecked")
                   final Class<? extends Service> crashHandler =
-                      (Class<? extends Service>) Class.forName(crashHandlerService);
+                      Class.forName(crashHandlerService).asSubclass(Service.class);
 
                   // Native crashes are reported through pipes, so we don't have to
                   // do anything special for that.
                   GeckoAppShell.setCrashHandlerService(crashHandler);
                   GeckoAppShell.ensureCrashHandling(crashHandler);
-                } catch (final ClassNotFoundException e) {
-                  Log.w(LOGTAG, "Couldn't find crash handler service " + crashHandlerService);
+                } catch (final ClassNotFoundException | ClassCastException e) {
+                  Log.w(LOGTAG, "Couldn't find crash handler service " + crashHandlerService, e);
                 }
               }
 
@@ -189,7 +190,7 @@ public class GeckoServiceChildProcess extends Service {
     return new ChildProcessBinder();
   }
 
-  private final Binder mBinder = createBinder();
+  private Binder mBinder;
 
   @Override
   public void onDestroy() {
@@ -203,12 +204,19 @@ public class GeckoServiceChildProcess extends Service {
     // Calling stopSelf ensures that whenever the client unbinds the process dies immediately.
     stopSelf();
     sState = ProcessState.BOUND;
+    if (mBinder == null) {
+      mBinder = createBinder();
+    }
     return mBinder;
   }
 
   /**
    * Returns the surface allocator interface that should be used by this process to allocate
    * Surfaces, for consumption in either the GPU process or parent process.
+   *
+   * @param client the binder of this process
+   * @return the surface allocator
+   * @throws RemoteException if the call to the parent process fails
    */
   public static ISurfaceAllocator getSurfaceAllocator(final IBinder client) throws RemoteException {
     return sProcessManager.getSurfaceAllocator(client);

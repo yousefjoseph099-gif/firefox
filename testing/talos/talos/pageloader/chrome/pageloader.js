@@ -120,11 +120,9 @@ async function plInit() {
 
   try {
     /*
-     * Desktop firefox:
-     * non-chrome talos runs - tp-cmdline will create and load pageloader
-     * into the main window of the app which displays and tests content.
-     * chrome talos runs - tp-cmdline does the same however pageloader
-     * creates a new chromed browser window below for content.
+     * pageloader/api.js opens this window and closes the default browser
+     * window. Content always loads in the browser window opened below;
+     * talos.tpchrome only controls whether that window shows toolbars.
      */
 
     var manifestURI = Services.prefs.getCharPref("talos.tpmanifest", null);
@@ -147,6 +145,20 @@ async function plInit() {
     scrollTest = Services.prefs.getBoolPref("talos.tpscrolltest", false);
     useBrowserChrome = Services.prefs.getBoolPref("talos.tpchrome", false);
     useA11y = Services.prefs.getBoolPref("talos.a11y", false);
+
+    if (usePDFPaint) {
+      const workerRendering = !Services.prefs.getBoolPref(
+        "pdfjs.disableWorkerRendering",
+        true
+      );
+      const enableHWA = Services.prefs.getBoolPref("pdfjs.enableHWA", false);
+      const { usingAcceleratedCanvas } = Cc[
+        "@mozilla.org/gfx/info;1"
+      ].getService(Ci.nsIGfxInfo);
+      dumpLine(
+        `pdfpaint: worker rendering ${workerRendering}, enableHWA ${enableHWA}, accelerated canvas ${usingAcceleratedCanvas}`
+      );
+    }
 
     // for pageloader tests the profiling info is found in an env variable
     // because it is not available early enough to set it as a browser pref
@@ -420,6 +432,10 @@ function getCurrentPageShortName() {
   // this is also used by gecko profiling for the profile
   // file name; so ensure it is valid on Windows/Linux/OSX
   var pageName = pages[pageIndex].url.spec;
+  if (usePDFPaint) {
+    // Use the tested PDF's name instead of the placeholder's.
+    return new URL(pageName).searchParams.get("file").split("/").pop();
+  }
   let parts = pageName.split("/");
   if (parts.length > 5) {
     // Tear off the first parts and concatenate the rest into a name.
@@ -449,9 +465,13 @@ function loadFail() {
         pageName +
         "__FAIL"
     );
-    TalosParentProfiler.finishTest().then(() => {
+    if (profilingInfo) {
+      TalosParentProfiler.finishTest().then(() => {
+        plStop(true);
+      });
+    } else {
       plStop(true);
-    });
+    }
   } else {
     dumpLine(
       "__WARNTimeout (" +
@@ -607,7 +627,7 @@ function plRecordTime(time) {
     // when doing base vs ref type of test, add pre 'base' or 'ref' to reported page name;
     // this is necessary so that if multiple subtests use same reference page, results for
     // each ref page run will be kept separate for each base vs ref run, and not grouped
-    // into just one set of results values for everytime that reference page was loaded
+    // into just one set of results values for every time that reference page was loaded
     if (baseVsRef) {
       recordedName = pages[pageIndex].pre + pageUrls[pageIndex];
     } else {
@@ -790,8 +810,7 @@ function _loadHandler(paint_time = 0) {
 
   var duration;
   if (usePDFPaint) {
-    // PDF paint uses performance.now(), so the time does not need to be
-    // adjusted from the start time.
+    // PDF paint reports a duration.
     duration = end_time;
   } else {
     duration = end_time - start_time;

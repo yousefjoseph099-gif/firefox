@@ -569,6 +569,13 @@ public class MediaSession {
 
   /** Flags for supported media session features. */
   public static class Feature {
+    /**
+     * @deprecated Not meant to be instantiated. This constructor will become private.
+     */
+    @Deprecated
+    @DeprecationSchedule(id = "private-api-constructors", version = 167)
+    public Feature() {}
+
     /** No media session features supported. */
     public static final long NONE = 0;
 

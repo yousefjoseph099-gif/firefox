@@ -16,13 +16,6 @@ XPCOMUtils.defineLazyServiceGetters(lazy, {
   BrowserHandler: ["@mozilla.org/browser/clh;1", Ci.nsIBrowserHandler],
 });
 
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "TEXT_FRAGMENTS_ENABLED",
-  "dom.text_fragments.enabled",
-  false
-);
-
 export class ContextMenuParent extends JSWindowActorParent {
   receiveMessage(message) {
     let browser = this.manager.rootFrameLoader.ownerElement;
@@ -137,10 +130,12 @@ export class ContextMenuParent extends JSWindowActorParent {
     });
   }
 
+  lookUpDictionary() {
+    this.sendAsyncMessage("ContextMenu:LookUpDictionary", {});
+  }
+
   getTextDirective() {
-    return lazy.TEXT_FRAGMENTS_ENABLED
-      ? this.sendQuery("ContextMenu:GetTextDirective")
-      : null;
+    return this.sendQuery("ContextMenu:GetTextDirective");
   }
 
   removeAllTextFragments() {

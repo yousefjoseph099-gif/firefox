@@ -57,8 +57,8 @@
  * `forwardOffset` or `defaultOffset` must be positive.
  *
  * Forward jumps must jump to a `JSOp::JumpTarget` instruction.  Backward jumps,
- * indicated by negative offsets, must jump to a `JSOp::LoopHead` instruction.
- * Jump offsets can't be zero.
+ * indicated by negative offsets, must be a `JSOp::Goto` to a `JSOp::LoopHead`
+ * instruction. Jump offsets can't be zero.
  *
  * Needless to say, scripts must not contain overlapping instruction sequences
  * (in the sense of <https://en.wikipedia.org/wiki/Overlapping_gene>).
@@ -1971,8 +1971,8 @@
      * until the first `.next()` call, so after setup the script suspends
      * itself: the "initial yield".
      *
-     * Later, when resuming execution, `rval`, `gen` and `resumeKind` will
-     * receive the values passed in by `JSOp::Resume`. `resumeKind` is the
+     * Later, when resuming execution, `rval` and `resumeKind` will receive the
+     * values passed in by `JSOp::Resume`. `resumeKind` is the
      * `GeneratorResumeKind` stored as an Int32 value.
      *
      * This instruction must appear only in scripts for generators and async
@@ -1990,18 +1990,17 @@
      *   Category: Functions
      *   Type: Generators and async functions
      *   Operands: uint24_t resumeIndex
-     *   Stack: gen => rval, gen, resumeKind
+     *   Stack: gen => rval, resumeKind
      */ \
-    MACRO(InitialYield, initial_yield, NULL, 4, 1, 3, JOF_RESUMEINDEX) \
+    MACRO(InitialYield, initial_yield, NULL, 4, 1, 2, JOF_RESUMEINDEX) \
     /*
      * Bytecode emitted after `yield` expressions. This is useful for the
-     * Debugger and `AbstractGeneratorObject::isAfterYieldOrAwait`. It's
-     * treated as jump target op so that the Baseline Interpreter can
-     * efficiently restore the frame's interpreterICEntry when resuming a
-     * generator.
+     * Debugger and `AbstractGeneratorObject::suspendOp`. It's treated as jump
+     * target op so that the Baseline Interpreter can efficiently restore the
+     * frame's interpreterICEntry when resuming a generator.
      *
-     * The preceding instruction in the script must be `Yield`, `InitialYield`,
-     * or `Await`.
+     * The preceding instruction in the script must be `Yield`,
+     * `AwaitThenYield`, `InitialYield`, or `Await`.
      *
      *   Category: Functions
      *   Type: Generators and async functions
@@ -2019,9 +2018,10 @@
      * frame's return value slot is returned to the caller. It should be an
      * object of the form `{value: returnValue, done: true}`.
      *
-     * If the current function is an async function or async generator, the
+     * If the current script is an async function or async generator, the
      * frame's return value slot must contain the current frame's result
-     * promise, which must already be resolved or rejected.
+     * promise, which must already be resolved or rejected. This doesn't apply
+     * to async modules because they're compiled with `noScriptRval`.
      *
      *   Category: Functions
      *   Type: Generators and async functions
@@ -2043,8 +2043,8 @@
      * frame. The resume point indicated by `resumeIndex` must be the next
      * instruction in the script, which must be `AfterYield`.
      *
-     * When resuming execution, `rval2`, `gen` and `resumeKind` receive the
-     * values passed in by `JSOp::Resume`.
+     * When resuming execution, `rval2` and `resumeKind` receive the values
+     * passed in by `JSOp::Resume`.
      *
      * Implements: [GeneratorYield][1] and [AsyncGeneratorYield][2].
      *
@@ -2054,19 +2054,33 @@
      *   Category: Functions
      *   Type: Generators and async functions
      *   Operands: uint24_t resumeIndex
-     *   Stack: rval1, gen => rval2, gen, resumeKind
+     *   Stack: rval1, gen => rval2, resumeKind
      */ \
-    MACRO(Yield, yield, NULL, 4, 2, 3, JOF_RESUMEINDEX) \
+    MACRO(Yield, yield, NULL, 4, 2, 2, JOF_RESUMEINDEX) \
     /*
-     * Pushes a boolean indicating whether the top of the stack is
-     * `MagicValue(JS_GENERATOR_CLOSING)`.
+     * Suspend the current async generator and return to the caller. The runtime
+     * then awaits `rval1`. If the await is fulfilled, the runtime yields the
+     * result. If it's rejected, the generator is resumed with a throw
+     * completion.
+     *
+     * This instruction must appear only in scripts for async generators. `gen`
+     * must be the generator object for the current stack frame. The resume
+     * point indicated by `resumeIndex` must be the next instruction in the
+     * script, which must be `AfterYield`.
+     *
+     * When AsyncGeneratorResume resumes the generator, `rval2` and `resumeKind`
+     * receive the value and resume kind it passes to js::ResumeGenerator.
+     *
+     * Implements: [Yield][1] for async generators.
+     *
+     * [1]: https://tc39.es/ecma262/#sec-yield
      *
      *   Category: Functions
      *   Type: Generators and async functions
-     *   Operands:
-     *   Stack: val => val, res
+     *   Operands: uint24_t resumeIndex
+     *   Stack: rval1, gen => rval2, resumeKind
      */ \
-    MACRO(IsGenClosing, is_gen_closing, NULL, 1, 1, 2, JOF_BYTE) \
+    MACRO(AwaitThenYield, await_then_yield, NULL, 4, 2, 2, JOF_RESUMEINDEX) \
     /*
      * Arrange for this async function to resume asynchronously when `value`
      * becomes resolved.
@@ -2144,8 +2158,8 @@
      * current frame.
      *
      * This returns `promise` to the caller. Later, when this async call is
-     * resumed, `resolved`, `gen` and `resumeKind` receive the values passed in
-     * by `JSOp::Resume`, and execution continues at the next instruction,
+     * resumed, `resolved` and `resumeKind` receive the values passed in by
+     * js::ResumeGenerator, and execution continues at the next instruction,
      * which must be `AfterYield`.
      *
      * This instruction is used in two subtly different ways.
@@ -2156,7 +2170,7 @@
      *         GetAliasedVar ".generator"   # valueToAwait gen
      *         AsyncAwait                   # resultPromise
      *         GetAliasedVar ".generator"   # resultPromise gen
-     *         Await                        # resolved gen resumeKind
+     *         Await                        # resolved resumeKind
      *         AfterYield
      *
      *     `AsyncAwait` arranges for this frame to be resumed later and pushes
@@ -2169,7 +2183,7 @@
      *
      *         ...                          # valueToAwait
      *         GetAliasedVar ".generator"   # valueToAwait gen
-     *         Await                        # resolved gen resumeKind
+     *         Await                        # resolved resumeKind
      *         AfterYield
      *
      *     `AsyncAwait` is not used, so (1) the value returned to the caller by
@@ -2186,9 +2200,9 @@
      *   Category: Functions
      *   Type: Generators and async functions
      *   Operands: uint24_t resumeIndex
-     *   Stack: promise, gen => resolved, gen, resumeKind
+     *   Stack: promise, gen => resolved, resumeKind
      */ \
-    MACRO(Await, await, NULL, 4, 2, 3, JOF_RESUMEINDEX) \
+    MACRO(Await, await, NULL, 4, 2, 2, JOF_RESUMEINDEX) \
     /*
      * Test if the re-entry to the microtask loop may be skipped.
      *
@@ -2230,21 +2244,6 @@
      *   Stack: => resumeKind
      */ \
     MACRO(ResumeKind, resume_kind, NULL, 2, 0, 1, JOF_UINT8) \
-    /*
-     * Handle Throw and Return resumption.
-     *
-     * `gen` must be the generator object for the current frame. `resumeKind`
-     * must be a `GeneratorResumeKind` stored as an `Int32` value. If it is
-     * `Next`, continue to the next instruction. If `resumeKind` is `Throw` or
-     * `Return`, these completions are handled by throwing an exception. See
-     * `GeneratorThrowOrReturn`.
-     *
-     *   Category: Functions
-     *   Type: Generators and async functions
-     *   Operands:
-     *   Stack: rval, gen, resumeKind => rval
-     */ \
-    MACRO(CheckResumeKind, check_resume_kind, NULL, 1, 3, 1, JOF_BYTE) \
     /*
      * Resume execution of a generator function. Async functions and modules are
      * resumed without going through this op.
@@ -2324,12 +2323,9 @@
      * If ToBoolean(`cond`) is true, jump to a 32-bit offset from the current
      * instruction.
      *
-     * `offset` may be positive or negative. This is the instruction used at the
-     * end of a do-while loop to jump back to the top.
-     *
      *   Category: Control flow
      *   Type: Jumps
-     *   Operands: int32_t offset
+     *   Operands: int32_t forwardOffset
      *   Stack: cond =>
      */ \
     MACRO(JumpIfTrue, jump_if_true, NULL, 5, 1, 0, JOF_JUMP|JOF_IC) \
@@ -2460,6 +2456,9 @@
      * Every stack frame has a `returnValue` slot, used by top-level scripts,
      * generators, async functions, and derived class constructors. Plain
      * functions usually use `JSOp::Return` instead.
+     *
+     * This instruction must not be used in a toplevel script compiled with the
+     * `noScriptRval` option.
      *
      *   Category: Control flow
      *   Type: Return
@@ -3618,6 +3617,7 @@
  */
 
 #define FOR_EACH_TRAILING_UNUSED_OPCODE(MACRO) \
+  MACRO(240)                                   \
   MACRO(241)                                   \
   MACRO(242)                                   \
   MACRO(243)                                   \

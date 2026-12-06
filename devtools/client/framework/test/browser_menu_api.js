@@ -54,6 +54,7 @@ async function testMenuPopup(toolbox) {
     new MenuItem({
       id: "menu-item-1",
       label: "Normal Item",
+      accesskey: "n",
       click: () => {
         info("Click callback has fired for menu item");
         clickFired = true;
@@ -61,19 +62,27 @@ async function testMenuPopup(toolbox) {
     }),
     new MenuItem({
       label: "Checked Item",
+      accesskey: "c",
       type: "checkbox",
       checked: true,
     }),
     new MenuItem({
       label: "Radio Item",
+      accesskey: "r",
       type: "radio",
     }),
     new MenuItem({
       label: "Disabled Item",
+      accesskey: "d",
       disabled: true,
     }),
     new MenuItem({
       l10nID: "text-action-undo",
+      accelerator: "Ctrl+Z",
+    }),
+    new MenuItem({
+      l10nID: "text-action-select-all",
+      l10nArgs: { count: 2 },
     }),
   ];
 
@@ -119,6 +128,16 @@ async function testMenuPopup(toolbox) {
     menuItems[4].getAttribute("data-l10n-id"),
     MENU_ITEMS[4].l10nID,
     "Correct localization attribute"
+  );
+  is(
+    menuItems[4].getAttribute("acceltext"),
+    MENU_ITEMS[4].accelerator,
+    "Correct acceltext"
+  );
+  is(
+    menuItems[5].getAttribute("data-l10n-args"),
+    JSON.stringify(MENU_ITEMS[5].l10nArgs),
+    "Correct localization arguments"
   );
 
   await once(menu, "open");

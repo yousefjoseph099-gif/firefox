@@ -655,9 +655,29 @@ class MDefinition : public MNode {
   BailoutKind bailoutKind() const { return bailoutKind_; }
   void setBailoutKind(BailoutKind kind) { bailoutKind_ = kind; }
 
-  // Return the range of this value, *before* any bailout checks. Contrast
-  // this with the type() method, and the Range constructor which takes an
-  // MDefinition*, which describe the value *after* any bailout checks.
+  // Return the range of this value, as computed by range analysis. For
+  // instructions that can bail out, this is the range *before* any bailout
+  // checks.
+  //
+  // WARNING: If you're adding a new consumer of range analysis data, this is
+  // probably not the function you want. Code that reasons about the values
+  // an operand can have should use the Range(MDefinition*) constructor
+  // instead. That constructor adjusts Int32 and Boolean ranges so that they
+  // cover every value a consumer could see, taking into account both bailouts
+  // and truncation. Only use this function when you need the range *before*
+  // those adjustments: for example, to decide whether an instruction can
+  // overflow and needs a bailout check in the first place.
+  //
+  // For example, given an Int32 MMul with operand ranges I[0,10000] and
+  // I[1<<29,1<<29], `mul->range()` is `I[0, ?] (< pow(2, 43+1))`, which shows
+  // that the multiplication can overflow. `Range(mul)` is instead
+  // I[INT32_MIN,INT32_MAX]. The upper bound has been reduced to INT32_MAX,
+  // because values above that would have bailed out. Less obviously, the lower
+  // bound is now INT32_MIN. If all consumers of `mul` can ignore overflow
+  // (eg `(x * y) | 0`), then we might truncate the multiplication, eliminating
+  // the bailout. The post-truncation range would include INT32_MIN. Because
+  // we don't recompute ranges after truncation, `Range(mul)` needs to cover
+  // both cases.
   //
   // Warning: Range analysis is removing the bit-operations such as '| 0' at
   // the end of the transformations. Using this function to analyse any
@@ -1397,7 +1417,7 @@ enum class StringCase {
   Upper,
 };
 
-MIR_OPCODE_CLASS_GENERATED
+#include "jit/MIROpClassesGenerated.h"
 
 // Truncation barrier. This is intended for protecting its input against
 // follow-up truncation optimizations.
@@ -2200,6 +2220,28 @@ class MNewIterator : public MUnaryInstruction, public NoTypePolicy::Data {
   bool canRecoverOnBailout() const override { return true; }
 };
 
+class MNewBoundFunction : public MUnaryInstruction, public NoTypePolicy::Data {
+  explicit MNewBoundFunction(MConstant* templateConst)
+      : MUnaryInstruction(classOpcode, templateConst) {
+    setResultType(MIRType::Object);
+    templateConst->setEmittedAtUses();
+  }
+
+ public:
+  INSTRUCTION_HEADER(NewBoundFunction)
+  TRIVIAL_NEW_WRAPPERS
+
+  JSObject* templateObj() const {
+    return &getOperand(0)->toConstant()->toObject();
+  }
+
+  AliasSet getAliasSet() const override { return AliasSet::None(); }
+
+  [[nodiscard]] bool writeRecoverData(
+      CompactBufferWriter& writer) const override;
+  bool canRecoverOnBailout() const override { return true; }
+};
+
 // Represent the content of all slots of an object.  This instruction is not
 // lowered and is not used to generate code.
 class MObjectState : public MVariadicInstruction,
@@ -2524,12 +2566,14 @@ class MCallClassHook : public MCallBase {
   const JSNative target_;
   bool constructing_ : 1;
   bool ignoresReturnValue_ : 1;
+  bool maybeCrossRealm_ : 1;
 
   MCallClassHook(JSNative target, bool constructing)
       : MCallBase(classOpcode),
         target_(target),
         constructing_(constructing),
-        ignoresReturnValue_(false) {
+        ignoresReturnValue_(false),
+        maybeCrossRealm_(true) {
     setResultType(MIRType::Value);
   }
 
@@ -2547,7 +2591,8 @@ class MCallClassHook : public MCallBase {
     return numStackArgs() - thisAndNewTarget;
   }
 
-  bool maybeCrossRealm() const { return true; }
+  bool maybeCrossRealm() const { return maybeCrossRealm_; }
+  void setNotCrossRealm() { maybeCrossRealm_ = false; }
 
   bool ignoresReturnValue() const { return ignoresReturnValue_; }
   void setIgnoresReturnValue() { ignoresReturnValue_ = true; }
@@ -3171,25 +3216,6 @@ class MAssertRange : public MUnaryInstruction, public NoTypePolicy::Data {
 #endif
 };
 
-class MAssertClass : public MUnaryInstruction, public NoTypePolicy::Data {
-  const JSClass* class_;
-
-  MAssertClass(MDefinition* obj, const JSClass* clasp)
-      : MUnaryInstruction(classOpcode, obj), class_(clasp) {
-    MOZ_ASSERT(obj->type() == MIRType::Object);
-
-    setGuard();
-    setResultType(MIRType::None);
-  }
-
- public:
-  INSTRUCTION_HEADER(AssertClass)
-  TRIVIAL_NEW_WRAPPERS
-
-  const JSClass* getClass() const { return class_; }
-  AliasSet getAliasSet() const override { return AliasSet::None(); }
-};
-
 // Eager initialization of arguments object for inlined function
 class MCreateInlinedArgumentsObject : public MVariadicInstruction,
                                       public NoFloatPolicyAfter<0>::Data {
@@ -3499,6 +3525,29 @@ class MToFloat16 : public MToFPInstruction {
   ALLOW_CLONE(MToFloat16)
 };
 
+// Converts a uint32 to a float32.
+class MUnsignedToFloat32 : public MUnaryInstruction, public NoTypePolicy::Data {
+  explicit MUnsignedToFloat32(MDefinition* def)
+      : MUnaryInstruction(classOpcode, def) {
+    setResultType(MIRType::Float32);
+    setMovable();
+  }
+
+ public:
+  INSTRUCTION_HEADER(UnsignedToFloat32)
+  TRIVIAL_NEW_WRAPPERS
+
+  MDefinition* foldsTo(TempAllocator& alloc) override;
+  bool congruentTo(const MDefinition* ins) const override {
+    return congruentIfOperandsEqual(ins);
+  }
+  AliasSet getAliasSet() const override { return AliasSet::None(); }
+
+  bool canProduceFloat32() const override { return true; }
+
+  ALLOW_CLONE(MUnsignedToFloat32)
+};
+
 // Converts an int32 value to intptr by sign-extending it.
 class MInt32ToIntPtr : public MUnaryInstruction,
                        public UnboxedInt32Policy<0>::Data {
@@ -3680,7 +3729,9 @@ class MToNumberInt32 : public MUnaryInstruction, public ToInt32Policy::Data {
 
   bool congruentTo(const MDefinition* ins) const override {
     if (!ins->isToNumberInt32() ||
-        ins->toToNumberInt32()->conversion() != conversion()) {
+        ins->toToNumberInt32()->conversion() != conversion() ||
+        ins->toToNumberInt32()->needsNegativeZeroCheck() !=
+            needsNegativeZeroCheck()) {
       return false;
     }
     return congruentIfOperandsEqual(ins);
@@ -3779,11 +3830,12 @@ class MToBigInt : public MUnaryInstruction, public ToBigIntPolicy::Data {
 class MToInt64 : public MUnaryInstruction, public ToInt64Policy::Data {
   explicit MToInt64(MDefinition* def) : MUnaryInstruction(classOpcode, def) {
     setResultType(MIRType::Int64);
-    setMovable();
 
-    // Guard unless the conversion is known to be non-effectful & non-throwing.
-    if (!def->typeIsOneOf(
-            {MIRType::Boolean, MIRType::BigInt, MIRType::Int64})) {
+    // Conversions that are known to be non-effectful & non-throwing can move.
+    // All other conversions are guards.
+    if (def->typeIsOneOf({MIRType::Boolean, MIRType::BigInt, MIRType::Int64})) {
+      setMovable();
+    } else {
       setGuard();
     }
   }
@@ -4040,6 +4092,7 @@ class MBitOr : public MBinaryBitwiseInstruction {
   INSTRUCTION_HEADER(BitOr)
   TRIVIAL_NEW_WRAPPERS
 
+  MDefinition* foldsTo(TempAllocator& alloc) override;
   MDefinition* foldIfZero(size_t operand) override {
     return getOperand(1 -
                       operand);  // 0 | x => x, so if ith is 0, return (1-i)th
@@ -4382,7 +4435,7 @@ class MMinMax : public MBinaryInstruction, public ArithPolicy::Data {
   bool isMax() const { return isMax_; }
 
   bool congruentTo(const MDefinition* ins) const override {
-    if (!congruentIfOperandsEqual(ins)) {
+    if (!binaryCongruentTo(ins)) {
       return false;
     }
     const MMinMax* other = ins->toMinMax();
@@ -5366,7 +5419,63 @@ class MBigIntMod : public MBigIntBinaryArithInstruction {
       CompactBufferWriter& writer) const override;
   bool canRecoverOnBailout() const override { return !canBeDivideByZero(); }
 
+  MDefinition* foldsTo(TempAllocator& alloc) override;
+
   ALLOW_CLONE(MBigIntMod)
+};
+
+// `(lhs * rhs) % modulus`, without allocating the product.
+class MBigIntMulMod : public MTernaryInstruction, public NoTypePolicy::Data {
+  bool canBeDivideByZero_;
+
+  MBigIntMulMod(MDefinition* lhs, MDefinition* rhs, MDefinition* modulus)
+      : MTernaryInstruction(classOpcode, lhs, rhs, modulus) {
+    setResultType(MIRType::BigInt);
+    setMovable();
+    canBeDivideByZero_ =
+        !modulus->isConstant() || modulus->toConstant()->toBigInt()->isZero();
+
+    // Throws when the modulus is zero.
+    if (canBeDivideByZero_) {
+      setGuard();
+      setNotMovable();
+    }
+  }
+
+ public:
+  INSTRUCTION_HEADER(BigIntMulMod)
+  TRIVIAL_NEW_WRAPPERS
+  NAMED_OPERANDS((0, lhs), (1, rhs), (2, modulus))
+
+  bool canBeDivideByZero() const { return canBeDivideByZero_; }
+
+  HashNumber valueHash() const override;
+  bool congruentTo(const MDefinition* ins) const override {
+    if (congruentIfOperandsEqual(ins)) {
+      return true;
+    }
+    if (!ins->isBigIntMulMod() || isEffectful() || ins->isEffectful()) {
+      return false;
+    }
+    const MBigIntMulMod* other = ins->toBigIntMulMod();
+    return lhs() == other->rhs() && rhs() == other->lhs() &&
+           modulus() == other->modulus();
+  }
+
+  AliasSet getAliasSet() const override {
+    if (canBeDivideByZero()) {
+      return AliasSet::Store(AliasSet::ExceptionState);
+    }
+    return AliasSet::None();
+  }
+
+  bool possiblyCalls() const override { return true; }
+
+  [[nodiscard]] bool writeRecoverData(
+      CompactBufferWriter& writer) const override;
+  bool canRecoverOnBailout() const override { return !canBeDivideByZero(); }
+
+  ALLOW_CLONE(MBigIntMulMod)
 };
 
 class MBigIntPow : public MBigIntBinaryArithInstruction {
@@ -5848,32 +5957,6 @@ class MBigIntPtrRsh : public MBigIntPtrBinaryBitwiseInstruction {
   ALLOW_CLONE(MBigIntPtrRsh)
 };
 
-class MBigIntPtrBitNot : public MUnaryInstruction, public NoTypePolicy::Data {
-  explicit MBigIntPtrBitNot(MDefinition* input)
-      : MUnaryInstruction(classOpcode, input) {
-    MOZ_ASSERT(input->type() == MIRType::IntPtr);
-    setResultType(MIRType::IntPtr);
-    setMovable();
-  }
-
- public:
-  INSTRUCTION_HEADER(BigIntPtrBitNot)
-  TRIVIAL_NEW_WRAPPERS
-
-  MDefinition* foldsTo(TempAllocator& alloc) override;
-
-  bool congruentTo(const MDefinition* ins) const override {
-    return congruentIfOperandsEqual(ins);
-  }
-  AliasSet getAliasSet() const override { return AliasSet::None(); }
-
-  [[nodiscard]] bool writeRecoverData(
-      CompactBufferWriter& writer) const override;
-  bool canRecoverOnBailout() const override { return true; }
-
-  ALLOW_CLONE(MBigIntPtrBitNot)
-};
-
 class MConcat : public MBinaryInstruction,
                 public MixPolicy<ConvertToStringPolicy<0>,
                                  ConvertToStringPolicy<1>>::Data {
@@ -6282,6 +6365,8 @@ class MLexicalCheck : public MUnaryInstruction, public BoxPolicy<0>::Data {
   TRIVIAL_NEW_WRAPPERS
 
   AliasSet getAliasSet() const override { return AliasSet::None(); }
+
+  MDefinition* foldsTo(TempAllocator& alloc) override;
 
   bool congruentTo(const MDefinition* ins) const override {
     return congruentIfOperandsEqual(ins);
@@ -6775,13 +6860,19 @@ class MLoadElementHole : public MTernaryInstruction, public NoTypePolicy::Data {
 class MStoreElement : public MTernaryInstruction,
                       public NoFloatPolicy<2>::Data {
   bool needsHoleCheck_;
-  bool needsBarrier_;
+  bool needsPreBarrier_;
+
+  // For the post barrier we can use either MPostWriteBarrier (whole-cell
+  // buffer) or MPostWriteElementBarrier (more efficient if the object has many
+  // dense elements). The element barrier requires `index < initializedLength`
+  // so we default to the whole-cell barrier.
+  bool canUseElementPostBarrier_ = false;
 
   MStoreElement(MDefinition* elements, MDefinition* index, MDefinition* value,
-                bool needsHoleCheck, bool needsBarrier)
+                bool needsHoleCheck, bool needsPreBarrier)
       : MTernaryInstruction(classOpcode, elements, index, value) {
     needsHoleCheck_ = needsHoleCheck;
-    needsBarrier_ = needsBarrier;
+    needsPreBarrier_ = needsPreBarrier;
     MOZ_ASSERT(elements->type() == MIRType::Elements);
     MOZ_ASSERT(index->type() == MIRType::Int32);
     MOZ_ASSERT(value->type() != MIRType::MagicHole);
@@ -6792,10 +6883,10 @@ class MStoreElement : public MTernaryInstruction,
   TRIVIAL_NEW_WRAPPERS
   NAMED_OPERANDS((0, elements), (1, index), (2, value))
 
-  static MStoreElement* NewUnbarriered(TempAllocator& alloc,
-                                       MDefinition* elements,
-                                       MDefinition* index, MDefinition* value,
-                                       bool needsHoleCheck) {
+  static MStoreElement* NewNoPreBarrier(TempAllocator& alloc,
+                                        MDefinition* elements,
+                                        MDefinition* index, MDefinition* value,
+                                        bool needsHoleCheck) {
     return new (alloc)
         MStoreElement(elements, index, value, needsHoleCheck, false);
   }
@@ -6810,32 +6901,14 @@ class MStoreElement : public MTernaryInstruction,
   AliasSet getAliasSet() const override {
     return AliasSet::Store(AliasSet::Element);
   }
-  bool needsBarrier() const { return needsBarrier_; }
+  bool needsPreBarrier() const { return needsPreBarrier_; }
   bool needsHoleCheck() const { return needsHoleCheck_; }
   bool fallible() const { return needsHoleCheck(); }
 
+  bool canUseElementPostBarrier() const { return canUseElementPostBarrier_; }
+  void setCanUseElementPostBarrier() { canUseElementPostBarrier_ = true; }
+
   ALLOW_CLONE(MStoreElement)
-};
-
-// Stores MagicValue(JS_ELEMENTS_HOLE) and marks the elements as non-packed.
-class MStoreHoleValueElement : public MBinaryInstruction,
-                               public NoTypePolicy::Data {
-  MStoreHoleValueElement(MDefinition* elements, MDefinition* index)
-      : MBinaryInstruction(classOpcode, elements, index) {
-    MOZ_ASSERT(elements->type() == MIRType::Elements);
-    MOZ_ASSERT(index->type() == MIRType::Int32);
-  }
-
- public:
-  INSTRUCTION_HEADER(StoreHoleValueElement)
-  TRIVIAL_NEW_WRAPPERS
-  NAMED_OPERANDS((0, elements), (1, index))
-
-  AliasSet getAliasSet() const override {
-    return AliasSet::Store(AliasSet::Element | AliasSet::ObjectFields);
-  }
-
-  ALLOW_CLONE(MStoreHoleValueElement)
 };
 
 // Like MStoreElement, but also supports index == initialized length. The
@@ -7504,6 +7577,9 @@ class MLoadFixedSlotAndUnbox : public MUnaryInstruction,
   size_t slot() const { return slot_; }
   MUnbox::Mode mode() const { return mode_; }
   bool fallible() const { return mode_ != MUnbox::Infallible; }
+
+  HashNumber valueHash() const override;
+
   bool congruentTo(const MDefinition* ins) const override {
     if (!ins->isLoadFixedSlotAndUnbox() ||
         slot() != ins->toLoadFixedSlotAndUnbox()->slot() ||
@@ -7558,6 +7634,8 @@ class MLoadDynamicSlotAndUnbox : public MUnaryInstruction,
   MUnbox::Mode mode() const { return mode_; }
   bool fallible() const { return mode_ != MUnbox::Infallible; }
 
+  HashNumber valueHash() const override;
+
   bool congruentTo(const MDefinition* ins) const override {
     if (!ins->isLoadDynamicSlotAndUnbox() ||
         slot() != ins->toLoadDynamicSlotAndUnbox()->slot() ||
@@ -7583,21 +7661,23 @@ class MLoadDynamicSlotAndUnbox : public MUnaryInstruction,
 class MStoreFixedSlot
     : public MBinaryInstruction,
       public MixPolicy<SingleObjectPolicy, NoFloatPolicy<1>>::Data {
-  bool needsBarrier_;
+  bool needsPreBarrier_;
+  bool needsPostBarrier_ = true;
   size_t slot_;
 
   MStoreFixedSlot(MDefinition* obj, MDefinition* rval, size_t slot,
-                  bool barrier)
+                  bool needsPreBarrier)
       : MBinaryInstruction(classOpcode, obj, rval),
-        needsBarrier_(barrier),
+        needsPreBarrier_(needsPreBarrier),
         slot_(slot) {}
 
  public:
   INSTRUCTION_HEADER(StoreFixedSlot)
   NAMED_OPERANDS((0, object), (1, value))
 
-  static MStoreFixedSlot* NewUnbarriered(TempAllocator& alloc, MDefinition* obj,
-                                         size_t slot, MDefinition* rval) {
+  static MStoreFixedSlot* NewNoPreBarrier(TempAllocator& alloc,
+                                          MDefinition* obj, size_t slot,
+                                          MDefinition* rval) {
     return new (alloc) MStoreFixedSlot(obj, rval, slot, false);
   }
   static MStoreFixedSlot* NewBarriered(TempAllocator& alloc, MDefinition* obj,
@@ -7610,9 +7690,14 @@ class MStoreFixedSlot
   AliasSet getAliasSet() const override {
     return AliasSet::Store(AliasSet::FixedSlot);
   }
-  bool needsBarrier() const { return needsBarrier_; }
-  void setNeedsBarrier(bool needsBarrier = true) {
-    needsBarrier_ = needsBarrier;
+  bool needsPreBarrier() const { return needsPreBarrier_; }
+  void setNeedsPreBarrier(bool needsPreBarrier = true) {
+    needsPreBarrier_ = needsPreBarrier;
+  }
+
+  bool needsPostBarrier() const { return needsPostBarrier_; }
+  void setNeedsPostBarrier(bool needsPostBarrier) {
+    needsPostBarrier_ = needsPostBarrier;
   }
 
 #ifdef JS_JITSPEW
@@ -7626,12 +7711,12 @@ class MStoreFixedSlotFromOffset
     : public MTernaryInstruction,
       public MixPolicy<ObjectPolicy<0>, UnboxedInt32Policy<1>,
                        NoFloatPolicy<2>>::Data {
-  bool needsBarrier_;
+  bool needsPreBarrier_;
 
   MStoreFixedSlotFromOffset(MDefinition* obj, MDefinition* offset,
-                            MDefinition* rval, bool barrier)
+                            MDefinition* rval, bool needsPreBarrier)
       : MTernaryInstruction(classOpcode, obj, offset, rval),
-        needsBarrier_(barrier) {
+        needsPreBarrier_(needsPreBarrier) {
     MOZ_ASSERT(obj->type() == MIRType::Object);
   }
 
@@ -7649,9 +7734,9 @@ class MStoreFixedSlotFromOffset
   AliasSet getAliasSet() const override {
     return AliasSet::Store(AliasSet::FixedSlot);
   }
-  bool needsBarrier() const { return needsBarrier_; }
-  void setNeedsBarrier(bool needsBarrier = true) {
-    needsBarrier_ = needsBarrier;
+  bool needsPreBarrier() const { return needsPreBarrier_; }
+  void setNeedsPreBarrier(bool needsPreBarrier = true) {
+    needsPreBarrier_ = needsPreBarrier;
   }
 
   ALLOW_CLONE(MStoreFixedSlotFromOffset)
@@ -8051,13 +8136,14 @@ class MAddAndStoreSlot
 class MStoreDynamicSlot : public MBinaryInstruction,
                           public NoFloatPolicy<1>::Data {
   uint32_t slot_;
-  bool needsBarrier_;
+  bool needsPreBarrier_;
+  bool needsPostBarrier_ = true;
 
   MStoreDynamicSlot(MDefinition* slots, uint32_t slot, MDefinition* value,
-                    bool barrier)
+                    bool needsPreBarrier)
       : MBinaryInstruction(classOpcode, slots, value),
         slot_(slot),
-        needsBarrier_(barrier) {
+        needsPreBarrier_(needsPreBarrier) {
     MOZ_ASSERT(slots->type() == MIRType::Slots);
   }
 
@@ -8065,9 +8151,9 @@ class MStoreDynamicSlot : public MBinaryInstruction,
   INSTRUCTION_HEADER(StoreDynamicSlot)
   NAMED_OPERANDS((0, slots), (1, value))
 
-  static MStoreDynamicSlot* NewUnbarriered(TempAllocator& alloc,
-                                           MDefinition* slots, uint32_t slot,
-                                           MDefinition* value) {
+  static MStoreDynamicSlot* NewNoPreBarrier(TempAllocator& alloc,
+                                            MDefinition* slots, uint32_t slot,
+                                            MDefinition* value) {
     return new (alloc) MStoreDynamicSlot(slots, slot, value, false);
   }
   static MStoreDynamicSlot* NewBarriered(TempAllocator& alloc,
@@ -8077,7 +8163,13 @@ class MStoreDynamicSlot : public MBinaryInstruction,
   }
 
   uint32_t slot() const { return slot_; }
-  bool needsBarrier() const { return needsBarrier_; }
+  bool needsPreBarrier() const { return needsPreBarrier_; }
+
+  bool needsPostBarrier() const { return needsPostBarrier_; }
+  void setNeedsPostBarrier(bool needsPostBarrier) {
+    needsPostBarrier_ = needsPostBarrier;
+  }
+
   AliasSet getAliasSet() const override {
     return AliasSet::Store(AliasSet::DynamicSlot);
   }
@@ -8093,7 +8185,7 @@ class MStoreDynamicSlotFromOffset
     : public MTernaryInstruction,
       public MixPolicy<UnboxedInt32Policy<1>, NoFloatPolicy<2>>::Data {
   MStoreDynamicSlotFromOffset(MDefinition* slots, MDefinition* offset,
-                              MDefinition* rval, bool barrier)
+                              MDefinition* rval)
       : MTernaryInstruction(classOpcode, slots, offset, rval) {
     MOZ_ASSERT(slots->type() == MIRType::Slots);
   }
@@ -8106,7 +8198,7 @@ class MStoreDynamicSlotFromOffset
                                           MDefinition* slots,
                                           MDefinition* offset,
                                           MDefinition* rval) {
-    return new (alloc) MStoreDynamicSlotFromOffset(slots, offset, rval, true);
+    return new (alloc) MStoreDynamicSlotFromOffset(slots, offset, rval);
   }
 
   AliasSet getAliasSet() const override {
@@ -8709,14 +8801,6 @@ class MPostWriteBarrier : public MBinaryInstruction,
 
   AliasSet getAliasSet() const override { return AliasSet::None(); }
 
-#ifdef DEBUG
-  bool isConsistentFloat32Use(MUse* use) const override {
-    // During lowering, values that neither have object nor value MIR type
-    // are ignored, thus Float32 can show up at this point without any issue.
-    return use == getUseFor(1);
-  }
-#endif
-
   ALLOW_CLONE(MPostWriteBarrier)
 };
 
@@ -8738,14 +8822,6 @@ class MPostWriteElementBarrier
   NAMED_OPERANDS((0, object), (1, value), (2, index))
 
   AliasSet getAliasSet() const override { return AliasSet::None(); }
-
-#ifdef DEBUG
-  bool isConsistentFloat32Use(MUse* use) const override {
-    // During lowering, values that neither have object nor value MIR type
-    // are ignored, thus Float32 can show up at this point without any issue.
-    return use == getUseFor(1);
-  }
-#endif
 
   ALLOW_CLONE(MPostWriteElementBarrier)
 };
@@ -9112,21 +9188,6 @@ class MIsTypedArray : public MUnaryInstruction,
   }
 };
 
-// Allocate the generator object for a frame.
-class MGenerator : public MTernaryInstruction,
-                   public MixPolicy<ObjectPolicy<0>, ObjectPolicy<1>>::Data {
-  explicit MGenerator(MDefinition* callee, MDefinition* environmentChain,
-                      MDefinition* argsObject)
-      : MTernaryInstruction(classOpcode, callee, environmentChain, argsObject) {
-    setResultType(MIRType::Object);
-  };
-
- public:
-  INSTRUCTION_HEADER(Generator)
-  TRIVIAL_NEW_WRAPPERS
-  NAMED_OPERANDS((0, callee), (1, environmentChain), (2, argsObject))
-};
-
 class MMaybeExtractAwaitValue : public MBinaryInstruction,
                                 public BoxPolicy<0>::Data {
   explicit MMaybeExtractAwaitValue(MDefinition* value, MDefinition* canSkip)
@@ -9435,9 +9496,6 @@ class MRotate : public MBinaryInstruction, public NoTypePolicy::Data {
         isLeftRotate_(isLeftRotate) {
     setMovable();
     setResultType(type);
-    // Prevent reordering.  Although there's no problem eliding call result
-    // definitions, there's also no need, as they cause no codegen.
-    setGuard();
   }
 
  public:
@@ -9452,6 +9510,10 @@ class MRotate : public MBinaryInstruction, public NoTypePolicy::Data {
   }
 
   bool isLeftRotate() const { return isLeftRotate_; }
+
+  [[nodiscard]] bool writeRecoverData(
+      CompactBufferWriter& writer) const override;
+  bool canRecoverOnBailout() const override { return type() == MIRType::Int32; }
 
   ALLOW_CLONE(MRotate)
 };
@@ -9628,6 +9690,23 @@ MConstant* MDefinition::maybeConstantValue() {
     return op->toConstant();
   }
   return nullptr;
+}
+
+// Returns true if storing |value| in an object needs a post write barrier.
+inline bool ValueNeedsPostBarrier(MDefinition* value) {
+  if (value->isBox()) {
+    value = value->toBox()->input();
+  }
+  // MIR can't contain nursery pointers, so constants are always tenured.
+  if (value->isConstant()) {
+    MOZ_ASSERT(
+        JS::GCPolicy<Value>::isTenured(value->toConstant()->toJSValue()));
+    return false;
+  }
+  if (value->type() == MIRType::Value) {
+    return true;
+  }
+  return NeedsPostBarrier(value->type());
 }
 
 }  // namespace jit

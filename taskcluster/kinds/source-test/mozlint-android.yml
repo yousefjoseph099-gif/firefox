@@ -14,15 +14,23 @@ task-defaults:
     treeherder:
         kind: test
         tier: 1
-    worker-type: t-linux-docker-amd
+    worker-type: b-linux-docker-large-amd
+    use-gradle: offline
+    use-gradle-cache: true
     worker:
         docker-image: {in-tree: android-build}
         env:
-            GRADLE_USER_HOME: /builds/worker/checkouts/gecko/mobile/android/gradle/dotgradle-offline
             MOZCONFIG: mobile/android/config/mozconfigs/android-arm/nightly-android-lints
+            MOZ_GRADLE_MAX_HEAP: 16g
             MOZ_OBJDIR: obj-firefox
             PERFHERDER_EXTRA_OPTIONS: android-lints
             TINDERBOX_OUTPUT: '1'
+            # The code review bot indexes issues from the whole codebase on
+            # these projects, so report warnings without failing on them.
+            MOZLINT_WARNINGS:
+                by-project:
+                    (autoland|mozilla-central|try|firefox-crb): soft
+                    default: ""
         max-run-time: 3600
         artifacts:
             - type: file
@@ -58,6 +66,11 @@ task-defaults:
     run:
         using: run-task
         tooltool-downloads: internal  # For internal toolchains.
+    task-context:
+        from-parameters:
+            project: project
+        substitution-fields:
+            - worker.env.MOZLINT_WARNINGS
     fetches:
         toolchain:
             # Aliases aren't allowed for toolchains installed by fetch.
@@ -72,6 +85,9 @@ task-defaults:
 lints:
     treeherder:
         symbol: android(lints)
+    fetches:
+        toolchain:
+            - linux64-android-robolectric-jars
     run:
         command: >
             ln -s $MOZ_FETCHES_DIR/android-gradle-dependencies $GECKO_PATH &&
@@ -89,25 +105,51 @@ lints:
             *
     when:
         files-changed:
-            # Source files.
-            - 'mobile/android/**/*.java'
-            - 'mobile/android/**/*.kt'
-            # Resources.
-            - 'mobile/android/**/*.jpeg'
-            - 'mobile/android/**/*.jpg'
-            - 'mobile/android/**/*.png'
-            - 'mobile/android/**/*.svg'
-            - 'mobile/android/**/*.xml'
+            # Source files and resources.
+            - 'dom/media/systemservices/android_video_capture/java/src/**'
+            - 'mobile/android/android-components/components/tooling/lint/**'
+            - 'mobile/android/android-components/plugins/**'
+            - 'mobile/android/annotations/**'
+            - 'mobile/android/examples/messaging_example/app/**'
+            - 'mobile/android/examples/port_messaging_example/app/**'
+            - 'mobile/android/fenix/plugins/**'
+            - 'mobile/android/geckoview/**'
+            - 'mobile/android/geckoview_example/**'
+            - 'mobile/android/gradle/**'
+            - 'mobile/android/test_runner/**'
+            - 'third_party/libwebrtc/rtc_base/java/**'
+            - 'third_party/libwebrtc/sdk/android/**'
             # Build stuff.
+            - 'config/milestone.txt'
+            - 'build.gradle'
+            - 'settings.gradle'
+            - 'gradle.properties'
+            - 'gradle/**'
+            - 'gradlew'
+            - 'gradlew.bat'
+            - 'mobile/android/lint.xml'
+            - 'mobile/android/shared-settings.gradle'
+            - 'mobile/android/android-components/.buildconfig.yml'
+            - 'mobile/android/android-components/.config.yml'
+            - 'mobile/android/version.txt'
+            - 'third_party/application-services/.buildconfig-android.yml'
+            - 'third_party/application-services/**/*.gradle'
             - 'mobile/android/**/Makefile.in'
             - 'mobile/android/config/**'
             - 'mobile/android/gradle.configure'
             - 'mobile/android/**/moz.build'
-            - '**/*.gradle'
-            - '**/*.gradle.kts'
+            - 'mobile/android/gradle.py'
+            - 'mobile/android/mach_commands.py'
             # Other misc lint related files.
             - 'python/mozlint/**'
-            - 'tools/lint/**'
+            - 'tools/lint/android/**'
+            - 'tools/lint/android-api-lint.yml'
+            - 'tools/lint/android-checkstyle.yml'
+            - 'tools/lint/android-format.yml'
+            - 'tools/lint/android-javadoc.yml'
+            - 'tools/lint/android-lint.yml'
+            - 'tools/lint/android-test.yml'
+            - 'tools/lint/mach_commands.py'
 
 fenix:
     treeherder:
@@ -126,16 +168,36 @@ fenix:
         files-changed:
             # Source files.
             - 'mobile/android/fenix/**'
+            - 'mobile/android/android-components/plugins/**'
+            - 'mobile/android/gradle/**'
             # Build stuff.
+            - 'build.gradle'
+            - 'settings.gradle'
+            - 'gradle.properties'
+            - 'gradle/**'
+            - 'gradlew'
+            - 'gradlew.bat'
+            - 'mobile/android/shared-settings.gradle'
+            - 'mobile/android/android-components/.buildconfig.yml'
+            - 'mobile/android/android-components/.config.yml'
+            - 'mobile/android/android-components/**/*.gradle'
+            - 'mobile/android/annotations/build.gradle'
+            - 'mobile/android/geckoview/build.gradle'
+            - 'mobile/android/version.txt'
+            - 'third_party/application-services/.buildconfig-android.yml'
+            - 'third_party/application-services/**/*.gradle'
             - 'mobile/android/**/Makefile.in'
             - 'mobile/android/config/**'
             - 'mobile/android/gradle.configure'
             - 'mobile/android/**/moz.build'
-            - 'mobile/android/shared-lint.xml'
-            - '**/*.gradle'
+            - 'mobile/android/lint.xml'
+            - 'mobile/android/gradle.py'
+            - 'mobile/android/mach_commands.py'
             # Other misc lint related files.
             - 'python/mozlint/**'
-            - 'tools/lint/**'
+            - 'tools/lint/android/**'
+            - 'tools/lint/android-fenix.yml'
+            - 'tools/lint/mach_commands.py'
 
 focus:
     treeherder:
@@ -154,16 +216,80 @@ focus:
         files-changed:
             # Source files.
             - 'mobile/android/focus-android/**'
+            - 'mobile/android/android-components/plugins/**'
+            - 'mobile/android/fenix/plugins/**'
+            - 'mobile/android/gradle/**'
             # Build stuff.
+            - 'build.gradle'
+            - 'settings.gradle'
+            - 'gradle.properties'
+            - 'gradle/**'
+            - 'gradlew'
+            - 'gradlew.bat'
+            - 'mobile/android/shared-settings.gradle'
+            - 'mobile/android/android-components/.buildconfig.yml'
+            - 'mobile/android/android-components/.config.yml'
+            - 'mobile/android/android-components/**/*.gradle'
+            - 'mobile/android/annotations/build.gradle'
+            - 'mobile/android/geckoview/build.gradle'
+            - 'mobile/android/version.txt'
+            - 'third_party/application-services/.buildconfig-android.yml'
+            - 'third_party/application-services/**/*.gradle'
             - 'mobile/android/**/Makefile.in'
             - 'mobile/android/config/**'
             - 'mobile/android/gradle.configure'
             - 'mobile/android/**/moz.build'
-            - 'mobile/android/shared-lint.xml'
-            - '**/*.gradle'
+            - 'mobile/android/lint.xml'
+            - 'mobile/android/gradle.py'
+            - 'mobile/android/mach_commands.py'
             # Other misc lint related files.
             - 'python/mozlint/**'
-            - 'tools/lint/**'
+            - 'tools/lint/android/**'
+            - 'tools/lint/android-focus.yml'
+            - 'tools/lint/mach_commands.py'
+
+fenix-variants:
+    description: Android lint for every Fenix build variant
+    always-target: false
+    run-on-projects: [mozilla-central]
+    attributes:
+        code-review: false
+    treeherder:
+        symbol: android(fenix-variant-lints)
+        tier: 2
+    worker:
+        env:
+            MOZ_GRADLE_MAX_HEAP: 24g
+    run:
+        command: >
+            ln -s $MOZ_FETCHES_DIR/android-gradle-dependencies $GECKO_PATH &&
+            ln -s $MOZ_FETCHES_DIR/android-sdk-linux $GECKO_PATH &&
+            ln -s $MOZ_FETCHES_DIR/node $GECKO_PATH &&
+            cd $GECKO_PATH &&
+            ./mach --log-no-times build pre-export export &&
+            ./mach --log-no-times lint -f treeherder -f json:/builds/worker/mozlint.json
+            --linter android-fenix --all-variants
+            *
+
+focus-variants:
+    description: Android lint for every Focus build variant
+    always-target: false
+    run-on-projects: [mozilla-central]
+    attributes:
+        code-review: false
+    treeherder:
+        symbol: android(focus-variant-lints)
+        tier: 2
+    run:
+        command: >
+            ln -s $MOZ_FETCHES_DIR/android-gradle-dependencies $GECKO_PATH &&
+            ln -s $MOZ_FETCHES_DIR/android-sdk-linux $GECKO_PATH &&
+            ln -s $MOZ_FETCHES_DIR/node $GECKO_PATH &&
+            cd $GECKO_PATH &&
+            ./mach --log-no-times build pre-export export &&
+            ./mach --log-no-times lint -f treeherder -f json:/builds/worker/mozlint.json
+            --linter android-focus --all-variants
+            *
 
 android-components:
     treeherder:
@@ -182,12 +308,30 @@ android-components:
         files-changed:
             # Source files.
             - 'mobile/android/android-components/**'
+            - 'mobile/android/fenix/plugins/**'
+            - 'mobile/android/gradle/**'
             # Build stuff.
+            - 'build.gradle'
+            - 'settings.gradle'
+            - 'gradle.properties'
+            - 'gradle/**'
+            - 'gradlew'
+            - 'gradlew.bat'
+            - 'mobile/android/lint.xml'
+            - 'mobile/android/shared-settings.gradle'
+            - 'mobile/android/annotations/build.gradle'
+            - 'mobile/android/geckoview/build.gradle'
+            - 'mobile/android/version.txt'
+            - 'third_party/application-services/.buildconfig-android.yml'
+            - 'third_party/application-services/**/*.gradle'
             - 'mobile/android/**/Makefile.in'
             - 'mobile/android/config/**'
             - 'mobile/android/gradle.configure'
             - 'mobile/android/**/moz.build'
-            - '**/*.gradle'
+            - 'mobile/android/gradle.py'
+            - 'mobile/android/mach_commands.py'
             # Other misc lint related files.
             - 'python/mozlint/**'
-            - 'tools/lint/**'
+            - 'tools/lint/android/**'
+            - 'tools/lint/android-ac.yml'
+            - 'tools/lint/mach_commands.py'

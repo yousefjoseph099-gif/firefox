@@ -18,6 +18,9 @@
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/ipc/ProcessChild.h"
 #include "mozilla/ipc/ProcessUtils.h"
+#ifdef MOZ_WIDGET_ANDROID
+#  include "mozilla/java/GeckoProcessManagerWrappers.h"
+#endif
 #include "nsFmtString.h"
 
 #if defined(XP_MACOSX) && defined(MOZ_SANDBOX)
@@ -87,10 +90,10 @@ bool GMPProcessParent::Launch(int32_t aTimeoutMs) {
           mMonitor("GMPProcessParent::PrefSerializerRunnable::mMonitor") {}
 
     NS_IMETHOD Run() override {
-      auto prefSerializer = MakeUnique<ipc::SharedPreferenceSerializer>();
+      auto prefSerializer = std::make_unique<ipc::SharedPreferenceSerializer>();
       bool success =
           prefSerializer->SerializeToSharedMemory(GeckoProcessType_GMPlugin,
-                                                  /* remoteType */ ""_ns);
+                                                  /* remoteType */ {});
 
       MonitorAutoLock lock(mMonitor);
       MOZ_ASSERT(!mComplete);
@@ -204,12 +207,16 @@ bool GMPProcessParent::Launch(int32_t aTimeoutMs) {
                 NS_ConvertUTF16toUTF8(wGMPPath.c_str()).get());
 
 #  ifdef MOZ_SANDBOX
-  // If the GMP path is a network path that is not mapped to a drive letter,
-  // then we need to fix the path format for the sandbox rule.
+  // If the GMP is on a network drive, the sandbox needs to allow it to be
+  // loaded from there.
   wchar_t volPath[MAX_PATH];
-  if (::GetVolumePathNameW(wGMPPath.c_str(), volPath, MAX_PATH) &&
-      ::GetDriveTypeW(volPath) == DRIVE_REMOTE &&
-      wGMPPath.compare(0, 2, L"\\\\") == 0) {
+  mAllowRemoteImageLoads =
+      ::GetVolumePathNameW(wGMPPath.c_str(), volPath, MAX_PATH) &&
+      ::GetDriveTypeW(volPath) == DRIVE_REMOTE;
+
+  // If the GMP path is a UNC network path, then we need to fix the path format
+  // for the sandbox rule.
+  if (mAllowRemoteImageLoads && wGMPPath.compare(0, 2, L"\\\\") == 0) {
     std::wstring sandboxGMPPath(wGMPPath);
     sandboxGMPPath.insert(1, L"??\\UNC");
     mAllowedFilesRead.push_back(sandboxGMPPath + L"\\*");
@@ -228,32 +235,18 @@ bool GMPProcessParent::Launch(int32_t aTimeoutMs) {
   }
 #endif
 
-  // We need to wait until OnChannelConnected to clear the pref serializer, but
-  // SyncLaunch will block until that is called, so we don't actually need to do
-  // any overriding, and it only lives on the stack.
-  bool launched = SyncLaunch(std::move(args), aTimeoutMs);
+#ifdef MOZ_WIDGET_ANDROID
+  java::GeckoProcessManager::SetIsolatedGmpEnabled(
+      StaticPrefs::media_gmp_android_isolated_process());
+#endif
+
+  bool launched = LaunchAndWaitForProcessHandle(std::move(args), aTimeoutMs);
   if (launched) {
     nsFmtString name{u"GMPProcessParent {}", static_cast<void*>(this)};
     mShutdownBlocker = media::ShutdownBlockingTicket::Create(
         name, NS_LITERAL_STRING_FROM_CSTRING(__FILE__), __LINE__);
   }
   return launched;
-}
-
-void GMPProcessParent::Delete(nsCOMPtr<nsIRunnable> aCallback) {
-  mDeletedCallback = std::move(aCallback);
-  XRE_GetAsyncIOEventTarget()->Dispatch(NewNonOwningRunnableMethod(
-      "gmp::GMPProcessParent::DoDelete", this, &GMPProcessParent::DoDelete));
-}
-
-void GMPProcessParent::DoDelete() {
-  MOZ_ASSERT(XRE_GetAsyncIOEventTarget()->IsOnCurrentThread());
-
-  if (mDeletedCallback) {
-    mDeletedCallback->Run();
-  }
-
-  Destroy();
 }
 
 #if defined(XP_MACOSX) && defined(MOZ_SANDBOX)

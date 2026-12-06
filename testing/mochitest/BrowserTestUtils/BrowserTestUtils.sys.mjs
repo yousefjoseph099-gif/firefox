@@ -22,6 +22,8 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   ContentTask: "resource://testing-common/ContentTask.sys.mjs",
+  NewTabPagePreloading:
+    "moz-src:///browser/components/tabbrowser/NewTabPagePreloading.sys.mjs",
 });
 
 XPCOMUtils.defineLazyServiceGetters(lazy, {
@@ -63,25 +65,6 @@ function describeMutationWait(checkFn, frame) {
     return source;
   }
   return `${frame.filename.replace(/.*\//, "")}:${frame.lineNumber} - ${source}`;
-}
-
-/**
- * Gives a lazy tab the browser it was created without.
- *
- * @backward-compat { version 156 }
- * `insertBrowser()` is new in 156, but the newtab train-hop jobs run these
- * tests against Beta and Release builds, whose tabbrowser only has the
- * underscored predecessor. Call it directly once 156 reaches Release.
- *
- * @param {object} tabbrowser
- * @param {MozTabbrowserTab} tab
- */
-function insertBrowser(tabbrowser, tab) {
-  if (tabbrowser.insertBrowser) {
-    tabbrowser.insertBrowser(tab);
-  } else {
-    tabbrowser._insertBrowser(tab);
-  }
 }
 
 /**
@@ -292,6 +275,21 @@ export var BrowserTestUtils = {
               opening
             );
           }
+        }).then(async result => {
+          // The content process only gets the browser's size once we have
+          // reflowed it, so until then callers that synthesize input would hit
+          // test against a 0x0 viewport. Callers that opted out of waiting for
+          // the load want the tab before it is ready, and tests don't interact
+          // with a minimized or fully occluded window, whose refresh driver is
+          // throttled anyway.
+          if (aWaitForLoad && win.browsingContext.isActive) {
+            await win.promiseDocumentFlushed(() => {});
+            // Avoid ever resolving in the middle of a refresh driver tick,
+            // which would otherwise happen whenever this is the last promise
+            // to resolve.
+            await TestUtils.waitForTick();
+          }
+          return result;
         }),
       ];
 
@@ -536,7 +534,7 @@ export var BrowserTestUtils = {
     if (tabbrowser && tabbrowser.getTabForBrowser) {
       let tab = tabbrowser.getTabForBrowser(browser);
       if (tab) {
-        insertBrowser(tabbrowser, tab);
+        tabbrowser.insertBrowser(tab);
       }
     }
 
@@ -1057,7 +1055,7 @@ export var BrowserTestUtils = {
    */
   async maybeCreatePreloadedBrowser(gBrowser) {
     let win = gBrowser.documentGlobal;
-    win.NewTabPagePreloading.maybeCreatePreloadedBrowser(win);
+    lazy.NewTabPagePreloading.maybeCreatePreloadedBrowser(win);
 
     // We cannot use the regular BrowserTestUtils helper for waiting here, since that
     // would try to insert the preloaded browser, which would only break things.
@@ -1069,6 +1067,16 @@ export var BrowserTestUtils = {
         );
       });
     });
+  },
+
+  /**
+   * Remove the preloaded browser, if there is one.
+   *
+   * @param gBrowser (<xul:tabbrowser>)
+   *        The tabbrowser to remove the preloaded browser from.
+   */
+  removePreloadedBrowser(gBrowser) {
+    lazy.NewTabPagePreloading.removePreloadedBrowser(gBrowser.documentGlobal);
   },
 
   /**
@@ -1262,7 +1270,7 @@ export var BrowserTestUtils = {
         // Ensure all browsers have been inserted or we won't get
         // messages back from them.
         browserSet.forEach(browser => {
-          insertBrowser(win.gBrowser, win.gBrowser.getTabForBrowser(browser));
+          win.gBrowser.insertBrowser(win.gBrowser.getTabForBrowser(browser));
         });
 
         let observer = subject => {
@@ -1782,8 +1790,8 @@ export var BrowserTestUtils = {
    *
    * @param {Element} target    The target in which to observe mutations.
    * @param {object}  options   The options to pass to MutationObserver.observe();
-   * @param {function} checkFn  Function that returns true when it wants the promise to be
-   * resolved.
+   * @param {function} checkFn  Function that recieves the target as input, and returns
+   *                            true when it wants the promise to be resolved.
    * @param {object} [waitOptions]
    * @param {string} [waitOptions.msg]
    *        Describes what's being waited for. Used in the rejection message and
@@ -1802,7 +1810,7 @@ export var BrowserTestUtils = {
     { msg, timeout = DEFAULT_MUTATION_TIMEOUT_MS } = {}
   ) {
     let retVal;
-    if ((retVal = checkFn())) {
+    if ((retVal = checkFn(target))) {
       return Promise.resolve(retVal);
     }
     let startTime = ChromeUtils.now();
@@ -1815,7 +1823,7 @@ export var BrowserTestUtils = {
       let timer = 0;
       let settled = false;
       let obs = new win.MutationObserver(() => {
-        if ((retVal = checkFn())) {
+        if ((retVal = checkFn(target))) {
           stop();
           resolve(retVal);
         }
@@ -1984,6 +1992,18 @@ export var BrowserTestUtils = {
   },
 
   /**
+   * Makes sure a remote <browser> that hasn't been laid out yet has sent its
+   * size to the content before an event is computed there.
+   *
+   * @param {BrowsingContext} browsingContext
+   */
+  flushEmbedderLayout(browsingContext) {
+    // Chrome browsing contexts have no embedder.
+    let embedder = browsingContext.top.embedderElement;
+    embedder?.documentGlobal.windowUtils.flushLayoutWithoutThrottledAnimations();
+  },
+
+  /**
    *  Versions of EventUtils.sys.mjs synthesizeMouse functions that synthesize a
    *  mouse event in a child process and return promises that resolve when the
    *  event has fired and completed. Instead of a window, a browser or
@@ -2028,6 +2048,7 @@ export var BrowserTestUtils = {
     }
 
     browsingContext = this.getBrowsingContextFrom(browsingContext);
+    this.flushEmbedderLayout(browsingContext);
     return this.sendQuery(browsingContext, "Test:SynthesizeMouse", {
       target,
       targetFn,
@@ -2073,6 +2094,7 @@ export var BrowserTestUtils = {
     }
 
     browsingContext = this.getBrowsingContextFrom(browsingContext);
+    this.flushEmbedderLayout(browsingContext);
     return this.sendQuery(browsingContext, "Test:SynthesizeTouch", {
       target,
       targetFn,
@@ -2192,6 +2214,23 @@ export var BrowserTestUtils = {
   },
 
   /**
+   * Waits until every tab in the window has finished opening.
+   *
+   * @param {Window} win
+   * @returns {Promise<void>}
+   */
+  allTabOpenAnimationsFinished(win) {
+    let { gBrowser } = win;
+    return TestUtils.waitForCondition(
+      () =>
+        gBrowser.tabs.every(tab =>
+          gBrowser.tabContainer.openAnimationFinished(tab)
+        ),
+      "Tabs are fully open"
+    );
+  },
+
+  /**
    * Create enough tabs to cause a tab overflow in the given window.
    *
    * @param {Function|null} registerCleanupFunction
@@ -2270,10 +2309,7 @@ export var BrowserTestUtils = {
     // overflowing. A tab only takes up its share of the scrollport once it is
     // fully open, so measuring before then would badly overshoot.
     while (gBrowser.tabs.length < MAX_TABS_FOR_OVERFLOW) {
-      await TestUtils.waitForCondition(
-        () => Array.from(gBrowser.tabs).every(tab => tab._fullyOpen),
-        "Tabs are fully open"
-      );
+      await this.allTabOpenAnimationsFinished(win);
       let missingSpace = overflowTarget - overflowAmount();
       if (missingSpace < 0) {
         break;

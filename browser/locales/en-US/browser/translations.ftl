@@ -2,16 +2,12 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-# The button for "Firefox Translations" in the url bar. Note that here "Beta" should
-# not be translated, as it is a reflection of the un-localized BETA icon that is in the
-# panel.
-urlbar-translations-button2 =
-  .tooltiptext = Translate this page - Beta
+# The button for "Firefox Translations" in the url bar.
+urlbar-translations-button3 =
+  .tooltiptext = Translate this page
 
-# Note that here "Beta" should not be translated, as it is a reflection of the
-# un-localized BETA icon that is in the panel.
-urlbar-translations-button-intro =
-  .tooltiptext = Try private translations in { -brand-shorter-name } - Beta
+urlbar-translations-button-intro-2 =
+  .tooltiptext = Try private translations in { -brand-shorter-name }
 
 # If your language requires declining the language name, a possible solution
 # is to adapt the structure of the phrase, or use a support noun, e.g.
@@ -64,6 +60,10 @@ translations-panel-settings-never-translate-site =
 translations-panel-header = Translate this page?
 translations-panel-translate-button =
   .label = Translate
+# This button opens a separate translation tool beside the current page in Split View.
+translations-panel-companion-button =
+  .aria-label = Instant translations in split view
+  .tooltiptext = Instant translations in split view
 translations-panel-translate-button-loading =
   .label = Please wait…
 translations-panel-translate-cancel =
@@ -93,6 +93,7 @@ translations-panel-error-change-button =
 translations-panel-error-unsupported-hint-known-2 = Sorry, we don’t support translations from { $language } yet.
 translations-panel-error-unsupported-hint-unknown-2 = Sorry, we don’t support translations from this language yet.
 
+## The default translation view contains two language dropdowns.
 ## Each label is followed, on a new line, by a dropdown list of language names.
 ## If this structure is problematic for your locale, an alternative way is to
 ## translate them as `Source language:` and `Target language:`
@@ -103,6 +104,11 @@ translations-panel-to-label = Translate to
 ## The translation panel appears from the url bar, and this view is the "restore" view
 ## that lets a user restore a page to the original language, or translate into another
 ## language.
+
+# The label for the target-language dropdown in the revisit view. This may need
+# to be translated differently from translations-panel-to-label to convey that
+# selecting a language will translate the page again.
+translations-panel-revisit-to-label = Translate to
 
 # If your language requires declining the language name, a possible solution
 # is to adapt the structure of the phrase, or use a support noun, e.g.
@@ -196,6 +202,21 @@ main-context-menu-translate-link-text =
 main-context-menu-translate-link-text-to-language =
     .label = Translate Link Text to { $language }
     .accesskey = n
+
+# Text displayed in the right-click context menu for translating
+# the current page to a yet-to-be-determined language.
+main-context-menu-translate-page =
+    .label = Translate Page…
+    .accesskey = l
+
+# Text displayed in the right-click context menu for translating
+# the current page to a target language.
+#
+# Variables:
+#   $language (string) - The localized display name of the target language
+main-context-menu-translate-page-to-language =
+    .label = Translate Page to { $language }
+    .accesskey = l
 
 # Text displayed in the select translations panel header.
 select-translations-panel-header = Translation

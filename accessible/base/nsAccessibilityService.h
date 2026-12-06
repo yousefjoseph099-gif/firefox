@@ -209,6 +209,11 @@ class nsAccessibilityService final : public mozilla::a11y::DocManager,
    */
   void ComboboxOptionMaybeChanged(mozilla::PresShell*,
                                   nsIContent* aMutatingNode);
+  /**
+   * Notifies when a mutation may have changed an <optgroup>'s legend label.
+   */
+  void OptGroupLabelMaybeChanged(mozilla::PresShell*,
+                                 nsIContent* aMutatingNode);
   // Notifies when a combobox's selected index changes.
   void ComboboxValueChanged(nsIContent*);
 
@@ -317,6 +322,13 @@ class nsAccessibilityService final : public mozilla::a11y::DocManager,
   void NotifyARIAAttributeDefaultChanged(mozilla::dom::Element* aElement,
                                          nsAtom* aAttribute,
                                          AttrModType aModType);
+
+  /**
+   * Notify accessibility that an EditContext has been attached to or
+   * detached from aElement. Deliberately not called when aElement's EditContext
+   * is replaced with a different EditContext.
+   */
+  void NotifyOfEditContextAttachmentChange(mozilla::dom::Element* aElement);
 
   void AriaNotify(nsINode* aNode, const nsAString& aAnnouncement,
                   const mozilla::dom::AriaNotificationOptions& aOptions);

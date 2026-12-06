@@ -313,8 +313,8 @@ HashNumber SavedFrame::HashPolicy::calculateHash(const Lookup& lookup,
   // interest.  If that assumption changes, we'll just need to start with 0
   // and add another overload of AddToHash with more arguments.
   return AddToHash(lookup.line, lookup.column.rawValue(), lookup.source,
-                   lookup.functionDisplayName, lookup.asyncCause,
-                   lookup.mutedErrors, parentHash,
+                   lookup.sourceId, lookup.functionDisplayName,
+                   lookup.asyncCause, lookup.mutedErrors, parentHash,
                    JSPrincipalsPtrHasher::hash(lookup.principals));
 }
 
@@ -340,6 +340,10 @@ bool SavedFrame::HashPolicy::match(SavedFrame* existing, const Lookup& lookup) {
 
   JSAtom* source = existing->getSource();
   if (source != lookup.source) {
+    return false;
+  }
+
+  if (existing->getSourceId() != lookup.sourceId) {
     return false;
   }
 
@@ -577,7 +581,7 @@ SavedFrame* SavedFrame::create(JSContext* cx) {
   cx->check(global);
 
   // Ensure that we don't try to capture the stack again in the
-  // `SavedStacksMetadataBuilder` for this new SavedFrame object, and
+  // `SavedStacks::buildAllocationMetadata` for this new SavedFrame object, and
   // accidentally cause O(n^2) behavior.
   SavedStacks::AutoReentrancyGuard guard(cx->realm()->savedStacks());
 
@@ -1366,8 +1370,6 @@ void SavedStacks::traceWeak(JSTracer* trc) {
   pcLocationMap.traceWeak(trc);
 }
 
-void SavedStacks::trace(JSTracer* trc) { pcLocationMap.trace(trc); }
-
 uint32_t SavedStacks::count() { return frames.count(); }
 
 void SavedStacks::clear() { frames.clear(); }
@@ -1805,7 +1807,7 @@ bool SavedStacks::checkForEvalInFramePrev(
       LiveSavedFrameCache::FramePtr::create(cx, iter);
   MOZ_ASSERT(maybeTarget);
 
-  LiveSavedFrameCache::FramePtr target = *maybeTarget;
+  const LiveSavedFrameCache::FramePtr& target = *maybeTarget;
 
   // If we're caching the frame to which |lookup| refers, then we should
   // definitely have the target frame in the cache as well.
@@ -1978,9 +1980,8 @@ void SavedStacks::setSamplingProbability(double probability) {
   bernoulli.setProbability(probability);
 }
 
-JSObject* SavedStacks::MetadataBuilder::build(
-    JSContext* cx, HandleObject target,
-    AutoEnterOOMUnsafeRegion& oomUnsafe) const {
+SavedFrame* SavedStacks::buildAllocationMetadata(
+    JSContext* cx, HandleObject target, AutoEnterOOMUnsafeRegion& oomUnsafe) {
   RootedObject obj(cx, target);
 
   SavedStacks& stacks = cx->realm()->savedStacks();
@@ -1990,12 +1991,12 @@ JSObject* SavedStacks::MetadataBuilder::build(
 
   Rooted<SavedFrame*> frame(cx);
   if (!stacks.saveCurrentStack(cx, &frame)) {
-    oomUnsafe.crash("SavedStacksMetadataBuilder");
+    oomUnsafe.crash("SavedStacks::buildAllocationMetadata");
   }
 
   if (!DebugAPI::onLogAllocationSite(cx, obj, frame,
                                      mozilla::TimeStamp::Now())) {
-    oomUnsafe.crash("SavedStacksMetadataBuilder");
+    oomUnsafe.crash("SavedStacks::buildAllocationMetadata");
   }
 
   auto recordAllocationCallback =
@@ -2018,8 +2019,6 @@ JSObject* SavedStacks::MetadataBuilder::build(
   MOZ_ASSERT_IF(frame, !frame->is<WrapperObject>());
   return frame;
 }
-
-const SavedStacks::MetadataBuilder SavedStacks::metadataBuilder;
 
 /* static */
 constinit ReconstructedSavedFramePrincipals

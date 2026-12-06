@@ -17,7 +17,6 @@ use api::ColorF;
 
 use crate::render_task_graph::RenderTaskId;
 use crate::renderer::{BlendMode, GpuBufferBuilder};
-use crate::spatial_tree::SpatialTree;
 use crate::transform::TransformPalette;
 
 #[repr(u32)]
@@ -83,6 +82,20 @@ impl PatternKind {
     pub fn requires_backdrop_readback(&self) -> bool {
         *self == PatternKind::MixBlend
     }
+
+    /// Whether the pattern's shader can apply a `QuadRoundedClip` (see
+    /// WR_QUAD_ROUNDED_CLIP in ps_quad.glsl).
+    pub fn supports_rounded_clip(&self) -> bool {
+        matches!(
+            self,
+            PatternKind::ColorOrTexture
+            | PatternKind::TextureExternal
+            | PatternKind::TextureExternalBT709
+            | PatternKind::TextureRect
+            | PatternKind::Gradient
+            | PatternKind::Repeat
+        )
+    }
 }
 
 /// A 32bit payload used as input for the pattern-specific logic in the shader.
@@ -137,11 +150,6 @@ impl PatternTextureInput {
     }
 }
 
-pub struct PatternBuilderContext<'a> {
-    pub spatial_tree: &'a SpatialTree,
-    pub prim_origin: LayoutPoint,
-}
-
 pub struct PatternBuilderState<'a> {
     pub frame_gpu_data: &'a mut GpuBufferBuilder,
     #[allow(unused)]
@@ -151,9 +159,7 @@ pub struct PatternBuilderState<'a> {
 pub trait PatternBuilder {
     fn build(
         &self,
-        sub_rect: Option<DeviceRect>,
-        offset: LayoutVector2D,
-        ctx: &PatternBuilderContext,
+        pattern_rect: &LayoutRect,
         state: &mut PatternBuilderState,
     ) -> Pattern;
 }
@@ -210,6 +216,16 @@ impl Pattern {
         self
     }
 
+    /// Multiplies the opacity of the pattern, through its base color.
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        if opacity < 1.0 {
+            self.base_color.a *= opacity;
+            self.is_opaque = false;
+        }
+
+        self
+    }
+
     pub fn as_render_task(&self) -> Option<RenderTaskId> {
         if self.kind != PatternKind::ColorOrTexture || self.texture_input.task_id() == RenderTaskId::INVALID {
             return None;
@@ -232,9 +248,7 @@ pub const TEXTURED_SHADER_MAP_TO_SEGMENT: i32 = 1;
 impl PatternBuilder for ColorF {
     fn build(
         &self,
-        _sub_rect: Option<DeviceRect>,
-        _offset: LayoutVector2D,
-        _ctx: &PatternBuilderContext,
+        _pattern_rect: &LayoutRect,
         _state: &mut PatternBuilderState,
     ) -> Pattern {
         Pattern::color(*self)

@@ -45,10 +45,28 @@ export const SettingPaneManager = {
   },
 
   /**
+   * Whether a registered pane and all of its parents are visible. Unknown
+   * panes are considered visible.
+   *
+   * @param {string} id
+   */
+  isVisible(id) {
+    if (!this._data.has(id)) {
+      return true;
+    }
+    return this.getWithParents(id).every(config => config.visible?.() ?? true);
+  },
+
+  /**
    * @param {string} id
    */
   importPane(id) {
     for (let config of this.getWithParents(id)) {
+      // Each import spins the event loop, so the window can be closed part way
+      // through this loop; the remaining panes have nothing left to set up.
+      if (window.closed) {
+        return;
+      }
       if (config.module) {
         ChromeUtils.importESModule(config.module, { global: "current" });
       }

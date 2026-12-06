@@ -17,7 +17,7 @@ describe("EmbeddedBackupRestore component", () => {
       AWFindBackupsInWellKnownLocations: sandbox.stub().resolves({
         found: false,
         multipleBackupsFound: false,
-        backupFileToRestore: null,
+        backupFileToRestore: false,
       }),
     });
   });
@@ -49,6 +49,15 @@ describe("EmbeddedBackupRestore component", () => {
       restoreFromBackupElement.prop("labelFontWeight"),
       "600",
       "labelFontWeight should be set to '600'"
+    );
+  });
+
+  it("sets the layout attribute on restore-from-backup", () => {
+    wrapper = mount(<EmbeddedBackupRestore layout="center-large" />);
+
+    assert.equal(
+      wrapper.find("restore-from-backup").getDOMNode().getAttribute("layout"),
+      "center-large"
     );
   });
 

@@ -6,7 +6,6 @@ package org.mozilla.fenix.ui
 
 import androidx.compose.ui.test.junit4.v2.AndroidComposeTestRule as AndroidComposeTestRuleV2
 import androidx.test.espresso.Espresso.pressBack
-import androidx.test.filters.SdkSuppress
 import java.util.Locale
 import org.junit.Rule
 import org.junit.Test
@@ -40,13 +39,6 @@ class SettingsSearchTest {
     private val mockWebServer
         get() = fenixTestRule.mockWebServer
 
-    private val defaultSearchEngineList =
-        listOf(
-            "Bing",
-            "DuckDuckGo",
-            "Google",
-        )
-
     @get:Rule(order = 1)
     val composeTestRule =
         AndroidComposeTestRuleV2(HomeActivityIntentTestRule.withDefaultSettingsOverrides()) { it.activity }
@@ -54,32 +46,6 @@ class SettingsSearchTest {
     @get:Rule(order = 2) val memoryLeaksRule = DetectMemoryLeaksRule(composeTestRule = { composeTestRule })
 
     @get:Rule val searchMockServerRule = SearchMockServerRule()
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2203333
-    @Test
-    fun verifySearchSettingsMenuItemsTest() {
-        homeScreen(composeTestRule) {}
-            .openThreeDotMenu {}
-            .clickSettingsButton {}
-            .openSearchSubMenu {
-                verifyToolbarText("Search")
-                verifySearchEnginesSectionHeader()
-                verifyDefaultSearchEngineHeader()
-                verifyDefaultSearchEngineSummary("Google")
-                verifyManageSearchShortcutsHeader()
-                verifyManageShortcutsSummary()
-                verifyTheHomeScreenWidgetOption()
-                verifyAddressBarSectionHeader()
-                verifyAutocompleteURlsIsEnabled(true)
-                verifyShowClipboardSuggestionsEnabled(true)
-                verifySearchBrowsingHistoryEnabled(true)
-                verifySearchBookmarksEnabled(true)
-                verifySearchSyncedTabsEnabled(true)
-                verifyVoiceSearchEnabled(true)
-                verifyShowSearchSuggestionsEnabled(true)
-                verifyShowSearchSuggestionsInPrivateEnabled(false)
-            }
-    }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2203307
     @Test
@@ -94,32 +60,6 @@ class SettingsSearchTest {
                 verifyDefaultSearchEngineList()
                 verifyDefaultSearchEngineSelected("Google")
             }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2203308
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.SettingsSearchTest#verifyTheDefaultSearchEngineCanBeChangedTest"],
-        bug = 2041713,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheDefaultSearchEngineCanBeChangedTest() {
-        // Goes through the settings and changes the default search engine, then verifies it has changed.
-        defaultSearchEngineList.forEach {
-            homeScreen(composeTestRule) {}
-                .openThreeDotMenu {}
-                .clickSettingsButton {}
-                .openSearchSubMenu {
-                    openDefaultSearchEngineMenu()
-                    changeDefaultSearchEngine(it)
-                    exitMenu()
-                }
-            searchScreen(composeTestRule) {
-                verifySearchEngineIcon(it)
-            }
-        }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/233586
@@ -385,7 +325,7 @@ class SettingsSearchTest {
                 openDefaultSearchEngineMenu()
                 verifyEngineListContains(customSearchEngine.title, shouldExist = true)
                 openEngineOverflowMenu(customSearchEngine.title)
-                clickEdit()
+                clickEdit(composeTestRule)
                 typeCustomEngineDetails(customSearchEngine.newTitle, customSearchEngine.url)
                 saveEditSearchEngine()
                 verifyEngineListContains(customSearchEngine.newTitle, shouldExist = true)
@@ -440,7 +380,7 @@ class SettingsSearchTest {
                 openDefaultSearchEngineMenu()
                 verifyEngineListContains(customSearchEngineTitle, shouldExist = true)
                 openEngineOverflowMenu(customSearchEngineTitle)
-                clickDeleteSearchEngine()
+                clickDeleteSearchEngine(composeTestRule)
                 verifyEngineListContains(customSearchEngineTitle, shouldExist = false)
                 verifyDefaultSearchEngineSelected("Google")
                 pressBack()
@@ -482,44 +422,6 @@ class SettingsSearchTest {
         }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/233588
-    // Test running on beta/release builds in CI:
-    // caution when making changes to it, so they don't block the builds
-    // Goes through the settings and changes the search suggestion toggle, then verifies it changes.
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.SettingsSearchTest#verifyShowSearchSuggestionsToggleTest"],
-        bug = 2062943,
-        since = "2026-08",
-    )
-    @SmokeTest
-    @Test
-    fun verifyShowSearchSuggestionsToggleTest() {
-        searchScreen(composeTestRule) {
-                // The Google related suggestions aren't always displayed on cold run
-                // Bugzilla ticket: https://bugzilla.mozilla.org/show_bug.cgi?id=1813587
-                clickSearchSelectorButton()
-                selectTemporarySearchMethod("DuckDuckGo")
-                typeSearch("mozilla ")
-                verifySearchSuggestionsAreDisplayed("mozilla")
-            }
-            .dismissSearchBar {}
-            .openThreeDotMenu {}
-            .clickSettingsButton {}
-            .openSearchSubMenu {
-                toggleShowSearchSuggestions()
-            }
-            .goBack {}
-            .goBack(composeTestRule) {}
-            .openSearch {
-                // The Google related suggestions aren't always displayed on cold run
-                // Bugzilla ticket: https://bugzilla.mozilla.org/show_bug.cgi?id=1813587
-                clickSearchSelectorButton()
-                selectTemporarySearchMethod("DuckDuckGo")
-                typeSearch("mozilla")
-                verifySuggestionsAreNotDisplayed("mozilla")
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/464420
     // Tests the "Don't allow" option from private mode search suggestions onboarding dialog
     @Test
@@ -559,29 +461,6 @@ class SettingsSearchTest {
             .openSearch {
                 typeSearch("mozilla")
                 verifySuggestionsAreNotDisplayed("mozilla")
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/888673
-    @SdkSuppress(minSdkVersion = 34)
-    @Test
-    fun verifyShowVoiceSearchToggleTest() {
-        homeScreen(composeTestRule) {}
-            .openSearch {
-                verifyVoiceSearchButton(isDisplayed = true)
-                startVoiceSearch()
-                closeVoiceSearchDialog()
-            }
-            .dismissSearchBar {}
-            .openThreeDotMenu {}
-            .clickSettingsButton {}
-            .openSearchSubMenu {
-                toggleVoiceSearch()
-                exitMenu()
-            }
-        homeScreen(composeTestRule) {}
-            .openSearch {
-                verifyVoiceSearchButton(isDisplayed = false)
             }
     }
 
@@ -664,41 +543,14 @@ class SettingsSearchTest {
                 verifyEnginesShortcutsListHeader()
                 verifyManageShortcutsList(composeTestRule)
                 verifySearchShortcutChecked(
-                    EngineShortcut(name = "Bing", checkboxIndex = 1, isChecked = true),
-                    EngineShortcut(name = "DuckDuckGo", checkboxIndex = 4, isChecked = true),
-                    EngineShortcut(name = "Wikipedia (en)", checkboxIndex = 7, isChecked = true),
-                    EngineShortcut(name = "Reddit", checkboxIndex = 10, isChecked = false),
-                    EngineShortcut(name = "YouTube", checkboxIndex = 13, isChecked = false),
+                    composeTestRule,
+                    EngineShortcut(name = "Bing", isChecked = true),
+                    EngineShortcut(name = "DuckDuckGo", isChecked = true),
+                    EngineShortcut(name = "Wikipedia (en)", isChecked = true),
+                    EngineShortcut(name = "Reddit", isChecked = false),
+                    EngineShortcut(name = "YouTube", isChecked = false),
                 )
             }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2203340
-    @Converted(
-        replacedBy =
-            [
-                "org.mozilla.fenix.ui.efficiency.tests.SettingsSearchTest#verifySearchShortcutChangesAreReflectedInSearchSelectorMenuTest"
-            ],
-        bug = 2062943,
-        since = "2026-08",
-    )
-    @SmokeTest
-    @Test
-    fun verifySearchShortcutChangesAreReflectedInSearchSelectorMenuTest() {
-        homeScreen(composeTestRule) {}
-            .openThreeDotMenu {}
-            .clickSettingsButton {}
-            .openSearchSubMenu {
-                openManageShortcutsMenu()
-                selectSearchShortcut(EngineShortcut(name = "Reddit", checkboxIndex = 10))
-                selectSearchShortcut(EngineShortcut(name = "YouTube", checkboxIndex = 13))
-                exitMenu()
-            }
-        searchScreen(composeTestRule) {
-            clickSearchSelectorButton()
-            verifySearchShortcutList("YouTube", isSearchEngineDisplayed = true)
-            verifySearchShortcutList("Reddit", isSearchEngineDisplayed = true)
-        }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3351400
@@ -710,10 +562,8 @@ class SettingsSearchTest {
             .clickSettingsButton {}
             .openSearchSubMenu {
                 verifyTheHomeScreenWidgetOption()
-                verifyTheHomeScreenWidgetToggle(false)
-                clickTheHomeScreenWidgetToggle()
+                clickAddSearchWidgetToHomeScreenMenuItem()
                 clickSystemHomeScreenShortcutAddButton()
-                verifyTheHomeScreenWidgetToggle(true)
                 verifySearchWidgetExistsOnHomeScreen()
             }
             .clickSearchWidgetOnHomeScreen(composeTestRule) {

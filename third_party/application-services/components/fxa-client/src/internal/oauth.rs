@@ -6,13 +6,14 @@ pub mod access_token;
 pub mod attached_clients;
 use super::scopes;
 use super::{
-    http_client::{
-        AuthorizationRequestParameters, IntrospectResponse as IntrospectInfo, OAuthTokenResponse,
-    },
+    http_client::{AuthorizationRequestParameters, OAuthTokenResponse},
     scoped_keys::ScopedKeysFlow,
     util, FirefoxAccount,
 };
-use crate::{debug, info, warn, AuthorizationParameters, Error, FxaServer, Result};
+use crate::internal::state_manager::StoredAuthState;
+use crate::{
+    debug, info, warn, AuthorizationParameters, AuthorizationStatus, Error, FxaServer, Result,
+};
 pub use access_token::AccessTokenInfo;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jwcrypto::{EncryptionAlgorithm, EncryptionParameters};
@@ -53,6 +54,12 @@ impl FirefoxAccount {
     /// Extracts the session token from a WebChannel password change JSON payload, exchanges it
     /// for a new refresh token.
     pub fn handle_web_channel_password_change(&mut self, json_payload: &str) -> Result<()> {
+        self.with_network_retry("handle_web_channel_password_change", |s| {
+            s._handle_web_channel_password_change(json_payload)
+        })
+    }
+
+    fn _handle_web_channel_password_change(&mut self, json_payload: &str) -> Result<()> {
         let data: serde_json::Value = serde_json::from_str(json_payload)?;
         let token = data
             .get("sessionToken")
@@ -117,19 +124,37 @@ impl FirefoxAccount {
         )
     }
 
-    /// Check whether user is authorized using our refresh token.
-    pub fn check_authorization_status(&mut self) -> Result<IntrospectInfo> {
-        let resp = match self.state.refresh_token() {
-            Some(refresh_token) => {
-                self.auth_circuit_breaker.check()?;
-                self.client
-                    .check_refresh_token_status(self.state.config(), &refresh_token.token)?
-            }
-            None => return Err(Error::NoRefreshToken),
-        };
-        Ok(IntrospectInfo {
-            active: resp.active,
+    /// Check authorization status for this application.
+    ///
+    /// Call this method to validate the current auth tokens. This checks that all expected tokens
+    /// are present and also validates the refresh token with the FxA server.
+    pub fn check_authorization_status(&mut self) -> AuthorizationStatus {
+        self.with_network_retry("check_authorization_status", |s| {
+            s._check_authorization_status()
         })
+        // Real auth errors are handled inside `_check_authorization_status`.
+        // If we see a failure here, it means there was a network error and we should return
+        // `Unknown`.
+        .unwrap_or(AuthorizationStatus::Unknown)
+    }
+
+    fn _check_authorization_status(&mut self) -> Result<AuthorizationStatus> {
+        let StoredAuthState::Valid { refresh_token } = self.state.stored_auth_state() else {
+            return Ok(AuthorizationStatus::Invalid);
+        };
+        if self.auth_circuit_breaker.check().is_err() {
+            // Circuit breaker tripped, return `Unknown` instead of sending another network request.
+            // https://bugzilla.mozilla.org/show_bug.cgi?id=2084267
+            return Ok(AuthorizationStatus::Unknown);
+        }
+        let resp = self
+            .client
+            .check_refresh_token_status(self.state.config(), &refresh_token.token)?;
+        if resp.active {
+            Ok(AuthorizationStatus::Valid)
+        } else {
+            Ok(AuthorizationStatus::Invalid)
+        }
     }
 
     /// Initiate a pairing flow and return a URL that should be navigated to.
@@ -146,6 +171,19 @@ impl FirefoxAccount {
         scopes: &[&str],
         entrypoint: &str,
     ) -> Result<String> {
+        self.with_network_retry("begin_pairing_flow", |s| {
+            s._begin_pairing_flow(pairing_url, service, scopes, entrypoint)
+        })
+    }
+
+    fn _begin_pairing_flow(
+        &mut self,
+        pairing_url: &str,
+        service: &str,
+        scopes: &[&str],
+        entrypoint: &str,
+    ) -> Result<String> {
+        self.cancel_existing_oauth_flows();
         let mut url = self.state.config().pair_supp_url()?;
         url.query_pairs_mut().append_pair("entrypoint", entrypoint);
         if !service.is_empty() {
@@ -183,6 +221,18 @@ impl FirefoxAccount {
         scopes: &[&str],
         entrypoint: &str,
     ) -> Result<String> {
+        self.with_network_retry("begin_oauth_flow", |s| {
+            s._begin_oauth_flow(service, scopes, entrypoint)
+        })
+    }
+
+    fn _begin_oauth_flow(
+        &mut self,
+        service: &str,
+        scopes: &[&str],
+        entrypoint: &str,
+    ) -> Result<String> {
+        self.cancel_existing_oauth_flows();
         let needs_reauth =
             self.state.last_seen_profile().is_some() && self.state.session_token().is_none();
         let mut url = if needs_reauth {
@@ -306,13 +356,16 @@ impl FirefoxAccount {
         let keys_jwk = URL_SAFE_NO_PAD.encode(jwk_json);
         url.query_pairs_mut()
             .append_pair("client_id", &self.state.config().client_id)
-            .append_pair("scope", &scopes.join(" "))
             .append_pair("state", &state)
             .append_pair("code_challenge_method", "S256")
             .append_pair("code_challenge", &code_challenge)
             .append_pair("access_type", "offline")
             .append_pair("keys_jwk", &keys_jwk);
 
+        if !scopes.is_empty() {
+            url.query_pairs_mut()
+                .append_pair("scope", &scopes.join(" "));
+        }
         if self.state.config().redirect_uri == OAUTH_WEBCHANNEL_REDIRECT {
             url.query_pairs_mut()
                 .append_pair("context", "oauth_webchannel_v1");
@@ -342,14 +395,17 @@ impl FirefoxAccount {
             Some(oauth_flow) => oauth_flow,
             None => return Err(Error::UnknownOAuthState),
         };
-        // This new flow is going to end up with us having a refresh token, but with only the newly
-        // requested scopes. We'll then exchange that for one with the old scopes added.
-        let resp = self.client.create_refresh_token_using_authorization_code(
-            self.state.config(),
-            self.state.session_token(),
-            code,
-            &oauth_flow.code_verifier,
-        )?;
+        let resp = self.with_network_retry("complete_oauth_flow", |s| {
+            // Note: only wrap this part in `with_network_retry`, since we can't retry popping the
+            // oauth flow.  Also, if we can't retry `pop_oauth_flow`, then we also can't retry
+            // `handle_oauth_response` since `scoped_keys_flow` is not cloneable.
+            s.client.create_refresh_token_using_authorization_code(
+                s.state.config(),
+                s.state.session_token(),
+                code,
+                &oauth_flow.code_verifier,
+            )
+        })?;
         info!(
             "complete oauth flow - new session token={}, new refresh token={}",
             resp.session_token.is_some(),
@@ -494,7 +550,7 @@ impl FirefoxAccount {
             || self.state.get_scoped_key(scopes::OLD_SYNC).is_some();
         if sync_scope_granted && !have_sync_key {
             error_support::report_error!(
-                "fxaclient-scoped-key",
+                "fxa-client-scoped-key",
                 "Sync scope granted, but no sync scoped key held (final scopes: {})",
                 new_refresh_token
                     .scopes
@@ -646,12 +702,6 @@ pub struct OAuthFlow {
     pub code_verifier: String,
 }
 
-impl From<IntrospectInfo> for crate::AuthorizationInfo {
-    fn from(r: IntrospectInfo) -> Self {
-        crate::AuthorizationInfo { active: r.active }
-    }
-}
-
 #[cfg(test)]
 impl FirefoxAccount {
     pub fn set_session_token(&mut self, session_token: &str) {
@@ -680,11 +730,30 @@ mod tests {
             token: "rt".to_owned(),
             scopes: ["profile", "sync"].iter().map(|s| s.to_string()).collect(),
         });
+        fxa.state.force_session_token("test-session-token");
         assert!(fxa.has_scope("profile"));
         assert!(fxa.has_scope("sync profile"));
         assert!(fxa.has_scope("profile sync ")); // trailing whitespace too
         assert!(!fxa.has_scope("sync unknown")); // one missing -> false
         assert!(!fxa.has_scope("")); // empty -> false
+    }
+
+    #[test]
+    fn test_oauth_flow_url_without_scopes() {
+        nss_as::ensure_initialized();
+        let config = Config::new_with_mock_well_known_fxa_client_configuration(
+            "https://mock-fxa.example.com",
+            "12345678",
+            "https://foo.bar",
+        );
+        let mut fxa = FirefoxAccount::with_config(config);
+        let url = fxa
+            .begin_oauth_flow("", &[], "test_oauth_flow_url")
+            .unwrap();
+        let flow_url = Url::parse(&url).unwrap();
+        let params: HashMap<String, String> = flow_url.query_pairs().into_owned().collect();
+
+        assert!(!params.contains_key("scope"));
     }
 
     #[test]
@@ -703,60 +772,19 @@ mod tests {
 
         assert_eq!(flow_url.path(), "/authorization");
 
-        let mut pairs = flow_url.query_pairs();
-        assert_eq!(pairs.count(), 11);
-        assert_eq!(
-            pairs.next(),
-            Some((Cow::Borrowed("action"), Cow::Borrowed("email")))
-        );
-        assert_eq!(
-            pairs.next(),
-            Some((Cow::Borrowed("response_type"), Cow::Borrowed("code")))
-        );
-        assert_eq!(
-            pairs.next(),
-            Some((
-                Cow::Borrowed("entrypoint"),
-                Cow::Borrowed("test_oauth_flow_url")
-            ))
-        );
-        assert_eq!(
-            pairs.next(),
-            Some((Cow::Borrowed("client_id"), Cow::Borrowed("12345678")))
-        );
-
-        assert_eq!(
-            pairs.next(),
-            Some((Cow::Borrowed("scope"), Cow::Borrowed("profile")))
-        );
-        let state_param = pairs.next().unwrap();
-        assert_eq!(state_param.0, Cow::Borrowed("state"));
-        assert_eq!(state_param.1.len(), 22);
-        assert_eq!(
-            pairs.next(),
-            Some((
-                Cow::Borrowed("code_challenge_method"),
-                Cow::Borrowed("S256")
-            ))
-        );
-        let code_challenge_param = pairs.next().unwrap();
-        assert_eq!(code_challenge_param.0, Cow::Borrowed("code_challenge"));
-        assert_eq!(code_challenge_param.1.len(), 43);
-        assert_eq!(
-            pairs.next(),
-            Some((Cow::Borrowed("access_type"), Cow::Borrowed("offline")))
-        );
-        let keys_jwk = pairs.next().unwrap();
-        assert_eq!(keys_jwk.0, Cow::Borrowed("keys_jwk"));
-        assert_eq!(keys_jwk.1.len(), 168);
-
-        assert_eq!(
-            pairs.next(),
-            Some((
-                Cow::Borrowed("redirect_uri"),
-                Cow::Borrowed("https://foo.bar")
-            ))
-        );
+        assert_eq!(flow_url.query_pairs().count(), 11);
+        let params: HashMap<String, String> = flow_url.query_pairs().into_owned().collect();
+        assert_eq!(params["action"], "email");
+        assert_eq!(params["response_type"], "code");
+        assert_eq!(params["entrypoint"], "test_oauth_flow_url");
+        assert_eq!(params["client_id"], "12345678");
+        assert_eq!(params["scope"], "profile");
+        assert_eq!(params["state"].len(), 22);
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(params["code_challenge"].len(), 43);
+        assert_eq!(params["access_type"], "offline");
+        assert_eq!(params["keys_jwk"].len(), 168);
+        assert_eq!(params["redirect_uri"], "https://foo.bar");
     }
 
     #[test]
@@ -849,55 +877,17 @@ mod tests {
         assert_eq!(flow_url.path(), "/pair/supp");
         assert_eq!(flow_url.fragment(), expected_parsed_url.fragment());
 
-        let mut pairs = flow_url.query_pairs();
-        assert_eq!(pairs.count(), 9);
-        assert_eq!(
-            pairs.next(),
-            Some((
-                Cow::Borrowed("entrypoint"),
-                Cow::Borrowed("test_pairing_flow_url")
-            ))
-        );
-        assert_eq!(
-            pairs.next(),
-            Some((Cow::Borrowed("client_id"), Cow::Borrowed("12345678")))
-        );
-        assert_eq!(
-            pairs.next(),
-            Some((
-                Cow::Borrowed("scope"),
-                Cow::Borrowed("https://identity.mozilla.com/apps/oldsync")
-            ))
-        );
-
-        let state_param = pairs.next().unwrap();
-        assert_eq!(state_param.0, Cow::Borrowed("state"));
-        assert_eq!(state_param.1.len(), 22);
-        assert_eq!(
-            pairs.next(),
-            Some((
-                Cow::Borrowed("code_challenge_method"),
-                Cow::Borrowed("S256")
-            ))
-        );
-        let code_challenge_param = pairs.next().unwrap();
-        assert_eq!(code_challenge_param.0, Cow::Borrowed("code_challenge"));
-        assert_eq!(code_challenge_param.1.len(), 43);
-        assert_eq!(
-            pairs.next(),
-            Some((Cow::Borrowed("access_type"), Cow::Borrowed("offline")))
-        );
-        let keys_jwk = pairs.next().unwrap();
-        assert_eq!(keys_jwk.0, Cow::Borrowed("keys_jwk"));
-        assert_eq!(keys_jwk.1.len(), 168);
-
-        assert_eq!(
-            pairs.next(),
-            Some((
-                Cow::Borrowed("redirect_uri"),
-                Cow::Borrowed("https://foo.bar")
-            ))
-        );
+        assert_eq!(flow_url.query_pairs().count(), 9);
+        let params: HashMap<String, String> = flow_url.query_pairs().into_owned().collect();
+        assert_eq!(params["entrypoint"], "test_pairing_flow_url");
+        assert_eq!(params["client_id"], "12345678");
+        assert_eq!(params["scope"], "https://identity.mozilla.com/apps/oldsync");
+        assert_eq!(params["state"].len(), 22);
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(params["code_challenge"].len(), 43);
+        assert_eq!(params["access_type"], "offline");
+        assert_eq!(params["keys_jwk"].len(), 168);
+        assert_eq!(params["redirect_uri"], "https://foo.bar");
     }
 
     #[test]
@@ -937,6 +927,7 @@ mod tests {
             token: "refresh_token".to_owned(),
             scopes: refresh_token_scopes,
         });
+        fxa.state.force_session_token("test-session-token");
 
         let mut client = MockFxAClient::new();
         client
@@ -946,8 +937,7 @@ mod tests {
             .returning(|_, _| Ok(IntrospectResponse { active: true }));
         fxa.set_client(Arc::new(client));
 
-        let auth_status = fxa.check_authorization_status().unwrap();
-        assert!(auth_status.active);
+        assert_eq!(fxa.check_authorization_status(), AuthorizationStatus::Valid);
     }
 
     #[test]
@@ -961,6 +951,7 @@ mod tests {
             token: "refresh_token".to_owned(),
             scopes: refresh_token_scopes,
         });
+        fxa.state.force_session_token("test-session-token");
 
         let mut client = MockFxAClient::new();
         // This copy-pasta (equivalent to `.returns(..).times(5)`) is there
@@ -989,12 +980,26 @@ mod tests {
         fxa.set_client(Arc::new(client));
 
         for _ in 0..5 {
-            assert!(fxa.check_authorization_status().is_ok());
+            assert_eq!(fxa.check_authorization_status(), AuthorizationStatus::Valid)
         }
-        match fxa.check_authorization_status() {
-            Ok(_) => unreachable!("should not happen"),
-            Err(err) => assert!(matches!(err, Error::AuthCircuitBreakerError)),
-        }
+        // After the circuit breaker trips, the check_authorization_status() should return an
+        // inconclusive result
+        assert_eq!(
+            fxa.check_authorization_status(),
+            AuthorizationStatus::Unknown
+        );
+
+        // A tripped circuit breaker is inconclusive and must not move us to AuthIssues.
+        fxa.device_config = Some(crate::DeviceConfig {
+            name: "test".to_owned(),
+            device_type: crate::DeviceType::Mobile,
+            capabilities: vec![],
+        });
+        fxa.auth_state = crate::FxaState::Connected;
+        let state = fxa
+            .process_event(crate::FxaEvent::CheckAuthorizationStatus)
+            .unwrap();
+        assert_eq!(state, crate::FxaState::Connected);
     }
 
     use crate::internal::scopes::{self, OLD_SYNC};

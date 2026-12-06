@@ -920,8 +920,9 @@ const char* nsDragSession::GetDragServiceTaskName(DragTaskType aTask) {
 #endif
 
 void nsDragSession::DispatchMotionEvents() {
-  if (mSourceWindow) {
-    FireDragEventAtSource(eDrag, GetCurrentModifiers());
+  if (mSourceWindow && mSourceWindow == mRecentTask->mWindow) {
+    FireDragEventAtSource(eDrag, GetCurrentModifiers(),
+                          mRecentTask->mWindowPoint);
   }
   if (mRecentTask->mWindow) {
     mRecentTask->mWindow->DispatchDragEvent(
@@ -944,6 +945,7 @@ void nsDragSession::DispatchDropEvent() {
 
   // Deliver message to OS
   DropFinish(mCanDrop);
+  mGtkSourceEnding = true;
 }
 
 int nsDragSession::RunScheduledTaskCallback(void* aData) {
@@ -968,6 +970,11 @@ gboolean nsDragSession::Schedule(UniquePtr<DragTask> aTask) {
             GetDragServiceTaskName(aTask->mType));
     return FALSE;
   }
+
+  // A leave task carries no window, and mSourceWindow is only set on Wayland,
+  // so the null test is not redundant. Set here and not in RunScheduledTask(),
+  // which runs from a timeout that may still be pending when the drag ends.
+  mDragIsOverSourceWindow = aTask->mWindow && aTask->mWindow == mSourceWindow;
 
   mNextScheduledTask = std::move(aTask);
 
@@ -1219,8 +1226,12 @@ bool nsDragSession::IsTextFlavor(GdkAtom aFlavor) {
 nsDragSession::DragTask::DragTask(
     DragTaskType aType, nsWindow* aWindow,
     const mozilla::LayoutDeviceIntPoint& aWindowPoint, guint aTime)
-    : mType(aType), mWindow(aWindow), mWindowPoint(aWindowPoint), mTime(aTime) {
-      };
+    : mType(aType),
+      mWindow(aWindow),
+      mWindowPoint(aWindowPoint),
+      mTime(aTime) {}
+
+nsDragSession::DragTask::~DragTask() = default;
 
 #undef LOGDRAG
 #undef LOGDRAGSTATIC

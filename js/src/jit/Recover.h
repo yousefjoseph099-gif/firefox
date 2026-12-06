@@ -62,6 +62,7 @@ namespace jit {
   _(Lsh)                          \
   _(Rsh)                          \
   _(Ursh)                         \
+  _(Rotate)                       \
   _(SignExtendInt32)              \
   _(Add)                          \
   _(Sub)                          \
@@ -74,6 +75,7 @@ namespace jit {
   _(BigIntMul)                    \
   _(BigIntDiv)                    \
   _(BigIntMod)                    \
+  _(BigIntMulMod)                 \
   _(BigIntPow)                    \
   _(BigIntBitAnd)                 \
   _(BigIntBitOr)                  \
@@ -130,6 +132,7 @@ namespace jit {
   _(ToDouble)                     \
   _(ToFloat32)                    \
   _(ToFloat16)                    \
+  _(UnsignedToDouble)             \
   _(TruncateToInt32)              \
   _(CanonicalizeNaN)              \
   _(NewObject)                    \
@@ -138,6 +141,7 @@ namespace jit {
   _(NewTypedArray)                \
   _(NewArray)                     \
   _(NewIterator)                  \
+  _(NewBoundFunction)             \
   _(NewDateObject)                \
   _(NewCallObject)                \
   _(Lambda)                       \
@@ -304,6 +308,17 @@ class RUrsh final : public RInstruction {
                              SnapshotIterator& iter) const override;
 };
 
+class RRotate final : public RInstruction {
+ private:
+  bool isLeftRotate_;
+
+ public:
+  RINSTRUCTION_HEADER_NUM_OP_(Rotate, 2)
+
+  [[nodiscard]] bool recover(JSContext* cx,
+                             SnapshotIterator& iter) const override;
+};
+
 class RSignExtendInt32 final : public RInstruction {
  private:
   uint8_t mode_;
@@ -411,6 +426,14 @@ class RBigIntDiv final : public RInstruction {
 class RBigIntMod final : public RInstruction {
  public:
   RINSTRUCTION_HEADER_NUM_OP_(BigIntMod, 2)
+
+  [[nodiscard]] bool recover(JSContext* cx,
+                             SnapshotIterator& iter) const override;
+};
+
+class RBigIntMulMod final : public RInstruction {
+ public:
+  RINSTRUCTION_HEADER_NUM_OP_(BigIntMulMod, 3)
 
   [[nodiscard]] bool recover(JSContext* cx,
                              SnapshotIterator& iter) const override;
@@ -887,6 +910,14 @@ class RToFloat16 final : public RInstruction {
                              SnapshotIterator& iter) const override;
 };
 
+class RUnsignedToDouble final : public RInstruction {
+ public:
+  RINSTRUCTION_HEADER_NUM_OP_(UnsignedToDouble, 1)
+
+  [[nodiscard]] bool recover(JSContext* cx,
+                             SnapshotIterator& iter) const override;
+};
+
 class RTruncateToInt32 final : public RInstruction {
  public:
   RINSTRUCTION_HEADER_NUM_OP_(TruncateToInt32, 1)
@@ -960,6 +991,14 @@ class RNewIterator final : public RInstruction {
 
  public:
   RINSTRUCTION_HEADER_NUM_OP_(NewIterator, 1)
+
+  [[nodiscard]] bool recover(JSContext* cx,
+                             SnapshotIterator& iter) const override;
+};
+
+class RNewBoundFunction final : public RInstruction {
+ public:
+  RINSTRUCTION_HEADER_NUM_OP_(NewBoundFunction, 1)
 
   [[nodiscard]] bool recover(JSContext* cx,
                              SnapshotIterator& iter) const override;

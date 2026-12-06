@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <cmath>    // for std::abs(float/double)
 #include <cstdlib>  // for std::abs(int/long)
-#include <tuple>    // for std::tie
 
 #include "DisplayItemClip.h"
 #include "GeckoProfiler.h"
@@ -36,19 +35,17 @@
 #include "mozilla/EventStateManager.h"
 #include "mozilla/LookAndFeel.h"
 #include "mozilla/MathAlgorithms.h"
-#include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/PresState.h"
 #include "mozilla/ReflowInput.h"
 #include "mozilla/SVGOuterSVGFrame.h"
-#include "mozilla/ScopeExit.h"
+#include "mozilla/SVGUtils.h"
+#include "mozilla/ScrollState.h"
 #include "mozilla/ScrollbarPreferences.h"
 #include "mozilla/ScrollingMetrics.h"
 #include "mozilla/StaticPrefs_apz.h"
 #include "mozilla/StaticPrefs_bidi.h"
-#include "mozilla/StaticPrefs_browser.h"
 #include "mozilla/StaticPrefs_general.h"
-#include "mozilla/StaticPrefs_layers.h"
 #include "mozilla/StaticPrefs_layout.h"
 #include "mozilla/StaticPrefs_mousewheel.h"
 #include "mozilla/StaticPrefs_toolkit.h"
@@ -63,12 +60,10 @@
 #include "mozilla/dom/HTMLOptionElement.h"
 #include "mozilla/dom/NodeInfo.h"
 #include "mozilla/dom/ScrollTimeline.h"
-#include "mozilla/gfx/gfxVars.h"
 #include "mozilla/intl/BidiEmbeddingLevel.h"
 #include "mozilla/layers/APZCCallbackHelper.h"
 #include "mozilla/layers/APZPublicUtils.h"
 #include "mozilla/layers/AxisPhysicsMSDModel.h"
-#include "mozilla/layers/AxisPhysicsModel.h"
 #include "mozilla/layers/LayersTypes.h"
 #include "mozilla/layers/ScrollLinkedEffectDetector.h"
 #include "mozilla/layers/ScrollingInteractionContext.h"
@@ -88,13 +83,11 @@
 #include "nsHTMLDocument.h"
 #include "nsIDocumentViewer.h"
 #include "nsIFrameInlines.h"
-#include "nsILayoutHistoryState.h"
 #include "nsINode.h"
 #include "nsIScrollbarMediator.h"
 #include "nsIXULRuntime.h"
 #include "nsLayoutUtils.h"
 #include "nsListControlFrame.h"
-#include "nsNameSpaceManager.h"
 #include "nsNodeInfoManager.h"
 #include "nsPlaceholderFrame.h"
 #include "nsPresContext.h"
@@ -166,25 +159,21 @@ static ScrollDirections GetOverflowChange(const nsRect& aCurScrolledRect,
  * ScrollEvents are one-shot runnables; the refresh driver drops them after
  * running them.
  */
-class ScrollContainerFrame::ScrollEvent : public Runnable {
+class ScrollEvent : public Runnable {
  public:
   NS_DECL_NSIRUNNABLE
-  explicit ScrollEvent(ScrollContainerFrame* aHelper);
-  void Revoke() { mHelper = nullptr; }
-  UniquePtr<ProfileChunkedBuffer> mBacktrace;
+  explicit ScrollEvent(RefPtr<nsINode> aTarget)
+      : Runnable("ScrollEvent"), mTarget(std::move(aTarget)) {}
 
- private:
-  ScrollContainerFrame* mHelper;
+ protected:
+  const RefPtr<nsINode> mTarget;
+  UniquePtr<ProfileChunkedBuffer> mBacktrace = profiler_capture_backtrace();
 };
 
-class ScrollContainerFrame::ScrollEndEvent : public Runnable {
+class ScrollEndEvent : public ScrollEvent {
  public:
   NS_DECL_NSIRUNNABLE
-  explicit ScrollEndEvent(ScrollContainerFrame* aHelper);
-  void Revoke() { mHelper = nullptr; }
-
- private:
-  ScrollContainerFrame* mHelper;
+  using ScrollEvent::ScrollEvent;
 };
 
 class ScrollContainerFrame::AsyncScrollPortEvent : public Runnable {
@@ -231,8 +220,8 @@ static StaticAutoPtr<ScrollFrameActivityTracker> gScrollFrameActivityTracker;
 ScrollContainerFrame* NS_NewScrollContainerFrame(mozilla::PresShell* aPresShell,
                                                  ComputedStyle* aStyle,
                                                  bool aIsRoot) {
-  return new (aPresShell)
-      ScrollContainerFrame(aStyle, aPresShell->GetPresContext(), aIsRoot);
+  return new ScrollContainerFrame(aStyle, aPresShell->GetPresContext(),
+                                  aIsRoot);
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(ScrollContainerFrame)
@@ -291,7 +280,6 @@ ScrollContainerFrame::ScrollContainerFrame(ComputedStyle* aStyle,
       mSuppressScrollbarRepaints(false),
       mIsUsingMinimumScaleSize(false),
       mMinimumScaleSizeChanged(false),
-      mProcessingScrollEvent(false),
       mApzAnimationRequested(false),
       mApzAnimationTriggeredByScriptRequested(false),
       mReclampVVOffsetInReflowFinished(false),
@@ -342,7 +330,23 @@ void ScrollContainerFrame::ScrollbarActivityStopped() const {
   }
 }
 
+void ScrollContainerFrame::Init(nsIContent* aContent, nsContainerFrame* aParent,
+                                nsIFrame* aPrevInFlow) {
+  nsContainerFrame::Init(aContent, aParent, aPrevInFlow);
+  MOZ_ASSERT(aContent);
+  MOZ_ASSERT(aContent->IsElement());
+  if (UniquePtr state = aContent->AsElement()->TakeSavedScrollState()) {
+    RestoreState(*state);
+  }
+}
+
 void ScrollContainerFrame::Destroy(DestroyContext& aContext) {
+  if (Maybe<ScrollState> state = SaveState();
+      state && !PresShell()->IsDestroying()) {
+    mContent->AsElement()->SetSavedScrollState(
+        std::make_unique<ScrollState>(*state));
+  }
+
   DestroyAbsoluteFrames(aContext);
   if (mIsRoot) {
     PresShell()->ResetVisualViewportOffset();
@@ -382,12 +386,6 @@ void ScrollContainerFrame::Destroy(DestroyContext& aContext) {
     mScrollActivityTimer = nullptr;
   }
   RemoveObservers();
-  if (mScrollEvent) {
-    mScrollEvent->Revoke();
-  }
-  if (mScrollEndEvent) {
-    mScrollEndEvent->Revoke();
-  }
   nsContainerFrame::Destroy(aContext);
 }
 
@@ -761,8 +759,8 @@ bool ScrollContainerFrame::TryLayout(ScrollReflowInput& aState,
   // That case also happens to have no APZ and no MVM, so we use that as a
   // way to detect the scenario. Bug 1648669 tracks removing this clause.
   if (mIsRoot && presShell->GetMobileViewportManager()) {
-    visualViewportSize = nsLayoutUtils::CalculateCompositionSizeForFrame(
-        this, false, &layoutSize);
+    visualViewportSize =
+        nsLayoutUtils::CalculateCompositionSizeForFrame(this, &layoutSize);
     visualViewportSize =
         Max(nsSize(0, 0), visualViewportSize - scrollbarGutterSize);
 
@@ -1188,10 +1186,16 @@ void ScrollContainerFrame::PlaceScrollArea(ScrollReflowInput& aState,
     }
     AdjustForPerspective(aState.mContentsOverflowAreas.ScrollableOverflow());
   }
+  StoreScrolledFrameOverflow(
+      aState.mContentsOverflowAreas.ScrollableOverflow());
+}
+
+void ScrollContainerFrame::StoreScrolledFrameOverflow(
+    const nsRect& aScrollableOverflow) {
   // Preserve the width or height of empty rects
   const nsSize portSize = ScrollPort().Size();
-  nsRect scrolledRect = GetUnsnappedScrolledRectInternal(
-      aState.mContentsOverflowAreas.ScrollableOverflow(), portSize);
+  nsRect scrolledRect =
+      GetUnsnappedScrolledRectInternal(aScrollableOverflow, portSize);
   nsRect scrolledArea = scrolledRect.UnionEdges(nsRect(nsPoint(), portSize));
   // Store the new overflow area. Note that this changes where an outline
   // of the scrolled frame would be painted, but scrolled frames can't have
@@ -1394,10 +1398,6 @@ static void GetScrollableOverflowForPerspective(
         double bottomDelta =
             (postScroll.YMost() - preScroll.YMost() + 600.0) / 600.0;
 
-        // We can't ever have negative scrolling.
-        NS_ASSERTION(rightDelta > 0.0f && bottomDelta > 0.0f,
-                     "Scrolling can't be reversed!");
-
         // Move preScroll into the coordinate space of the scrollport.
         preScroll += offset + scrollPos;
 
@@ -1411,15 +1411,26 @@ static void GetScrollableOverflowForPerspective(
                           std::max(0, aScrollPort.X() - preScroll.X()));
 
         // Scale according to rightDelta/bottomDelta to adjust for the different
-        // scroll rates.
-        overhang.top = NSCoordSaturatingMultiply(
-            overhang.top, static_cast<float>(1 / bottomDelta));
-        overhang.right = NSCoordSaturatingMultiply(
-            overhang.right, static_cast<float>(1 / rightDelta));
-        overhang.bottom = NSCoordSaturatingMultiply(
-            overhang.bottom, static_cast<float>(1 / bottomDelta));
-        overhang.left = NSCoordSaturatingMultiply(
-            overhang.left, static_cast<float>(1 / rightDelta));
+        // scroll rates. With a negative rate the content moves the opposite
+        // way as we scroll, so the overhang on one side can only be scrolled
+        // into view by extending the overflow on the other side. With a rate
+        // of zero scrolling never brings it into view.
+        auto scaleOverhang = [](nscoord aOverhang, double aRate) {
+          return aRate == 0.0
+                     ? 0
+                     : NSCoordSaturatingMultiply(
+                           aOverhang, static_cast<float>(1 / std::abs(aRate)));
+        };
+        if (bottomDelta < 0.0) {
+          std::swap(overhang.top, overhang.bottom);
+        }
+        if (rightDelta < 0.0) {
+          std::swap(overhang.left, overhang.right);
+        }
+        overhang.top = scaleOverhang(overhang.top, bottomDelta);
+        overhang.right = scaleOverhang(overhang.right, rightDelta);
+        overhang.bottom = scaleOverhang(overhang.bottom, bottomDelta);
+        overhang.left = scaleOverhang(overhang.left, rightDelta);
 
         // Take the minimum overflow rect that would allow the current scroll
         // position, using the size of the scroll port and offset by the
@@ -1522,8 +1533,9 @@ void ScrollContainerFrame::Reflow(nsPresContext* aPresContext,
   bool reflowVScrollbar = true;
   bool reflowScrollCorner = true;
   if (!aReflowInput.ShouldReflowAllKids()) {
-    auto NeedsReflow = [](const nsIFrame* aFrame) {
-      return aFrame && aFrame->IsSubtreeDirty();
+    // Hidden parts are left dirty until they are shown, see LayoutScrollbars().
+    auto NeedsReflow = [&](const nsIFrame* aFrame) {
+      return aFrame && IsScrollbarPartShown(aFrame) && aFrame->IsSubtreeDirty();
     };
 
     reflowHScrollbar = NeedsReflow(mHScrollbarBox);
@@ -1706,7 +1718,6 @@ a11y::AccType ScrollContainerFrame::AccessibleType() {
 
 NS_QUERYFRAME_HEAD(ScrollContainerFrame)
   NS_QUERYFRAME_ENTRY(nsIAnonymousContentCreator)
-  NS_QUERYFRAME_ENTRY(nsIStatefulFrame)
   NS_QUERYFRAME_ENTRY(nsIScrollbarMediator)
   NS_QUERYFRAME_ENTRY(ScrollContainerFrame)
 NS_QUERYFRAME_TAIL_INHERITING(nsContainerFrame)
@@ -2263,14 +2274,14 @@ void ScrollContainerFrame::AsyncScroll::InitSmoothScroll(
   if (!mAnimationPhysics || aOrigin != mOrigin) {
     mOrigin = aOrigin;
     if (StaticPrefs::general_smoothScroll_msdPhysics_enabled()) {
-      mAnimationPhysics = MakeUnique<ScrollAnimationMSDPhysics>(
+      mAnimationPhysics = std::make_unique<ScrollAnimationMSDPhysics>(
           apz::ScrollAnimationKind::Smooth, aInitialPosition,
           /*smallestVisibleIncrement=*/1.0);
     } else {
       ScrollAnimationBezierPhysicsSettings settings =
           layers::apz::ComputeBezierAnimationSettingsForOrigin(mOrigin);
-      mAnimationPhysics =
-          MakeUnique<ScrollAnimationBezierPhysics>(aInitialPosition, settings);
+      mAnimationPhysics = std::make_unique<ScrollAnimationBezierPhysics>(
+          aInitialPosition, settings);
     }
   }
 
@@ -2492,7 +2503,7 @@ void ScrollContainerFrame::ScrollToCSSPixels(const CSSPoint& aScrollPosition,
   // 'this' might be destroyed here
 }
 
-void ScrollContainerFrame::ScrollToCSSPixelsForApz(
+bool ScrollContainerFrame::ScrollToCSSPixelsForApz(
     const CSSPoint& aScrollPosition, ScrollSnapTargetIds&& aLastSnapTargetIds,
     const APZScrollGeneration& aGenerationOnApz) {
   mScrollGenerationOnApz = aGenerationOnApz;
@@ -2500,11 +2511,13 @@ void ScrollContainerFrame::ScrollToCSSPixelsForApz(
   nscoord halfRange = nsPresContext::CSSPixelsToAppUnits(1000);
   nsRect range(pt.x - halfRange, pt.y - halfRange, 2 * halfRange - 1,
                2 * halfRange - 1);
+  AutoWeakFrame weakFrame(this);
   ScrollToWithOrigin(
       pt, &range,
       ScrollOperationParams{ScrollMode::Instant, ScrollOrigin::Apz,
                             std::move(aLastSnapTargetIds)});
   // 'this' might be destroyed here
+  return weakFrame.IsAlive();
 }
 
 CSSIntPoint ScrollContainerFrame::GetRoundedScrollPositionCSSPixels() {
@@ -2561,11 +2574,11 @@ void ScrollContainerFrame::ScrollToWithOrigin(nsPoint aScrollPosition,
 
   UniquePtr<ScrollSnapTargetIds> snapTargetIds;
   if (snapDestination) {
-    snapTargetIds =
-        MakeUnique<ScrollSnapTargetIds>(std::move(snapDestination->mTargetIds));
+    snapTargetIds = std::make_unique<ScrollSnapTargetIds>(
+        std::move(snapDestination->mTargetIds));
   } else {
     snapTargetIds =
-        MakeUnique<ScrollSnapTargetIds>(std::move(aParams.mTargetIds));
+        std::make_unique<ScrollSnapTargetIds>(std::move(aParams.mTargetIds));
   }
   if (aParams.IsInstant()) {
     // Asynchronous scrolling is not allowed, so we'll kill any existing
@@ -3366,16 +3379,12 @@ void ScrollContainerFrame::ScrollToImpl(
   presContext->RecordInteractionTime(
       nsPresContext::InteractionType::ScrollInteraction, TimeStamp::Now());
 
-  PostScrollEvent();
-  // If this is a viewport scroll, this could affect the relative offset
-  // between layout and visual viewport, so we might have to fire a visual
-  // viewport scroll event as well.
-  if (mIsRoot) {
-    if (auto* window = nsGlobalWindowInner::Cast(
-            PresContext()->Document()->GetInnerWindow())) {
-      window->VisualViewport()->PostScrollEvent(
-          presContext->PresShell()->GetVisualViewportOffset(), curPos);
-    }
+  // Session history only restores the root scroll position; a non-root restore
+  // re-establishes a position across a reframe, so nothing scrolled.
+  const bool restoringNonRootScrollPosition =
+      aOrigin == ScrollOrigin::Restore && !mIsRoot;
+  if (!restoringNonRootScrollPosition) {
+    PostScrollEvent(curPos);
   }
 
   // Schedule the scroll-timelines linked to its scrollable frame.
@@ -3511,7 +3520,7 @@ void ScrollContainerFrame::AppendScrollPartsTo(nsDisplayListBuilder* aBuilder,
 
   AutoTArray<nsIFrame*, 3> scrollParts;
   for (nsIFrame* kid : PrincipalChildList()) {
-    if (kid == mScrolledFrame ||
+    if (kid == mScrolledFrame || !IsScrollbarPartShown(kid) ||
         (overlayScrollbars || kid->IsAbsPosContainingBlock()) != aPositioned) {
       continue;
     }
@@ -3595,7 +3604,7 @@ void ScrollContainerFrame::AppendScrollPartsTo(nsDisplayListBuilder* aBuilder,
       continue;
     }
 
-    nsDisplayList list(aBuilder);
+    nsDisplayList list;
     partList.SerializeWithCorrectZOrder(&list, scrollPart->GetContent());
 
     if (createLayer) {
@@ -3726,7 +3735,7 @@ void ScrollContainerFrame::MaybeCreateTopLayerAndWrapRootItems(
   }
   nsIFrame* rootStyleFrame = GetFrameForStyle();
 
-  nsDisplayList rootResultList(aBuilder);
+  nsDisplayList rootResultList;
   bool serializedList = false;
   auto SerializeList = [&] {
     if (!serializedList) {
@@ -3777,7 +3786,8 @@ void ScrollContainerFrame::MaybeCreateTopLayerAndWrapRootItems(
     if (aCapturedByViewTransition) {
       SerializeList();
       rootResultList.AppendNewToTop<nsDisplayViewTransitionCapture>(
-          aBuilder, this, &rootResultList, nullptr, /* aIsRoot = */ true);
+          aBuilder, this, &rootResultList, nullptr,
+          nsDisplayViewTransitionCapture::Kind::Root);
     }
   }
 
@@ -3799,6 +3809,20 @@ void ScrollContainerFrame::MaybeCreateTopLayerAndWrapRootItems(
           GetRectRelativeToSelf() + aBuilder->ToReferenceFrame(this);
       rootResultList.AppendNewToTop<nsDisplayBackdropFilters>(
           aBuilder, this, &rootResultList, backdropRect, rootStyleFrame);
+    }
+
+    // The root element's clip-path and mask also apply to the canvas
+    // background (https://drafts.fxtf.org/compositing/#pagebackdrop), so
+    // like filters above they are applied here rather than when building
+    // the root element's own display list.
+    if (SVGUtils::DetermineMaskUsage(rootStyleFrame, false)
+            .UsingMaskOrClipPath()) {
+      SerializeList();
+      rootResultList.AppendNewToTop<nsDisplayMasksAndClipPaths>(
+          aBuilder, rootStyleFrame, &rootResultList,
+          aBuilder->CurrentActiveScrolledRoot(),
+          nsDisplayItem::ContainerASRType::AncestorOfContained,
+          usingBackdropFilter, /* aForceIsolation = */ false);
     }
   }
 
@@ -3902,7 +3926,7 @@ class nsDisplayListFocus final : public nsPaintedDisplayItem {
       br->DrawBorders();
     }
   }
-  bool CreateWebRenderCommands(
+  WebRenderCommandsResult CreateWebRenderCommands(
       wr::DisplayListBuilder& aBuilder, wr::IpcResourceUpdateQueue& aResources,
       const StackingContextHelper& aSc,
       layers::RenderRootStateManager* aManager,
@@ -3910,7 +3934,7 @@ class nsDisplayListFocus final : public nsPaintedDisplayItem {
     if (auto br = Renderer(nullptr)) {
       br->CreateWebRenderCommands(this, aBuilder, aResources, aSc);
     }
-    return true;
+    return Ok();
   }
   NS_DISPLAY_DECL_NAME("ListFocus", TYPE_LIST_FOCUS)
 };
@@ -4074,26 +4098,33 @@ void ScrollContainerFrame::BuildDisplayList(nsDisplayListBuilder* aBuilder,
   // the corners where we have a scrollbar.
   nsRectCornerRadii radii;
   const bool haveRadii = GetPaddingBoxBorderRadii(radii);
-  if (mIsRoot) {
-    clipRect.SizeTo(nsLayoutUtils::CalculateCompositionSizeForFrame(
-        this, true /* aSubtractScrollbars */,
-        nullptr /* aOverrideScrollPortSize */,
-        // With the dynamic toolbar, this CalculateCompositionSizeForFrame call
-        // basically expands the region being covered up by the dynamic toolbar,
-        // but if the root scroll container is not scrollable, e.g. the root
-        // element has `overflow: hidden` or `position: fixed`, the function
-        // doesn't expand the region since expanding the region in such cases
-        // will prevent the content from restoring zooming to 1.0 zoom level
-        // such as bug 1652190. That said, this `clipRect` which will be used
-        // for the async zoom container needs to be expanded because zoomed-in
-        // contents can be scrollable __visually__ so that the region under the
-        // dynamic toolbar area will be revealed.
-        nsLayoutUtils::IncludeDynamicToolbar::Force));
+  if (isRootContent) {
+    const nsSize compositionSize =
+        nsLayoutUtils::CalculateCompositionSizeForFrame(
+            this, nullptr /* aOverrideScrollPortSize */,
+            // With the dynamic toolbar, this CalculateCompositionSizeForFrame
+            // call basically expands the region being covered up by the dynamic
+            // toolbar, but if the root scroll container is not scrollable, e.g.
+            // the root element has `overflow: hidden` or `position: fixed`, the
+            // function doesn't expand the region since expanding the region in
+            // such cases will prevent the content from restoring zooming to 1.0
+            // zoom level such as bug 1652190. That said, this `clipRect` which
+            // will be used for the async zoom container needs to be expanded
+            // because zoomed-in contents can be scrollable __visually__ so that
+            // the region under the dynamic toolbar area will be revealed.
+            nsLayoutUtils::IncludeDynamicToolbar::Force);
+    // The composition bounds include the area under the root scrollbars, which
+    // are painted on top of the content if non-overlay. Intersect them with the
+    // layout viewport so that zoomed-in content can be seen under non-opaque
+    // scrollbars, but content outside of it can't.
+    clipRect = nsRect(aBuilder->ToReferenceFrame(this), compositionSize);
+    clipRect = clipRect.Intersect(
+        ViewportUtils::LayoutToVisual(scrollPortClip, PresShell()));
 
     // The composition size is essentially in visual coordinates.
     // If we are hit-testing in layout coordinates, transform the clip rect
     // to layout coordinates to match.
-    if (aBuilder->IsRelativeToLayoutViewport() && isRootContent) {
+    if (aBuilder->IsRelativeToLayoutViewport()) {
       clipRect = ViewportUtils::VisualToLayout(clipRect, PresShell());
     }
   }
@@ -4337,8 +4368,8 @@ void ScrollContainerFrame::BuildDisplayList(nsDisplayListBuilder* aBuilder,
     // APZ's fallback behaviour of scrolling the enclosing scroll frame
     // would violate the specified overscroll-behavior.
     auto overscroll = GetOverscrollBehaviorInfo();
-    if (overscroll.mBehaviorX != OverscrollBehavior::Auto ||
-        overscroll.mBehaviorY != OverscrollBehavior::Auto) {
+    if (overscroll.mBehaviorX != StyleOverscrollBehavior::Auto ||
+        overscroll.mBehaviorY != StyleOverscrollBehavior::Auto) {
       info += CompositorHitTestFlags::eRequiresTargetConfirmation;
     }
 
@@ -4829,8 +4860,8 @@ nsSize ScrollContainerFrame::GetVisualViewportSize() const {
 
 nsPoint ScrollContainerFrame::GetVisualViewportOffset() const {
   if (mIsRoot) {
-    auto* presShell = PresShell();
-    if (auto pendingUpdate = presShell->GetPendingVisualScrollUpdate()) {
+    auto* ps = PresShell();
+    if (auto pendingUpdate = ps->GetPendingVisualScrollUpdate()) {
       // The pending visual scroll update on the PresShell contains a raw,
       // unclamped offset (basically, whatever was passed to ScrollToVisual()).
       // It will be clamped on the APZ side, but if we use it as the
@@ -4840,7 +4871,9 @@ nsPoint ScrollContainerFrame::GetVisualViewportOffset() const {
       return GetScrollRangeForUserInputEvents().ClampPoint(
           pendingUpdate->mVisualScrollOffset);
     }
-    return presShell->GetVisualViewportOffset();
+    if (ps->IsVisualViewportOffsetSet()) {
+      return ps->GetVisualViewportOffset();
+    }
   }
   return GetScrollPosition();
 }
@@ -5271,7 +5304,7 @@ static void AddToListIfHeaderFooter(nsIFrame* aFrame,
 
 StickyScrollContainer& ScrollContainerFrame::EnsureStickyContainer() {
   if (!mStickyContainer) {
-    mStickyContainer = MakeUnique<StickyScrollContainer>(this);
+    mStickyContainer = std::make_unique<StickyScrollContainer>(this);
   }
   return *mStickyContainer;
 }
@@ -5564,22 +5597,24 @@ void ScrollContainerFrame::PostOrDeferScrollEndEvent() {
 }
 
 void ScrollContainerFrame::PostScrollEndEvent() {
-  if (mScrollEndEvent) {
+  auto* ps = PresShell();
+  if (mScrollEndEventGeneration == ps->GetScrollEventGeneration()) {
     return;
   }
 
   // If this is the rood document and is not an iframe, we may need to post
   // a scrollend event to the VisualViewport.
   if (mIsRoot && PresContext()->IsRootContentDocumentCrossProcess() &&
-      PresShell()->IsVisualViewportOffsetSet()) {
+      ps->IsVisualViewportOffsetSet()) {
     if (auto* window = nsGlobalWindowInner::Cast(
             PresContext()->Document()->GetInnerWindow())) {
       window->VisualViewport()->PostScrollEndEvent();
     }
   }
 
-  // The ScrollEndEvent constructor registers itself.
-  mScrollEndEvent = MakeRefPtr<ScrollEndEvent>(this);
+  RefPtr event = MakeRefPtr<ScrollEndEvent>(
+      ScrollEventTargetNode(RootTargetsDocument::Yes));
+  mScrollEndEventGeneration = ps->PostScrollEvent(event);
 }
 
 RefPtr<nsINode> ScrollContainerFrame::ScrollEventTargetNode(
@@ -5588,20 +5623,6 @@ RefPtr<nsINode> ScrollContainerFrame::ScrollEventTargetNode(
     return PresContext()->Document();
   }
   return mContent.get();
-}
-
-void ScrollContainerFrame::FireScrollEndEvent() {
-  MOZ_ASSERT(mScrollEndEvent);
-  mScrollEndEvent->Revoke();
-  mScrollEndEvent = nullptr;
-
-  RefPtr<nsPresContext> presContext = PresContext();
-  nsEventStatus status = nsEventStatus_eIgnore;
-  WidgetGUIEvent event(true, eScrollend, nullptr);
-  event.mFlags.mBubbles = mIsRoot;
-  event.mFlags.mCancelable = false;
-  RefPtr<nsINode> target = ScrollEventTargetNode(RootTargetsDocument::Yes);
-  EventDispatcher::Dispatch(target, presContext, &event, nullptr, &status);
 }
 
 void ScrollContainerFrame::ReloadChildFrames() {
@@ -5657,13 +5678,15 @@ already_AddRefed<Element> ScrollContainerFrame::MakeScrollbar(
 #endif  // DEBUG
 
   if (aVertical) {
-    e->SetAttr(kNameSpaceID_None, nsGkAtoms::vertical, u"true"_ns, false);
+    e->SetAttr(kNameSpaceID_None, nsGkAtoms::vertical, u"true"_ns, false,
+               IsKnownNewAttr::Yes);
   }
 
   if (mIsRoot) {
     e->SetProperty(nsGkAtoms::docLevelNativeAnonymousContent,
                    reinterpret_cast<void*>(true));
-    e->SetAttr(kNameSpaceID_None, nsGkAtoms::root, u"true"_ns, false);
+    e->SetAttr(kNameSpaceID_None, nsGkAtoms::root, u"true"_ns, false,
+               IsKnownNewAttr::Yes);
 
     // Don't bother making style caching take [root] styles into account.
     aKey = AnonymousContentKey::None;
@@ -5793,7 +5816,7 @@ nsresult ScrollContainerFrame::CreateAnonymousContent(
         dir.AssignLiteral("bottom");
         if (!IsScrollbarOnRight()) {
           mResizerContent->SetAttr(kNameSpaceID_None, nsGkAtoms::flip, u""_ns,
-                                   false);
+                                   false, IsKnownNewAttr::Yes);
         }
         break;
       case StyleResize::Both:
@@ -5806,7 +5829,8 @@ nsresult ScrollContainerFrame::CreateAnonymousContent(
       default:
         NS_WARNING("only resizable types should have resizers");
     }
-    mResizerContent->SetAttr(kNameSpaceID_None, nsGkAtoms::dir, dir, false);
+    mResizerContent->SetAttr(kNameSpaceID_None, nsGkAtoms::dir, dir, false,
+                             IsKnownNewAttr::Yes);
     aElements.AppendElement(mResizerContent);
   }
 
@@ -5824,7 +5848,7 @@ nsresult ScrollContainerFrame::CreateAnonymousContent(
           nsGkAtoms::docLevelNativeAnonymousContent,
           reinterpret_cast<void*>(true));
       mScrollCornerContent->SetAttr(kNameSpaceID_None, nsGkAtoms::root,
-                                    u"true"_ns, false);
+                                    u"true"_ns, false, IsKnownNewAttr::Yes);
 
       // Don't bother making style caching take [root="true"] styles into
       // account.
@@ -5882,6 +5906,11 @@ GetWebkitScrollbarWidthAndHeight(
   return {toSize(webkitScrollbarWidth), toSize(webkitScrollbarHeight)};
 }
 
+static nsMargin StyleScrollbarInsets(const ComputedStyle& aStyle,
+                                     const WritingMode aWm) {
+  return aStyle.StyleDisplay()->GetScrollbarInset(aWm).GetPhysicalMargin(aWm);
+}
+
 void ScrollContainerFrame::DidSetComputedStyle(
     ComputedStyle* aOldComputedStyle) {
   nsContainerFrame::DidSetComputedStyle(aOldComputedStyle);
@@ -5932,10 +5961,15 @@ void ScrollContainerFrame::DidSetComputedStyle(
     }
   }
 
-  if (aOldComputedStyle && !mIsRoot &&
-      StyleDisplay()->mScrollSnapType !=
-          aOldComputedStyle->StyleDisplay()->mScrollSnapType) {
-    PostPendingResnap();
+  if (aOldComputedStyle && !mIsRoot) {
+    if (StyleDisplay()->mScrollSnapType !=
+        aOldComputedStyle->StyleDisplay()->mScrollSnapType) {
+      PostPendingResnap();
+    }
+    if (ScrollbarInsets() !=
+        StyleScrollbarInsets(*aOldComputedStyle, GetWritingMode())) {
+      MarkScrollbarsDirtyForReflow();
+    }
   }
 }
 
@@ -5976,12 +6010,14 @@ void ScrollContainerFrame::UpdateScrollbarPosition() {
     scrollRange = GetScrollRangeForUserInputEvents();
   }
 
-  if (mVScrollbarBox && mVScrollbarBox->SetCurPos(CSSPixel::FromAppUnitsRounded(
-                            pt.y - scrollRange.y))) {
+  auto* vScrollbar = GetShownScrollbarBox(true);
+  if (vScrollbar && vScrollbar->SetCurPos(
+                        CSSPixel::FromAppUnitsRounded(pt.y - scrollRange.y))) {
     ActivityOccurred();
   }
-  if (mHScrollbarBox && mHScrollbarBox->SetCurPos(CSSPixel::FromAppUnitsRounded(
-                            pt.x - scrollRange.x))) {
+  auto* hScrollbar = GetShownScrollbarBox(false);
+  if (hScrollbar && hScrollbar->SetCurPos(
+                        CSSPixel::FromAppUnitsRounded(pt.x - scrollRange.x))) {
     ActivityOccurred();
   }
 
@@ -6009,10 +6045,12 @@ void ScrollContainerFrame::ScrollbarCurPosChanged(bool aDoScroll) {
     current = GetVisualViewportOffset() - scrollRange.TopLeft();
   }
 
+  // Hidden scrollbars aren't kept up to date, so they don't say anything about
+  // where we should be.
   nsPoint dest = current;
   nsRect allowedRange(current, nsSize());
-  if (mHScrollbarBox) {
-    dest.x = CSSPixel::ToAppUnits(mHScrollbarBox->GetCurPos());
+  if (auto* hScrollbar = GetShownScrollbarBox(false)) {
+    dest.x = CSSPixel::ToAppUnits(hScrollbar->GetCurPos());
     if (dest.x) {
       const nscoord halfPixel = AppUnitsPerCSSPixel() / 2;
       // Any nscoord value that would round to the attribute value when
@@ -6021,8 +6059,8 @@ void ScrollContainerFrame::ScrollbarCurPosChanged(bool aDoScroll) {
       allowedRange.width = halfPixel * 2 - 1;
     }
   }
-  if (mVScrollbarBox) {
-    dest.y = CSSPixel::ToAppUnits(mVScrollbarBox->GetCurPos());
+  if (auto* vScrollbar = GetShownScrollbarBox(true)) {
+    dest.y = CSSPixel::ToAppUnits(vScrollbar->GetCurPos());
     if (dest.y) {
       const nscoord halfPixel = AppUnitsPerCSSPixel() / 2;
       // Any nscoord value that would round to the attribute value when
@@ -6080,82 +6118,67 @@ void ScrollContainerFrame::EnableOverlayScrollbars() {
 
 /* ============= Scroll events ========== */
 
-ScrollContainerFrame::ScrollEvent::ScrollEvent(ScrollContainerFrame* aHelper)
-    : Runnable("ScrollContainerFrame::ScrollEvent"), mHelper(aHelper) {
-  mHelper->PresShell()->PostScrollEvent(this);
-}
-
 // TODO: Convert this to MOZ_CAN_RUN_SCRIPT (bug 1415230, bug 1535398)
-MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP
-ScrollContainerFrame::ScrollEvent::Run() {
-  if (mHelper) {
-    mHelper->FireScrollEvent();
-  }
-  return NS_OK;
-}
-
-ScrollContainerFrame::ScrollEndEvent::ScrollEndEvent(
-    ScrollContainerFrame* aHelper)
-    : Runnable("ScrollContainerFrame::ScrollEndEvent"), mHelper(aHelper) {
-  mHelper->PresShell()->PostScrollEvent(this);
-}
-
-MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP
-ScrollContainerFrame::ScrollEndEvent::Run() {
-  if (mHelper) {
-    mHelper->FireScrollEndEvent();
-  }
-  return NS_OK;
-}
-
-void ScrollContainerFrame::FireScrollEvent() {
-  RefPtr<nsIContent> content = GetContent();
-  RefPtr<nsPresContext> presContext = PresContext();
-  MOZ_ASSERT(mScrollEvent);
-  UniquePtr<ProfileChunkedBuffer> backtrace =
-      std::move(mScrollEvent->mBacktrace);
+MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP ScrollEvent::Run() {
+  RefPtr<nsPresContext> pc = mTarget->OwnerDoc()->GetPresContext();
   AutoProfilerTracing scrollEventMarker(
-      "FireScrollEvent", geckoprofiler::category::GRAPHICS,
-      std::move(backtrace),
+      "ScrollEvent::Run", geckoprofiler::category::GRAPHICS,
+      std::move(mBacktrace),
       geckoprofiler::markers::detail::
-          profiler_get_inner_window_id_from_docshell(
-              presContext->GetDocShell()));
-  mScrollEvent->Revoke();
-  mScrollEvent = nullptr;
+          profiler_get_inner_window_id_from_docshell(pc ? pc->GetDocShell()
+                                                        : nullptr));
 
-  bool oldProcessing = mProcessingScrollEvent;
-  AutoWeakFrame weakFrame(this);
-  auto RestoreProcessingScrollEvent = mozilla::MakeScopeExit([&] {
-    if (weakFrame.IsAlive()) {  // Otherwise `this` will be dead too.
-      mProcessingScrollEvent = oldProcessing;
-    }
-  });
+  Maybe<layers::ScrollLinkedEffectDetector> detector;
+  if (pc) {
+    // TODO: Do we want this for scrollend?
+    detector.emplace(pc->Document(), pc->RefreshDriver()->MostRecentRefresh());
+  }
 
-  mProcessingScrollEvent = true;
-
-  WidgetGUIEvent event(true, eScroll, nullptr);
   nsEventStatus status = nsEventStatus_eIgnore;
-  // Fire viewport scroll events at the document (where they
-  // will bubble to the window)
-  mozilla::layers::ScrollLinkedEffectDetector detector(
-      content->GetComposedDoc(),
-      presContext->RefreshDriver()->MostRecentRefresh());
-  RefPtr target = ScrollEventTargetNode(RootTargetsDocument::Yes);
+  WidgetGUIEvent event(true, eScroll, nullptr);
   // scroll events fired at elements don't bubble (although scroll events
   // fired at documents do, to the window)
-  event.mFlags.mBubbles = mIsRoot;
-  EventDispatcher::Dispatch(target, presContext, &event, nullptr, &status);
+  event.mFlags.mBubbles = !mTarget->IsElement();
+  EventDispatcher::Dispatch(MOZ_KnownLive(mTarget), pc, &event, nullptr,
+                            &status);
+  return NS_OK;
 }
 
-void ScrollContainerFrame::PostScrollEvent() {
-  if (mScrollEvent) {
+MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP ScrollEndEvent::Run() {
+  RefPtr<nsPresContext> pc = mTarget->OwnerDoc()->GetPresContext();
+  AutoProfilerTracing scrollEventMarker(
+      "ScrollEndEvent::Run", geckoprofiler::category::GRAPHICS,
+      std::move(mBacktrace),
+      geckoprofiler::markers::detail::
+          profiler_get_inner_window_id_from_docshell(pc ? pc->GetDocShell()
+                                                        : nullptr));
+  nsEventStatus status = nsEventStatus_eIgnore;
+  WidgetGUIEvent event(true, eScrollend, nullptr);
+  event.mFlags.mBubbles = !mTarget->IsElement();
+  event.mFlags.mCancelable = false;
+  EventDispatcher::Dispatch(MOZ_KnownLive(mTarget), pc, &event, nullptr,
+                            &status);
+  return NS_OK;
+}
+
+void ScrollContainerFrame::PostScrollEvent(const nsPoint& aOldScrollPosition) {
+  auto* ps = PresShell();
+  if (mScrollEventGeneration == ps->GetScrollEventGeneration()) {
     return;
   }
-
-  // The ScrollEvent constructor registers itself.
-  mScrollEvent = MakeRefPtr<ScrollEvent>(this);
-  // Capture stack trace now rather when FireScrollEvent runs async
-  mScrollEvent->mBacktrace = profiler_capture_backtrace();
+  // If this is a viewport scroll, this could affect the relative offset
+  // between layout and visual viewport, so we might have to fire a visual
+  // viewport scroll event as well.
+  if (mIsRoot) {
+    if (auto* window = nsGlobalWindowInner::Cast(
+            PresContext()->Document()->GetInnerWindow())) {
+      window->VisualViewport()->PostScrollEvent(ps->GetVisualViewportOffset(),
+                                                aOldScrollPosition);
+    }
+  }
+  RefPtr event =
+      MakeRefPtr<ScrollEvent>(ScrollEventTargetNode(RootTargetsDocument::Yes));
+  mScrollEventGeneration = ps->PostScrollEvent(event);
 }
 
 // TODO: Convert this to MOZ_CAN_RUN_SCRIPT (bug 1415230, bug 1535398)
@@ -6249,6 +6272,26 @@ bool ScrollContainerFrame::IsScrollingActive() const {
   nsIContent* content = GetContent();
   return mHasBeenScrolledRecently || IsAlwaysActive() ||
          DisplayPortUtils::HasDisplayPort(content);
+}
+
+bool ScrollContainerFrame::IsScrollbarPartShown(const nsIFrame* aPart) const {
+  if (aPart == mVScrollbarBox) {
+    return mHasVerticalScrollbar;
+  }
+  if (aPart == mHScrollbarBox) {
+    return mHasHorizontalScrollbar;
+  }
+  if (aPart == mScrollCornerBox) {
+    return mHasVerticalScrollbar && mHasHorizontalScrollbar;
+  }
+  MOZ_ASSERT(aPart == mResizerBox || aPart == GetButtonBoxFrame());
+  return true;
+}
+
+nsScrollbarFrame* ScrollContainerFrame::GetShownScrollbarBox(
+    bool aVertical) const {
+  nsScrollbarFrame* scrollbar = aVertical ? mVScrollbarBox : mHScrollbarBox;
+  return scrollbar && IsScrollbarPartShown(scrollbar) ? scrollbar : nullptr;
 }
 
 void ScrollContainerFrame::FinishReflowForScrollbar(
@@ -6355,6 +6398,10 @@ void ScrollContainerFrame::UpdateMinimumScaleSize(
 
   Document* doc = pc->Document();
   MOZ_ASSERT(doc, "The document should be valid");
+  if (doc->HasViewportSizeOverrideForMiniWindow()) {
+    // The override fixes the layout viewport size, so don't grow it.
+    return;
+  }
   if (doc->GetFullscreenElement()) {
     // Don't use the minimum scale size in the case of fullscreen state.
     // FIXME: 1508177: We will no longer need this.
@@ -6538,10 +6585,16 @@ bool ScrollContainerFrame::ReflowFinished() {
   NS_ASSERTION(!mFrameIsUpdatingScrollbar, "We shouldn't be reentering here");
   mFrameIsUpdatingScrollbar = true;
 
+  // Hidden scrollbars aren't updated, since that would dirty them (and toggling
+  // their enabled state would restyle them) for nothing. LayoutScrollbars()
+  // gets us back here whenever a scrollbar is shown.
+  //
   // Note, in some cases this may get deleted while finishing reflow
   // for scrollbars. XXXmats is this still true now that we have a script
   // blocker in this scope? (if not, remove the weak frame checks below).
-  if (mVScrollbarBox || mHScrollbarBox) {
+  nsScrollbarFrame* vScrollbar = GetShownScrollbarBox(true);
+  nsScrollbarFrame* hScrollbar = GetShownScrollbarBox(false);
+  if (vScrollbar || hScrollbar) {
     nsSize visualViewportSize = GetVisualViewportSize();
     nsRect scrollRange = GetVisualScrollRange();
     nsPoint scrollPos = GetScrollPosition();
@@ -6555,7 +6608,7 @@ bool ScrollContainerFrame::ReflowFinished() {
     // If modifying the logic here, be sure to modify the corresponding
     // compositor-side calculation in ScrollThumbUtils::ApplyTransformForAxis().
     AutoWeakFrame weakFrame(this);
-    if (mVScrollbarBox) {
+    if (vScrollbar) {
       const double kScrollMultiplier =
           StaticPrefs::toolkit_scrollbox_verticalScrollDistance();
       nscoord increment = lineScrollAmount.height * kScrollMultiplier;
@@ -6569,13 +6622,13 @@ bool ScrollContainerFrame::ReflowFinished() {
       nscoord pageincrement = nscoord(visualViewportSize.height - increment);
       nscoord pageincrementMin =
           nscoord(float(visualViewportSize.height) * 0.8);
-      FinishReflowForScrollbar(mVScrollbarBox, scrollRange.y,
-                               scrollRange.YMost(), scrollPos.y,
+      FinishReflowForScrollbar(vScrollbar, scrollRange.y, scrollRange.YMost(),
+                               scrollPos.y,
                                std::max(pageincrement, pageincrementMin));
     }
-    if (mHScrollbarBox) {
-      FinishReflowForScrollbar(mHScrollbarBox, scrollRange.x,
-                               scrollRange.XMost(), scrollPos.x,
+    if (hScrollbar) {
+      FinishReflowForScrollbar(hScrollbar, scrollRange.x, scrollRange.XMost(),
+                               scrollPos.x,
                                nscoord(float(visualViewportSize.width) * 0.8));
     }
     NS_ENSURE_TRUE(weakFrame.IsAlive(), false);
@@ -6607,6 +6660,15 @@ void ScrollContainerFrame::ReflowCallbackCanceled() {
 bool ScrollContainerFrame::ComputeCustomOverflow(
     OverflowAreas& aOverflowAreas) {
   ScrollStyles ss = GetScrollStyles();
+
+  if (ChildrenHavePerspective()) {
+    // The scrolled frame's overflow was just recomputed without taking
+    // perspective into account, which makes the scrollable overflow depend on
+    // the scroll position.
+    nsRect scrollableOverflow;
+    AdjustForPerspective(scrollableOverflow);
+    StoreScrolledFrameOverflow(scrollableOverflow);
+  }
 
   // Reflow when the change in overflow leads to one of our scrollbars
   // changing or might require repositioning the scrolled content due to
@@ -6806,8 +6868,8 @@ void ScrollContainerFrame::LayoutScrollbars(ScrollReflowInput& aState,
 
   nsSize compositionSize = mScrollPort.Size();
   if (overlayScrollBarsOnRoot) {
-    compositionSize = nsLayoutUtils::CalculateCompositionSizeForFrame(
-        this, false, &compositionSize);
+    compositionSize =
+        nsLayoutUtils::CalculateCompositionSizeForFrame(this, &compositionSize);
   }
 
   nsPresContext* presContext = mScrolledFrame->PresContext();
@@ -6859,6 +6921,20 @@ void ScrollContainerFrame::LayoutScrollbars(ScrollReflowInput& aState,
       mOnlyNeedVScrollbarToScrollVVInsideLV;
   nsPresContext* pc = PresContext();
 
+  // A hidden part isn't reflowed, and keeps its dirty bits until it's shown
+  // again. It just gets its (empty) rect, and no overflow left over from when
+  // it was last shown.
+  auto LayoutScrollbarPart = [&](nsIFrame* aPart, const nsRect& aRect) {
+    if (!IsScrollbarPartShown(aPart)) {
+      aPart->SetRect(aRect);
+      aPart->ClearOverflowRects();
+      return;
+    }
+    ReflowInput partRI(pc, aState.mReflowInput, aPart,
+                       LogicalSize(aPart->GetWritingMode(), aRect.Size()));
+    LayoutScrollbarPartAtRect(aState, partRI, aRect);
+  };
+
   // place the scrollcorner
   if (mScrollCornerBox) {
     nsRect r(0, 0, 0, 0);
@@ -6892,10 +6968,7 @@ void ScrollContainerFrame::LayoutScrollbars(ScrollReflowInput& aState,
       r.y = mScrollPort.YMost() - r.height;
     }
 
-    ReflowInput scrollCornerRI(
-        pc, aState.mReflowInput, mScrollCornerBox,
-        LogicalSize(mScrollCornerBox->GetWritingMode(), r.Size()));
-    LayoutScrollbarPartAtRect(aState, scrollCornerRI, r);
+    LayoutScrollbarPart(mScrollCornerBox, r);
   }
 
   if (mResizerBox) {
@@ -6912,11 +6985,17 @@ void ScrollContainerFrame::LayoutScrollbars(ScrollReflowInput& aState,
 
     nsRect r;
     r.width = std::max(std::max(r.width, scrollbarSize), resizerMinSize.width);
-    r.x = scrollbarOnLeft ? aInsideBorderArea.x
-                          : aInsideBorderArea.XMost() - r.width;
     r.height =
         std::max(std::max(r.height, scrollbarSize), resizerMinSize.height);
-    r.y = aInsideBorderArea.YMost() - r.height;
+
+    // Get scrollbar insets specified via -moz-scrollbar-inset-{inline,block}.
+    // These are used to position the resizer within rounded corners.
+    const nsMargin scrollbarInset = ScrollbarInsets();
+
+    r.x = scrollbarOnLeft
+              ? aInsideBorderArea.x + scrollbarInset.left
+              : aInsideBorderArea.XMost() - r.width - scrollbarInset.right;
+    r.y = aInsideBorderArea.YMost() - r.height - scrollbarInset.bottom;
 
     LayoutScrollbarPartAtRect(aState, resizerRI, r);
   }
@@ -6940,16 +7019,10 @@ void ScrollContainerFrame::LayoutScrollbars(ScrollReflowInput& aState,
     AdjustOverlappingScrollbars(vRect, hRect);
   }
   if (mVScrollbarBox) {
-    ReflowInput vScrollbarRI(
-        pc, aState.mReflowInput, mVScrollbarBox,
-        LogicalSize(mVScrollbarBox->GetWritingMode(), vRect.Size()));
-    LayoutScrollbarPartAtRect(aState, vScrollbarRI, vRect);
+    LayoutScrollbarPart(mVScrollbarBox, vRect);
   }
   if (mHScrollbarBox) {
-    ReflowInput hScrollbarRI(
-        pc, aState.mReflowInput, mHScrollbarBox,
-        LogicalSize(mHScrollbarBox->GetWritingMode(), hRect.Size()));
-    LayoutScrollbarPartAtRect(aState, hScrollbarRI, hRect);
+    LayoutScrollbarPart(mHScrollbarBox, hRect);
   }
 
   // may need to update fixed position children of the viewport,
@@ -6969,6 +7042,13 @@ void ScrollContainerFrame::LayoutScrollbars(ScrollReflowInput& aState,
   }
 }
 
+nsMargin ScrollContainerFrame::ScrollbarInsets() const {
+  if (mIsRoot) {
+    return PresContext()->EmbedderScrollbarInset();
+  }
+  return StyleScrollbarInsets(*Style(), GetWritingMode());
+}
+
 static void ReduceRadii(nscoord aXBorder, nscoord aYBorder, nsSize& aRadius) {
   // In order to ensure that the inside edge of the border has no
   // curvature, we need at least one of its radii to be zero.
@@ -6981,6 +7061,20 @@ static void ReduceRadii(nscoord aXBorder, nscoord aYBorder, nsSize& aRadius) {
                           double(aYBorder) / aRadius.height);
   aRadius.width *= ratio;
   aRadius.height *= ratio;
+}
+// Whether a scrollbar on one side of a corner reaches that corner's curve, and
+// so forces it square.
+// aInset: the scrollbar's inset at the given corner
+// aRadius: the corner radius measured along the scrollbar's axis
+// aBorder: border width on the side the curve starts from
+static bool ScrollbarReachesCorner(bool aHasScrollbar, nscoord aInset,
+                                   nscoord aRadius, nscoord aBorder) {
+  if (!aHasScrollbar) {
+    return false;
+  }
+  // Subtracting aBorder because ReduceRadii only squares the border's inner
+  // edge; that also matches its early-out when the border swallows the radius.
+  return aInset < aRadius - aBorder;
 }
 
 /**
@@ -7006,16 +7100,33 @@ bool ScrollContainerFrame::GetBorderRadii(const nsSize& aFrameSize,
   nsMargin sb = GetActualScrollbarSizes();
   nsMargin border = GetUsedBorder();
 
-  if (sb.left > 0 || sb.top > 0) {
+  // A scrollbar with an inset holds clear of a corner leaves that corner's
+  // radius alone. A vertical scrollbar is inset at the top and bottom, and a
+  // horizontal one at the left and right.
+  const nsMargin inset = ScrollbarInsets();
+
+  if (ScrollbarReachesCorner(sb.left, inset.top, aRadii.TopLeft().height,
+                             border.top) ||
+      ScrollbarReachesCorner(sb.top, inset.left, aRadii.TopLeft().width,
+                             border.left)) {
     ReduceRadii(border.left, border.top, aRadii.TopLeft());
   }
-  if (sb.top > 0 || sb.right > 0) {
+  if (ScrollbarReachesCorner(sb.right, inset.top, aRadii.TopRight().height,
+                             border.top) ||
+      ScrollbarReachesCorner(sb.top, inset.right, aRadii.TopRight().width,
+                             border.right)) {
     ReduceRadii(border.right, border.top, aRadii.TopRight());
   }
-  if (sb.right > 0 || sb.bottom > 0) {
+  if (ScrollbarReachesCorner(sb.right, inset.bottom,
+                             aRadii.BottomRight().height, border.bottom) ||
+      ScrollbarReachesCorner(sb.bottom, inset.right, aRadii.BottomRight().width,
+                             border.right)) {
     ReduceRadii(border.right, border.bottom, aRadii.BottomRight());
   }
-  if (sb.bottom > 0 || sb.left > 0) {
+  if (ScrollbarReachesCorner(sb.left, inset.bottom, aRadii.BottomLeft().height,
+                             border.bottom) ||
+      ScrollbarReachesCorner(sb.bottom, inset.left, aRadii.BottomLeft().width,
+                             border.left)) {
     ReduceRadii(border.left, border.bottom, aRadii.BottomLeft());
   }
   return true;
@@ -7398,27 +7509,19 @@ void ScrollContainerFrame::ResetScrollInfoIfNeeded(
   mInScrollingGesture = aInScrollingGesture;
 }
 
-UniquePtr<PresState> ScrollContainerFrame::SaveState() {
-  nsIScrollbarMediator* mediator = do_QueryFrame(GetScrolledFrame());
-  if (mediator) {
-    // child handles its own scroll state, so don't bother saving state here
-    return nullptr;
-  }
-
+Maybe<ScrollState> ScrollContainerFrame::SaveState() {
   // Don't store a scroll state if we never have been scrolled or restored
-  // a previous scroll state, we're not in the middle of a smooth scroll,
-  // and we have no overflow state.
+  // a previous scroll state, and we're not in the middle of a smooth scroll.
   auto scrollAnimationState = ScrollAnimationState();
   bool isScrollAnimating =
       scrollAnimationState.contains(AnimationState::MainThread) ||
       scrollAnimationState.contains(AnimationState::APZPending) ||
       scrollAnimationState.contains(AnimationState::APZRequested);
-  if (!mHasBeenScrolled && !mDidHistoryRestore && !isScrollAnimating &&
-      !mHorizontalOverflow && !mVerticalOverflow) {
-    return nullptr;
+  if (!mHasBeenScrolled && !mDidHistoryRestore && !isScrollAnimating) {
+    return Nothing();
   }
 
-  UniquePtr<PresState> state = NewPresState();
+  ScrollState state;
   bool allowScrollOriginDowngrade =
       !nsLayoutUtils::CanScrollOriginClobberApz(mLastScrollOrigin) ||
       mAllowScrollOriginDowngrade;
@@ -7442,23 +7545,65 @@ UniquePtr<PresState> ScrollContainerFrame::SaveState() {
   if (mRestorePos.y != -1 && pt == mLastPos) {
     pt = mRestorePos;
   }
-  state->scrollState() = pt;
-  state->allowScrollOriginDowngrade() = allowScrollOriginDowngrade;
-  state->horizontalOverflow() = mHorizontalOverflow;
-  state->verticalOverflow() = mVerticalOverflow;
+  state.mScrollPosition = pt;
+  state.mAllowScrollOriginDowngrade = allowScrollOriginDowngrade;
+  state.mScrollEventGeneration = mScrollEventGeneration;
+  state.mScrollEndEventGeneration = mScrollEndEventGeneration;
   if (mIsRoot) {
     // Only save resolution properties for root scroll frames
-    state->resolution() = PresShell()->GetResolution();
+    state.mResolution = PresShell()->GetResolution();
   }
-  return state;
+  return Some(state);
 }
 
-NS_IMETHODIMP ScrollContainerFrame::RestoreState(PresState* aState) {
-  mRestorePos = aState->scrollState();
+static bool GetStateKey(nsIContent* aContent, nsACString& aKey) {
+  if (!aContent) {
+    return false;
+  }
+  nsContentUtils::GenerateStateKey(aContent, aContent->GetUncomposedDoc(),
+                                   aKey);
+  return !aKey.IsEmpty();
+}
+
+void ScrollContainerFrame::SaveState(nsILayoutHistoryState* aState) {
+  MOZ_ASSERT(aState);
+  Maybe<ScrollState> state = SaveState();
+  if (!state) {
+    return;
+  }
+  nsAutoCString key;
+  if (!GetStateKey(mContent, key)) {
+    return;
+  }
+  UniquePtr presState = NewPresState();
+  presState->scrollState() = state->mScrollPosition;
+  presState->allowScrollOriginDowngrade() = state->mAllowScrollOriginDowngrade;
+  presState->resolution() = state->mResolution;
+  aState->AddState(key, std::move(presState));
+}
+
+void ScrollContainerFrame::RestoreState(nsILayoutHistoryState* aState) {
+  MOZ_ASSERT(aState);
+  MOZ_ASSERT(aState->HasStates());
+  nsAutoCString key;
+  if (!GetStateKey(mContent, key)) {
+    return;
+  }
+  UniquePtr state = aState->TakeState(key);
+  if (!state || mDidHistoryRestore) {
+    return;
+  }
+  ScrollState scrollState;
+  scrollState.mScrollPosition = state->scrollState();
+  scrollState.mAllowScrollOriginDowngrade = state->allowScrollOriginDowngrade();
+  scrollState.mResolution = state->resolution();
+  RestoreState(scrollState);
+}
+
+void ScrollContainerFrame::RestoreState(const ScrollState& aState) {
+  mRestorePos = aState.mScrollPosition;
   MOZ_ASSERT(mLastScrollOrigin == ScrollOrigin::None);
-  mAllowScrollOriginDowngrade = aState->allowScrollOriginDowngrade();
-  mHorizontalOverflow = aState->horizontalOverflow();
-  mVerticalOverflow = aState->verticalOverflow();
+  mAllowScrollOriginDowngrade = aState.mAllowScrollOriginDowngrade;
   // When restoring state, we promote mLastScrollOrigin to a stronger value
   // from the default of eNone, to restore the behaviour that existed when
   // the state was saved. If mLastScrollOrigin was a weaker value previously,
@@ -7470,18 +7615,19 @@ NS_IMETHODIMP ScrollContainerFrame::RestoreState(PresState* aState) {
   // future or if we tinker with this code more.
   mLastScrollOrigin = ScrollOrigin::Other;
   mDidHistoryRestore = true;
+  mScrollEventGeneration = aState.mScrollEventGeneration;
+  mScrollEndEventGeneration = aState.mScrollEndEventGeneration;
   mLastPos = mScrolledFrame ? GetLogicalVisualViewportOffset() : nsPoint(0, 0);
   SCROLLRESTORE_LOG("%p: RestoreState, set mRestorePos=%s mLastPos=%s\n", this,
                     ToString(mRestorePos).c_str(), ToString(mLastPos).c_str());
 
   // Resolution properties should only exist on root scroll frames.
-  MOZ_ASSERT(mIsRoot || aState->resolution() == 1.0);
+  MOZ_ASSERT(mIsRoot || aState.mResolution == 1.0f);
 
   if (mIsRoot) {
     PresShell()->SetResolutionAndScaleTo(
-        aState->resolution(), ResolutionChangeOrigin::MainThreadRestore);
+        aState.mResolution, ResolutionChangeOrigin::MainThreadRestore);
   }
-  return NS_OK;
 }
 
 void ScrollContainerFrame::PostScrolledAreaEvent() {
@@ -7512,6 +7658,8 @@ void ScrollContainerFrame::FireScrolledAreaEvent() {
   nsIContent* content = GetContent();
 
   event.mArea = mScrolledFrame->ScrollableOverflowRectRelativeToParent();
+  event.mFlags.mOnlyChromeDispatch =
+      !StaticPrefs::layout_scrolled_area_changed_content_enabled();
   if (RefPtr<Document> doc = content->GetUncomposedDoc()) {
     EventDispatcher::Dispatch(doc, presContext, &event, nullptr);
   }
@@ -7579,7 +7727,7 @@ ScrollContainerFrame::GetAvailableScrollingDirectionsForUserInputEvents()
 
 Sides ScrollContainerFrame::SidesToScrollForUserInputEvents() const {
   nsRect scrollRange = GetScrollRangeForUserInputEvents();
-  nsPoint scrollPos = GetScrollPosition();
+  nsPoint scrollPos = GetVisualViewportOffset();
 
   // We check if there is at least one half of a screen pixel of scroll range to
   // roughly match what apz does when it checks if the change in scroll position
@@ -7811,7 +7959,10 @@ static void CollectScrollPositionsForSnap(
   }
 
   auto processFrame = [&](nsIFrame* f, ContainingBlockContext aCtx) {
-    if (aCtx == ContainingBlockContext::Direct) {
+    // A fragmented box has a single snap area covering all its fragments, so
+    // only the first fragment contributes snap positions.
+    if (aCtx == ContainingBlockContext::Direct &&
+        nsLayoutUtils::IsFirstContinuationOrIBSplitSibling(f)) {
       const nsStyleDisplay* styleDisplay = f->StyleDisplay();
       if (styleDisplay->mScrollSnapAlign.inline_ !=
               StyleScrollSnapAlignKeyword::None ||

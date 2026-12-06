@@ -2,6 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this,
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 import errno
 import os
 import platform
@@ -25,9 +27,9 @@ from mozboot.bootstrap import MOZCONFIG_SUGGESTION_TEMPLATE
 # We need the NDK version in multiple different places, and it's inconvenient
 # to pass down the NDK version to all relevant places, so we have this global
 # variable.
-NDK_VERSION = "r29"
-CMDLINE_TOOLS_VERSION_STRING = "21.0"
-CMDLINE_TOOLS_VERSION = "15641748"
+NDK_VERSION = "r30"
+CMDLINE_TOOLS_VERSION_STRING = "24.0"
+CMDLINE_TOOLS_VERSION = "17093898"
 
 BUNDLETOOL_VERSION = "1.18.3"
 BUNDLETOOL_URL = f"https://github.com/google/bundletool/releases/download/{BUNDLETOOL_VERSION}/bundletool-all-{BUNDLETOOL_VERSION}.jar"
@@ -49,9 +51,9 @@ AVD_HOME_PATH = Path(
     os.environ.get("ANDROID_AVD_HOME", MOZBUILD_PATH / "android-device" / "avd")
 )
 
-JAVA_VERSION_MAJOR = "17"
-JAVA_VERSION_MINOR = "0.18"
-JAVA_VERSION_PATCH = "8"
+JAVA_VERSION_MAJOR = "25"
+JAVA_VERSION_MINOR = "0.5.1"
+JAVA_VERSION_PATCH = "2"
 
 ANDROID_NDK_EXISTS = """
 Looks like you have the correct version of the Android NDK installed at:
@@ -67,7 +69,7 @@ We will install all required Android packages.
 ANDROID_SDK_TOO_OLD_UPDATE_IN_PLACE = """
 Looks like you have an outdated Android SDK installed at:
 %s
-I can update outdated Android SDKs to have the required 'sdkmanager' tool. If
+I can update outdated Android SDKs to have the required 'android' tool. If
 this fails, move it out of the way (or remove it entirely) and then run
 bootstrap again.
 """
@@ -75,8 +77,7 @@ bootstrap again.
 INSTALLING_ANDROID_PACKAGES = """
 We are now installing the following Android packages:
 %s
-You may be prompted to agree to the Android license. You may see some of
-output as packages are downloaded and installed.
+You may see some output as packages are downloaded and installed.
 """
 
 MOBILE_ANDROID_MOZCONFIG_TEMPLATE = """
@@ -113,6 +114,10 @@ Then restart your shell.
 
 
 class GetNdkVersionError(Exception):
+    pass
+
+
+class AndroidPackageInstallError(Exception):
     pass
 
 
@@ -282,22 +287,17 @@ def get_sdk_path(os_name: str) -> Path:
     )
 
 
-def get_sdkmanager_tool_path(sdk_path: Path) -> Path:
+def get_android_cli_path(sdk_path: Path) -> Path:
     # sys.platform is win32 even if Python/Win64.
-    sdkmanager = "sdkmanager.bat" if sys.platform.startswith("win") else "sdkmanager"
-
-    # We expect the |sdkmanager| tool to be at
-    # ~/.mozbuild/android-sdk-$OS_NAME/tools/cmdline-tools/$CMDLINE_TOOLS_VERSION_STRING/bin/sdkmanager # NOQA: E501
-    return (
-        sdk_path / "cmdline-tools" / CMDLINE_TOOLS_VERSION_STRING / "bin" / sdkmanager
-    )
+    android = "android.exe" if sys.platform.startswith("win") else "android"
+    return sdk_path / "cmdline-tools" / CMDLINE_TOOLS_VERSION_STRING / "bin" / android
 
 
 def get_avdmanager_tool_path(sdk_path: Path) -> Path:
     # sys.platform is win32 even if Python/Win64.
-    sdkmanager = "avdmanager.bat" if sys.platform.startswith("win") else "avdmanager"
+    avdmanager = "avdmanager.bat" if sys.platform.startswith("win") else "avdmanager"
     return (
-        sdk_path / "cmdline-tools" / CMDLINE_TOOLS_VERSION_STRING / "bin" / sdkmanager
+        sdk_path / "cmdline-tools" / CMDLINE_TOOLS_VERSION_STRING / "bin" / avdmanager
     )
 
 
@@ -332,9 +332,9 @@ def get_os_name_for_android():
     return os_name
 
 
-def get_os_tag_for_android(os_name: str):
+def get_os_tag_for_android(os_name: str, os_arch: str):
     os_tag_map = {
-        "macosx": "mac",
+        "macosx": f"mac_{os_arch}",
         "windows": "win",
     }
     return os_tag_map.get(os_name, os_name)
@@ -365,7 +365,7 @@ def ensure_android(
             "Google does not distribute emulator binary for ARM64 Windows. "
             "See also https://issuetracker.google.com/issues/264614669."
         )
-    os_tag = get_os_tag_for_android(os_name)
+    os_tag = get_os_tag_for_android(os_name, os_arch)
 
     # Check for Android NDK only if we are not in artifact mode.
     if not artifact_mode:
@@ -378,10 +378,8 @@ def ensure_android(
 
     ensure_android_packages(
         os_name,
-        os_arch,
         packages=packages,
         avd_manifest=avd_manifest,
-        no_interactive=no_interactive,
         list_packages=list_packages,
     )
 
@@ -429,10 +427,10 @@ def ensure_android_sdk(os_name: str, os_tag: str):
     sdk_url = f"https://dl.google.com/android/repository/commandlinetools-{os_tag}-{CMDLINE_TOOLS_VERSION}_latest.zip"
 
     # We don't want to blindly overwrite, since we use the
-    # |sdkmanager| tool to install additional parts of the Android
+    # |android| tool to install additional parts of the Android
     # toolchain.  If we overwrite, we lose whatever Android packages
     # the user may have already installed.
-    if get_sdkmanager_tool_path(sdk_path).is_file():
+    if get_android_cli_path(sdk_path).is_file():
         print(ANDROID_SDK_EXISTS % sdk_path)
     else:
         if sdk_path.is_dir():
@@ -470,8 +468,8 @@ def ensure_android_avd(
     sdk_path: Optional[Path] = None,
 ):
     """
-    Use the given sdkmanager tool (like 'sdkmanager') to install required
-    Android packages.
+    Create the AVD described by |avd_manifest| with avdmanager, apply its extra
+    config and optionally prewarm it.
     """
     avd_path = os.environ.get("ANDROID_AVD_PATH")
     if avd_path:
@@ -514,20 +512,9 @@ def ensure_android_avd(
         avd_manifest["emulator_package"],
     ]
 
-    if not no_interactive:
-        subprocess.check_call(args, env=env)
-        return
-
-    # Flush outputs before running sdkmanager.
     sys.stdout.flush()
-    proc = subprocess.Popen(args, stdin=subprocess.PIPE, env=env)
-    proc.communicate(b"no\n")
-
-    retcode = proc.poll()
-    if retcode:
-        cmd = args[0]
-        e = subprocess.CalledProcessError(retcode, cmd)
-        raise e
+    # When non-interactive, decline avdmanager's "custom hardware profile" prompt.
+    subprocess.run(args, input=b"no\n" if no_interactive else None, env=env, check=True)
 
     avd_path = AVD_HOME_PATH / (str(avd_name) + ".avd")
     config_file_name = avd_path / "config.ini"
@@ -545,7 +532,7 @@ def ensure_android_avd(
 
     # Some AVDs cannot be prewarmed in CI because they cannot run on linux64
     # (like the arm64 AVD).
-    if avd_manifest and "emulator_prewarm" in avd_manifest:
+    if "emulator_prewarm" in avd_manifest:
         prewarm_avd = prewarm_avd and avd_manifest["emulator_prewarm"]
 
     if prewarm_avd:
@@ -628,62 +615,40 @@ def get_android_packages(
 
 def ensure_android_packages(
     os_name: str,
-    os_arch: str,
     packages: Optional[set[str]],
     avd_manifest=None,
-    no_interactive=False,
     list_packages=False,
 ):
     """
-    Use the given sdkmanager tool (like 'sdkmanager') to install required
-    Android packages.
+    Use the Android CLI to install required Android packages.
     """
     if not packages:
         packages = get_android_packages(AndroidPackageList.ALL)
 
     sdk_path = get_sdk_path(os_name)
-    sdkmanager_tool = get_sdkmanager_tool_path(sdk_path=sdk_path)
+    android = [str(get_android_cli_path(sdk_path)), "--no-metrics"]
+    android_cli = [*android, f"--sdk={sdk_path}", "sdk"]
 
     if avd_manifest is not None:
         packages.add(avd_manifest["emulator_package"])
 
     print(INSTALLING_ANDROID_PACKAGES % "\n".join(packages))
-
-    # This tries to install all the required Android packages.  The user
-    # may be prompted to agree to the Android license.
-    args = [str(sdkmanager_tool)]
-    if os_name == "macosx" and os_arch == "arm64":
-        # Support for Apple Silicon is still in nightly
-        args.append("--channel=3")
-    args.extend(packages)
-
-    # sdkmanager needs JAVA_HOME
-    ensure_java(os_name, os_arch)
-    java_bin_path = get_java_bin_path(os_name, MOZBUILD_PATH)
-    env = os.environ.copy()
-    env["JAVA_HOME"] = str(java_bin_path.parent)
-
-    if not no_interactive:
-        subprocess.check_call(args, env=env)
-        suggest_platform_tools_path(packages, sdk_path)
-        return
-
-    # Flush outputs before running sdkmanager.
     sys.stdout.flush()
     sys.stderr.flush()
-    # Emulate yes.  For a discussion of passing input to check_output,
-    # see https://stackoverflow.com/q/10103551.
-    yes = "\n".join(["y"] * 100).encode("UTF-8")
-    proc = subprocess.Popen(args, stdin=subprocess.PIPE, env=env)
-    proc.communicate(yes)
-
-    retcode = proc.poll()
-    if retcode:
-        cmd = args[0]
-        e = subprocess.CalledProcessError(retcode, cmd)
-        raise e
+    repo_os = os.environ.get("REPO_OS_OVERRIDE")
+    platform = [f"--platform={repo_os}"] if repo_os else []
+    # Android CLI 1.0.16406183 exits 0xC0000409 on Windows after a successful update.
+    subprocess.call([*android, "update"])
+    subprocess.check_call(
+        android_cli + ["install", "--force"] + platform + list(packages)
+    )
     if list_packages:
-        subprocess.check_call([str(sdkmanager_tool), "--list"], env=env)
+        subprocess.check_call(android_cli + ["list", "--all"] + platform)
+    missing = [p for p in packages if not (sdk_path / p.replace(";", "/")).exists()]
+    if missing:
+        raise AndroidPackageInstallError(
+            f"'android sdk install' did not install: {', '.join(sorted(missing))}"
+        )
 
     suggest_platform_tools_path(packages, sdk_path)
 
@@ -785,6 +750,19 @@ def main():
         help="If true, list installed packages.",
     )
 
+    parser.add_argument(
+        "--os-name",
+        dest="os_name",
+        choices=["linux", "macosx", "windows"],
+        help="Download the JDK for the specified OS rather than the host OS. Requires --jdk-only.",
+    )
+    parser.add_argument(
+        "--os-arch",
+        dest="os_arch",
+        choices=["x86_64", "arm64"],
+        help="Download the JDK for the specified CPU architecture rather than the host's. Requires --jdk-only.",
+    )
+
     exclusive_group = parser.add_mutually_exclusive_group()
 
     exclusive_group.add_argument(
@@ -814,9 +792,12 @@ def main():
     if options.artifact_mode and options.emulator_only:
         raise NotImplementedError("Use no options to install the SDK and emulators.")
 
-    os_name = get_os_name_for_android()
-    os_tag = get_os_tag_for_android(os_name)
-    os_arch = platform.machine()
+    if (options.os_name or options.os_arch) and not options.jdk_only:
+        parser.error("--os-name and --os-arch are only supported with --jdk-only.")
+
+    os_name = options.os_name or get_os_name_for_android()
+    os_arch = options.os_arch or platform.machine()
+    os_tag = get_os_tag_for_android(os_name, os_arch)
 
     avd_manifest_path = (
         Path(options.avd_manifest_path) if options.avd_manifest_path else None
@@ -831,10 +812,8 @@ def main():
 
         ensure_android_packages(
             os_name,
-            os_arch,
             packages=packages,
             avd_manifest=get_avd_manifest(avd_manifest_path),
-            no_interactive=options.no_interactive,
             list_packages=options.list_packages,
         )
         return 0
@@ -895,8 +874,8 @@ def ensure_java(os_name: str, os_arch: str):
     if not java_path.exists():
         ext = "zip" if os_name == "windows" else "tar.gz"
 
-        # e.g. https://github.com/adoptium/temurin17-binaries/releases/
-        #      download/jdk-17.0.18%2B8/OpenJDK17U-jdk_x64_linux_hotspot_17.0.18_8.tar.gz
+        # e.g. https://github.com/adoptium/temurin25-binaries/releases/
+        #      download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz
         java_url = (
             f"https://github.com/adoptium/temurin{JAVA_VERSION_MAJOR}-binaries/releases/"
             f"download/jdk-{JAVA_VERSION_MAJOR}.{JAVA_VERSION_MINOR}%2B{JAVA_VERSION_PATCH}/"
@@ -972,7 +951,7 @@ def ensure_gradle_jdk_installations(
 
 
 def get_java_bin_path(os_name: str, toolchain_path: Path):
-    # Like jdk-17.0.18+8
+    # Like jdk-25.0.5.1+2
     jdk_folder = f"jdk-{JAVA_VERSION_MAJOR}.{JAVA_VERSION_MINOR}+{JAVA_VERSION_PATCH}"
 
     java_path = toolchain_path / "jdk" / jdk_folder

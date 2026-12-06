@@ -47,7 +47,6 @@ import kotlinx.coroutines.runBlocking
 import mozilla.components.browser.engine.system.matcher.UrlMatcher
 import mozilla.components.browser.engine.system.permission.SystemPermissionRequest
 import mozilla.components.browser.engine.system.window.SystemWindowRequest
-import mozilla.components.browser.errorpages.ErrorType
 import mozilla.components.concept.engine.EngineSession
 import mozilla.components.concept.engine.EngineSession.TrackingProtectionPolicy
 import mozilla.components.concept.engine.EngineView
@@ -55,6 +54,7 @@ import mozilla.components.concept.engine.HitResult
 import mozilla.components.concept.engine.InputResultDetail
 import mozilla.components.concept.engine.content.blocking.Tracker
 import mozilla.components.concept.engine.prompt.PromptRequest
+import mozilla.components.concept.engine.request.ErrorType
 import mozilla.components.concept.engine.request.RequestInterceptor.InterceptionResponse
 import mozilla.components.concept.engine.selection.SelectionActionDelegate
 import mozilla.components.concept.engine.window.WindowRequest
@@ -273,6 +273,7 @@ constructor(
                                                     appIntent = appIntent,
                                                     fallbackUrl = fallbackUrl,
                                                     appName = appName,
+                                                    sourceUrl = session.currentUrl.ifEmpty { null },
                                                 )
                                             }
                                         }
@@ -681,11 +682,11 @@ constructor(
     internal fun addFullScreenView(view: View, callback: WebChromeClient.CustomViewCallback) {
         val webView = findViewWithTag<WebView>("mozac_system_engine_webview")
         val layoutParams =
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
+            LayoutParams(
+                LayoutParams.MATCH_PARENT,
+                LayoutParams.MATCH_PARENT,
             )
-        webView?.apply { this.visibility = View.INVISIBLE }
+        webView?.apply { this.visibility = INVISIBLE }
 
         session?.fullScreenCallback = callback
 
@@ -697,7 +698,7 @@ constructor(
         val view = findViewWithTag<View>("mozac_system_engine_fullscreen")
         val webView = findViewWithTag<WebView>("mozac_system_engine_webview")
         view?.let {
-            webView?.apply { this.visibility = View.VISIBLE }
+            webView?.apply { this.visibility = VISIBLE }
             removeView(view)
         }
     }

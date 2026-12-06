@@ -5,8 +5,11 @@
 /* eslint no-shadow: error, mozilla/no-aArgs: error */
 
 /**
- * @typedef {import("resource://services-settings/RemoteSettingsClient.sys.mjs").RemoteSettingsClient} RemoteSettingsClient
- * @typedef {import("../uniffi-bindgen-gecko-js/components/generated/RustSearch.sys.mjs").SearchEngineDefinition} SearchEngineDefinition
+ * @import {RemoteSettingsClient} from "resource://services-settings/RemoteSettingsClient.sys.mjs"
+ * @import {
+ *   SearchEngineDefinition,
+ *   SearchEngineDefinitionV3,
+ * } from "../uniffi-bindgen-gecko-js/components/generated/RustSearch.sys.mjs"
  */
 
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
@@ -32,7 +35,7 @@ const lazy = XPCOMUtils.declareLazy({
   },
   logConsole: () =>
     console.createInstance({
-      prefix: "SearchEngine",
+      logModule: "SearchEngine",
       maxLogLevel: lazy.SearchUtils.loggingEnabled ? "Debug" : "Warn",
     }),
 });
@@ -127,7 +130,43 @@ class IconHandler {
    *   An object URL that can be used to reference the contents of the specified
    *   source object or null of there is no icon with the supplied width.
    */
-  async createIconURL(iconRecord) {
+  async createIconObjectURL(iconRecord) {
+    let iconData = await this.#getIconData(iconRecord);
+    if (!iconData) {
+      return null;
+    }
+    return URL.createObjectURL(
+      new Blob([iconData.buffer], { type: iconRecord.attachment.mimetype })
+    );
+  }
+
+  /**
+   * Creates a data URL for the icon of the given record.
+   *
+   * @param {object} iconRecord
+   *   The record of the icon.
+   * @returns {Promise<?string>}
+   *   A data URL of the icon, or null if the icon is not available.
+   */
+  async createIconDataURL(iconRecord) {
+    let iconData = await this.#getIconData(iconRecord);
+    if (!iconData) {
+      return null;
+    }
+    return `data:${iconRecord.attachment.mimetype};base64,${new Uint8Array(
+      iconData.buffer
+    ).toBase64()}`;
+  }
+
+  /**
+   * Gets the stored attachment for the icon record, queuing an update if it
+   * is missing or out of date.
+   *
+   * @param {object} iconRecord
+   *   The record of the icon.
+   * @returns {Promise<?{buffer: ArrayBuffer, record: object}>}
+   */
+  async #getIconData(iconRecord) {
     let iconData;
     try {
       iconData = await this.#iconCollection.attachments.get(iconRecord);
@@ -148,9 +187,7 @@ class IconHandler {
       this.#pendingUpdatesMap.set(iconRecord.id, iconRecord);
       this.#maybeQueueIdle();
     }
-    return URL.createObjectURL(
-      new Blob([iconData.buffer], { type: iconRecord.attachment.mimetype })
-    );
+    return iconData;
   }
 
   QueryInterface = ChromeUtils.generateQI(["nsIObserver"]);
@@ -309,9 +346,7 @@ const ParamPreferenceCache = {
     let branchFetcher = AppConstants.NIGHTLY_BUILD
       ? "getBranch"
       : "getDefaultBranch";
-    this.branch = Services.prefs[branchFetcher](
-      lazy.SearchUtils.BROWSER_SEARCH_PREF + "param."
-    );
+    this.branch = Services.prefs[branchFetcher]("browser.search.param.");
     this.cache = new Map();
     this.nimbusCache = new Map();
     for (let prefName of this.branch.getChildList("")) {
@@ -408,6 +443,12 @@ export class ConfigSearchEngine extends SearchEngine {
   static iconHandler = new IconHandler();
 
   /**
+   * The attribute that is set in the saved settings of a deprecated engine,
+   * once it has been checked for migration to a user search engine.
+   */
+  static DEPRECATION_CHECKED_ATTRIBUTE = "deprecationChecked";
+
+  /**
    * Promises for the blob URL of the icon by icon width.
    * We save the promises to avoid reentrancy issues.
    *
@@ -442,7 +483,7 @@ export class ConfigSearchEngine extends SearchEngine {
   /**
    * @param {object} options
    *   The options for this search engine.
-   * @param {SearchEngineDefinition} options.config
+   * @param {SearchEngineDefinition|SearchEngineDefinitionV3} options.config
    *   The engine config from Remote Settings.
    * @param {object} [options.settings]
    *   The saved settings for the user.
@@ -478,7 +519,7 @@ export class ConfigSearchEngine extends SearchEngine {
    *
    * @param {object} options
    *   The options object.
-   * @param {SearchEngineDefinition} options.configuration
+   * @param {SearchEngineDefinition|SearchEngineDefinitionV3} options.configuration
    *    The updated engine definition for this engine from the search config.
    */
   update({ configuration }) {
@@ -515,15 +556,16 @@ export class ConfigSearchEngine extends SearchEngine {
 
   /**
    * @type {string}
-   *   The partner code being used by this search engine in the Search URL.
+   *   The default partner code being used by this search engine in the
+   *   Search URL for the default SAP.
    */
   get partnerCode() {
     return this.#partnerCode;
   }
 
   /**
-   * Returns the appropriate identifier to use for telemetry. It is based on
-   * the following order:
+   * Returns the appropriate identifier to use for telemetry based on the
+   * search URL for the default SAP. It is based on the following order:
    *
    * - telemetryId: The telemetry id from the configuration, or derived from
    *                the WebExtension name.
@@ -593,7 +635,7 @@ export class ConfigSearchEngine extends SearchEngine {
     }
 
     let record = availableRecords.find(r => r.imageSize == width);
-    let promise = ConfigSearchEngine.iconHandler.createIconURL(record);
+    let promise = ConfigSearchEngine.iconHandler.createIconObjectURL(record);
     this.#blobURLPromises.set(width, promise);
     return promise;
   }
@@ -661,9 +703,78 @@ export class ConfigSearchEngine extends SearchEngine {
   }
 
   /**
+   * Creates a JavaScript object that can be used to create a UserSearchEngine
+   * with the same details as this engine. Only the user's alias and order
+   * settings are carried across.
+   *
+   * @returns {Promise<object>}
+   *   An object suitable for passing as the JSON for a UserSearchEngine.
+   */
+  async toUserEngineJSON() {
+    let iconMapObj = {};
+    let records = await ConfigSearchEngine.iconHandler.getAvailableRecords(
+      this.id
+    );
+    for (let record of records) {
+      let dataURL =
+        await ConfigSearchEngine.iconHandler.createIconDataURL(record);
+      if (dataURL) {
+        iconMapObj[record.imageSize] = dataURL;
+      }
+    }
+
+    let metaData = {};
+    for (let attribute of ["alias", "order"]) {
+      if (attribute in this._metaData) {
+        metaData[attribute] = this._metaData[attribute];
+      }
+    }
+
+    let json = {
+      _name: this.name,
+      _iconMapObj: Object.keys(iconMapObj).length ? iconMapObj : null,
+      _metaData: metaData,
+      _urls: this.#urlsToUserEngineJSON(),
+      _definedAliases: [...this._definedAliases],
+    };
+    if (this.queryCharset != lazy.SearchUtils.DEFAULT_QUERY_CHARSET) {
+      json.queryCharset = this.queryCharset;
+    }
+    return json;
+  }
+
+  /**
+   * Serializes the URLs of this engine for a UserSearchEngine. Parameters for
+   * partner codes and preference based parameters are dropped, as they are
+   * only supported for config engines.
+   *
+   * @returns {object[]}
+   */
+  #urlsToUserEngineJSON() {
+    return this._urls.map(url => {
+      let params = url.params.filter(param => {
+        let isConfigOnly =
+          param instanceof QueryPreferenceParameter ||
+          param.value.includes("{partnerCode}");
+        if (isConfigOnly) {
+          lazy.logConsole.warn(
+            "Dropping config only parameter when converting to a user engine",
+            this.id,
+            param.name
+          );
+        }
+        return !isConfigOnly;
+      });
+      // Use JSON serialization so that the toJSON functions of the URLs and
+      // their parameters are invoked.
+      return JSON.parse(JSON.stringify({ ...url.toJSON(), params }));
+    });
+  }
+
+  /**
    * Initializes the engine.
    *
-   * @param {SearchEngineDefinition} engineConfig
+   * @param {SearchEngineDefinition|SearchEngineDefinitionV3} engineConfig
    *   The engine definition from the search config for this engine.
    */
   #init(engineConfig) {
@@ -676,24 +787,69 @@ export class ConfigSearchEngine extends SearchEngine {
       this._queryCharset = engineConfig.charset;
     }
 
-    if (engineConfig.telemetrySuffix) {
-      this.#telemetryId += `-${engineConfig.telemetrySuffix}`;
-    }
-
-    if (engineConfig.clickUrl) {
-      this.clickUrl = engineConfig.clickUrl;
-    }
-
     this._name = engineConfig.name.trim();
     this._definedAliases =
       engineConfig.aliases?.map(alias => `@${alias}`) ?? [];
-    this.#partnerCode = engineConfig.partnerCode ?? "";
     /** @type {string} */
     this.isNewUntil = engineConfig.isNewUntil ?? "";
 
+    /** @type {Map<string, {code: ?string, telemetryId: ?string}>} */
+    let partnerCodeMap = new Map();
+
+    // The partner field replaced the partnerCode field in the v2 to v3 transition.
+    if ("partner" in engineConfig) {
+      // V3 configuration.
+
+      for (let [key, { code, telemetrySuffix }] of engineConfig.partner ?? []) {
+        if (telemetrySuffix) {
+          partnerCodeMap.set(key, {
+            code,
+            telemetryId: `${engineConfig.identifier}-${telemetrySuffix}`,
+          });
+        } else {
+          partnerCodeMap.set(key, {
+            code,
+            telemetryId: engineConfig.identifier,
+          });
+        }
+      }
+
+      let defaultEntry = partnerCodeMap.get("default");
+      this.#partnerCode = defaultEntry?.code ?? "";
+      this.#telemetryId = defaultEntry?.telemetryId ?? this.#telemetryId;
+    } else {
+      // V2 configuration.
+
+      if ("clickUrl" in engineConfig && engineConfig.clickUrl) {
+        this.clickUrl = engineConfig.clickUrl;
+      }
+      this.#partnerCode = engineConfig.partnerCode ?? "";
+      if (engineConfig.telemetrySuffix) {
+        this.#telemetryId += `-${engineConfig.telemetrySuffix}`;
+      }
+
+      partnerCodeMap.set("default", {
+        code: this.#partnerCode,
+        telemetryId: this.#telemetryId,
+      });
+
+      if (this.id == "google") {
+        for (let sapSource of ["errorpage"]) {
+          partnerCodeMap.set(sapSource, {
+            code: "",
+            telemetryId: "google-com-nocodes",
+          });
+        }
+        partnerCodeMap.set("newtab_search_widget", {
+          code: "firefox-b-exp1",
+          telemetryId: "google-b-exp1",
+        });
+      }
+    }
+
     for (const [type, urlData] of Object.entries(engineConfig.urls)) {
       if (urlData) {
-        this.#setUrl(type, urlData, engineConfig.partnerCode);
+        this.#setUrl(type, urlData, partnerCodeMap);
       }
     }
   }
@@ -705,10 +861,10 @@ export class ConfigSearchEngine extends SearchEngine {
    *   The type of url. This could be a url for search, suggestions, or trending.
    * @param {object} urlData
    *   The url data contains the template/base url and url params.
-   * @param {string} partnerCode
-   *   The partner code associated with the search engine.
+   * @param {Map<string, {code: ?string, telemetryId: ?string}>} partnerCodeMap
+   *   The map of search access points to partner codes and telemetry ids.
    */
-  #setUrl(type, urlData, partnerCode) {
+  #setUrl(type, urlData, partnerCodeMap) {
     let urlType = ConfigSearchEngine.URL_TYPE_MAP.get(type);
     if (!urlType) {
       console.warn("unexpected engine url type.", type);
@@ -719,6 +875,7 @@ export class ConfigSearchEngine extends SearchEngine {
       ...urlData,
       type: urlType,
       template: urlData.base,
+      partnerCodeMap,
     });
 
     if (urlData.params) {
@@ -731,10 +888,7 @@ export class ConfigSearchEngine extends SearchEngine {
         switch (true) {
           case param.value != undefined:
             if (!isEnterprise || !enterpriseParams.includes(param.name)) {
-              engineURL.addParam(
-                param.name,
-                param.value == "{partnerCode}" ? partnerCode : param.value
-              );
+              engineURL.addParam(param.name, param.value);
             }
             break;
           case param.experimentConfig != undefined:
@@ -746,12 +900,7 @@ export class ConfigSearchEngine extends SearchEngine {
             break;
           case param.enterpriseValue != undefined:
             if (isEnterprise) {
-              engineURL.addParam(
-                param.name,
-                param.enterpriseValue == "{partnerCode}"
-                  ? partnerCode
-                  : param.enterpriseValue
-              );
+              engineURL.addParam(param.name, param.enterpriseValue);
             }
             break;
         }
@@ -800,16 +949,38 @@ export class AppProvidedConfigEngine extends ConfigSearchEngine {
  */
 export class UserInstalledConfigEngine extends ConfigSearchEngine {
   /**
+   * Whether the configuration for this engine is deprecated. Only set for
+   * engines offered via contextual search that have not been installed yet.
+   *
+   * @type {boolean}
+   */
+  #deprecated = false;
+
+  /**
    * @param {object} options
    *   The options for this search engine.
-   * @param {SearchEngineDefinition} options.config
+   * @param {SearchEngineDefinition|SearchEngineDefinitionV3} options.config
    *   The engine config from Remote Settings.
    * @param {object} [options.settings]
    *   The saved settings for the user.
+   * @param {boolean} [options.deprecated]
+   *   Whether the configuration for this engine is deprecated.
    */
   constructor(options) {
     super(options);
     this.setAttr("user-installed", true);
+    this.#deprecated = !!options.deprecated;
+  }
+
+  /**
+   * Whether the configuration for this engine is deprecated.
+   *
+   * @returns {boolean}
+   */
+  get deprecated() {
+    // Engines downgraded from an AppProvidedConfigEngine do not have the
+    // private field.
+    return #deprecated in this && this.#deprecated;
   }
 
   /**

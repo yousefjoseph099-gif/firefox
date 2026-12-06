@@ -63,7 +63,8 @@ already_AddRefed<EditContext> EditContext::Constructor(
     aRv.Throw(NS_ERROR_FAILURE);
     return nullptr;
   }
-  RefPtr<EditContext> context = new EditContext(global, aInit, aRv);
+  RefPtr<EditContext> context = new EditContext(global);
+  context->Init(aInit, aRv);
   if (aRv.Failed()) {
     return nullptr;
   }
@@ -122,21 +123,11 @@ void EditContext::SetForElement(const Element& aElement,
 }
 
 void EditContext::Deactivate() {
-  // https://w3c.github.io/edit-context/#dfn-deactivate-an-editcontext
   MOZ_LOG_FMT(gEditContextLog, LogLevel::Info, "[{}] Deactivate EditContext",
               static_cast<void*>(this));
-
+  MOZ_ASSERT(!mIsComposing,
+             "Should have committed the composition before calling this.");
   UnsuppressNotifyingIME();
-
-  // https://github.com/w3c/edit-context/pull/123
-  if (!mIsComposing) {
-    return;
-  }
-
-  // 1. Set editContext's is composing to false.
-  // 2. Fire an event named compositionend at editContext using
-  //    CompositionEvent.
-  // TODO
 }
 
 bool EditContext::IsActive() const {
@@ -150,16 +141,18 @@ bool EditContext::IsAnyAttached() {
   return sEditContextHashMap && !sEditContextHashMap->IsEmpty();
 }
 
-EditContext::EditContext(nsIGlobalObject* aGlobalObject,
-                         const EditContextInit& aInit, ErrorResult& aRv)
-    : DOMEventTargetHelper(aGlobalObject) {
-  auto window = aGlobalObject->GetAsInnerWindow();
+EditContext::EditContext(nsIGlobalObject* aGlobalObject)
+    : DOMEventTargetHelper(aGlobalObject) {}
+
+void EditContext::Init(const EditContextInit& aInit, ErrorResult& aRv) {
+  nsPIDOMWindowInner* window = GetParentObject()->GetAsInnerWindow();
   MOZ_ASSERT(window);
-  auto* document = window->GetDoc();
+  RefPtr<Document> document = window->GetDoc();
   MOZ_ASSERT(document);
   RefPtr<AnonymousContent> anonymousContent =
       document->InsertAnonymousContent(aRv);
   if (NS_WARN_IF(!anonymousContent)) {
+    aRv.Throw(NS_ERROR_FAILURE);
     return;
   }
   RefPtr<Element> textContainer =
@@ -172,12 +165,20 @@ EditContext::EditContext(nsIGlobalObject* aGlobalObject,
   MOZ_ASSERT(mTextContainer);
   mText = document->CreateTextNode(u""_ns);
   mText->MarkAsMaybeModifiedFrequently();
-  mTextContainer->AppendChild(*mText, IgnoreErrors());
-  anonymousContent->Root()->AppendChild(*mTextContainer, IgnoreErrors());
+  mTextContainer->AppendChild(*mText, aRv);
+  anonymousContent->Root()->AppendChild(*mTextContainer, aRv);
   mText->SetEditableFlag(true);
   mTextContainer->SetEditableFlag(true);
   mTextContainer->Style()->SetProperty("visibility"_ns, "hidden"_ns, ""_ns,
-                                       IgnoreErrors());
+                                       aRv);
+  // For computing target ranges for backspace, etc.,
+  // we shouldn't treat consecutive spaces as collapsed.
+  mTextContainer->Style()->SetProperty("white-space"_ns, "pre"_ns, ""_ns, aRv);
+  // Document-level anonymous content (created with InsertAnonymousContent)
+  // all lives in the same container. Keep the hidden text out of flow so it
+  // does not shift other anonymous content. Fixed positioning also keeps it
+  // out of the document's scrollable overflow.
+  mTextContainer->Style()->SetProperty("position"_ns, "fixed"_ns, ""_ns, aRv);
   mSelectionStart = aInit.mSelectionStart;
   mSelectionEnd = aInit.mSelectionEnd;
   UpdateTextInternal(0, 0, aInit.mText, aRv);
@@ -562,19 +563,19 @@ void EditContext::FireTextUpdate(uint32_t aUpdateRangeStart,
 
 void EditContext::DoSetSelection(WidgetSelectionEvent& aEvent) {
   MOZ_LOG_FMT(gEditContextLog, LogLevel::Debug,
-              "[{}] {} with offset={} length={} reversed={} "
+              "[{}] {} with offset={} length={} direction={} "
               "expandToClusterBoundary={}",
               static_cast<void*>(this), __func__, aEvent.mOffset,
-              aEvent.mLength, aEvent.mReversed,
+              aEvent.mLength, aEvent.mDirection,
               aEvent.mExpandToClusterBoundary);
   TextRange range(std::min(aEvent.mOffset, TextLength()),
                   std::min(aEvent.mOffset + aEvent.mLength, TextLength()));
-  if (aEvent.mExpandToClusterBoundary) {
+  if (aEvent.ShouldExpandToClusterBoundary()) {
     range = ExpandRangeToClusterBoundaries(range);
   }
   mSelectionStart = range.mStart;
   mSelectionEnd = range.mEnd;
-  if (aEvent.mReversed) {
+  if (aEvent.IsReversed()) {
     std::swap(mSelectionStart, mSelectionEnd);
   }
   if (IMEContentObserver* observer =
@@ -655,10 +656,9 @@ void EditContext::DoContentCommandReplaceText(
     return;
   }
   // Dispatch textupdate
-  UpdateTextAndFireEvent(
-      replaceOffset, replaceOffset + replaceLength, *aEvent.mString,
-      aEvent.mSelection.mPreventSetSelection ? PreventSetSelection::Yes
-                                             : PreventSetSelection::No);
+  UpdateTextAndFireEvent(replaceOffset, replaceOffset + replaceLength,
+                         *aEvent.mString,
+                         aEvent.mSelection.mPreventSetSelection);
   aEvent.mSucceeded = true;
 }
 
@@ -903,7 +903,10 @@ void EditContext::FireCharacterBoundsUpdateIfNeeded(IsFromFocus aIsFromFocus) {
     if (!mWarnedAboutUpdateCharacterBoundsNotCalled) {
       nsContentUtils::ReportToConsole(
           nsIScriptError::warningFlag, "DOM"_ns, mText->OwnerDoc(),
-          PropertiesFile::DOM_PROPERTIES, "EditContextCharacterBoundsWarning");
+          FluentResourceFile::DOM,
+          "dom-edit-context-character-bounds-warning"_ns,
+          {{"url"_ns,
+            "https://developer.mozilla.org/docs/Web/API/EditContext/updateCharacterBounds"_ns}});
       mWarnedAboutUpdateCharacterBoundsNotCalled = true;
     }
   };
@@ -917,6 +920,7 @@ nsresult EditContext::GetCharacterBounds(
               static_cast<const void*>(this), aStart, aEnd,
               mCodepointRectsStartIndex, CodepointRectsEndIndex());
   MOZ_ASSERT(aRects.IsEmpty());
+  MOZ_ASSERT(aStart <= aEnd);
   aStart = std::min(aStart, TextLength());
   aEnd = std::min(aEnd, TextLength());
   enum class CollapseDirection {

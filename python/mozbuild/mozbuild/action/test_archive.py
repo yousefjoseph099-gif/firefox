@@ -55,7 +55,16 @@ TEST_HARNESS_BINS = [
 
 TEST_HARNESS_DLLS = ["crashinjectdll", "mozglue", "msvcp*", "vcruntime*"]
 
-TRAIN_HOP_DLLS = ["xul", "nss3", "nssutil3", "gkcodecs", "lgpllibs", "mozinference"]
+TRAIN_HOP_DLLS = [
+    "xul",
+    "nss3",
+    "nssutil3",
+    # Only exists as a separate library where MOZ_FOLD_LIBS is unset (Linux).
+    "mozsqlite3",
+    "gkcodecs",
+    "lgpllibs",
+    "mozinference",
+]
 
 GMP_TEST_PLUGIN_DIRS = ["gmp-fake/**", "gmp-fakeopenh264/**"]
 
@@ -98,6 +107,7 @@ ARCHIVE_FILES = {
                 "jit-test/**",
                 "jittest/**",  # To make the ignore checker happy
                 "perftests/**",
+                "mochitest-perftest/**",  # To make the ignore checker happy
                 "fuzztest/**",
                 "trainhop/**",
             ],
@@ -120,7 +130,21 @@ ARCHIVE_FILES = {
             "pattern": "testing/marionette/harness/marionette_harness/tests/**",
             "dest": "marionette/tests",
         },
+        # The http3server cert DB and CA, for netwerk/test/marionette.
+        {
+            "source": buildconfig.topsrcdir,
+            "patterns": [
+                "netwerk/test/http3serverDB/**",
+                "netwerk/test/unit/http2-ca.pem",
+            ],
+            "dest": "marionette/tests",
+        },
         {"source": buildconfig.topobjdir, "base": "_tests", "pattern": "mozbase/**"},
+        {
+            "source": buildconfig.topsrcdir,
+            "base": "testing/performance",
+            "patterns": ["mozperfcommon/setup.py", "mozperfcommon/mozperfcommon/**"],
+        },
         {
             "source": buildconfig.topsrcdir,
             "base": "testing",
@@ -192,16 +216,10 @@ ARCHIVE_FILES = {
             "source": buildconfig.topobjdir,
             "base": "dist/bin",
             "patterns": [
-                "%s%s" % (f, buildconfig.substs["BIN_SUFFIX"])
-                for f in TEST_HARNESS_BINS
+                f"{f}{buildconfig.substs['BIN_SUFFIX']}" for f in TEST_HARNESS_BINS
             ]
             + [
-                "%s%s%s"
-                % (
-                    buildconfig.substs["DLL_PREFIX"],
-                    f,
-                    buildconfig.substs["DLL_SUFFIX"],
-                )
+                f"{buildconfig.substs['DLL_PREFIX']}{f}{buildconfig.substs['DLL_SUFFIX']}"
                 for f in TEST_HARNESS_DLLS
             ],
             "dest": "bin",
@@ -322,6 +340,14 @@ ARCHIVE_FILES = {
         {
             "source": buildconfig.topsrcdir,
             "base": "",
+            "patterns": [
+                "testing/performance/common/performance-artifact-schema.json",
+                "testing/performance/common/expected_changes.yml",
+            ],
+        },
+        {
+            "source": buildconfig.topsrcdir,
+            "base": "",
             "pattern": "third_party/python/_venv/**",
         },
         {
@@ -358,6 +384,11 @@ ARCHIVE_FILES = {
             "source": buildconfig.topsrcdir,
             "base": "testing/mozbase/mozsystemmonitor",
             "pattern": "mozsystemmonitor/**",
+        },
+        {
+            "source": buildconfig.topsrcdir,
+            "base": "third_party/python/pyyaml/lib",
+            "pattern": "yaml/**",
         },
         {
             "source": buildconfig.topsrcdir,
@@ -451,19 +482,6 @@ ARCHIVE_FILES = {
         {"source": buildconfig.topsrcdir, "pattern": "build/mach_initialize.py"},
         {
             "source": buildconfig.topsrcdir,
-            "pattern": "python/sites/build.txt",
-        },
-        {
-            "source": buildconfig.topsrcdir,
-            "pattern": "python/sites/common.txt",
-        },
-        {
-            "source": buildconfig.topsrcdir,
-            "pattern": "python/sites/mach.txt",
-        },
-        {"source": buildconfig.topsrcdir, "pattern": "mach/**"},
-        {
-            "source": buildconfig.topsrcdir,
             "pattern": "testing/web-platform/tests/tools/third_party/certifi/**",
         },
         {"source": buildconfig.topsrcdir, "pattern": "testing/mozharness/**"},
@@ -514,6 +532,11 @@ ARCHIVE_FILES = {
         {
             "source": buildconfig.topsrcdir,
             "base": "testing",
+            "pattern": "config/requirements-*.txt",
+        },
+        {
+            "source": buildconfig.topsrcdir,
+            "base": "testing",
             "pattern": "condprofile/**",
         },
         {
@@ -539,6 +562,24 @@ ARCHIVE_FILES = {
             "base": "testing/mozbase/mozlog",
             "pattern": "**",
             "dest": "condprofile/mozlog",
+        },
+        {
+            "source": buildconfig.topsrcdir,
+            "base": "testing/mozbase/mozversion",
+            "pattern": "**",
+            "dest": "condprofile/mozversion",
+        },
+        {
+            "source": buildconfig.topsrcdir,
+            "base": "testing/mozbase/mozsystemmonitor",
+            "pattern": "**",
+            "dest": "condprofile/mozsystemmonitor",
+        },
+        {
+            "source": buildconfig.topsrcdir,
+            "base": "python/mozterm",
+            "pattern": "**",
+            "dest": "condprofile/mozterm",
         },
         {
             "source": buildconfig.topsrcdir,
@@ -636,7 +677,7 @@ ARCHIVE_FILES = {
         {
             "source": buildconfig.topobjdir,
             "base": "dist/bin",
-            "pattern": "http3server%s" % buildconfig.substs["BIN_SUFFIX"],
+            "pattern": f"http3server{buildconfig.substs['BIN_SUFFIX']}",
             "dest": "xpcshell/http3server",
         },
         {
@@ -708,22 +749,39 @@ ARCHIVE_FILES = {
             "source": buildconfig.topobjdir,
             "base": "dist/bin",
             "patterns": [
-                "%s%s" % (f, buildconfig.substs["BIN_SUFFIX"])
-                for f in TEST_HARNESS_BINS
+                f"{f}{buildconfig.substs['BIN_SUFFIX']}" for f in TEST_HARNESS_BINS
             ]
             + [
-                "%s%s%s"
-                % (
-                    buildconfig.substs["DLL_PREFIX"],
-                    f,
-                    buildconfig.substs["DLL_SUFFIX"],
-                )
+                f"{buildconfig.substs['DLL_PREFIX']}{f}{buildconfig.substs['DLL_SUFFIX']}"
                 for f in TRAIN_HOP_DLLS
             ],
             "dest": "bin",
         },
     ],
 }
+
+MOCHITEST_TEST_ROOTS = ("tests", "browser", "chrome", "a11y")
+
+# The mochitest harness without the tests, for the mochitest flavored
+# mozperftest tests. find_files adds the tests from their perftest.toml
+# manifests.
+ARCHIVE_FILES["mochitest-perftest"] = [
+    {
+        "source": buildconfig.topobjdir,
+        "base": "_tests/testing",
+        "pattern": "mochitest/**",
+        "ignore": [f"mochitest/{root}" for root in MOCHITEST_TEST_ROOTS],
+    },
+    {
+        "source": buildconfig.topobjdir,
+        "base": "_tests/testing",
+        "pattern": "mochitest/tests/SimpleTest/**",
+    },
+] + [
+    e
+    for e in ARCHIVE_FILES["mochitest"]
+    if e["source"] != buildconfig.topobjdir or e.get("base") != "_tests/testing"
+]
 
 if buildconfig.substs.get("MOZ_CODE_COVERAGE"):
     ARCHIVE_FILES["common"].append({
@@ -782,8 +840,8 @@ for k, v in ARCHIVE_FILES.items():
         itertools.chain(*(e.get("ignore", []) for e in ARCHIVE_FILES["common"]))
     )
 
-    if not any(p.startswith("%s/" % k) for p in ignores):
-        raise Exception('"common" ignore list probably should contain %s' % k)
+    if not any(p.startswith(f"{k}/") for p in ignores):
+        raise Exception(f'"common" ignore list probably should contain {k}')
 
 
 def find_generated_harness_files():
@@ -802,6 +860,28 @@ def find_generated_harness_files():
         for p in registry.paths()
         if isinstance(registry[p], ExistingFile)
     ]
+
+
+def mochitest_perftest_entry():
+    """Return an archive entry with the directories of the installed
+    perftest.toml manifests and the support files they include with "!/"."""
+    base = mozpath.join(buildconfig.topobjdir, "_tests", "testing")
+    patterns = set()
+    for root in MOCHITEST_TEST_ROOTS:
+        for path, _ in FileFinder(base).find(f"mochitest/{root}/**/perftest.toml"):
+            patterns.add(mozpath.join(mozpath.dirname(path), "**"))
+            manifest = TestManifest([mozpath.join(base, path)], strict=False)
+            for test in manifest.tests:
+                for support in test.get("support-files", "").split():
+                    if support.startswith("!/"):
+                        patterns.update(
+                            f"mochitest/{r}/{support[2:]}" for r in MOCHITEST_TEST_ROOTS
+                        )
+    return {
+        "source": buildconfig.topobjdir,
+        "base": "_tests/testing",
+        "patterns": sorted(patterns),
+    }
 
 
 def find_files(archive):
@@ -827,6 +907,8 @@ def find_files(archive):
         for path in set(generated_harness_files) - packaged_paths:
             entry["patterns"].append(path[len("_tests") + 1 :])
         extra_entries.append(entry)
+    elif archive == "mochitest-perftest":
+        extra_entries.append(mochitest_perftest_entry())
 
     for entry in ARCHIVE_FILES[archive] + extra_entries:
         source = entry["source"]
@@ -860,9 +942,8 @@ def find_files(archive):
         finder = FileFinder(os.path.join(source, base), **common_kwargs)
 
         for pattern in patterns:
-            for p, f in finder.find(pattern):
-                if dest:
-                    p = mozpath.join(dest, p)
+            for raw_p, f in finder.find(pattern):
+                p = mozpath.join(dest, raw_p) if dest else raw_p
                 yield p, f
 
 
@@ -873,22 +954,22 @@ def find_manifest_dirs(topsrcdir, manifests):
     """
     dirs = set()
 
-    for p in manifests:
-        p = os.path.join(topsrcdir, p)
+    for manifest_path in manifests:
+        abs_manifest_path = os.path.join(topsrcdir, manifest_path)
 
-        if p.endswith(".ini") or p.endswith(".toml"):
+        if abs_manifest_path.endswith(".ini") or abs_manifest_path.endswith(".toml"):
             test_manifest = TestManifest()
-            test_manifest.read(p)
+            test_manifest.read(abs_manifest_path)
             dirs |= set([os.path.dirname(m) for m in test_manifest.manifests()])
 
-        elif p.endswith(".list"):
+        elif abs_manifest_path.endswith(".list"):
             m = ReftestManifest()
-            m.load(p)
+            m.load(abs_manifest_path)
             dirs |= m.dirs
 
         else:
             raise Exception(
-                f'"{os.path.splitext(p)[1]}" is not a supported manifest format.'
+                f'"{os.path.splitext(abs_manifest_path)[1]}" is not a supported manifest format.'
             )
 
     dirs = {mozpath.normpath(d[len(topsrcdir) :]).lstrip("/") for d in dirs}
@@ -946,14 +1027,13 @@ def main(argv):
                     )
                     file_count += 1
         else:
-            raise Exception("unhandled file extension: %s" % out_file)
+            raise Exception(f"unhandled file extension: {out_file}")
 
     duration = time.monotonic() - t_start
     zip_size = os.path.getsize(args.outputfile)
     basename = os.path.basename(args.outputfile)
     print(
-        "Wrote %d files in %d bytes to %s in %.2fs"
-        % (file_count, zip_size, basename, duration)
+        f"Wrote {file_count} files in {zip_size} bytes to {basename} in {duration:.2f}s"
     )
 
 

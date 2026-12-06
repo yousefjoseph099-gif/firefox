@@ -92,7 +92,7 @@ bool nsDragSession::CreateDragImage(nsINode* aDOMNode,
   }
 
   RefPtr<DrawTarget> dt = Factory::CreateDrawTargetForData(
-      BackendType::CAIRO, map.mData, dataSurface->GetSize(), map.mStride,
+      BackendType::SKIA, map.mData, dataSurface->GetSize(), map.mStride,
       dataSurface->GetFormat());
   if (!dt) {
     dataSurface->Unmap();
@@ -233,24 +233,6 @@ nsresult nsDragSession::InvokeDragSessionImpl(
   return StartInvokingDragSession(aWidget, itemToDrag, aActionType);
 }
 
-static HWND GetSourceWindow(dom::Document* aSourceDocument) {
-  if (!aSourceDocument) {
-    return nullptr;
-  }
-
-  auto* pc = aSourceDocument->GetPresContext();
-  if (!pc) {
-    return nullptr;
-  }
-
-  nsCOMPtr<nsIWidget> widget = pc->GetRootWidget();
-  if (!widget) {
-    return nullptr;
-  }
-
-  return (HWND)widget->GetNativeData(NS_NATIVE_WINDOW);
-}
-
 //-------------------------------------------------------------------------
 nsresult nsDragSession::StartInvokingDragSession(nsIWidget* aWidget,
                                                  IDataObject* aDataObj,
@@ -341,7 +323,8 @@ nsresult nsDragSession::StartInvokingDragSession(nsIWidget* aWidget,
   POINT cpos;
   cpos.x = GET_X_LPARAM(pos);
   cpos.y = GET_Y_LPARAM(pos);
-  if (auto wnd = GetSourceWindow(mSourceDocument)) {
+  if (nsCOMPtr<nsIWidget> widget = GetSourceWidget()) {
+    HWND wnd = (HWND)widget->GetNativeData(NS_NATIVE_WINDOW);
     // Convert from screen to client coordinates like nsWindow::InitEvent does.
     ::ScreenToClient(wnd, &cpos);
   }
@@ -405,7 +388,7 @@ nsDragSession::GetNumDropItems(uint32_t* aNumItems) {
   FORMATETC fe2;
   SET_FORMATETC(fe2, CF_HDROP, 0, DVASPECT_CONTENT, -1, TYMED_HGLOBAL);
   if (SUCCEEDED(mDataObject->QueryGetData(&fe2))) {
-    STGMEDIUM stm;
+    STGMEDIUM stm{};
     if (FAILED(mDataObject->GetData(&fe2, &stm))) {
       *aNumItems = 1;
       return NS_OK;
@@ -428,7 +411,7 @@ nsDragSession::GetNumDropItems(uint32_t* aNumItems) {
   // Next check if we have a virtual file drop.
   SET_FORMATETC(fe2, nsClipboard::GetClipboardFileDescriptorFormatW(), 0,
                 DVASPECT_CONTENT, -1, TYMED_HGLOBAL);
-  STGMEDIUM stm;
+  STGMEDIUM stm{};
 
   if (SUCCEEDED(mDataObject->GetData(&fe2, &stm))) {
     *aNumItems = 0;

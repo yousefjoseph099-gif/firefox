@@ -11,6 +11,7 @@
 
 #include <mutex>
 
+#include "BufferSurface.h"
 #include "DMABufDevice.h"
 #include "WidgetUtilsGtk.h"
 #include "mozilla/ClearOnShutdown.h"
@@ -37,6 +38,15 @@
 #include "mozilla/Components.h"
 
 using namespace mozilla::gfx;
+
+// DMABufDevice.h is included only once by the unified build so redefine
+// the logging macros here, other files in the same unit use their own ones.
+#undef LOGDMABUF
+#ifdef MOZ_LOGGING
+#  define LOGDMABUF(args) MOZ_LOG(gDmabufLog, mozilla::LogLevel::Debug, args)
+#else
+#  define LOGDMABUF(args)
+#endif /* MOZ_LOGGING */
 
 #ifndef GBM_FORMAT_P010
 #  define GBM_FORMAT_P010 \
@@ -159,7 +169,7 @@ class DMABufFeedback final {
   DMABufFormatTable* FormatTable() { return &mFormatTable; }
   DMABufFeedbackTranche* PendingTranche() {
     if (!mPendingTranche) {
-      mPendingTranche = MakeUnique<DMABufFeedbackTranche>();
+      mPendingTranche = std::make_unique<DMABufFeedbackTranche>();
     }
     return mPendingTranche.get();
   }
@@ -190,7 +200,7 @@ class DMABufFeedback final {
 
 DMABufFeedback* DMABufFormats::GetPendingDMABufFeedback() {
   if (!mPendingDMABufFeedback) {
-    mPendingDMABufFeedback = MakeUnique<DMABufFeedback>();
+    mPendingDMABufFeedback = std::make_unique<DMABufFeedback>();
   }
   return mPendingDMABufFeedback.get();
 }
@@ -371,14 +381,11 @@ void DMABufFormats::EnsureBasicFormats() {
   MOZ_DIAGNOSTIC_ASSERT(!mPendingDMABufFeedback,
                         "Can't add extra formats during init!");
   if (!mDMABufFeedback) {
-    mDMABufFeedback = MakeUnique<DMABufFeedback>();
+    mDMABufFeedback = std::make_unique<DMABufFeedback>();
   }
 
   EnsureBasicFormat(GBM_FORMAT_XRGB8888);
   EnsureBasicFormat(GBM_FORMAT_ARGB8888);
-  EnsureBasicFormat(GBM_FORMAT_P010);
-  EnsureBasicFormat(GBM_FORMAT_NV12);
-  EnsureBasicFormat(GBM_FORMAT_YUV420);
 
   mDMABufFeedback->PendingTrancheDone();
 }
@@ -471,6 +478,7 @@ void GlobalDMABufFormats::SetModifiersToGfxVars() {
   }
 
   ConfigureFormat(formats, mFormatYUV420, GBM_FORMAT_YUV420);
+  ConfigureFormat(formats, mFormatABGR2101010, GBM_FORMAT_ABGR2101010);
 }
 
 void GlobalDMABufFormats::GetModifiersFromGfxVars() {
@@ -502,6 +510,8 @@ DRMFormat* GlobalDMABufFormats::GetDRMFormat(int32_t aFOURCCFormat) {
       return mFormatNV12;
     case GBM_FORMAT_YUV420:
       return mFormatYUV420;
+    case GBM_FORMAT_ABGR2101010:
+      return mFormatABGR2101010;
     default:
       gfxCriticalNoteOnce << "DMABufDevice::GetDRMFormat() unknow format: "
                           << aFOURCCFormat;
@@ -511,22 +521,32 @@ DRMFormat* GlobalDMABufFormats::GetDRMFormat(int32_t aFOURCCFormat) {
 
 bool GlobalDMABufFormats::SupportsDirectComposition(
     mozilla::gfx::SurfaceFormat aFormat) const {
-  switch (aFormat) {
+  // We directly composite YUV in HW format (P010/NV12) only.
+  gfx::SurfaceFormat format = aFormat;
+  gfx::SurfaceFormat hwFormat = BufferSurface::GetHWFormat(aFormat);
+  if (hwFormat != gfx::SurfaceFormat::UNKNOWN) {
+    format = hwFormat;
+  }
+  switch (format) {
     case gfx::SurfaceFormat::R8G8B8X8:
     case gfx::SurfaceFormat::R8G8B8A8:
     case gfx::SurfaceFormat::B8G8R8A8:
     case gfx::SurfaceFormat::B8G8R8X8:
       return true;
     case gfx::SurfaceFormat::NV12:
-      return !!mFormatNV12;
-    case gfx::SurfaceFormat::YUV420:
-      return !!mFormatYUV420;
+      return mFormatNV12 && gfxVars::UseDMABufYUVDirectComposition();
     case gfx::SurfaceFormat::P010:
-      return !!mFormatP010;
+      return mFormatP010 && gfxVars::UseDMABufYUVDirectComposition();
+    case gfx::SurfaceFormat::R10G10B10A2_UINT32:
+      return !!mFormatABGR2101010;
     default:
       MOZ_ASSERT_UNREACHABLE("unexpected to be called");
       return false;
   }
+}
+
+bool GlobalDMABufFormats::SupportsHDRComposition() const {
+  return mFormatNV12 && mFormatP010 && mFormatABGR2101010;
 }
 
 void GlobalDMABufFormats::LoadFormatModifiers() {

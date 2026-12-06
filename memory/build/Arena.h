@@ -233,7 +233,15 @@ static_assert(sizeof(arena_bin_t) == 48);
 static_assert(sizeof(arena_bin_t) == 32);
 #endif
 
-enum PurgeCondition { PurgeIfThreshold, PurgeUnconditional };
+enum PurgeCondition {
+  // Purge down to half of mMaxDirty.
+  PurgeIfThreshold,
+  // Purge all dirty pages.
+  PurgeUnconditional,
+  // Purge as many dirty pages as were unused since the last purge, see
+  // mMinimumNumDirty.
+  PurgeToTarget
+};
 
 struct arena_t : public BaseAllocClass {
 #if defined(MOZ_DIAGNOSTIC_ASSERT_ENABLED)
@@ -290,15 +298,19 @@ struct arena_t : public BaseAllocClass {
       mChunksMAdvised MOZ_GUARDED_BY(mLock);
 #endif
 
-  // In order to avoid rapid chunk allocation/deallocation when an arena
-  // oscillates right on the cusp of needing a new chunk, cache the most
-  // recently freed chunk.  The spare is left in the arena's chunk trees
-  // until it is deleted.
+  // A per-arena cache of recently used but now empty chunks.
   //
-  // There is one spare chunk per arena, rather than one spare total, in
-  // order to avoid interactions between multiple threads that could make
-  // a single spare inadequate.
-  arena_chunk_t* mSpare MOZ_GUARDED_BY(mLock) = nullptr;
+  // Currently it may have 0, 1 or briefly 2 members.
+  //
+  // It is a list of chunks that operate as a cache (for small and large
+  // allocations only), and a mechanism to delay releasing memory until idle
+  // time.`
+  //
+  // Spare chunks will not appear in mChunksDirty and cannot be in purging
+  // (they are removed from mSpares when purging begins).  Their pages are
+  // counted in mNumDirty and other counters.
+  mozilla::DoublyLinkedList<arena_chunk_t, mozilla::DirtyChunkListTrait> mSpares
+      MOZ_GUARDED_BY(mLock);
 
   // A per-arena opt-in to randomize the offset of small allocations
   // Needs no lock, read-only.
@@ -349,17 +361,33 @@ struct arena_t : public BaseAllocClass {
   // (but not arena_t.mLock !) through gArenas.mOutstandingPurges.
   mozilla::DoublyLinkedListElement<arena_t> mPurgeListElem;
 
-  // A "significant reuse" is when a dirty page is used for a new allocation,
-  // it has the CHUNK_MAP_DIRTY bit cleared and CHUNK_MAP_ALLOCATED set.
+  // A page reuse is when a dirty page is used for a new allocation, it has the
+  // CHUNK_MAP_DIRTY bit cleared and CHUNK_MAP_ALLOCATED set.
   //
-  // Timestamp of the last time we saw a significant reuse (in ns).
+  // Timestamp of the last time we saw a page reuse (in ns).
   // Note that this variable is written very often from many threads and read
   // only sparsely on the main thread, but when we read it we need to see the
   // chronologically latest write asap (so we cannot use Relaxed).
-  mozilla::Atomic<uint64_t> mLastSignificantReuseNS;
+  mozilla::Atomic<uint64_t> mLastPageReuseNS;
+
+  // With deferred purge, every dirty page reuse postpones the arena's purge by
+  // the reuse grace time, so an arena that keeps reusing a few pages would
+  // never purge the other dirty pages. To limit this, while the reuse
+  // continues, MayPurgeSteps() will run a target purge (PurgeToTarget) once the
+  // maximum purge delay has passed since the arena's last purge. It releases as
+  // many dirty pages as were unused since that purge.
+  //
+  // The lowest dirty page count since the last purge.
+  size_t mMinimumNumDirty MOZ_GUARDED_BY(mLock);
+  // When the last purge of this arena ended or the last target purge started
+  // (in ns). A target purge restarts this when it starts because it may stop
+  // above mMaxDirty without ending the purge, see PurgeLoop(). Written under
+  // mLock, read without it by MayPurgeSteps(), for which a stale value only
+  // moves a target purge slightly.
+  mozilla::Atomic<uint64_t> mLastPurgeNS;
 
  public:
-  // A flag that indicates if arena will be Purge()'d.
+  // A flag that indicates if this arena will be purged.
   //
   // It is set either when a thread commits to adding it to mOutstandingPurges
   // or when imitating a Purge.  Cleared only by Purge when we know we are
@@ -426,19 +454,14 @@ struct arena_t : public BaseAllocClass {
   void InitPRNG() MOZ_REQUIRES(mLock);
 
  private:
-  void InitChunk(arena_chunk_t* aChunk, size_t aMinCommittedPages)
-      MOZ_REQUIRES(mLock);
+  arena_chunk_t* InitChunk(size_t aMinCommittedPages) MOZ_REQUIRES(mLock);
 
   // Remove the chunk from the arena.  This removes it from all the page counts.
-  // It assumes its run has already been removed and lets the caller clear
-  // mSpare as necessary.
-  bool RemoveChunk(arena_chunk_t* aChunk) MOZ_REQUIRES(mLock);
+  // It assumes its run has already been removed.  The chunk must not be
+  // in either mSpares or mChunksDirty, or be actively purging.
+  void RemoveChunk(arena_chunk_t* aChunk) MOZ_REQUIRES(mLock);
 
-  // This may return a chunk that should be destroyed with chunk_dealloc outside
-  // of the arena lock.  It is not the same chunk as was passed in (since that
-  // chunk now becomes mSpare).
-  [[nodiscard]] arena_chunk_t* DemoteChunkToSpare(arena_chunk_t* aChunk)
-      MOZ_REQUIRES(mLock);
+  void DemoteChunkToSpare(arena_chunk_t* aChunk) MOZ_REQUIRES(mLock);
 
   // Try to merge the run with its neighbours. Returns the new index of the run
   // (since it may have merged with an earlier one).
@@ -448,7 +471,7 @@ struct arena_t : public BaseAllocClass {
   arena_run_t* AllocRun(size_t aSize, bool aLarge, bool aZero)
       MOZ_REQUIRES(mLock);
 
-  arena_chunk_t* DallocRun(arena_run_t* aRun, bool aDirty) MOZ_REQUIRES(mLock);
+  void DallocRun(arena_run_t* aRun, bool aDirty) MOZ_REQUIRES(mLock);
 
 #ifndef MALLOC_DECOMMIT
   // Mark an madvised page as dirty, this is required when a allocating a
@@ -522,16 +545,10 @@ struct arena_t : public BaseAllocClass {
 
   void* Palloc(size_t aAlignment, size_t aSize) MOZ_EXCLUDES(mLock);
 
-  // This may return a chunk that should be destroyed with chunk_dealloc outside
-  // of the arena lock.  It is not the same chunk as was passed in (since that
-  // chunk now becomes mSpare).
-  [[nodiscard]] inline arena_chunk_t* DallocSmall(arena_chunk_t* aChunk,
-                                                  void* aPtr,
-                                                  arena_chunk_map_t* aMapElm)
-      MOZ_REQUIRES(mLock);
+  inline void DallocSmall(arena_chunk_t* aChunk, void* aPtr,
+                          arena_chunk_map_t* aMapElm) MOZ_REQUIRES(mLock);
 
-  [[nodiscard]] arena_chunk_t* DallocLarge(arena_chunk_t* aChunk, void* aPtr)
-      MOZ_REQUIRES(mLock);
+  void DallocLarge(arena_chunk_t* aChunk, void* aPtr) MOZ_REQUIRES(mLock);
 
   void* Ralloc(void* aPtr, size_t aSize, size_t aOldSize) MOZ_EXCLUDES(mLock);
 
@@ -545,42 +562,29 @@ struct arena_t : public BaseAllocClass {
       MOZ_REQUIRES(mLock);
 #endif
 
-  // Purge some dirty pages.
+  // Purge dirty pages, one chunk per step. If sCallback is non-null then
+  // collect statistics and publish them through the callback,  aCaller should
+  // be used to identify the caller in the profiling data.
   //
   // When this is called the caller has already tested ShouldStartPurge()
   // (possibly on another thread asychronously) or is passing
   // PurgeUnconditional.  However because it's called without the lock it will
-  // recheck ShouldContinuePurge() before doing any work.
-  //
-  // It may purge a number of runs within a single chunk before returning.  It
-  // will return Continue if there's more work to do in other chunks
-  // (ShouldContinuePurge()).
-  //
-  // To release more pages from other chunks then it's best to call Purge
-  // in a loop, looping when it returns Continue.
+  // recheck the dirty page count before each step.
   //
   // This must be called without the mLock held (it'll take the lock).
-  //
-  ArenaPurgeResult Purge(PurgeCondition aCond, mozilla::PurgeStats& aStats,
-                         const mozilla::Maybe<std::function<bool()>>&
-                             aKeepGoing = mozilla::Nothing())
-      MOZ_EXCLUDES(mLock);
-
-  // Run Purge() in a loop. If sCallback is non-null then collect statistics and
-  // publish them through the callback,  aCaller should be used to identify the
-  // caller in the profiling data.
   //
   // aCond         - when to stop purging
   // aCaller       - a string representing the caller, this is used for
   //                 profiling
   // aReuseGraceMS - Stop purging the arena if it was used within this many
   //                 milliseconds.  Or 0 to ignore recent reuse.
-  // aKeepGoing    - Optional function to implement a time budget.
+  // aKeepGoing    - Optional predicate, purging stops when it returns false.
+  // aClosure      - Handed back to aKeepGoing on every call.
   //
-  ArenaPurgeResult PurgeLoop(
-      PurgeCondition aCond, const char* aCaller, uint32_t aReuseGraceMS = 0,
-      mozilla::Maybe<std::function<bool()>> aKeepGoing = mozilla::Nothing())
-      MOZ_EXCLUDES(mLock);
+  ArenaPurgeResult PurgeLoop(PurgeCondition aCond, const char* aCaller,
+                             uint32_t aReuseGraceMS = 0,
+                             purge_keep_going_t aKeepGoing = nullptr,
+                             void* aClosure = nullptr) MOZ_EXCLUDES(mLock);
 
   class PurgeInfo {
    private:
@@ -639,15 +643,13 @@ struct arena_t : public BaseAllocClass {
     // last dirty page within the same run.
     bool ScanForLastDirtyPage() MOZ_REQUIRES(mArena.mLock);
 
-    // Returns a pair, the first field indicates if there are more dirty pages
-    // remaining in the current chunk. The second field if non-null points to a
-    // chunk that must be released by the caller.
-    std::pair<bool, arena_chunk_t*> UpdatePagesAndCounts()
-        MOZ_REQUIRES(mArena.mLock);
+    // Returns true if there are more dirty pages remaining in the current
+    // chunk.
+    bool UpdatePagesAndCounts() MOZ_REQUIRES(mArena.mLock);
 
     // FinishPurgingInChunk() is used whenever we decide to stop purging in a
-    // chunk, This could be because there are no more dirty pages, or the chunk
-    // is dying, or we hit the arena-level threshold.
+    // chunk, This could be because there are no more dirty pages, or we hit
+    // the arena-level threshold.
     void FinishPurgingInChunk(bool aAddToMAdvised, bool aAddToDirty)
         MOZ_REQUIRES(mArena.mLock);
 
@@ -655,6 +657,23 @@ struct arena_t : public BaseAllocClass {
                        mozilla::PurgeStats& stats)
         : mArena(arena), mChunk(chunk), mPurgeStats(stats) {}
   };
+
+ private:
+  arena_chunk_t* PurgeGetSpareChunk(mozilla::PurgeStats& aStats);
+  arena_chunk_t* PurgeGetDirtyChunk(mozilla::PurgeStats& aStats);
+
+  // Purge dirty pages from aChunk until the arena has aTargetDirtyPages, the
+  // chunk has no more or aKeepGoing returns false.
+  ArenaPurgeResult PurgeDirtyPages(arena_chunk_t* aChunk,
+                                   size_t aTargetDirtyPages,
+                                   mozilla::PurgeStats& aStats,
+                                   purge_keep_going_t aKeepGoing,
+                                   void* aClosure);
+
+ public:
+  // If there are more than one spare chunks, then remove and return the one
+  // from the back of the list.
+  arena_chunk_t* GetExcessSpareChunk();
 
   void HardPurge();
 
@@ -674,14 +693,16 @@ struct arena_t : public BaseAllocClass {
   inline void MayDoOrQueuePurge(purge_action_t aAction, const char* aCaller)
       MOZ_EXCLUDES(mLock);
 
-  // Check the EffectiveHalfMaxDirty threshold to decide if we continue purge.
-  // This threshold is lower than ShouldStartPurge to have some hysteresis.
-  bool ShouldContinuePurge(PurgeCondition aCond) MOZ_REQUIRES(mLock) {
-    return (mNumDirty > ((aCond == PurgeUnconditional) ? 0 : mMaxDirty >> 1));
-  }
+  // Clear mIsPurgePending at the end of a purge and restart the maximum purge
+  // delay. PurgeLoop() must end the purge whenever it returns anything other
+  // than NotDone.
+  void EndPurge() MOZ_REQUIRES(mLock);
 
-  // Update the last significant reuse timestamp.
-  void NotifySignificantReuse() MOZ_EXCLUDES(mLock);
+  // Restart the maximum purge delay and the tracking of mMinimumNumDirty.
+  void RestartMaxPurgeDelay() MOZ_REQUIRES(mLock);
+
+  // Update the last page reuse timestamp.
+  void NotifyPageReuse() MOZ_EXCLUDES(mLock);
 
   bool IsMainThreadOnly() const { return !mLock.LockIsEnabled(); }
 

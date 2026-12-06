@@ -300,6 +300,8 @@ class XPCStringConvert {
     return true;
   }
 
+  XPCStringConvert() = delete;
+
  private:
   static MOZ_ALWAYS_INLINE bool MaybeGetExternalStringChars(
       JSString* str, const JSExternalStringCallbacks** callbacks,
@@ -421,11 +423,13 @@ class XPCStringConvert {
                         mozilla::MallocSizeOf aMallocSizeOf) const override;
   };
   static const LiteralExternalString sLiteralExternalString;
-
-  XPCStringConvert() = delete;
 };
 
 namespace xpc {
+
+// Recomputes the realm RTP caller type of every live JS sandbox. Called when
+// the fingerprinting protection prefs change.
+void RefreshSandboxesRTPCallerType();
 
 // If these functions return false, then an exception will be set on cx.
 bool Base64Encode(JSContext* cx, JS::Handle<JS::Value> val,
@@ -538,12 +542,11 @@ class ZoneStatsExtras {
  public:
   ZoneStatsExtras() = default;
 
-  nsCString zoneName;
-  nsCString pathPrefix;
-
- private:
   ZoneStatsExtras(const ZoneStatsExtras& other) = delete;
   ZoneStatsExtras& operator=(const ZoneStatsExtras& other) = delete;
+
+  nsCString zoneName;
+  nsCString pathPrefix;
 };
 
 // ReportJSRuntimeExplicitTreeStats will expect this in the |extra| member
@@ -552,13 +555,12 @@ class RealmStatsExtras {
  public:
   RealmStatsExtras() = default;
 
+  RealmStatsExtras(const RealmStatsExtras& other) = delete;
+  RealmStatsExtras& operator=(const RealmStatsExtras& other) = delete;
+
   nsCString jsPathPrefix;
   nsCString domPathPrefix;
   nsCOMPtr<nsIURI> location;
-
- private:
-  RealmStatsExtras(const RealmStatsExtras& other) = delete;
-  RealmStatsExtras& operator=(const RealmStatsExtras& other) = delete;
 };
 
 // This reports all the stats in |rtStats| that belong in the "explicit" tree,
@@ -665,6 +667,10 @@ inline nsGlobalWindowInner* SandboxWindowOrNull(JSObject* aObj,
   JSObject* proto = SandboxPrototypeOrNull(aCx, aObj);
   return proto ? WindowOrNull(proto) : nullptr;
 }
+
+/** Return a Sandbox's explicit associatedWindow, if any. */
+already_AddRefed<nsGlobalWindowInner> SandboxAssociatedWindowOrNull(
+    JSObject* aObj);
 
 /**
  * If |cx| is in a realm whose global is a window, returns the associated
@@ -848,11 +854,11 @@ struct alignas(kAutomationPageSize) ReadOnlyPage final {
   static const volatile ReadOnlyPage sInstance;
 #endif
 
- private:
   constexpr ReadOnlyPage() = default;
   ReadOnlyPage(const ReadOnlyPage&) = delete;
   void operator=(const ReadOnlyPage&) = delete;
 
+ private:
   static void Write(const volatile bool* aPtr, bool aValue);
 };
 

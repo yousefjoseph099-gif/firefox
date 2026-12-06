@@ -6,11 +6,11 @@
 
 add_task(async function () {
   await pushPref("dom.events.textevent.enabled", true);
-  await pushPref("dom.closewatcher.enabled", true);
 
   const dbg = await initDebugger(
     "doc-event-breakpoints.html",
-    "event-breakpoints.js"
+    "event-breakpoints.js",
+    "event-breakpoints-in-head.js"
   );
   await selectSource(dbg, "event-breakpoints.js");
   await waitForSelectedSource(dbg, "event-breakpoints.js");
@@ -59,6 +59,9 @@ add_task(async function () {
 
   await toggleEventBreakpoint(dbg, "Control", "event.control.focusin");
   await toggleEventBreakpoint(dbg, "Control", "event.control.focusout");
+  // Not awaited here, nor for #invoker and #popover-toggle below: the invoked
+  // action pauses the debuggee inside the SpecialPowers.spawn callback, so the
+  // promise it returns only settles once the test resumes.
   invokeOnElement("#focus-text", "focus");
   await waitForPaused(dbg);
   await assertPausedAtSourceAndLine(dbg, eventBreakpointsSource.id, 47);
@@ -112,7 +115,7 @@ add_task(async function () {
     "Keyboard",
     "event.keyboard.compositionstart"
   );
-  invokeOnElement("#focus-text", "focus");
+  await invokeOnElement("#focus-text", "focus");
 
   info("Type some characters during composition");
   invokeComposition();
@@ -120,6 +123,7 @@ add_task(async function () {
   await waitForPaused(dbg);
   await assertPausedAtSourceAndLine(dbg, eventBreakpointsSource.id, 57);
   await resume(dbg);
+  await flushPendingContentEvents();
 
   info("Deselect compositionstart and select compositionupdate");
   await toggleEventBreakpoint(
@@ -133,7 +137,7 @@ add_task(async function () {
     "event.keyboard.compositionupdate"
   );
 
-  invokeOnElement("#focus-text", "focus");
+  await invokeOnElement("#focus-text", "focus");
 
   info("Type some characters during composition");
   invokeComposition();
@@ -141,6 +145,7 @@ add_task(async function () {
   await waitForPaused(dbg);
   await assertPausedAtSourceAndLine(dbg, eventBreakpointsSource.id, 62);
   await resume(dbg);
+  await flushPendingContentEvents();
 
   info("Deselect compositionupdate and select compositionend");
   await toggleEventBreakpoint(
@@ -149,7 +154,7 @@ add_task(async function () {
     "event.keyboard.compositionupdate"
   );
   await toggleEventBreakpoint(dbg, "Keyboard", "event.keyboard.compositionend");
-  invokeOnElement("#focus-text", "focus");
+  await invokeOnElement("#focus-text", "focus");
 
   info("Type some characters during composition");
   invokeComposition();
@@ -164,9 +169,13 @@ add_task(async function () {
   await assertPausedAtSourceAndLine(dbg, eventBreakpointsSource.id, 67);
   await resume(dbg);
 
+  info("Deselect compositionend");
+  await toggleEventBreakpoint(dbg, "Keyboard", "event.keyboard.compositionend");
+  await flushPendingContentEvents();
+
   info("Test textInput");
   await toggleEventBreakpoint(dbg, "Keyboard", "event.keyboard.textInput");
-  invokeOnElement("#focus-text", "focus");
+  await invokeOnElement("#focus-text", "focus");
   EventUtils.sendChar("N");
   await waitForPaused(dbg);
   await assertPausedAtSourceAndLine(dbg, eventBreakpointsSource.id, 102);
@@ -243,6 +252,16 @@ add_task(async function () {
   await wait(100);
   assertNotPaused(dbg);
 
+  // The XHR load and the 50ms timer above outlive their `wait(100)` on a slow
+  // machine. Turn their breakpoints off while the source is still blackboxed:
+  // otherwise one of them pauses just after it is unblackboxed, the navigation
+  // below then fires "beforeunload" inside that pause, and the engine refuses
+  // to run the debuggee there, so the breakpoint the test waits for never hits.
+  await toggleEventBreakpoint(dbg, "Mouse", "event.mouse.click");
+  await toggleEventBreakpoint(dbg, "XHR", "event.xhr.load");
+  await toggleEventBreakpoint(dbg, "Timer", "timer.timeout.set");
+  await toggleEventBreakpoint(dbg, "Timer", "timer.timeout.fire");
+
   // Cleanup - unblackbox the source
   await clickElement(dbg, "blackbox");
   await waitForDispatch(dbg.store, "UNBLACKBOX_WHOLE_SOURCES");
@@ -271,6 +290,32 @@ add_task(async function () {
   await onReload;
   await waitForEventBreakpointChecked(dbg, "Load", "event.load.unload");
   await toggleEventBreakpoint(dbg, "Load", "event.load.unload");
+
+  info(`Check that breakpoint can be set on "pagereveal" event`);
+  await toggleEventBreakpoint(dbg, "Load", "event.load.pagereveal");
+  onReload = reload(dbg);
+  await waitForPaused(dbg);
+  const eventBreakpointsInHeadSource = findSource(
+    dbg,
+    "event-breakpoints-in-head.js"
+  );
+  await assertPausedAtSourceAndLine(dbg, eventBreakpointsInHeadSource.id, 7);
+  await resume(dbg);
+  await onReload;
+  await waitForEventBreakpointChecked(dbg, "Load", "event.load.pagereveal");
+  await toggleEventBreakpoint(dbg, "Load", "event.load.pagereveal");
+
+  info(`Check that breakpoint can be set on "pageswap" event`);
+  await toggleEventBreakpoint(dbg, "Load", "event.load.pageswap");
+  // To trigger the view transition (and thus the pageswap), we need to navigate
+  // to a different URL, not just reload (See Bug 2100397).
+  const onNavigated = navigateTo(`${EXAMPLE_URL}doc-event-breakpoints.html?vt`);
+  await waitForPaused(dbg);
+  await assertPausedAtSourceAndLine(dbg, eventBreakpointsInHeadSource.id, 12);
+  await resume(dbg);
+  await onNavigated;
+  await waitForEventBreakpointChecked(dbg, "Load", "event.load.pageswap");
+  await toggleEventBreakpoint(dbg, "Load", "event.load.pageswap");
 });
 
 // Cover CmdOrCtrl+click on event breakpoints
@@ -315,7 +360,7 @@ add_task(async function () {
 });
 
 async function invokeOnElement(selector, action) {
-  await SpecialPowers.focus(gBrowser.selectedBrowser);
+  gBrowser.selectedBrowser.focus();
   await SpecialPowers.spawn(
     gBrowser.selectedBrowser,
     [selector, action],
@@ -323,6 +368,13 @@ async function invokeOnElement(selector, action) {
       content.document.querySelector(_selector)[_action]();
     }
   );
+}
+
+// An empty spawn used as a flush: composition events reach the content process at
+// input priority, ahead of this round trip's normal-priority message on the same
+// channel, so anything queued before it has been handled once it resolves.
+function flushPendingContentEvents() {
+  return SpecialPowers.spawn(gBrowser.selectedBrowser, [], () => {});
 }
 
 function invokeComposition() {

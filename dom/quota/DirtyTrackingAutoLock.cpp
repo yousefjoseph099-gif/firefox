@@ -16,12 +16,25 @@ namespace mozilla::dom::quota {
 
 DirtyTrackingAutoLock::DirtyTrackingAutoLock(Mutex& aLock,
                                              RefPtr<OriginInfo> aOriginInfo)
-    : mLock(&aLock), mOriginInfo(std::move(aOriginInfo)), mTouched(false) {
-  if (IsValid()) {
-    Lock();
-    if (!mOriginInfo->LockedDirty()) {
-      EagerMarkAsDirty();
-    }
+    : mLock(&aLock), mOriginInfo(std::move(aOriginInfo)) {
+  Lock();
+  if (!IsValid()) {
+    Unlock<true>();
+    return;
+  }
+
+  AssertDirtyOnDisk();
+}
+
+DirtyTrackingAutoLock::DirtyTrackingAutoLock(Mutex& aLock,
+                                             RefPtr<OriginInfo> aOriginInfo,
+                                             ReservationOnly)
+    : mLock(&aLock),
+      mOriginInfo(std::move(aOriginInfo)),
+      mReservationOnly(true) {
+  Lock();
+  if (!IsValid()) {
+    Unlock<true>();
   }
 }
 
@@ -29,7 +42,7 @@ DirtyTrackingAutoLock::DirtyTrackingAutoLock(
     Mutex& aLock,
     const nsClassHashtable<nsCStringHashKey, GroupInfoPair>& aGroupInfoPairs,
     const OriginMetadata& aOriginMetadata)
-    : mLock(&aLock), mOriginInfo(nullptr), mTouched(false) {
+    : mLock(&aLock), mOriginInfo(nullptr) {
   Lock();
   mOriginInfo = GetOriginInfo(aGroupInfoPairs, aOriginMetadata);
   if (!IsValid()) {
@@ -37,28 +50,37 @@ DirtyTrackingAutoLock::DirtyTrackingAutoLock(
     return;
   }
 
-  if (!mOriginInfo->LockedDirty()) {
-    EagerMarkAsDirty();
-  }
+  AssertDirtyOnDisk();
 }
 
-void DirtyTrackingAutoLock::EagerMarkAsDirty() {
+void DirtyTrackingAutoLock::AssertDirtyOnDisk() const {
   MOZ_ASSERT(IsValid());
 
-  auto stateMetadata = mOriginInfo->LockedFlattenToOriginStateMetadata();
-  stateMetadata.mDirty = true;
-  // The lock was acquired to set the dirty flag and timestamp above.
-  // Release it for the disk write that persists the flag, then re-acquire
-  // in RAII manner so the caller can proceed with the actual metadata
-  // modifications.
-  PauseLock pausedLock(*this);
+  // An OriginInfo detached from its GroupInfo has been removed; there is
+  // nothing on disk left to protect.
+  if (mOriginInfo->LockedDirtyOnDisk() || !mOriginInfo->GetGroupInfo()) {
+    return;
+  }
 
-  auto* quotaManager = QuotaManager::Get();
-  MOZ_ASSERT(quotaManager);
-  quotaManager->AssertNotCurrentThreadOwnsQuotaMutex();
+  // Private origins have no row in the storage database. Origins without a
+  // directory have no row yet; the row is created with the dirty flag taken
+  // from the OriginInfo once the directory is created.
+  if (mOriginInfo->IsPrivate() || !mOriginInfo->LockedDirectoryExists()) {
+    return;
+  }
 
-  quotaManager->FlagOriginInfoAsDirtyOnDisk(*this, stateMetadata);
+  // Recording the flag is IO and must not happen under the quota mutex, so
+  // the lock never records it itself. Every caller holds a write lease
+  // (QuotaManager::AcquireWriteLease on client threads,
+  // AcquireWriteLeaseOnIOThread on the IO thread), which recorded the flag
+  // before the mutation could start.
+  MOZ_DIAGNOSTIC_ASSERT(false,
+                        "OriginInfo mutation without dirty flag on disk");
 }
+
+DirtyTrackingAutoLock::~DirtyTrackingAutoLock() { Unlock<true>(); }
+
+bool DirtyTrackingAutoLock::IsValid() const { return !!mOriginInfo; }
 
 RefPtr<OriginInfo> DirtyTrackingAutoLock::GetOriginInfo(
     const nsClassHashtable<nsCStringHashKey, GroupInfoPair>& aGroupInfoPairs,
@@ -74,6 +96,12 @@ RefPtr<OriginInfo> DirtyTrackingAutoLock::GetOriginInfo(
 
   return groupInfo ? groupInfo->LockedGetOriginInfo(aOriginMetadata.mOrigin)
                    : nullptr;
+}
+
+RefPtr<OriginInfo> DirtyTrackingAutoLock::GetOriginInfo() const {
+  MOZ_DIAGNOSTIC_ASSERT(IsValid());
+
+  return mOriginInfo;
 }
 
 }  // namespace mozilla::dom::quota

@@ -17,12 +17,11 @@ ChromeUtils.defineESModuleGetters(
   {
     BLOCK_WORDS_ENCODED: "chrome://global/content/ml/BlockWords.sys.mjs",
     ModelHub: "chrome://global/content/ml/ModelHub.sys.mjs",
-    MLEngine: "resource://gre/actors/MLEngineParent.sys.mjs",
+    MLEngine: "moz-src:///toolkit/components/ml/actors/MLEngineParent.sys.mjs",
     EngineProcess: "chrome://global/content/ml/EngineProcess.sys.mjs",
     RemoteSettings: "resource://services-settings/remote-settings.sys.mjs",
     TranslationsParent: "resource://gre/actors/TranslationsParent.sys.mjs",
     FEATURES: "chrome://global/content/ml/EngineProcess.sys.mjs",
-    PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   },
   ES_MODULES_OPTIONS
 );
@@ -47,14 +46,14 @@ if (IN_WORKER) {
   ChromeUtils.defineLazyGetter(lazy, "console", () => {
     return console.createInstance({
       maxLogLevel: logLevel, // we can't use maxLogLevelPref in workers.
-      prefix: "GeckoMLUtils",
+      logModule: "GeckoMLUtils",
     });
   });
 } else {
   ChromeUtils.defineLazyGetter(lazy, "console", () => {
     return console.createInstance({
       maxLogLevelPref: "browser.ml.logLevel",
-      prefix: "GeckoMLUtils",
+      logModule: "GeckoMLUtils",
     });
   });
 }
@@ -185,6 +184,19 @@ export class ProgressAndStatusCallbackParams {
         this[key] = params[key];
       }
     }
+  }
+
+  /**
+   * A copy of this event with the given fields changed. This instance is
+   * left untouched.
+   *
+   * @param {Partial<ProgressAndStatusCallbackParams>} changes
+   * @returns {ProgressAndStatusCallbackParams}
+   */
+  cloneWith(changes) {
+    const copy = new ProgressAndStatusCallbackParams(this);
+    copy.update(changes);
+    return copy;
   }
 }
 
@@ -529,8 +541,8 @@ export async function readResponseToWriter({
 
   // Pipes the response body through the progress stream into the writable stream and close the stream on completion/error.
   await response.body
-    .pipeThrough(progressStream, { signal: abortSignal })
-    .pipeTo(writableStream, { signal: abortSignal });
+    .pipeThrough(progressStream, { signal: abortSignal ?? undefined })
+    .pipeTo(writableStream, { signal: abortSignal ?? undefined });
 }
 
 // Create a "namespace" to make it easier to import multiple names.
@@ -542,12 +554,24 @@ Progress.readResponse = readResponse;
 Progress.readResponseToWriter = readResponseToWriter;
 Progress.fetchUrl = fetchUrl;
 
-export async function getInferenceProcessInfo() {
-  // for now we only have a single inference process.
+/**
+ * @param {?string} [processType] - "inference", "hwInference", or null for
+ * either.
+ */
+export async function getInferenceProcessInfo(processType = null) {
   let info = await ChromeUtils.requestProcInfo();
 
   for (const child of info.children) {
+    let type = null;
     if (child.type === "inference") {
+      type = "inference";
+    } else if (
+      child.type.startsWith("utility") &&
+      child.utilityActors.some(actor => actor.actorName === "hwInference")
+    ) {
+      type = "hwInference";
+    }
+    if (type && (!processType || processType === type)) {
       return {
         pid: child.pid,
         memory: child.memory,
@@ -1087,6 +1111,38 @@ export function featureEngineIdToFluentId(engineId) {
 }
 
 /**
+ * Looks up display info (a human-readable name and a homepage URL) for one
+ * of a downloaded model's files, from the feature registered for one of
+ * engineIds. Features register their file display info via
+ * FEATURES[...].fileDisplayInfoModule, a module whose default export maps
+ * file name to {name, hfUrl}.
+ *
+ * @param {Array<string>} [engineIds] A model with no recorded engineIds has no
+ *   feature to look up, and gets no display info.
+ * @param {Array<string>} files
+ * @returns {Promise<{name: string, hfUrl: string}|null>}
+ */
+export async function fileDisplayInfoForEngineIds(engineIds, files) {
+  for (const config of Object.values(lazy.FEATURES)) {
+    if (
+      !config.fileDisplayInfoModule ||
+      !engineIds?.includes(config.engineId)
+    ) {
+      continue;
+    }
+    const { default: info } = await ChromeUtils.importESModule(
+      config.fileDisplayInfoModule
+    );
+    for (const file of files) {
+      if (info[file]) {
+        return info[file];
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Generates a random uuid to use where Services.uuid is not available,
  * for instance pipelines
  *
@@ -1095,16 +1151,6 @@ export function featureEngineIdToFluentId(engineId) {
 export function generateUUID() {
   lazy.console.debug("generating uuid");
   return crypto.randomUUID();
-}
-
-/**
- * Checks if we are in private browsing mode
- *
- * @returns {boolean} True if we are in private browsing mode
- */
-export function isPrivateBrowsing() {
-  const win = Services.wm.getMostRecentBrowserWindow() ?? null;
-  return lazy.PrivateBrowsingUtils.isWindowPrivate(win);
 }
 
 /**

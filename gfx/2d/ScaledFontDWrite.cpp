@@ -11,7 +11,6 @@
 #include "PathSkia.h"
 #include "StackArray.h"
 #include "UnscaledFontDWrite.h"
-#include "cairo-dwrite.h"
 #include "dwrite_3.h"
 #include "gfxDWriteCommon.h"
 #include "gfxFont.h"
@@ -191,14 +190,15 @@ bool UnscaledFontDWrite::GetFontFileData(FontFileDataOutput aDataCallback,
   // Try to catch any device memory exceptions that may occur while attempting
   // to read the file fragment.
   void* context = nullptr;
+  bool success = false;
   hr = E_FAIL;
   MOZ_SEH_TRY {
     uint32_t fileSize = static_cast<uint32_t>(fileSize64);
     const void* fragmentStart = nullptr;
     hr = stream->ReadFileFragment(&fragmentStart, 0, fileSize, &context);
     if (SUCCEEDED(hr)) {
-      aDataCallback((uint8_t*)fragmentStart, fileSize, mFontFace->GetIndex(),
-                    aBaton);
+      success = aDataCallback((uint8_t*)fragmentStart, fileSize,
+                              mFontFace->GetIndex(), aBaton);
     }
   }
   MOZ_SEH_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {
@@ -208,7 +208,7 @@ bool UnscaledFontDWrite::GetFontFileData(FontFileDataOutput aDataCallback,
     return false;
   }
   stream->ReleaseFileFragment(context);
-  return true;
+  return success;
 }
 
 static bool GetFontFileName(RefPtr<IDWriteFontFace> aFontFace,
@@ -272,21 +272,20 @@ bool UnscaledFontDWrite::GetFontDescriptor(FontDescriptorOutput aCb,
                                            void* aBaton) {
   MOZ_ASSERT(NS_IsMainThread());
 
-  if (!mFont) {
-    return false;
-  }
-
   // We cache the font file name as it involves multiple DirectWrite calls.
   if (mFontFileName.empty()) {
+    if (!mFont) {
+      return false;
+    }
+
     if (!GetFontFileName(mFontFace, mFontFileName)) {
       return false;
     }
   }
-  uint32_t index = mFontFace->GetIndex();
 
-  aCb(reinterpret_cast<const uint8_t*>(mFontFileName.data()),
-      mFontFileName.size() * sizeof(WCHAR), index, aBaton);
-  return true;
+  uint32_t index = mFontFace->GetIndex();
+  return aCb(reinterpret_cast<const uint8_t*>(mFontFileName.data()),
+             mFontFileName.size() * sizeof(WCHAR), index, aBaton);
 }
 
 ScaledFontDWrite::InstanceData::InstanceData(
@@ -351,7 +350,7 @@ bool ScaledFontDWrite::HasVariationSettings() {
 // Helper for ScaledFontDWrite::GetFontInstanceData: if the font has variation
 // axes, get their current values into the aOutput vector.
 static void GetVariationsFromFontFace(IDWriteFontFace* aFace,
-                                      std::vector<FontVariation>* aOutput) {
+                                      std::vector<wr::FontVariation>* aOutput) {
   RefPtr<IDWriteFontFace5> ff5;
   aFace->QueryInterface(__uuidof(IDWriteFontFace5),
                         (void**)getter_AddRefs(ff5));
@@ -382,7 +381,7 @@ static void GetVariationsFromFontFace(IDWriteFontFace* aFace,
       uint32_t t = TRUETYPE_TAG(
           uint8_t(values[i].axisTag), uint8_t(values[i].axisTag >> 8),
           uint8_t(values[i].axisTag >> 16), uint8_t(values[i].axisTag >> 24));
-      aOutput->push_back(FontVariation{uint32_t(t), float(v)});
+      aOutput->push_back(wr::FontVariation{uint32_t(t), float(v)});
     }
   }
 }
@@ -392,19 +391,17 @@ bool ScaledFontDWrite::GetFontInstanceData(FontInstanceDataOutput aCb,
   InstanceData instance(this);
 
   // If the font has variations, get the list of axis values.
-  std::vector<FontVariation> variations;
+  std::vector<wr::FontVariation> variations;
   GetVariationsFromFontFace(mFontFace, &variations);
 
-  aCb(reinterpret_cast<uint8_t*>(&instance), sizeof(instance),
-      variations.data(), variations.size(), aBaton);
-
-  return true;
+  return aCb(reinterpret_cast<uint8_t*>(&instance), sizeof(instance),
+             variations.data(), variations.size(), aBaton);
 }
 
 bool ScaledFontDWrite::GetWRFontInstanceOptions(
     Maybe<wr::FontInstanceOptions>* aOutOptions,
     Maybe<wr::FontInstancePlatformOptions>* aOutPlatformOptions,
-    std::vector<FontVariation>* aOutVariations) {
+    std::vector<wr::FontVariation>* aOutVariations) {
   wr::FontInstanceOptions options = {};
   options.render_mode = wr::ToFontRenderMode(GetDefaultAAMode());
   options.flags = wr::FontInstanceFlags{0};
@@ -463,7 +460,8 @@ DWriteSettings& ScaledFontDWrite::DWriteSettings() const {
 // Returns nullptr in case of failure.
 static already_AddRefed<IDWriteFontFace5> CreateFaceWithVariations(
     IDWriteFontFace* aFace, DWRITE_FONT_SIMULATIONS aSimulations,
-    const FontVariation* aVariations = nullptr, uint32_t aNumVariations = 0) {
+    const wr::FontVariation* aVariations = nullptr,
+    uint32_t aNumVariations = 0) {
   auto makeDWriteAxisTag = [](uint32_t aTag) {
     return DWRITE_MAKE_FONT_AXIS_TAG((aTag >> 24) & 0xff, (aTag >> 16) & 0xff,
                                      (aTag >> 8) & 0xff, aTag & 0xff);
@@ -487,7 +485,7 @@ static already_AddRefed<IDWriteFontFace5> CreateFaceWithVariations(
       fontAxisValues.reserve(aNumVariations);
       for (uint32_t i = 0; i < aNumVariations; i++) {
         DWRITE_FONT_AXIS_VALUE axisValue = {
-            makeDWriteAxisTag(aVariations[i].mTag), aVariations[i].mValue};
+            makeDWriteAxisTag(aVariations[i].tag), aVariations[i].value};
         fontAxisValues.push_back(axisValue);
       }
     } else {
@@ -559,7 +557,7 @@ bool UnscaledFontDWrite::InitBold() {
 
 already_AddRefed<ScaledFont> UnscaledFontDWrite::CreateScaledFont(
     Float aGlyphSize, const uint8_t* aInstanceData,
-    uint32_t aInstanceDataLength, const FontVariation* aVariations,
+    uint32_t aInstanceDataLength, const wr::FontVariation* aVariations,
     uint32_t aNumVariations) {
   if (aInstanceDataLength < sizeof(ScaledFontDWrite::InstanceData)) {
     gfxWarning() << "DWrite scaled font instance data is truncated.";
@@ -599,7 +597,7 @@ already_AddRefed<ScaledFont> UnscaledFontDWrite::CreateScaledFont(
 already_AddRefed<ScaledFont> UnscaledFontDWrite::CreateScaledFontFromWRFont(
     Float aGlyphSize, const wr::FontInstanceOptions* aOptions,
     const wr::FontInstancePlatformOptions* aPlatformOptions,
-    const FontVariation* aVariations, uint32_t aNumVariations) {
+    const wr::FontVariation* aVariations, uint32_t aNumVariations) {
   ScaledFontDWrite::InstanceData instanceData(aOptions, aPlatformOptions);
   return CreateScaledFont(aGlyphSize, reinterpret_cast<uint8_t*>(&instanceData),
                           sizeof(instanceData), aVariations, aNumVariations);
@@ -625,23 +623,6 @@ AntialiasMode ScaledFontDWrite::GetDefaultAAMode() {
   }
 
   return defaultMode;
-}
-
-cairo_font_face_t* ScaledFontDWrite::CreateCairoFontFace(
-    cairo_font_options_t* aFontOptions) {
-  if (!mFontFace) {
-    return nullptr;
-  }
-
-  return cairo_dwrite_font_face_create_for_dwrite_fontface(mFontFace);
-}
-
-void ScaledFontDWrite::PrepareCairoScaledFont(cairo_scaled_font_t* aFont) {
-#if 0
-  if (mGDIForced) {
-    cairo_dwrite_scaled_font_set_force_GDI_classic(aFont, true);
-  }
-#endif
 }
 
 already_AddRefed<UnscaledFont> UnscaledFontDWrite::CreateFromFontDescriptor(
@@ -685,6 +666,7 @@ already_AddRefed<UnscaledFont> UnscaledFontDWrite::CreateFromFontDescriptor(
       return nullptr;
     }
     RefPtr unscaledFont = new UnscaledFontDWrite(fontFace, nullptr);
+    unscaledFont->mFontFileName.assign(path, path + pathLen);
     return unscaledFont.forget();
   }
   MOZ_SEH_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {

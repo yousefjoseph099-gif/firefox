@@ -2,24 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { BackupResource } from "resource:///modules/backup/BackupResource.sys.mjs";
-import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+import { BackupResource } from "moz-src:///browser/components/backup/resources/BackupResource.sys.mjs";
 
 const lazy = {};
 
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "isSanitizeOnShutdownEnabled",
-  "privacy.sanitize.sanitizeOnShutdown",
-  false
-);
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "isSiteSettingsClearedOnShutdown",
-  "privacy.clearOnShutdown_v2.siteSettings",
-  false
-);
+ChromeUtils.defineESModuleGetters(lazy, {
+  Sanitizer: "resource:///modules/Sanitizer.sys.mjs",
+});
 
 /**
  * Class representing the backup and restore of a user's site settings
@@ -38,11 +27,7 @@ export class SiteSettingsBackupResource extends BackupResource {
   }
 
   static get canBackupResource() {
-    if (!lazy.isSanitizeOnShutdownEnabled) {
-      return true;
-    }
-
-    return !lazy.isSiteSettingsClearedOnShutdown;
+    return !lazy.Sanitizer.willClearOnShutdown("siteSettings");
   }
 
   async backup(

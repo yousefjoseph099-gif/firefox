@@ -7,7 +7,7 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   Log: "chrome://remote/content/shared/Log.sys.mjs",
   pprint: "chrome://remote/content/shared/Format.sys.mjs",
-  waitForObserverTopic: "chrome://remote/content/marionette/sync.sys.mjs",
+  waitForObserverTopic: "chrome://remote/content/shared/Sync.sys.mjs",
 });
 
 ChromeUtils.defineLazyGetter(lazy, "logger", () => lazy.Log.get());
@@ -78,13 +78,9 @@ export async function quit(flags = [], safeMode = false, isWindowless = false) {
   }
 
   // Notify all windows that an application quit has been requested.
-  const cancelQuit = Cc["@mozilla.org/supports-PRBool;1"].createInstance(
-    Ci.nsISupportsPRBool
-  );
-  Services.obs.notifyObservers(cancelQuit, "quit-application-requested");
-
   // If the shutdown of the application is prevented force quit it instead.
-  if (cancelQuit.data) {
+  const forced = !Services.startup.canQuit();
+  if (forced) {
     lazy.logger.trace(
       "Forcing shutdown because attempting to quit was prevented"
     );
@@ -104,7 +100,7 @@ export async function quit(flags = [], safeMode = false, isWindowless = false) {
 
   return {
     cause: (await quitApplicationPromise).data,
-    forced: cancelQuit.data,
+    forced,
     in_app: true,
   };
 }

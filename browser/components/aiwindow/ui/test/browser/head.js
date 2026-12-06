@@ -1,37 +1,54 @@
 /* Any copyright is dedicated to the Public Domain.
  * https://creativecommons.org/publicdomain/zero/1.0/ */
 
+/**
+ * @import { MockOpenAIServerOptions } from "resource://testing-common/AIWindowTestUtils.sys.mjs"
+ */
+
 "use strict";
 
 ChromeUtils.defineESModuleGetters(this, {
   AIWindow:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
+  AIWindowToolbarButtons:
+    "moz-src:///browser/components/aiwindow/ui/modules/AIWindowToolbarButtons.sys.mjs",
   AIWindowUI:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindowUI.sys.mjs",
-  AIWindowAccountAuth:
-    "moz-src:///browser/components/aiwindow/ui/modules/AIWindowAccountAuth.sys.mjs",
+  AIWindowTestUtils: "resource://testing-common/AIWindowTestUtils.sys.mjs",
+  AuthProvider:
+    "moz-src:///browser/components/aiwindow/models/AuthProvider.sys.mjs",
   Chat: "moz-src:///browser/components/aiwindow/models/Chat.sys.mjs",
   ChatConversation:
     "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs",
+  GET_OPEN_TABS: "moz-src:///browser/components/aiwindow/models/Tools.sys.mjs",
   getModelForChoice:
     "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
   IntentClassifier:
     "moz-src:///browser/components/aiwindow/models/IntentClassifier.sys.mjs",
   MemoriesManager:
     "moz-src:///browser/components/aiwindow/models/memories/MemoriesManager.sys.mjs",
+  MEMORY_SENSITIVITY_CATEGORY_NOT_SENSITIVE:
+    "moz-src:///browser/components/aiwindow/models/memories/MemoriesConstants.sys.mjs",
   MENTION_TYPE:
     "moz-src:///browser/components/urlbar/SmartbarMentionsPanelSearch.sys.mjs",
+  MESSAGE_ROLE:
+    "moz-src:///browser/components/aiwindow/ui/modules/ChatEnums.sys.mjs",
   openAIEngine: "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
   SmartbarMentionsPanelSearch:
     "moz-src:///browser/components/urlbar/SmartbarMentionsPanelSearch.sys.mjs",
   PlacesTestUtils: "resource://testing-common/PlacesTestUtils.sys.mjs",
+  promptRecordVersion: "resource://testing-common/AIWindowTestUtils.sys.mjs",
   Region: "resource://gre/modules/Region.sys.mjs",
+  SearchTestUtils: "resource://testing-common/SearchTestUtils.sys.mjs",
   SessionStore:
     "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
   SessionWindowUI:
     "moz-src:///browser/components/sessionstore/SessionWindowUI.sys.mjs",
   sinon: "resource://testing-common/Sinon.sys.mjs",
 });
+
+SearchTestUtils.init(this);
+AIWindowTestUtils.init(this, window);
 
 const { _setLoadPromptForTesting } = ChromeUtils.importESModule(
   "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs"
@@ -42,19 +59,16 @@ const { _setRemoteClientForTesting, _clearRemoteClientForTesting } =
     "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs"
   );
 
-// Aliased to avoid colliding with ChatConversation.sys.mjs's own _setLoadPromptForTesting above.
-const {
-  _setLoadPromptForTesting: _setConversationSuggestionsLoadPromptForTesting,
-  _setBuildConversationForTesting,
-  _setGetConversationsByIdForTesting,
-  _clearResumeActivityCacheForTesting,
-} = ChromeUtils.importESModule(
-  "moz-src:///browser/components/aiwindow/models/ConversationSuggestions.sys.mjs"
+const { JourneyManager } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/aiwindow/models/memories/journeys/JourneyManager.sys.mjs"
+);
+const { JourneyStore } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/aiwindow/models/memories/journeys/JourneyStore.sys.mjs"
 );
 
-/**
- * @import { SmartbarAction } from "chrome://browser/content/aiwindow/components/input-cta/input-cta.mjs"
- */
+const { ResumeActivity } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/aiwindow/ui/modules/ResumeActivity.sys.mjs"
+);
 
 async function modelFor(choiceId) {
   return (await getModelForChoice(choiceId)).model;
@@ -63,41 +77,47 @@ async function modelFor(choiceId) {
 const AIWINDOW_URL = "chrome://browser/content/aiwindow/aiWindow.html";
 const FIRSTRUN_URL = "chrome://browser/content/aiwindow/firstrun.html";
 
+// Wrappers over the shared implementations in AIWindowTestUtils.sys.mjs.
+function openAIWindow(options) {
+  return AIWindowTestUtils.openReadyAIWindow(options);
+}
+
+function getAichatBrowser(browser) {
+  return AIWindowTestUtils.getAichatBrowser(browser);
+}
+
+function selectExplicitSmartbarAction(browser, action) {
+  return AIWindowTestUtils.selectExplicitSmartbarAction(browser, action);
+}
+
+function waitForSmartbarAction(browser, expectedAction) {
+  return AIWindowTestUtils.waitForSmartbarAction(browser, expectedAction);
+}
+
 let gIntentEngineStub;
 
 // Minimal RS records returned by the global getRemoteClient stub.
-// Version numbers must match FEATURE_MAJOR_VERSIONS in models/Utils.sys.mjs.
 const MOCK_RS_RECORDS = [
-  ["chat", 11],
-  ["title-generation", 1],
-  ["tab-group-naming", 1],
-  ["conversation-starters-sidebar-system", 1],
-  ["conversation-suggestions-sidebar-starter", 3],
-  ["conversation-suggestions-followup", 1],
-  ["conversation-suggestions-assistant-limitations", 1],
-  ["conversation-suggestions-memories", 1],
-  ["memories-initial-generation-system", 2],
-  ["memories-initial-generation-user", 2],
-  ["memories-sensitivity-filter-system", 1],
-  ["memories-sensitivity-filter-user", 1],
-  ["memories-quality-filter-system", 1],
-  ["memories-quality-filter-user", 1],
-  ["memories-message-classification-system", 1],
-  ["memories-message-classification-user", 1],
-  ["search-answer-generation", 1],
+  "title-generation",
+  "conversation-starters-sidebar-system",
+  "conversation-suggestions-sidebar-starter",
+  "conversation-suggestions-followup",
+  "conversation-suggestions-assistant-limitations",
+  "conversation-suggestions-memories",
+  "memories-message-classification-system",
+  "memories-message-classification-user",
+  "search-answer-generation",
 ]
-  .map(([feature, major]) => ({
+  .map(feature => ({
     feature,
-    // chat uses "generic" as the fallback model name (see selectMainConfig);
-    // all other features use "test-model" with is_default: true.
-    model: feature === "chat" ? "generic" : "test-model",
+    model: "test-model",
     service_type: "ai",
     parameters: {},
     prompts:
       feature === "conversation-suggestions-sidebar-starter"
         ? "Generate {n} prompts for {current_tab}.\nOpen tabs: {open_tabs}"
         : "Test system prompt.",
-    version: `v${major}.0`,
+    version: promptRecordVersion(feature),
     is_default: true,
   }))
   // Chat resolves model+params from v2 kind:"params" records (one generic
@@ -111,75 +131,8 @@ const MOCK_RS_RECORDS = [
       service_type: "ai",
       purpose: "chat",
       parameters: {},
-      is_default: true,
-      version: "v10.0",
-    },
-    {
-      kind: "params",
-      feature: "chat",
-      model: "gemini-3.1-flash-lite",
-      model_choice_id: "1",
-      model_details: {
-        model: "gemini-3.1-flash-lite",
-        ownerName: "Google",
-        labelId: "fast",
-        shortName: "Gemini 3.1 Flash Lite",
-        brandName: "Gemini",
-      },
-      service_type: "ai",
-      purpose: "chat",
-      parameters: {},
       prompts: "Test system prompt.",
-      version: "v10.0",
-    },
-    {
-      kind: "params",
-      feature: "chat",
-      model: "qwen3-235b-a22b-instruct-2507-maas",
-      model_choice_id: "2",
-      model_details: {
-        model: "qwen3-235b-a22b-instruct-2507-maas",
-        ownerName: "Alibaba",
-        labelId: "allpurpose",
-        shortName: "Qwen 3 235B",
-        brandName: "Qwen",
-      },
-      service_type: "ai",
-      purpose: "chat",
-      parameters: {},
-      prompts: "Test system prompt.",
-      version: "v10.0",
-    },
-    {
-      kind: "params",
-      feature: "chat",
-      model: "gpt-oss-120b",
-      model_choice_id: "3",
-      model_details: {
-        model: "gpt-oss-120b",
-        ownerName: "OpenAI",
-        labelId: "personal",
-        shortName: "GPT OSS 120B",
-        brandName: "GPT OSS",
-      },
-      service_type: "ai",
-      purpose: "chat",
-      parameters: {},
-      prompts: "Test system prompt.",
-      version: "v10.0",
-    },
-    // TODO 2053495
-    // v11 records for mistral release (browser.smartwindow.mistralRelease pref)
-    {
-      kind: "params",
-      feature: "chat",
-      model: "generic",
-      model_choice_id: "0",
-      service_type: "ai",
-      purpose: "chat",
-      parameters: {},
-      prompts: "Test system prompt.",
-      version: "v11.0",
+      version: promptRecordVersion("chat"),
       is_default: true,
     },
     {
@@ -197,7 +150,7 @@ const MOCK_RS_RECORDS = [
       service_type: "ai",
       purpose: "chat",
       parameters: {},
-      version: "v11.0",
+      version: promptRecordVersion("chat"),
     },
     {
       kind: "params",
@@ -215,7 +168,7 @@ const MOCK_RS_RECORDS = [
       purpose: "chat",
       parameters: {},
       prompts: "Test system prompt.",
-      version: "v11.0",
+      version: promptRecordVersion("chat"),
     },
     {
       kind: "params",
@@ -232,7 +185,7 @@ const MOCK_RS_RECORDS = [
       service_type: "ai",
       purpose: "chat",
       parameters: {},
-      version: "v11.0",
+      version: promptRecordVersion("chat"),
     },
     // The relevant-memories module is loaded for the chat model, so it resolves
     // via the "generic" fallback rather than is_default like the v1 records.
@@ -244,7 +197,7 @@ const MOCK_RS_RECORDS = [
       parameters: {},
       is_default: true,
       modules: [{ name: "relevant-memories", version: "1.0" }],
-      version: "v1.0",
+      version: promptRecordVersion("memories-context"),
     },
     {
       kind: "module",
@@ -267,10 +220,10 @@ const MOCK_RS_RECORDS = [
       purpose: "auto-tab-grouping",
       parameters: {},
       modules: [
-        { name: "system-instructions", version: "v1.0" },
-        { name: "user-data", version: "v1.0" },
+        { name: "system-instructions", version: "v2.0" },
+        { name: "user-data", version: "v2.0" },
       ],
-      version: "v1.0",
+      version: promptRecordVersion("tab-group-naming"),
       is_default: true,
     },
     {
@@ -278,8 +231,8 @@ const MOCK_RS_RECORDS = [
       feature: "tab-group-naming",
       module: "system-instructions",
       model: "test-model",
-      prompts: "Name this group of tabs.",
-      version: "v1.0",
+      prompts: "Name this group of tabs in {locale}.",
+      version: "v2.0",
     },
     {
       kind: "module",
@@ -287,19 +240,110 @@ const MOCK_RS_RECORDS = [
       module: "user-data",
       model: "test-model",
       prompts: "Tabs:\n{titles}",
+      version: "v2.0",
+    },
+    // agent-monitor-setup resolves through the v2 modular path. Its prompts
+    // render what a suggestion is grounded in, so they need the placeholders
+    // and the block tags the real prompts have.
+    {
+      kind: "params",
+      feature: "agent-monitor-setup",
+      model: "test-model",
+      service_type: "agent",
+      purpose: "monitor",
+      parameters: {},
+      modules: [
+        { name: "system-instructions", version: "v1.0" },
+        { name: "user-data", version: "v1.0" },
+      ],
+      version: promptRecordVersion("agent-monitor-setup"),
+      is_default: true,
+    },
+    {
+      kind: "module",
+      feature: "agent-monitor-setup",
+      module: "system-instructions",
+      model: "test-model",
+      prompts: "Suggest a task name and a condition in {language}.",
       version: "v1.0",
+    },
+    {
+      kind: "module",
+      feature: "agent-monitor-setup",
+      module: "user-data",
+      model: "test-model",
+      prompts: [
+        "{#pages}Pages to watch:\n{pages}\n{/pages}",
+        "{#existingTitles}Existing task names:\n{existingTitles}\n{/existingTitles}",
+        "{#memories}<memories>\n{memories}\n</memories>\n{/memories}",
+        "{#chatHistory}<recent_chat>\n{chatHistory}\n</recent_chat>\n{/chatHistory}",
+        "{#previousDrafts}<earlier_drafts>\n{previousDrafts}\n</earlier_drafts>\n{/previousDrafts}",
+        "{#pageText}<page_text>\n{pageText}\n</page_text>\n{/pageText}",
+        "Language: {language}",
+      ].join("\n"),
+      version: "v1.0",
+    },
+    {
+      kind: "module",
+      feature: "browser-context",
+      module: "tab",
+      model: "generic",
+      prompts: "Active tab:\n{url}\n{title}\n{description}",
+      version: "1.0",
+    },
+    {
+      kind: "module",
+      feature: "browser-context",
+      module: "mentions",
+      model: "generic",
+      prompts: "Mentioned tabs:\n{contextUrls}",
+      version: "1.0",
     },
   ]);
 
+// Cleanup functions run in the order they were registered, so registering this
+// first closes the shared windows before the test search engine is removed:
+// a window left open would query the restored default engine.
+const gSharedWindows = new Set();
+
 add_setup(async function () {
+  registerCleanupFunction(async () => {
+    for (const win of gSharedWindows) {
+      await BrowserTestUtils.closeWindow(win);
+    }
+    gSharedWindows.clear();
+  });
+
+  if (parseInt(Services.env.get("MOZ_CHAOSMODE"), 16)) {
+    // When running chaos mode in --verify test runs, the amount of time
+    // that we spend on animations dramatically increases the time that
+    // tests take to run, to the point that some of the tests time out.
+    await SpecialPowers.pushPrefEnv({
+      set: [["ui.prefersReducedMotion", 1]],
+    });
+  }
+
   await SpecialPowers.pushPrefEnv({
     set: [
-      ["browser.smartwindow.endpoint", "http://localhost:0/v1"],
       ["browser.smartwindow.enabled", true],
       ["browser.smartwindow.firstrun.hasCompleted", true],
       ["browser.smartwindow.chat.interactionCount", 0],
     ],
   });
+
+  // Typing in the smartbar fetches suggestions from the default engine, and a
+  // submit that resolves to the "search" action loads its results page. Point
+  // the default engine at a local host so neither can reach the network and
+  // crash the harness (bug 2050017).
+  await SearchTestUtils.installSearchExtension(
+    {
+      name: "AIWindowTestEngine",
+      search_url: "https://example.org/aiwindow-test-serp/",
+      search_url_get_params: "?q={searchTerms}",
+      favicon_url: "https://example.com/favicon.ico",
+    },
+    { setAsDefault: true }
+  );
 
   // Stub intent engine so it doesn't attempt network requests
   const fakeIntentEngine = {
@@ -310,10 +354,12 @@ add_setup(async function () {
       ];
     },
   };
-  gIntentEngineStub = sinon
+  // A sandbox of its own keeps a test's sinon.restore() from removing it.
+  const headSandbox = sinon.createSandbox();
+  gIntentEngineStub = headSandbox
     .stub(IntentClassifier, "_createEngine")
     .resolves(fakeIntentEngine);
-  registerCleanupFunction(() => gIntentEngineStub.restore());
+  registerCleanupFunction(() => headSandbox.restore());
 
   // Stub the RS client so PromptLoader.buildConversation never hits real Remote Settings.
   _setRemoteClientForTesting({ get: async () => MOCK_RS_RECORDS });
@@ -325,31 +371,8 @@ add_setup(async function () {
   registerCleanupFunction(() => {
     _setLoadPromptForTesting(null);
   });
+  registerCleanupFunction(clearSmartWindowUsagePrefs);
 });
-
-/**
- * Opens a new AI Window
- *
- * @param {object} options
- * @param {string} [options.waitForTabURL] - URL to wait for, or empty string to skip waiting
- * @returns {Promise<Window>}
- */
-async function openAIWindow({ waitForTabURL = AIWINDOW_URL } = {}) {
-  info("Opening new AI Window");
-  const win = await BrowserTestUtils.openNewBrowserWindow({
-    aiWindow: true,
-    waitForTabURL,
-  });
-  info("Waiting for AI window attr");
-  await BrowserTestUtils.waitForMutationCondition(
-    win.document.documentElement,
-    { attributes: true },
-    () => win.document.documentElement.hasAttribute("ai-window")
-  );
-  info("Promising focus");
-  await SimpleTest.promiseFocus(win);
-  return win;
-}
 
 /**
  * Waits for the sidebar ai-window element to connect.
@@ -437,6 +460,72 @@ async function openAIWindowSidebar(win, url = "about:blank") {
 }
 
 /**
+ * Clears the prefs a Smart Window writes while it is in use, so they do not
+ * outlive the test file that opened it.
+ */
+function clearSmartWindowUsagePrefs() {
+  Services.prefs.clearUserPref("browser.smartwindow.lastSmartWindowUsageTime");
+  Services.prefs.clearUserPref("browser.smartwindow.lastLLMTelemetryRunTime");
+  Services.prefs.clearUserPref("places.semanticHistory.initialized");
+}
+
+/**
+ * Opens the Smart Window that a file's tests share, closed after them.
+ *
+ * @returns {Promise<ChromeWindow>}
+ */
+async function openSharedAIWindow() {
+  const win = await openAIWindow();
+  gSharedWindows.add(win);
+  return win;
+}
+
+/**
+ * Runs `task` with model requests mocked, then rejects the requests it left
+ * pending. For setup that tests' own MockEngineManagers don't cover, such as
+ * opening the window they share.
+ *
+ * @template T
+ * @param {(mockEngine: MockEngineManager) => Promise<T>} task
+ * @returns {Promise<T>}
+ */
+async function withMockedEngines(task) {
+  const { MockEngineManager } = ChromeUtils.importESModule(
+    "resource://testing-common/AIWindowTestUtils.sys.mjs"
+  );
+  const mockEngine = new MockEngineManager();
+  try {
+    return await task(mockEngine);
+  } finally {
+    await mockEngine.cleanupMocks();
+  }
+}
+
+/**
+ * Replaces every tab in the window with a fresh Smart Window full page, so a
+ * test starts on a new page and the window only holds the tabs it opens. The
+ * replaced tabs skip session history, which the smartbar also offers. Needs
+ * browser.newtab.preload=false: the new tab can otherwise take the preloaded
+ * page and never finish loading.
+ *
+ * @param {ChromeWindow} win
+ * @returns {Promise<Element>} The page's ai-window element.
+ */
+async function openOnlyAIWindowTab(win) {
+  const tab = await BrowserTestUtils.openNewForegroundTab(
+    win.gBrowser,
+    AIWINDOW_URL
+  );
+  for (const other of win.gBrowser.tabs.filter(t => t != tab)) {
+    BrowserTestUtils.removeTab(other, { skipSessionStore: true });
+  }
+  return TestUtils.waitForCondition(
+    () => tab.linkedBrowser.contentDocument?.querySelector("ai-window"),
+    "Wait for ai-window element"
+  );
+}
+
+/**
  * NOTE: If using to navigate to https://example.com/ make sure
  * to use a trailing slash in the URL or this function will hang.
  *
@@ -463,6 +552,46 @@ async function getPromptButtons(browser) {
   return promptsEl.shadowRoot.querySelectorAll(".sw-prompt-button");
 }
 
+/**
+ * Waits for the ai-window's resume cards to load.
+ *
+ * @param {Browser} browser
+ * @returns {Promise<Element>} The ai-window element
+ */
+async function waitForResumeCards(browser) {
+  const aiWindow = await TestUtils.waitForCondition(
+    () => browser.contentDocument?.querySelector("ai-window"),
+    "Wait for ai-window element"
+  );
+  await TestUtils.waitForCondition(
+    () => aiWindow.resumeCards.length,
+    "Wait for resume cards to load"
+  );
+  return aiWindow;
+}
+
+/**
+ * @param {Element} aiWindow
+ * @returns {Array<Element>} The rendered smartwindow-resume-card elements
+ */
+function getResumeCardElements(aiWindow) {
+  const section = aiWindow.shadowRoot.querySelector(
+    "smartwindow-resume-section"
+  );
+  return Array.from(
+    section?.shadowRoot.querySelectorAll("smartwindow-resume-card") ?? []
+  );
+}
+
+/**
+ * Clicks a resume card's body, which resumes the card.
+ *
+ * @param {Element} card - The smartwindow-resume-card element
+ */
+function clickResumeCard(card) {
+  card.shadowRoot.querySelector(".resume-card-title").click();
+}
+
 async function getConversationId(browser) {
   const aiWindow = await TestUtils.waitForCondition(
     () => browser.contentDocument?.querySelector("ai-window"),
@@ -471,11 +600,32 @@ async function getConversationId(browser) {
   return aiWindow.conversationId.toString();
 }
 
-async function stubResumeActivityGeneration(sb) {
-  const urls = [1, 2, 3, 4, 5].map(id => ({
-    url: `https://example.com/${id}`,
-    title: `Example ${id}`,
-  }));
+/**
+ * Session state such as dismissals is keyed by memory id, so ids that differ
+ * on every call keep it from carrying over to the next test or test-verify run.
+ *
+ * @returns {string}
+ */
+function memoryIdSuffix() {
+  return Services.uuid.generateUUID().toString().slice(1, 9);
+}
+
+/**
+ * Stores journeys for the supplied memories and URLs so they are suggested.
+ *
+ * @param {object} sb - Sinon sandbox, owned and restored by the caller
+ * @param {object} options
+ * @param {Array<object>} options.memories
+ * @param {Array<{memoryId: string, headline: string, status: string}>} options.journeys
+ *   - Journey metadata stored for a subset of memories, cleared on cleanup
+ * @param {Array<{url: string, title: string}>} options.urls - Inserted into
+ *   Places and removed again on cleanup
+ * @param {?string} [options.token]
+ */
+async function _stubResumeActivityGenerationCore(
+  sb,
+  { memories, journeys, urls, token = null }
+) {
   for (const [index, page] of urls.entries()) {
     await PlacesUtils.history.insert({
       ...page,
@@ -488,10 +638,66 @@ async function stubResumeActivityGeneration(sb) {
     });
   }
 
+  sb.stub(MemoriesManager, "getAllMemories").resolves(memories);
+  await JourneyStore.clear();
+  for (const journey of journeys) {
+    await JourneyStore.addOrUpdateJourney(journey);
+  }
+  const suggestSpy = sb.spy(JourneyManager, "suggestJourneysToResume");
+  JourneyManager._setGetConversationsByIdForTesting(async () => []);
+  JourneyManager._setLoadPromptForTesting(async () => ({
+    prompt: "Test prompt",
+  }));
+  sb.stub(AuthProvider, "getToken").resolves(token);
+
+  const originalAvailableLocales = Services.locale.availableLocales;
+  const originalRequestedLocales = Services.locale.requestedLocales;
+  const hadRequestedPref = Services.prefs.prefHasUserValue(
+    "intl.locale.requested"
+  );
+  Services.locale.availableLocales = ["en-US"];
+  Services.locale.requestedLocales = ["en-US"];
+
+  return {
+    suggestSpy,
+    memories,
+    async cleanup() {
+      JourneyManager._setGetConversationsByIdForTesting(null);
+      JourneyManager._setLoadPromptForTesting(null);
+      await JourneyStore.clear();
+      for (const { url } of urls) {
+        await PlacesUtils.history.remove(url);
+      }
+      Services.locale.availableLocales = originalAvailableLocales;
+      Services.locale.requestedLocales = originalRequestedLocales;
+      // Setting requestedLocales leaves a user value even when restoring one.
+      if (!hadRequestedPref) {
+        Services.prefs.clearUserPref("intl.locale.requested");
+      }
+    },
+  };
+}
+
+/**
+ * Stubs two memories, only one of which has a stored journey.
+ *
+ * @param {object} sb - Sinon sandbox, owned and restored by the caller
+ * @param {object} [options]
+ * @param {?string} [options.token]
+ */
+async function stubResumeActivityGeneration(sb, { token } = {}) {
+  const suffix = memoryIdSuffix();
+  const urls = [1, 2, 3, 4, 5].map(id => ({
+    url: `https://example.com/${id}`,
+    title: `Example ${id}`,
+  }));
   const memories = [
     {
-      id: "memory-1",
+      id: `memory-1-${suffix}`,
       memory_summary: "Research project",
+      sensitivity_category: MEMORY_SENSITIVITY_CATEGORY_NOT_SENSITIVE,
+      lifetime_accessed_count: 0,
+      recent_accessed_counts: {},
       source_ids: {
         history_source_ids: urls
           .slice(0, 4)
@@ -499,96 +705,68 @@ async function stubResumeActivityGeneration(sb) {
       },
     },
     {
-      id: "memory-2",
+      id: `memory-2-${suffix}`,
       memory_summary: "Trip planning",
+      sensitivity_category: MEMORY_SENSITIVITY_CATEGORY_NOT_SENSITIVE,
+      lifetime_accessed_count: 0,
+      recent_accessed_counts: {},
       source_ids: {
         history_source_ids: [PlacesUtils.history.hashURL(urls[4].url)],
       },
     },
   ];
-
-  const getMemoriesStub = sb
-    .stub(MemoriesManager, "getMemoriesByAttribute")
-    .resolves(memories);
-  // Keep cached results from being filtered as deleted.
-  sb.stub(MemoriesManager, "getAllMemories").resolves(memories);
-  // Prevent cached results from leaking between tests.
-  _clearResumeActivityCacheForTesting();
-  _setGetConversationsByIdForTesting(async () => []);
-  _setConversationSuggestionsLoadPromptForTesting(async () => ({
-    prompt: "Test prompt",
-  }));
-  _setBuildConversationForTesting(async () => ({
-    setSystemMessage() {},
-    addUserMessage() {},
-    securityProperties: {
-      setPrivateData() {},
-      setUntrustedInput() {},
-      commit() {},
+  const journeys = [
+    {
+      memoryId: `memory-1-${suffix}`,
+      headline: "Pick up your research",
+      status: "Continue reading",
     },
-    run: sb.stub().resolves({
-      finalOutput: JSON.stringify([
-        {
-          id: 0,
-          headline: "Pick up your research",
-          status: "Continue reading",
-        },
-      ]),
-    }),
-  }));
-  sb.stub(openAIEngine, "getFxAccountToken").resolves(null);
-
-  const originalAvailableLocales = Services.locale.availableLocales;
-  const originalRequestedLocales = Services.locale.requestedLocales;
-  Services.locale.availableLocales = ["en-US"];
-  Services.locale.requestedLocales = ["en-US"];
-
-  return {
-    getMemoriesStub,
+  ];
+  return _stubResumeActivityGenerationCore(sb, {
     memories,
-    async cleanup() {
-      _setGetConversationsByIdForTesting(null);
-      _setConversationSuggestionsLoadPromptForTesting(null);
-      _setBuildConversationForTesting(null);
-      _clearResumeActivityCacheForTesting();
-      for (const { url } of urls) {
-        await PlacesUtils.history.remove(url);
-      }
-      Services.locale.availableLocales = originalAvailableLocales;
-      Services.locale.requestedLocales = originalRequestedLocales;
-    },
-  };
+    journeys,
+    urls,
+    token,
+  });
 }
 
 /**
- * Shared setup/teardown for tests that click a resume pill: enables the
- * memories prefs, stubs resume-activity generation so a real pill renders,
- * opens the AI Window, and hands the caller its buttons to click. `run`
+ * Shared setup/teardown for tests that click a resume card: enables the
+ * memories prefs, stores a journey so a real card renders,
+ * opens the AI Window, and hands the caller its first card. `run`
  * supplies whatever additional stubs it needs (engine build, fetchWithHistory,
  * etc.) via its own sandbox before calling this.
  *
  * @param {object} sb - Sinon sandbox, owned and restored by the caller
  * @param {Function} run - Async callback invoked with
- *   {win, browser, aiWindow, buttons}
+ *   {win, browser, aiWindow, resumeCard, since}, where `since` is a
+ *   Date.now() value taken before the stub ran
+ * @param {object} [options]
+ * @param {?string} [options.token] - Token for mock-server-backed
+ *   chat completion.
  */
-async function testResumeActivityClick(sb, run) {
+async function testResumeActivityClick(sb, run, { token } = {}) {
   await SpecialPowers.pushPrefEnv({
     set: [
       ["browser.smartwindow.memories.generateFromConversation", true],
       ["browser.smartwindow.memories.generateFromHistory", true],
     ],
   });
-  const resumeActivityStubs = await stubResumeActivityGeneration(sb);
+  const since = Date.now();
+  const resumeActivityStubs = await stubResumeActivityGeneration(sb, {
+    token,
+  });
   let win;
   try {
     win = await openAIWindow();
     const browser = win.gBrowser.selectedBrowser;
     const aiWindow = browser.contentDocument.querySelector("ai-window");
-    const buttons = await TestUtils.waitForCondition(async () => {
-      const found = await getPromptButtons(browser);
-      return found.length ? found : false;
-    }, "Wait for prompt buttons to replace loading skeletons");
-    await run({ win, browser, aiWindow, buttons });
+    await waitForResumeCards(browser);
+    const resumeCard = await TestUtils.waitForCondition(
+      () => getResumeCardElements(aiWindow)[0],
+      "Wait for a resume card to render"
+    );
+    await run({ win, browser, aiWindow, resumeCard, since });
   } finally {
     if (win) {
       await BrowserTestUtils.closeWindow(win);
@@ -599,157 +777,14 @@ async function testResumeActivityClick(sb, run) {
 }
 
 /**
- * @typedef {object} EngineRunResponse
- * @property {string} [finalOutput] - The text content returned by the mock
- *   engine's run() method. Used by non-chat features like title generation.
- */
-
-/**
- * @typedef {object} StubEngineNetworkBoundariesConfig
- * @property {Set<string>} [passthroughFeatures] - Feature names that use the
- *   real openAIEngine.build (going through RemoteSettings, ML engine creation,
- *   and the mock HTTP server). All other features get a mock engine that
- *   resolves immediately. Defaults to new Set(["chat"]).
- * @property {string} [fxAccountToken] - Value that the stubbed
- *   getFxAccountToken resolves with. Defaults to "mock-fxa-token".
- * @property {EngineRunResponse} [engineRunResponse] - What the mock engine's
- *   run() resolves with for non-passthrough features. Defaults to
- *   { finalOutput: "Mock" }.
- * @property {MockOpenAIServerOptions|null} [serverOptions] - Options passed
- *   to startMockOpenAI. When non-null, a mock server is started and the
- *   endpoint pref is pushed so passthrough features route to it. Defaults to
- *   {} which starts a server with startMockOpenAI defaults (single-chunk
- *   "Hello from mock." stream). Pass null to skip starting a server.
- */
-
-/**
- * @typedef {object} StubEngineNetworkBoundariesResult
- * @property {Function} restore - Async cleanup function that restores all
- *   stubs, pops the endpoint pref, and stops the mock server.
- * @property {number|null} port - The mock server's port number, or null when
- *   no server was started.
- * @property {Array<object>} capturedRequests - Array that collects every
- *   parsed request body sent to the mock server. Empty when no server was
- *   started. Mutate .length = 0 to clear between phases of a test.
- */
-
-/**
- * Stubs openAIEngine.build and openAIEngine.getFxAccountToken so that
- * background async operations (title generation, conversation starters, etc.)
- * resolve immediately instead of going through RemoteSettings / ML engine
- * creation / FxA token fetching. Without this, fire-and-forget calls like
- * #addConversationTitle() can leave suspended async chains that prevent
- * window GC, causing leaked-window failures under --verify.
- *
- * Features listed in passthroughFeatures still use the real build path
- * (e.g. "chat" needs to hit the mock HTTP server).
- *
- * By default starts a mock OpenAI HTTP server and pushes the endpoint pref
- * so passthrough features route to it. Pass serverOptions: null to skip.
- *
- * Call the returned async restore function to clean up stubs, pop prefs, and
- * stop the server.
- *
- * @deprecated Please use MockEngineManager in AIWindowTestUtils.sys.mjs.
- *   TODO (Bug 2045844): Remove and replace existing usages across test files.
- * @param {StubEngineNetworkBoundariesConfig} [config]
- * @returns {Promise<StubEngineNetworkBoundariesResult>}
- */
-async function stubEngineNetworkBoundaries({
-  passthroughFeatures = new Set(["chat"]),
-  fxAccountToken = "mock-fxa-token",
-  engineRunResponse = { finalOutput: "Mock" },
-  serverOptions = {},
-} = {}) {
-  // Save the original build before stubbing so passthrough features (e.g.
-  // "chat") can still create a real engine that routes requests to the mock
-  // HTTP server via RemoteSettings + EngineProcess.
-  const originalBuild = openAIEngine.build.bind(openAIEngine);
-  const buildStub = sinon
-    .stub(openAIEngine, "build")
-    .callsFake(async (featureOrConfig, ...rest) => {
-      const feature =
-        typeof featureOrConfig === "object" && featureOrConfig !== null
-          ? featureOrConfig.feature
-          : featureOrConfig;
-      if (passthroughFeatures.has(feature)) {
-        return originalBuild(featureOrConfig, ...rest);
-      }
-      // Non-passthrough features get a mock engine whose methods resolve
-      // synchronously, preventing dangling async chains.
-      return {
-        feature,
-        model:
-          typeof featureOrConfig === "object"
-            ? featureOrConfig.model
-            : "test-model",
-        async run() {
-          return engineRunResponse;
-        },
-        runWithGenerator() {},
-      };
-    });
-
-  const tokenStub = sinon
-    .stub(openAIEngine, "getFxAccountToken")
-    .resolves(fxAccountToken);
-
-  const capturedRequests = [];
-  let server = null;
-  let port = null;
-  if (serverOptions) {
-    const callerOnRequest = serverOptions.onRequest;
-    ({ server, port } = startMockOpenAI({
-      ...serverOptions,
-      onRequest(body) {
-        capturedRequests.push(body);
-        callerOnRequest?.(body);
-      },
-    }));
-    await SpecialPowers.pushPrefEnv({
-      set: [["browser.smartwindow.endpoint", `http://localhost:${port}/v1`]],
-    });
-  }
-
-  async function restore() {
-    buildStub.restore();
-    tokenStub.restore();
-    if (server) {
-      await SpecialPowers.popPrefEnv();
-      await stopMockOpenAI(server);
-    }
-  }
-
-  return { restore, port, capturedRequests };
-}
-
-/**
- * Stubs AIWindowAccountAuth.ensureAIWindowAccess to skip sign-in flow
+ * Stubs AuthProvider.maybeSignIn to skip sign-in flow
  * Call the returned restore function to clean up the stub
  *
  * @returns {Function} restore function to clean up the stub
  */
 function skipSignIn() {
-  const stub = sinon
-    .stub(AIWindowAccountAuth, "ensureAIWindowAccess")
-    .resolves(true);
+  const stub = sinon.stub(AuthProvider, "maybeSignIn").resolves(true);
   return () => stub.restore();
-}
-
-/**
- * Clicks the New Chat button in the sidebar
- *
- * @param {Window} win
- */
-async function clickNewChatButton(win) {
-  const sidebarBrowser = win.document.getElementById("ai-window-browser");
-  await TestUtils.waitForCondition(
-    () => sidebarBrowser.contentDocument?.querySelector("ai-window:defined"),
-    "Wait for ai-window to be defined in sidebar"
-  );
-  const aiWindow = sidebarBrowser.contentDocument.querySelector("ai-window");
-  const newChatBtn = aiWindow.shadowRoot.querySelector(".new-chat-icon-button");
-  newChatBtn.click();
 }
 
 /**
@@ -802,178 +837,99 @@ async function openTabContextMenuAndClickTabByLabel(sidebarBrowser, label) {
   });
 }
 
-async function getSmartbarContextChipLabels(browser, expectedUrl) {
-  await TestUtils.waitForCondition(
-    () => browser.contentDocument?.querySelector("ai-window:defined"),
-    "Sidebar ai-window should be loaded"
-  );
-
-  return SpecialPowers.spawn(browser, [expectedUrl], async url => {
-    const aiWindowElement = await ContentTaskUtils.waitForCondition(
-      () => content.document.querySelector("ai-window"),
-      "Wait for ai-window to be rendered"
-    );
-    const smartbar = await ContentTaskUtils.waitForCondition(
-      () => aiWindowElement.shadowRoot?.querySelector("#ai-window-smartbar"),
-      "Wait for Smartbar to be rendered"
-    );
-    const chipContainer = await ContentTaskUtils.waitForCondition(
-      () => smartbar.querySelector(".smartbar-context-chips-header"),
-      "Wait for chip container to be rendered"
-    );
-
-    if (url) {
-      await ContentTaskUtils.waitForCondition(
-        () =>
-          Array.isArray(chipContainer.websites) &&
-          chipContainer.websites.some(site => site.url.includes(url)),
-        `Wait for chip with URL containing "${url}"`
-      );
-    } else {
-      await ContentTaskUtils.waitForCondition(
-        () =>
-          Array.isArray(chipContainer.websites) &&
-          chipContainer.websites.length,
-        "Wait for at least one chip"
-      );
-    }
-
-    const chips = chipContainer.shadowRoot.querySelectorAll("ai-website-chip");
-    const chipLabels = Array.from(chips).map(
-      chip => chip.shadowRoot?.querySelector(".chip-label")?.textContent ?? ""
-    );
-
-    return chipLabels;
-  });
-}
-
 /**
  * Submits the current smartbar input.
  *
  * @param {MozBrowser} browser - The browser element
  * @param {object} [options] - Options for submission
  * @param {boolean} [options.useButton=false] - If true, submit via CTA button
+ * @param {?string} [options.action="chat"] - The action to pick from the CTA
+ *   menu first, so the intent guess can't turn the submit into another one,
+ *   such as a search. Null keeps the current action, either the guess or an
+ *   earlier pick. No pick is made while the CTA shows stop.
  */
-async function submitSmartbar(browser, { useButton = false } = {}) {
-  await SpecialPowers.spawn(browser, [useButton], async clickButton => {
-    const aiWindow = content.document.querySelector("ai-window");
-    await ContentTaskUtils.waitForMutationCondition(
-      aiWindow.shadowRoot,
-      { childList: true, subtree: true },
-      () => aiWindow.shadowRoot.querySelector("#ai-window-smartbar")
-    );
-    const smartbar = aiWindow.shadowRoot.querySelector("#ai-window-smartbar");
-    if (clickButton) {
-      const inputCta = smartbar.querySelector("input-cta");
-      const mozButton = inputCta.shadowRoot.querySelector("moz-button");
-      const button = mozButton.shadowRoot.querySelector("button");
-      button.click();
-    } else {
-      const inputCta = smartbar.querySelector("input-cta");
-      await ContentTaskUtils.waitForCondition(
-        () => inputCta.getAttribute("action") !== "stop",
-        "Wait for generation to complete before submitting via Enter"
+async function submitSmartbar(
+  browser,
+  { useButton = false, action = "chat" } = {}
+) {
+  await SpecialPowers.spawn(
+    browser,
+    [useButton, action],
+    async (clickButton, pickedAction) => {
+      const aiWindow = content.document.querySelector("ai-window");
+      await ContentTaskUtils.waitForMutationCondition(
+        aiWindow.shadowRoot,
+        { childList: true, subtree: true },
+        () => aiWindow.shadowRoot.querySelector("#ai-window-smartbar")
       );
-      const inputField = smartbar.inputField;
-      inputField.focus();
-      EventUtils.synthesizeKey("KEY_Enter", {}, content);
+      const smartbar = aiWindow.shadowRoot.querySelector("#ai-window-smartbar");
+      const inputCta = smartbar.querySelector("input-cta");
+      if (!clickButton) {
+        await ContentTaskUtils.waitForCondition(
+          () => inputCta.getAttribute("action") !== "stop",
+          "Wait for generation to complete before submitting via Enter"
+        );
+      }
+      const shownAction = inputCta.getAttribute("action");
+      if (pickedAction && shownAction && shownAction != "stop") {
+        inputCta.shadowRoot
+          .querySelector(`panel-item[icon="${pickedAction}"]`)
+          .click();
+      }
+      if (clickButton) {
+        const mozButton = inputCta.shadowRoot.querySelector("moz-button");
+        const button = mozButton.shadowRoot.querySelector("button");
+        button.click();
+      } else {
+        const inputField = smartbar.inputField;
+        inputField.focus();
+        EventUtils.synthesizeKey("KEY_Enter", {}, content);
+      }
     }
-  });
+  );
 }
 
 /**
- * Select an explicit action from the smartbar CTA dropdown menu.
+ * Chat turn that includes a get_open_tabs tool call:
+ * Returns the tool result message.
  *
- * @param {MozBrowser} browser - The browser element
- * @param {SmartbarAction} action - The action to select
+ * @param {object} options
+ * @param {MockEngineManager} options.mockEngineManager
+ * @param {ChatConversation} options.conversation
+ * @param {string} options.callId
  */
-async function selectExplicitSmartbarAction(browser, action) {
-  await SpecialPowers.spawn(browser, [action], async actionType => {
-    const aiWindow = content.document.querySelector("ai-window");
-    await ContentTaskUtils.waitForMutationCondition(
-      aiWindow.shadowRoot,
-      { childList: true, subtree: true },
-      () => aiWindow.shadowRoot.querySelector("#ai-window-smartbar")
-    );
-    const smartbar = aiWindow.shadowRoot.querySelector("#ai-window-smartbar");
-    const inputCta = smartbar.querySelector("input-cta");
-    const mozButton = inputCta.shadowRoot.querySelector("moz-button");
-
-    await ContentTaskUtils.waitForMutationCondition(
-      mozButton.shadowRoot,
-      { childList: true, subtree: true },
-      () => mozButton.shadowRoot.querySelector("#chevron-button")
-    );
-    const chevronButton = mozButton.shadowRoot.querySelector("#chevron-button");
-    const panelList = inputCta.shadowRoot.querySelector("panel-list");
-    const shownPromise = ContentTaskUtils.waitForEvent(panelList, "shown");
-    chevronButton.click();
-    await shownPromise;
-
-    const actionItem = panelList.querySelector(
-      `panel-item[icon="${actionType}"]`
-    );
-    actionItem.click();
+async function triggerGetOpenTabsToolCall({
+  mockEngineManager,
+  conversation,
+  callId,
+}) {
+  await mockEngineManager.respondTo({
+    purpose: "chat",
+    response: {
+      text: "",
+      tokens: null,
+      isPrompt: false,
+      toolCalls: [
+        {
+          id: callId,
+          function: { name: GET_OPEN_TABS, arguments: "{}" },
+        },
+      ],
+    },
   });
-}
 
-/**
- * Select the first search engine from the smartbar CTA "Search with…" submenu.
- *
- * @param {MozBrowser} browser - The browser element
- */
-async function selectSmartbarSearchEngine(browser) {
-  const inputCta = BrowserTestUtils.querySelectorDeep(
-    browser.contentDocument,
-    "input-cta"
+  return TestUtils.waitForCondition(
+    () =>
+      conversation.messages.find(
+        m => m.role === MESSAGE_ROLE.TOOL && m.content.name === GET_OPEN_TABS
+      ),
+    "A result for get_open_tabs should be returned in the conversation."
   );
-  const mozButton = BrowserTestUtils.querySelectorDeep(inputCta, "moz-button");
-
-  const chevronButton = await TestUtils.waitForCondition(() =>
-    mozButton.shadowRoot.querySelector("#chevron-button")
-  );
-  const [mainPanel, searchSubpanel] =
-    inputCta.shadowRoot.querySelectorAll("panel-list");
-
-  const mainShown = BrowserTestUtils.waitForEvent(mainPanel, "shown");
-  chevronButton.click();
-  await mainShown;
-
-  const subpanelShown = BrowserTestUtils.waitForEvent(searchSubpanel, "shown");
-  mainPanel.querySelector('panel-item[icon="search-with"]').click();
-  await subpanelShown;
-
-  const engineItem = await TestUtils.waitForCondition(() =>
-    searchSubpanel.querySelector('panel-item[icon="engine"]')
-  );
-  engineItem.click();
-}
-
-/**
- * Wait for the smartbar action to be set.
- *
- * @param {MozBrowser} browser - The browser element
- * @param {string} expectedAction - The expected action value
- */
-async function waitForSmartbarAction(browser, expectedAction) {
-  await SpecialPowers.spawn(browser, [expectedAction], async action => {
-    const aiWindow = content.document.querySelector("ai-window");
-    await ContentTaskUtils.waitForMutationCondition(
-      aiWindow.shadowRoot,
-      { childList: true, subtree: true },
-      () => aiWindow.shadowRoot.querySelector("#ai-window-smartbar")
-    );
-    const smartbar = aiWindow.shadowRoot.querySelector("#ai-window-smartbar");
-    await ContentTaskUtils.waitForCondition(
-      () => smartbar.smartbarAction === action,
-      `Wait for smartbar action to be "${action}"`
-    );
-  });
 }
 
 /**
  * Stub the smartbar's load path to prevent navigation. The load funnels through
- * the private #loadURL into controller.loadURL, so the controller is the seam.
+ * the private #loadURL into the parent controller's loadURL, which is the seam.
  *
  * @param {MozBrowser} browser - The browser element
  * @param {object} [options] - Options for the stub
@@ -991,13 +947,13 @@ async function stubLoadURL(browser, { captureURL = false } = {}) {
     if (capture) {
       content._stubLoadURLCalled = false;
       content._stubLoadedURL = null;
-      smartbar.controller.loadURL = ({ loadRequest }) => {
+      smartbar.parentController.loadURL = ({ loadRequest }) => {
         content._stubLoadURLCalled = true;
         content._stubLoadedURL = loadRequest.urlLoad?.url ?? null;
         return {};
       };
     } else {
-      smartbar.controller.loadURL = () => ({});
+      smartbar.parentController.loadURL = () => ({});
     }
   });
 }
@@ -1032,7 +988,7 @@ async function stubOpenSERP(browser) {
     content._stubOpenSERPCalled = false;
     content._stubOpenSERPTerms = null;
     content._stubOpenSERPEngine = null;
-    smartbar.controller.openSERP = (engineId, searchTerms) => {
+    smartbar.parentController.openSERP = (engineId, searchTerms) => {
       content._stubOpenSERPCalled = true;
       content._stubOpenSERPTerms = searchTerms;
       content._stubOpenSERPEngine = engineId;
@@ -1100,7 +1056,15 @@ async function typeInSmartbar(browser, text) {
       "Wait for smartbar to receive focus"
     );
     info("typeInSmartbar: focus received, sending string");
+    // The editor applies typed text from a mutation observer after sendString
+    // returns, so wait for its input event before reading
+    // lastQueryContextPromise.
+    const textApplied = ContentTaskUtils.waitForEvent(
+      smartbar.inputField,
+      "input"
+    );
     EventUtils.sendString(searchText, content);
+    await textApplied;
     info("typeInSmartbar: string sent, awaiting lastQueryContextPromise");
     await smartbar.lastQueryContextPromise;
     info("typeInSmartbar: query complete");
@@ -1163,34 +1127,41 @@ async function promiseSmartbarSuggestionsClose(browser) {
 }
 
 /**
- * Asserts the Smartbar suggestions view position and visibility.
+ * Switches the app locale to a mock locale that copies the en-US
+ * preview/aiWindow.ftl, with the /watch command keywords replaced. Keywords
+ * are cached per locale, so use a different locale for each keyword list.
  *
- * @param {MozBrowser} browser - The browser element
- * @param {boolean} shouldBeVisible - Whether the suggestions view should be visible
- * @param {string} expectedPosition - The expected position
+ * @param {string} locale - Mock app locale, e.g. "fr"
+ * @param {string} keywords - Value of smartbar-command-watch-keywords
+ * @returns {Promise<Function>} Restores the original locales and sources
  */
-async function assertSmartbarSuggestionsVisible(
-  browser,
-  shouldBeVisible,
-  expectedPosition = "bottom"
-) {
-  const aiWindowElement =
-    browser.contentWindow.document.querySelector("ai-window");
-  const smartbarElement = aiWindowElement.shadowRoot.querySelector(
-    "#ai-window-smartbar"
+async function useLocalizedWatchKeywords(locale, keywords) {
+  const response = await fetch(
+    "resource://app/localization/en-US/preview/aiWindow.ftl"
   );
-  const urlbarView = smartbarElement.querySelector(".urlbarView");
+  const source = (await response.text()).replace(
+    /^smartbar-command-watch-keywords = .*$/m,
+    `smartbar-command-watch-keywords = ${keywords}`
+  );
+  const sourceName = "test-agent-command-keywords";
+  L10nRegistry.getInstance().registerSources([
+    L10nFileSource.createMock(
+      sourceName,
+      "app",
+      [locale],
+      "/localization/{locale}/",
+      [{ path: `/localization/${locale}/preview/aiWindow.ftl`, source }]
+    ),
+  ]);
+  const { availableLocales, requestedLocales } = Services.locale;
+  Services.locale.availableLocales = [locale, "en-US"];
+  Services.locale.requestedLocales = [locale];
 
-  Assert.equal(
-    BrowserTestUtils.isVisible(urlbarView),
-    shouldBeVisible,
-    `Suggestions view element should be visible: ${shouldBeVisible}`
-  );
-  Assert.equal(
-    smartbarElement.getAttribute("suggestions-position"),
-    expectedPosition,
-    `Suggestions position should be: ${expectedPosition}`
-  );
+  return () => {
+    Services.locale.requestedLocales = requestedLocales;
+    Services.locale.availableLocales = availableLocales;
+    L10nRegistry.getInstance().removeSources([sourceName]);
+  };
 }
 
 /**
@@ -1262,10 +1233,10 @@ async function waitForMentionInserted(browser) {
     await ContentTaskUtils.waitForMutationCondition(
       editor.shadowRoot,
       { childList: true, subtree: true },
-      () => editor.shadowRoot.querySelector("ai-website-chip") !== null
+      () => editor.shadowRoot.querySelector("smartwindow-chip") !== null
     );
 
-    return !!editor.shadowRoot.querySelector("ai-website-chip");
+    return !!editor.shadowRoot.querySelector("smartwindow-chip");
   });
 }
 
@@ -1303,23 +1274,6 @@ async function insertInlineMention(browser) {
 }
 
 /**
- * Return inline @mention data from the editor's mentions plugin.
- *
- * @param {MozBrowser} browser - The browser element
- * @returns {Promise<Array<{type: string, id: string, label: string}>>}
- */
-async function getEditorInlineMentions(browser) {
-  return SpecialPowers.spawn(browser, [], async () => {
-    const aiWindowElement = content.document.querySelector("ai-window");
-    const smartbar = aiWindowElement.shadowRoot.querySelector(
-      "#ai-window-smartbar"
-    );
-    const editor = smartbar.querySelector("moz-multiline-editor");
-    return editor.getAllMentions();
-  });
-}
-
-/**
  * Get the context chips from the smartbar header.
  *
  * @param {MozBrowser} browser - The browser element
@@ -1334,29 +1288,32 @@ async function getSmartbarContextChips(browser) {
     const chipContainer = smartbar.querySelector(
       ".smartbar-context-chips-header"
     );
-    return chipContainer.websites.map(w => ({ url: w.url, label: w.label }));
+    return chipContainer.websites.map(
+      ({ type, url, groupId, label, color }) => ({
+        type,
+        url,
+        groupId,
+        label,
+        color,
+      })
+    );
   });
 }
 
 /**
- * Gets the smartbar model select data.
+ * Opens tabs with the passed URLs and groups them.
  *
- * @param {MozBrowser} browser - The browser element
- * @returns {Promise<object>} Returns model select data
+ * @param {Window} win - The browser window
+ * @param {string[]} urls - URL per tab of the new group
+ * @param {object} group - Tab group options
+ * @returns {Promise<MozTabbrowserTabGroup>} The new tab group
  */
-async function getSmartbarModelSelectData(browser) {
-  return SpecialPowers.spawn(browser, [], async () => {
-    const aiWindowElement = content.document.querySelector("ai-window");
-    const smartbar = aiWindowElement.shadowRoot.querySelector(
-      "#ai-window-smartbar"
-    );
-    const modelSelect = smartbar.querySelector("input-model-select");
-
-    return {
-      availableModels: modelSelect.availableModels,
-      selectedModelId: aiWindowElement.selectedModelId,
-    };
-  });
+async function addTabsInNewGroup(win, urls, group) {
+  const tabs = urls.map(url => BrowserTestUtils.addTab(win.gBrowser, url));
+  await Promise.all(
+    tabs.map(tab => BrowserTestUtils.browserLoaded(tab.linkedBrowser))
+  );
+  return win.gBrowser.addTabGroup(tabs, group);
 }
 
 /**
@@ -1373,16 +1330,17 @@ async function switchSmartbarModel(browser, modelChoiceId) {
     );
     const modelSelect = smartbar.querySelector("input-model-select");
     const triggerButton = modelSelect.shadowRoot.querySelector("moz-button");
-    triggerButton.click();
-
     const panelList = modelSelect.shadowRoot.querySelector("panel-list");
-    await ContentTaskUtils.waitForMutationCondition(
-      panelList,
-      { attributes: true },
-      () => panelList.hasAttribute("open")
-    );
+    const shown = ContentTaskUtils.waitForEvent(panelList, "shown");
+    triggerButton.click();
+    await shown;
 
-    const modelKeys = Object.keys(modelSelect.availableModels);
+    const { getModelDisplayOrder } = ChromeUtils.importESModule(
+      "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs"
+    );
+    const modelKeys = ["0", ...getModelDisplayOrder()].filter(
+      id => id in modelSelect.availableModels
+    );
     const index = modelKeys.indexOf(choiceId);
     if (index === -1) {
       throw new Error(`Model choice "${choiceId}" not available`);
@@ -1434,33 +1392,58 @@ async function getSidebarChatMessages(sidebarBrowser) {
 }
 
 /**
+ * Seeds the chat with a user message and an assistant reply carrying tool UI
+ * data, as if the model had responded with tool information.
+ *
+ * @param {MozBrowser} aichatBrowser - The aichat browser element
+ * @param {object} toolUIData - The conversation to show
+ * @param {string} toolUIData.userMessage - Body of the user message
+ * @param {string} toolUIData.assistantMessage - Body of the assistant reply
+ * @param {string} toolUIData.messageId - ID of the assistant reply
+ * @param {object} toolUIData.toolUIData - Tool UI data the reply carries
+ */
+async function setupConversationWithToolUI(aichatBrowser, toolUIData) {
+  await SpecialPowers.spawn(aichatBrowser, [toolUIData], async data => {
+    const chatContent = await ContentTaskUtils.waitForCondition(
+      () => content.document.querySelector("ai-chat-content"),
+      "Wait for ai-chat-content element"
+    );
+
+    const chatContentJS = chatContent.wrappedJSObject || chatContent;
+    await chatContent.updateComplete;
+
+    // Simulate receiving tool UI data from the LLM
+    // This represents the state after the LLM has responded with tool information
+    const messages = [
+      {
+        role: "user",
+        body: data.userMessage,
+        ordinal: 0,
+        convId: "test-conv",
+      },
+      {
+        role: "assistant",
+        body: data.assistantMessage,
+        ordinal: 1,
+        convId: "test-conv",
+        messageId: data.messageId,
+        appliedMemories: [],
+        isLastChunk: true,
+        toolUIData: data.toolUIData,
+      },
+    ];
+
+    chatContentJS.conversationState = Cu.cloneInto(messages, content);
+    await chatContent.updateComplete;
+  });
+}
+
+/**
  * Default bound for the render waits below. Generous enough to never false-fail
  * behind the mock LLM round-trip, but a fraction of the harness timeout so a
  * genuine stall fails fast with a clear message rather than hanging.
  */
 const RENDER_TIMEOUT_MS = 15000;
-
-/**
- * Resolves the #aichat-browser frame for the AI Window hosted in the given
- * browser. By the time the post-response helpers below run, both ai-window and
- * #aichat-browser already exist, so the check resolves immediately; the bound
- * just guarantees a fast, clear failure if they ever don't.
- *
- * @param {MozBrowser} browser - The browser hosting the AI Window
- *
- * @returns {Promise<MozBrowser>} The #aichat-browser frame
- */
-function getAIChatBrowser(browser) {
-  return BrowserTestUtils.waitForMutationCondition(
-    browser.contentDocument.documentElement,
-    { childList: true, subtree: true },
-    () =>
-      browser.contentDocument
-        ?.querySelector("ai-window")
-        ?.shadowRoot?.querySelector("#aichat-browser"),
-    { msg: "ai-window #aichat-browser", timeout: RENDER_TIMEOUT_MS }
-  );
-}
 
 /**
  * Runs a SpecialPowers.spawn task bounded by a timeout. The content task can use
@@ -1498,480 +1481,4 @@ function spawnBounded(
     );
   });
   return Promise.race([spawned, timeout]).finally(() => clearTimeout(timer));
-}
-
-/**
- * Checks for presence of a selector within the chat messages, either at a
- * specific message element or in any message element
- *
- * @param {MozBrowser} browser - browser that the messages are in
- * @param {string} selector - The selector to look for
- * @param {number} [nthElement] - Which message index to check for the selector,
- *                                defaults to last item
- *
- * @returns {boolean} Whether the selector was found
- */
-async function checkForElementInChatMessage(
-  browser,
-  selector,
-  nthElement = -1
-) {
-  const aiChatBrowser = await getAIChatBrowser(browser);
-
-  return spawnBounded(
-    aiChatBrowser,
-    [selector, nthElement],
-    async (sel, nthEl) => {
-      await ContentTaskUtils.waitForMutationCondition(
-        content.document.documentElement,
-        { childList: true, subtree: true },
-        () => content.document.querySelector("ai-chat-content")
-      );
-      const contentEl = content.document.querySelector("ai-chat-content");
-
-      await ContentTaskUtils.waitForMutationCondition(
-        contentEl.shadowRoot,
-        { childList: true, subtree: true },
-        () => {
-          const messages = Array.from(
-            contentEl.shadowRoot.querySelectorAll("ai-chat-message")
-          );
-          const message = messages.at(nthEl);
-          return message && ContentTaskUtils.querySelectorDeep(message, sel);
-        }
-      );
-
-      const messages = Array.from(
-        contentEl.shadowRoot.querySelectorAll("ai-chat-message")
-      );
-      return !!ContentTaskUtils.querySelectorDeep(messages.at(nthEl), sel);
-    },
-    `${selector} in chat message ${nthElement}`
-  );
-}
-
-async function checkForNumberOfElementsInChatMessage(
-  browser,
-  selector,
-  amount,
-  nthElement = -1
-) {
-  const aiChatBrowser = await getAIChatBrowser(browser);
-
-  return spawnBounded(
-    aiChatBrowser,
-    [selector, nthElement, amount],
-    async (sel, nthEl, amt) => {
-      await ContentTaskUtils.waitForMutationCondition(
-        content.document.documentElement,
-        { childList: true, subtree: true },
-        () => content.document.querySelector("ai-chat-content")
-      );
-      const contentEl = content.document.querySelector("ai-chat-content");
-
-      await ContentTaskUtils.waitForMutationCondition(
-        contentEl.shadowRoot,
-        { childList: true, subtree: true },
-        () => {
-          const messages = Array.from(
-            contentEl.shadowRoot.querySelectorAll("ai-chat-message")
-          );
-          const message = messages.at(nthEl);
-          return (
-            message &&
-            ContentTaskUtils.querySelectorDeep(message, "ai-chat-grid")
-          );
-        }
-      );
-
-      const messages = Array.from(
-        contentEl.shadowRoot.querySelectorAll("ai-chat-message")
-      );
-      const aiChatGrid = ContentTaskUtils.querySelectorDeep(
-        messages.at(nthEl),
-        "ai-chat-grid"
-      );
-
-      // The counted children render asynchronously inside the grid's own shadow
-      // root, so observe there.
-      await ContentTaskUtils.waitForMutationCondition(
-        aiChatGrid.shadowRoot,
-        { childList: true, subtree: true },
-        () =>
-          ContentTaskUtils.querySelectorDeep(aiChatGrid, sel)?.children
-            .length === amt
-      );
-
-      return true;
-    },
-    `${amount} ${selector} in chat message ${nthElement}`
-  );
-}
-
-/**
- * Mock OpenAI server helpers
- */
-
-const { HttpServer } = ChromeUtils.importESModule(
-  "resource://testing-common/httpd.sys.mjs"
-);
-
-function readRequestBody(request) {
-  const stream = request.bodyInputStream;
-  const available = stream.available();
-  return NetUtil.readInputStreamToString(stream, available, {
-    charset: "UTF-8",
-  });
-}
-
-/**
- * @typedef {object} MockToolCall
- * @property {string} name - The tool function name (e.g. "run_search",
- *   "get_page_content").
- * @property {string} [args] - JSON-encoded arguments for the tool call.
- *   Defaults to "{}".
- */
-
-/**
- * @typedef {object} MockOpenAIServerOptions
- * @property {string[]} [streamChunks] - Array of content strings sent as
- *   individual SSE chunks in the streaming response. Defaults to
- *   ["Hello from mock."].
- * @property {MockToolCall|null} [toolCall] - When non-null, the first
- *   streaming request that includes tools will respond with this tool call
- *   instead of text content. A subsequent request containing the tool result
- *   will receive followupChunks as the response. Defaults to null.
- * @property {string[]} [followupChunks] - Content chunks sent in the
- *   streaming response after a tool result is received. Only used when
- *   toolCall is set. Defaults to ["Tool complete."].
- * @property {Function} [onRequest] - Callback invoked with the parsed
- *   request body for every request to /v1/chat/completions.
- */
-
-/**
- * Starts a local HTTP server that mimics the OpenAI chat completions API.
- *
- * Handles both streaming (SSE) and non-streaming (JSON) requests to
- * /v1/chat/completions. When toolCall is configured, the server simulates
- * a tool-use round-trip: the first request returns the tool call, and the
- * follow-up request (containing the tool result) returns followupChunks.
- *
- * @deprecated - Please use MockEngineManager in AIWindowTestUtils.sys.mjs unless
- * a test is explicitly needing to test the network layer of the OpenAI chat protocol.
- *   TODO (Bug 2045844): Remove and replace existing usages across test files.
- * @param {MockOpenAIServerOptions} [options]
- * @returns {{ server: HttpServer, port: number }} The running server and
- *   its port number.
- */
-function startMockOpenAI({
-  streamChunks = ["Hello from mock."],
-  streamChunkDelayMs = 0,
-  toolCall = null,
-  followupChunks = ["Tool complete."],
-  onRequest,
-} = {}) {
-  const server = new HttpServer();
-
-  server.registerPathHandler("/v1/chat/completions", (request, response) => {
-    let bodyText = "";
-    if (request.method === "POST") {
-      try {
-        bodyText = readRequestBody(request);
-      } catch (_) {}
-    }
-
-    let body;
-    try {
-      body = JSON.parse(bodyText || "{}");
-    } catch (_) {
-      body = {};
-    }
-
-    onRequest?.(body);
-
-    const wantsStream = !!body.stream;
-    const tools = Array.isArray(body.tools) ? body.tools : [];
-    const askedForTools = tools.length;
-    const messages = Array.isArray(body.messages) ? body.messages : [];
-    const hasToolResult = messages.some(m => m && m.role === "tool");
-    const timestamp = Math.floor(Date.now() / 1000);
-
-    const startSSE = () => {
-      response.setStatusLine(request.httpVersion, 200, "OK");
-      response.setHeader(
-        "Content-Type",
-        "text/event-stream; charset=utf-8",
-        false
-      );
-      response.setHeader("Cache-Control", "no-cache", false);
-      response.setHeader("Access-Control-Allow-Origin", "*", false);
-      response.processAsync();
-    };
-
-    const sendSSE = obj => {
-      // Encode data so special §followup:§-type tokens preserves utf-8
-      response.write(
-        Array.from(
-          new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`),
-          b => String.fromCharCode(b)
-        ).join("")
-      );
-    };
-
-    if (wantsStream && toolCall && askedForTools && !hasToolResult) {
-      startSSE();
-
-      sendSSE({
-        id: "chatcmpl-aiwindow-stream-tool-1",
-        object: "chat.completion.chunk",
-        created: timestamp,
-        model: "aiwindow-mock",
-        choices: [
-          {
-            index: 0,
-            delta: {
-              content: "",
-              tool_calls: [
-                {
-                  index: 0,
-                  id: "call_1",
-                  type: "function",
-                  function: {
-                    name: toolCall.name,
-                    arguments: toolCall.args ?? "{}",
-                  },
-                },
-              ],
-            },
-            finish_reason: null,
-          },
-        ],
-      });
-
-      sendSSE({
-        id: "chatcmpl-aiwindow-stream-tool-2",
-        object: "chat.completion.chunk",
-        created: timestamp,
-        model: "aiwindow-mock",
-        choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-      });
-
-      response.write("data: [DONE]\n\n");
-      response.finish();
-      return;
-    }
-
-    if (wantsStream && toolCall && askedForTools && hasToolResult) {
-      startSSE();
-
-      followupChunks.forEach((chunk, index) => {
-        sendSSE({
-          id: `chatcmpl-aiwindow-stream-tool-followup-${index}`,
-          object: "chat.completion.chunk",
-          created: timestamp,
-          model: "aiwindow-mock",
-          choices: [
-            {
-              index: 0,
-              delta: { content: chunk },
-              finish_reason:
-                index === followupChunks.length - 1 ? "stop" : null,
-            },
-          ],
-        });
-      });
-
-      response.write("data: [DONE]\n\n");
-      response.finish();
-      return;
-    }
-
-    if (wantsStream) {
-      startSSE();
-
-      (async () => {
-        for (const [index, chunk] of streamChunks.entries()) {
-          if (streamChunkDelayMs) {
-            await new Promise(resolve =>
-              setTimeout(resolve, streamChunkDelayMs)
-            );
-          }
-          sendSSE({
-            id: `chatcmpl-aiwindow-stream-${index}`,
-            object: "chat.completion.chunk",
-            created: timestamp,
-            model: "aiwindow-mock",
-            choices: [
-              {
-                index: 0,
-                delta: { content: chunk },
-                finish_reason:
-                  index === streamChunks.length - 1 ? "stop" : null,
-              },
-            ],
-          });
-        }
-
-        response.write("data: [DONE]\n\n");
-        response.finish();
-      })();
-      return;
-    }
-
-    // Non-streaming fallback for conversation starters, title generation, etc.
-    response.setStatusLine(request.httpVersion, 200, "OK");
-    response.setHeader("Content-Type", "application/json", false);
-    response.write(
-      JSON.stringify({
-        id: "chatcmpl-aiwindow-non-stream",
-        object: "chat.completion",
-        created: timestamp,
-        model: "aiwindow-mock",
-        choices: [
-          {
-            index: 0,
-            message: { role: "assistant", content: "Mock response" },
-            finish_reason: "stop",
-          },
-        ],
-      })
-    );
-  });
-
-  server.start(-1);
-  return { server, port: server.identity.primaryPort };
-}
-
-/**
- * Stops a running mock OpenAI server.
- *
- * @param {HttpServer} server - The server instance returned by startMockOpenAI.
- * @returns {Promise<void>} Resolves when the server has fully stopped.
- */
-function stopMockOpenAI(server) {
-  return new Promise(resolve => server.stop(resolve));
-}
-
-/**
- * Retrieves the context chip labels from a user message rendered in the
- * ai-chat-content area. Waits for the aichat-browser, chat content, and
- * chips to be available before reading labels.
- *
- * @param {MozBrowser} sidebarBrowser - The sidebar browser element
- *   (e.g. win.document.getElementById("ai-window-browser"))
- * @param {number} [messageIndex=0] - Zero-based index selecting which user
- *   message to read chips from (0 = first user message, 1 = second, etc.)
- * @returns {Promise<string[]>} Array of chip label strings from the
- *   website-chip-container in the selected user message
- */
-async function getUserMessageChipLabels(sidebarBrowser, messageIndex = 0) {
-  await TestUtils.waitForCondition(
-    () => sidebarBrowser.contentDocument?.querySelector("ai-window:defined"),
-    "Sidebar ai-window should be loaded"
-  );
-
-  const aiWindowEl = sidebarBrowser.contentDocument.querySelector("ai-window");
-  const aichatBrowser = await TestUtils.waitForCondition(
-    () => aiWindowEl.shadowRoot?.querySelector("#aichat-browser"),
-    "Wait for aichat-browser"
-  );
-
-  return SpecialPowers.spawn(aichatBrowser, [messageIndex], async msgIndex => {
-    const chatContent = await ContentTaskUtils.waitForCondition(
-      () => content.document.querySelector("ai-chat-content"),
-      "Wait for ai-chat-content"
-    );
-
-    const containers = await ContentTaskUtils.waitForCondition(() => {
-      const found = chatContent.shadowRoot.querySelectorAll(
-        ".chat-bubble-user website-chip-container"
-      );
-      return found.length > msgIndex ? found : null;
-    }, `Wait for user message at index ${msgIndex}`);
-
-    const chipContainer = containers[msgIndex];
-
-    const chips = await ContentTaskUtils.waitForCondition(() => {
-      const found =
-        chipContainer.shadowRoot.querySelectorAll("ai-website-chip");
-      return found.length ? found : null;
-    }, "Wait for context chips to render");
-
-    return Array.from(chips).map(
-      chip => chip.shadowRoot?.querySelector(".chip-label")?.textContent ?? ""
-    );
-  });
-}
-
-/**
- * Convenience wrapper that starts a mock OpenAI server, pushes the endpoint
- * pref, stubs getFxAccountToken, runs a task, then tears everything down.
- *
- * Consider using stubEngineNetworkBoundaries instead for new tests — it
- * additionally stubs openAIEngine.build to prevent leaked-window issues from
- * background async operations, and its setup/restore pattern fits
- * beforeEach/afterEach without requiring a callback wrapper.
- *
- * @param {MockOpenAIServerOptions} serverOptions - Options for the mock server.
- * @param {Function} task - Async callback receiving { port }.
- */
-async function withServer(serverOptions, task) {
-  const { server, port } = startMockOpenAI(serverOptions);
-  await SpecialPowers.pushPrefEnv({
-    set: [
-      ["browser.smartwindow.endpoint", `http://localhost:${port}/v1`],
-      ["browser.smartwindow.customEndpoint", `http://localhost:${port}/v1`],
-    ],
-  });
-
-  const getFxAccountTokenStub = sinon
-    .stub(openAIEngine, "getFxAccountToken")
-    .resolves("mock-fxa-token");
-
-  try {
-    await task({ port });
-  } finally {
-    getFxAccountTokenStub.restore();
-    await SpecialPowers.popPrefEnv();
-    await stopMockOpenAI(server);
-  }
-}
-
-/**
- * Waits for ai-window, then its shadowRoot, then the loaded #aichat-browser.
- *
- * @param {object} browser - The chrome browser element hosting ai-window
- * @returns {Promise<object>} The aichat browser element
- */
-async function getAichatBrowser(browser) {
-  const aiWindowEl = await TestUtils.waitForCondition(
-    () => browser.contentDocument?.querySelector("ai-window"),
-    "Wait for ai-window element to exist"
-  );
-
-  await TestUtils.waitForCondition(
-    () => aiWindowEl.shadowRoot,
-    "Wait for ai-window shadowRoot to be ready"
-  );
-
-  const aichatBrowser = await TestUtils.waitForCondition(
-    () => aiWindowEl.shadowRoot.querySelector("#aichat-browser"),
-    "Wait for aichat-browser element"
-  );
-
-  if (aichatBrowser.currentURI?.spec !== "about:aichatcontent") {
-    await BrowserTestUtils.browserLoaded(
-      aichatBrowser,
-      false,
-      "about:aichatcontent"
-    );
-  }
-
-  Assert.equal(
-    aichatBrowser.currentURI.spec,
-    "about:aichatcontent",
-    "aichat-browser should be loaded with about:aichatcontent"
-  );
-
-  return aichatBrowser;
 }

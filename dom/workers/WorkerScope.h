@@ -323,6 +323,10 @@ class WorkerGlobalScope : public WorkerGlobalScopeBase {
                        PropertiesFile aFile, const nsCString& aMessageName,
                        const nsTArray<nsString>& aParams,
                        const mozilla::SourceLocation& aLocation) final;
+  void ReportToConsole(uint32_t aErrorFlags, const nsCString& aCategory,
+                       FluentResourceFile aFile, const nsCString& aL10nId,
+                       const nsTArray<intl::FluentArg>& aArgs,
+                       const mozilla::SourceLocation& aLocation) final;
 
   // WorkerGlobalScope WebIDL implementation
   WorkerGlobalScope* Self() { return this; }
@@ -415,12 +419,7 @@ class WorkerGlobalScope : public WorkerGlobalScopeBase {
 
   WebTaskScheduler* Scheduler();
   WebTaskScheduler* GetExistingScheduler() const;
-  void SetWebTaskSchedulingState(WebTaskSchedulingState* aState) override;
   bool HasScheduledNormalOrHighPriorityWebTasks() const override;
-
-  WebTaskSchedulingState* GetWebTaskSchedulingState() const override {
-    return mWebTaskSchedulingState;
-  }
 
   bool WindowInteractionAllowed() const;
 
@@ -456,7 +455,6 @@ class WorkerGlobalScope : public WorkerGlobalScopeBase {
   RefPtr<cache::CacheStorage> mCacheStorage;
   RefPtr<DebuggerNotificationManager> mDebuggerNotificationManager;
   RefPtr<WebTaskSchedulerWorker> mWebTaskScheduler;
-  RefPtr<WebTaskSchedulingState> mWebTaskSchedulingState;
   RefPtr<TrustedTypePolicyFactory> mTrustedTypePolicyFactory;
   uint32_t mWindowInteractionsAllowed = 0;
   bool mIsEligibleForMessaging{true};

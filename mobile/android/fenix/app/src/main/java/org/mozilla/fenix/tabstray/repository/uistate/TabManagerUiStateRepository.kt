@@ -38,6 +38,18 @@ interface TabManagerUiStateRepository {
 
     /** Records the user as having viewed the Tab Groups page. */
     suspend fun recordTabGroupsPageViewed(): Boolean
+
+    /** Records that the ungroup confirmation dialog should be skipped from now on. */
+    suspend fun setSkipUngroupConfirmation(): Boolean
+
+    /** Increments the number of times a user has seen the Tab Groups menu item. */
+    suspend fun incrementTabGroupMenuImpressionCount(): Boolean
+
+    /** Increments the number of times a user has seen the three dot menu highlight for Tab Groups. */
+    suspend fun incrementTabGroupToolbarMenuHighlightImpressionCount(): Boolean
+
+    /** Records that the Tab Groups menu item was used. */
+    suspend fun recordTabGroupMenuItemUsed(): Boolean
 }
 
 /**
@@ -78,6 +90,11 @@ internal constructor(
                     tabGroupOnboardingImpressionCount = preferences[tabGroupOnboardingImpressionCountKey] ?: 0,
                     hasUserEverHadOneTabGroup = preferences[hasUserEverHadOneTabGroupKey] ?: false,
                     hasViewedTabGroupsPage = preferences[hasViewedTabGroupsPageKey] ?: false,
+                    skipUngroupConfirmation = preferences[skipUngroupConfirmationKey] ?: false,
+                    tabGroupMenuImpressionCount = preferences[tabGroupMenuItemImpressionCountKey] ?: 0,
+                    tabGroupToolbarMenuHighlightImpressionCount =
+                        preferences[tabGroupToolbarHighlightMenuOpenCountKey] ?: 0,
+                    hasUserEverUsedTabGroupMenuItem = preferences[hasUserEverUsedTabGroupMenuItemKey] ?: false,
                 )
             }
             .stateIn(
@@ -103,6 +120,25 @@ internal constructor(
         preferences[hasViewedTabGroupsPageKey] = true
     }
 
+    override suspend fun setSkipUngroupConfirmation(): Boolean = updateDataStore { preferences ->
+        preferences[skipUngroupConfirmationKey] = true
+    }
+
+    override suspend fun incrementTabGroupMenuImpressionCount(): Boolean = updateDataStore { preferences ->
+        val currentImpressionCount = preferences[tabGroupMenuItemImpressionCountKey] ?: 0
+        preferences[tabGroupMenuItemImpressionCountKey] = currentImpressionCount + 1
+    }
+
+    override suspend fun recordTabGroupMenuItemUsed(): Boolean = updateDataStore { preferences ->
+        preferences[hasUserEverUsedTabGroupMenuItemKey] = true
+    }
+
+    override suspend fun incrementTabGroupToolbarMenuHighlightImpressionCount(): Boolean =
+        updateDataStore { preferences ->
+            val currentImpressionCount = preferences[tabGroupToolbarHighlightMenuOpenCountKey] ?: 0
+            preferences[tabGroupToolbarHighlightMenuOpenCountKey] = currentImpressionCount + 1
+        }
+
     @VisibleForTesting
     internal suspend fun initializeDataStore(initialUiState: PersistedUIState) {
         dataStore.editOrCatch(onError = {}) { preferences ->
@@ -110,6 +146,11 @@ internal constructor(
             preferences[tabGroupOnboardingImpressionCountKey] = initialUiState.tabGroupOnboardingImpressionCount
             preferences[hasUserEverHadOneTabGroupKey] = initialUiState.hasUserEverHadOneTabGroup
             preferences[hasViewedTabGroupsPageKey] = initialUiState.hasViewedTabGroupsPage
+            preferences[skipUngroupConfirmationKey] = initialUiState.skipUngroupConfirmation
+            preferences[tabGroupMenuItemImpressionCountKey] = initialUiState.tabGroupMenuImpressionCount
+            preferences[tabGroupToolbarHighlightMenuOpenCountKey] =
+                initialUiState.tabGroupToolbarMenuHighlightImpressionCount
+            preferences[hasUserEverUsedTabGroupMenuItemKey] = initialUiState.hasUserEverUsedTabGroupMenuItem
         }
     }
 

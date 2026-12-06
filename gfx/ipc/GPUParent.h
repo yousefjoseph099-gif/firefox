@@ -52,7 +52,7 @@ class GPUParent final : public PGPUParent {
                                    const DevicePrefs& devicePrefs,
                                    nsTArray<LayerTreeIdMapping>&& mappings,
                                    nsTArray<GfxInfoFeatureStatus>&& features,
-                                   uint32_t wrNamespace,
+                                   uint32_t wrNamespace, bool aDecodeVideo,
                                    InitResolver&& aInitResolver);
   mozilla::ipc::IPCResult RecvInitCompositorManager(
       Endpoint<PCompositorManagerParent>&& aEndpoint, uint32_t aNamespace);
@@ -69,9 +69,8 @@ class GPUParent final : public PGPUParent {
   mozilla::ipc::IPCResult RecvInitUiCompositorController(
       const LayersId& aRootLayerTreeId,
       Endpoint<PUiCompositorControllerParent>&& aEndpoint);
-  mozilla::ipc::IPCResult RecvInitAPZInputBridge(
-      const LayersId& aRootLayerTreeId,
-      Endpoint<PAPZInputBridgeParent>&& aEndpoint);
+  mozilla::ipc::IPCResult RecvInitAPZBridge(
+      const LayersId& aRootLayerTreeId, Endpoint<PAPZBridgeParent>&& aEndpoint);
   mozilla::ipc::IPCResult RecvInitProfiler(
       Endpoint<PProfilerChild>&& aEndpoint);
   mozilla::ipc::IPCResult RecvUpdateVar(const nsTArray<GfxVarUpdate>& var);
@@ -81,7 +80,8 @@ class GPUParent final : public PGPUParent {
       const BatteryInformation& aBatteryInfo);
   mozilla::ipc::IPCResult RecvNewContentCompositorManager(
       Endpoint<PCompositorManagerParent>&& aEndpoint,
-      const ContentParentId& aChildId, uint32_t aNamespace);
+      const ContentParentId& aChildId, uint32_t aNamespace,
+      uint32_t aContentBridgeNamespace);
   mozilla::ipc::IPCResult RecvNewContentImageBridge(
       Endpoint<PImageBridgeParent>&& aEndpoint, const ContentParentId& aChildId,
       uint32_t aNamespace);
@@ -128,6 +128,8 @@ class GPUParent final : public PGPUParent {
   ~GPUParent();
 
   const TimeStamp mLaunchTime;
+  // Whether content processes may decode or encode media in this process.
+  bool mDecodeVideo = true;
   RefPtr<VsyncBridgeParent> mVsyncBridge;
   RefPtr<ChildProfilerController> mProfilerController;
   ipc::AsyncBlockers mShutdownBlockers;

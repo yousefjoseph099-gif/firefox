@@ -37,6 +37,12 @@ static already_AddRefed<AddrInfo> merge_rrset(AddrInfo* rrto,
   return builder.Finish();
 }
 
+TRRQuery::TRRQuery(nsHostResolver* aHostResolver, nsHostRecord* aHostRecord)
+    : mHostResolver(aHostResolver),
+      mRecord(aHostRecord),
+      mTrrLock("TRRQuery.mTrrLock") {}
+TRRQuery::~TRRQuery() = default;
+
 void TRRQuery::Cancel(nsresult aStatus) {
   MutexAutoLock trrlock(mTrrLock);
   if (mTrrA) {
@@ -154,6 +160,8 @@ nsresult TRRQuery::DispatchByTypeLookup(TRR* pushedTRR) {
     rectype = TRRTYPE_TXT;
   } else if (mRecord->type == nsIDNSService::RESOLVE_TYPE_HTTPSSVC) {
     rectype = TRRTYPE_HTTPSSVC;
+  } else if (mRecord->type == nsIDNSService::RESOLVE_TYPE_SVCB) {
+    rectype = TRRTYPE_SVCB;
   } else if (pushedTRR) {
     rectype = pushedTRR->Type();
   } else {

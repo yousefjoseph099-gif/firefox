@@ -31,10 +31,13 @@ LANGPACK = $(PKG_LANGPACK_PATH)$(PKG_LANGPACK_BASENAME).xpi
 
 # Symbol package naming
 SYMBOL_FULL_ARCHIVE_BASENAME = $(PKG_BASENAME).crashreporter-symbols-full
+SYMBOL_GTEST_FULL_ARCHIVE_BASENAME = $(PKG_BASENAME).crashreporter-symbols-gtest-full
 SYMBOL_ARCHIVE_BASENAME = $(PKG_BASENAME).crashreporter-symbols
+SYMBOL_GTEST_ARCHIVE_BASENAME = $(PKG_BASENAME).crashreporter-symbols-gtest
 
 # Generated file package naming
 GENERATED_SOURCE_FILE_PACKAGE = $(PKG_BASENAME).generated-files.tar.gz
+RUST_ARTIFACT_HASHES_FILE = $(PKG_BASENAME).rust-artifacts.txt
 
 # Code coverage package naming
 CODE_COVERAGE_ARCHIVE_BASENAME = $(PKG_BASENAME).code-coverage-gcno

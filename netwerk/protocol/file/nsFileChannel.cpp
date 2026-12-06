@@ -342,7 +342,7 @@ static nsresult MakeWindowsDriveListingStream(nsIInputStream** aResult,
       break;
     }
     len = result;
-    buf = MakeUnique<WCHAR[]>(len);
+    buf = std::make_unique<WCHAR[]>(len);
   }
 
   nsCString listing;
@@ -391,6 +391,10 @@ nsresult nsFileChannel::OpenContentStream(bool async, nsIInputStream** result,
   nsCOMPtr<nsIFile> file;
   nsresult rv = GetFile(getter_AddRefs(file));
   if (NS_FAILED(rv)) return rv;
+
+  if (NS_IsProcFilePath(file)) {
+    return NS_ERROR_FILE_ACCESS_DENIED;
+  }
 
   nsCOMPtr<nsIFileProtocolHandler> fileHandler;
   rv = NS_GetFileProtocolHandler(getter_AddRefs(fileHandler));
@@ -572,7 +576,7 @@ nsresult nsFileChannel::MaybeSendFileOpenNotification() {
 
 /* static */
 nsresult nsFileChannel::DoNotifyFileChannelOpened(
-    const nsACString& aRemoteType,
+    const mozilla::dom::RemoteType& aRemoteType,
     const mozilla::net::FileChannelInfo& aFileChannelInfo) {
   nsCOMPtr<nsIObserverService> obsService = components::Observer::Service();
   if (!obsService) {

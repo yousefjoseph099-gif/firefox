@@ -5,11 +5,14 @@
 #ifndef mozilla_dom_WorkletFetchHandler_h
 #define mozilla_dom_WorkletFetchHandler_h
 
-#include "mozilla/dom/PromiseNativeHandler.h"
+#include "js/Modules.h"  // JS::ModuleType
+#include "mozilla/dom/Promise.h"
 #include "mozilla/dom/RequestBinding.h"  // RequestCredentials
+#include "mozilla/dom/SafeRefPtr.h"
 #include "nsIStreamLoader.h"
 
 namespace mozilla::dom {
+class InternalResponse;
 class Worklet;
 struct WorkletOptions;
 class WorkletScriptHandler;
@@ -31,14 +34,15 @@ class WorkletFetchHandler final : public nsISupports {
                                              ErrorResult& aRv);
 
   // Load a module script on main thread.
-  nsresult StartFetch(JSContext* aCx, nsIURI* aURI, nsIURI* aReferrer);
+  nsresult StartFetch(JSContext* aCx, nsIURI* aURI, nsIURI* aReferrer,
+                      JS::ModuleType aModuleType);
 
   void ExecutionFailed();
   void ExecutionFailed(JS::Handle<JS::Value> aError);
 
   void ExecutionSucceeded();
 
-  void HandleFetchFailed(nsIURI* aURI);
+  void HandleFetchFailed(nsIURI* aURI, JS::ModuleType aModuleType);
 
  private:
   WorkletFetchHandler(Worklet* aWorklet, Promise* aPromise,
@@ -71,7 +75,7 @@ class StartFetchRunnable final : public Runnable {
  public:
   StartFetchRunnable(
       const nsMainThreadPtrHandle<WorkletFetchHandler>& aHandlerRef,
-      nsIURI* aURI, nsIURI* aReferrer);
+      nsIURI* aURI, nsIURI* aReferrer, JS::ModuleType aModuleType);
   ~StartFetchRunnable() = default;
 
   NS_IMETHOD
@@ -81,27 +85,24 @@ class StartFetchRunnable final : public Runnable {
   nsMainThreadPtrHandle<WorkletFetchHandler> mHandlerRef;
   nsCOMPtr<nsIURI> mURI;
   nsCOMPtr<nsIURI> mReferrer;
+  JS::ModuleType mModuleType;
 };
 
 // WorkletScriptHandler is used to handle the result of fetching the module
 // script.
-class WorkletScriptHandler final : public PromiseNativeHandler,
-                                   public nsIStreamLoaderObserver {
+class WorkletScriptHandler final : public nsIStreamLoaderObserver {
  public:
   NS_DECL_THREADSAFE_ISUPPORTS
 
-  WorkletScriptHandler(Worklet* aWorklet, nsIURI* aURI);
+  WorkletScriptHandler(Worklet* aWorklet, nsIURI* aURI,
+                       JS::ModuleType aModuleType);
 
-  void ResolvedCallback(JSContext* aCx, JS::Handle<JS::Value> aValue,
-                        ErrorResult& aRv) override;
+  void OnResponseAvailable(SafeRefPtr<InternalResponse> aResponse);
 
   NS_IMETHOD
   OnStreamComplete(nsIStreamLoader* aLoader, nsISupports* aContext,
                    nsresult aStatus, uint32_t aStringLen,
                    const uint8_t* aString) override;
-
-  void RejectedCallback(JSContext* aCx, JS::Handle<JS::Value> aValue,
-                        ErrorResult& aRv) override;
 
   void HandleFailure(nsresult aResult);
 
@@ -112,6 +113,7 @@ class WorkletScriptHandler final : public PromiseNativeHandler,
 
   RefPtr<Worklet> mWorklet;
   nsCOMPtr<nsIURI> mURI;
+  JS::ModuleType mModuleType;
 #ifdef NIGHTLY_BUILD
   bool mHasWasmMimeTypeEssence = false;
 #endif

@@ -11,7 +11,7 @@
 do_get_profile(); // must be called before getting nsIX509CertDB
 
 const { RemoteSecuritySettings } = ChromeUtils.importESModule(
-  "resource://gre/modules/psm/RemoteSecuritySettings.sys.mjs"
+  "moz-src:///security/manager/ssl/RemoteSecuritySettings.sys.mjs"
 );
 const { TestUtils } = ChromeUtils.importESModule(
   "resource://testing-common/TestUtils.sys.mjs"
@@ -890,7 +890,7 @@ function run_test() {
   ocspResponder.registerPrefixHandler("/", function (_request, _response) {
     gOCSPRequestCount++;
   });
-  ocspResponder.start(8888);
+  startHttpServerOnOCSPPort(ocspResponder);
   registerCleanupFunction(() => ocspResponder.stop(() => {}));
 
   Services.prefs.setCharPref(

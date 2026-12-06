@@ -8,12 +8,10 @@
 
 #include "ImageContainer.h"
 #include "ImageRegion.h"
-#include "cairo.h"
 #include "gfx2DGlue.h"
 #include "gfxContext.h"
 #include "gfxDrawable.h"
 #include "gfxEnv.h"
-#include "gfxImageSurface.h"
 #include "gfxPlatform.h"
 #include "gfxQuad.h"
 #include "imgIEncoder.h"
@@ -864,24 +862,6 @@ Matrix gfxUtils::SnapTransform(const Matrix& aTransform,
 }
 
 /* static */
-void gfxUtils::ClearThebesSurface(gfxASurface* aSurface) {
-  if (aSurface->CairoStatus()) {
-    return;
-  }
-  cairo_surface_t* surf = aSurface->CairoSurface();
-  if (cairo_surface_status(surf)) {
-    return;
-  }
-  cairo_t* ctx = cairo_create(surf);
-  cairo_set_source_rgba(ctx, 0.0, 0.0, 0.0, 0.0);
-  cairo_set_operator(ctx, CAIRO_OPERATOR_SOURCE);
-  IntRect bounds(nsIntPoint(0, 0), aSurface->GetSize());
-  cairo_rectangle(ctx, bounds.X(), bounds.Y(), bounds.Width(), bounds.Height());
-  cairo_fill(ctx);
-  cairo_destroy(ctx);
-}
-
-/* static */
 already_AddRefed<DataSourceSurface>
 gfxUtils::CopySurfaceToDataSourceSurfaceWithFormat(SourceSurface* aSurface,
                                                    SurfaceFormat aFormat) {
@@ -939,7 +919,7 @@ gfxUtils::CopySurfaceToDataSourceSurfaceWithFormat(SourceSurface* aSurface,
     return nullptr;
   }
   RefPtr<DrawTarget> dt = Factory::CreateDrawTargetForData(
-      BackendType::CAIRO, map.mData, dataSurface->GetSize(), map.mStride,
+      BackendType::SKIA, map.mData, dataSurface->GetSize(), map.mStride,
       aFormat);
   if (!dt) {
     dataSurface->Unmap();
@@ -1467,7 +1447,8 @@ void gfxUtils::DumpAsDataURI(DrawTarget* aDT, FILE* aFile) {
 nsCString gfxUtils::GetAsLZ4Base64Str(DataSourceSurface* aSourceSurface) {
   DataSourceSurface::ScopedMap map(aSourceSurface, DataSourceSurface::READ);
   int32_t dataSize = aSourceSurface->GetSize().height * map.GetStride();
-  auto compressedData = MakeUnique<char[]>(LZ4::maxCompressedSize(dataSize));
+  auto compressedData =
+      std::make_unique<char[]>(LZ4::maxCompressedSize(dataSize));
   if (compressedData) {
     int nDataSize =
         LZ4::compress((char*)map.GetData(), dataSize, compressedData.get());

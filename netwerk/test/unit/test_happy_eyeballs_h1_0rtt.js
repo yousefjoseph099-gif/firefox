@@ -84,7 +84,6 @@ add_setup(
 
     Services.prefs.setBoolPref("network.http.happy_eyeballs_enabled", true);
     Services.prefs.setIntPref("network.http.speculative-parallel-limit", 0);
-    Services.prefs.setBoolPref("network.ssl_tokens_cache_enabled", true);
     Services.prefs.setBoolPref("network.http.http3.enable", false);
     // ZeroRttAcceptServer binds IPv4 loopback only. HE otherwise tries
     // [::1] first and the losing IPv6 attempt perturbs 0-RTT state for
@@ -96,7 +95,6 @@ add_setup(
     registerCleanupFunction(async () => {
       Services.prefs.clearUserPref("network.http.happy_eyeballs_enabled");
       Services.prefs.clearUserPref("network.http.speculative-parallel-limit");
-      Services.prefs.clearUserPref("network.ssl_tokens_cache_enabled");
       Services.prefs.clearUserPref("network.http.http3.enable");
       Services.prefs.clearUserPref("network.dns.disableIPv6");
       if (callbackServer) {
@@ -141,7 +139,7 @@ function fetchExpect200(url) {
 
 async function runHandshakeThenResume(host) {
   Services.prefs.setCharPref("network.dns.localDomains", host);
-  const url = `https://${host}:8443/`;
+  const url = `https://${host}:${gTLSServerPort}/`;
 
   resetCounts();
 
@@ -201,7 +199,7 @@ add_task(
 );
 
 // Reverse TCP proxy that listens on ::1 and 127.0.0.1 at the same
-// port and forwards raw bytes to the TLS server on 127.0.0.1:8443.
+// port and forwards raw bytes to the TLS server on 127.0.0.1.
 // Each family can be artificially delayed so HE picks a specific
 // winner in the 0-RTT resumption race. TLS is not terminated — the
 // ClientHello's SNI and early data pass through intact, so the
@@ -228,7 +226,7 @@ async function startFamilyDelayProxy(node, ipv6DelayMs, ipv4DelayMs) {
             try { clientSocket.destroy(); } catch(e) {}
             return;
           }
-          const backendSocket = net.connect(8443, "127.0.0.1", () => {
+          const backendSocket = net.connect(${gTLSServerPort}, "127.0.0.1", () => {
             for (const chunk of buffered) {
               backendSocket.write(chunk);
             }
@@ -255,17 +253,11 @@ async function startFamilyDelayProxy(node, ipv6DelayMs, ipv4DelayMs) {
       }
       const proxy6 = makeProxy(${ipv6DelayMs});
       const proxy4 = makeProxy(${ipv4DelayMs});
-      return new Promise((resolve, reject) => {
-        proxy6.once("error", reject);
-        proxy6.listen(0, "::1", () => {
-          const port = proxy6.address().port;
-          proxy4.once("error", reject);
-          proxy4.listen(port, "127.0.0.1", () => {
-            global.delayProxy6 = proxy6;
-            global.delayProxy4 = proxy4;
-            resolve(port);
-          });
-        });
+      ${NODE_LISTEN_DUAL_STACK}
+      return listenDualStack(proxy6, proxy4).then(port => {
+        global.delayProxy6 = proxy6;
+        global.delayProxy4 = proxy4;
+        return port;
       });
     })()
   `);
@@ -346,10 +338,7 @@ async function runHe0RttRace(host, ipv6DelayMs, ipv4DelayMs) {
 add_task(
   {
     skip_if: () =>
-      AppConstants.MOZ_SYSTEM_NSS ||
-      !gServerStarted ||
-      mozinfo.os == "android" ||
-      mozinfo.socketprocess_networking,
+      AppConstants.MOZ_SYSTEM_NSS || !gServerStarted || mozinfo.os == "android",
   },
   async function test_he_h1_0rtt_ipv4_wins_race() {
     // Fetch#1 has no cached session, so no 0-RTT commit. IPv6 fires
@@ -374,10 +363,7 @@ add_task(
 add_task(
   {
     skip_if: () =>
-      AppConstants.MOZ_SYSTEM_NSS ||
-      !gServerStarted ||
-      mozinfo.os == "android" ||
-      mozinfo.socketprocess_networking,
+      AppConstants.MOZ_SYSTEM_NSS || !gServerStarted || mozinfo.os == "android",
   },
   async function test_he_h1_0rtt_ipv6_wins_race() {
     // IPv6 fires first and is unimpeded; IPv4 backup is delayed and

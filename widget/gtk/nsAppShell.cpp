@@ -10,7 +10,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "mozilla/AppShutdown.h"
 #include "mozilla/BackgroundHangMonitor.h"
+#include "mozilla/Components.h"
 #include "mozilla/GRefPtr.h"
 #include "mozilla/GUniquePtr.h"
 #include "mozilla/Hal.h"
@@ -23,13 +25,15 @@
 #include "nsAppShell.h"
 #include "nsBaseAppShell.h"
 #include "nsCRT.h"
+#include "nsIAppStartup.h"
 #include "nsIObserverService.h"
 #include "nsIPowerManagerService.h"
 #include "nsWindow.h"
 #include "prenv.h"
 #ifdef MOZ_ENABLE_DBUS
 #  include <gio/gio.h>
-
+#endif
+#if defined(MOZ_ENABLE_DBUS) || defined(MOZ_WAYLAND)
 #  include "WidgetUtilsGtk.h"
 #endif
 #include "HeadlessScreenHelper.h"
@@ -40,6 +44,9 @@
 #include "mozilla/widget/ScreenManager.h"
 #include "nsAppRunner.h"
 #ifdef MOZ_WAYLAND
+#  include <dlfcn.h>
+
+#  include "nsGTKToolkit.h"
 #  include "nsWaylandDisplay.h"
 #endif
 
@@ -162,7 +169,14 @@ gboolean nsAppShell::EventProcessorCallback(GIOChannel* source,
       self->NativeEventCallback();
       break;
     case QUIT_TOKEN:
-      self->Exit();
+      if (nsCOMPtr<nsIAppStartup> appStartup =
+              components::AppStartup::Service();
+          appStartup &&
+          !AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdownConfirmed)) {
+        appStartup->Quit(nsIAppStartup::eForceQuit, 0);
+      } else {
+        self->Exit();
+      }
       break;
     default:
       NS_ASSERTION(false, "wrong token");
@@ -432,12 +446,19 @@ void nsAppShell::TermSignalHandler(int signo) {
     NS_WARNING("Wrong signal!");
     return;
   }
+  if (!sAppShell) {
+    NS_WARNING("SIGTERM received without an app shell");
+    return;
+  }
   sAppShell->ScheduleQuitEvent();
 }
 
 void nsAppShell::InstallTermSignalHandler() {
-  if (!XRE_IsParentProcess() || PR_GetEnv("MOZ_DISABLE_SIG_HANDLER") ||
-      !sAppShell) {
+  if (!XRE_IsParentProcess() || PR_GetEnv("MOZ_DISABLE_SIG_HANDLER")) {
+    return;
+  }
+  MOZ_DIAGNOSTIC_ASSERT(sAppShell, "Install the handler after the app shell");
+  if (!sAppShell) {
     return;
   }
 
@@ -473,9 +494,9 @@ nsresult nsAppShell::Init() {
   if (XRE_IsParentProcess()) {
     ScreenManager& screenManager = ScreenManager::GetSingleton();
     if (gfxPlatform::IsHeadless()) {
-      screenManager.SetHelper(mozilla::MakeUnique<HeadlessScreenHelper>());
+      screenManager.SetHelper(std::make_unique<HeadlessScreenHelper>());
     } else {
-      screenManager.SetHelper(mozilla::MakeUnique<ScreenHelperGTK>());
+      screenManager.SetHelper(std::make_unique<ScreenHelperGTK>());
     }
 
     if (gtk_check_version(3, 16, 3) == nullptr) {
@@ -608,6 +629,26 @@ void nsAppShell::InitSessionRestore() {
   if (WaylandDisplayGet()) {
     WaylandDisplayGet()->SessionManagerInit();
   }
+#endif
+}
+
+void nsAppShell::InitLaunchActivationToken(const nsACString& aToken) {
+#ifdef MOZ_WAYLAND
+  if (aToken.IsEmpty() || !WaylandDisplayGet()) {
+    return;
+  }
+  // GTK 3 activates the first toplevel it maps with the token, which during
+  // session restore is a restored window. nsWindow uses the token of
+  // nsGTKToolkit instead, see SetUserTimeAndStartupTokenForActivatedWindow().
+  static auto sSetStartupNotificationId =
+      (void (*)(GdkDisplay*, const char*))dlsym(
+          RTLD_DEFAULT, "gdk_wayland_display_set_startup_notification_id");
+  GdkDisplay* display = gdk_display_get_default();
+  if (!sSetStartupNotificationId || !display) {
+    return;
+  }
+  sSetStartupNotificationId(display, nullptr);
+  nsGTKToolkit::GetToolkit()->SetActivationToken(aToken);
 #endif
 }
 

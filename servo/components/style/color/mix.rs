@@ -5,10 +5,9 @@
 //! Color mixing/interpolation.
 
 use super::{AbsoluteColor, ColorFlags, ColorSpace};
-use crate::color::ColorMixItemList;
 use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
-use crate::values::generics::color::ColorMixFlags;
+use crate::values::generics::color::ColorMixKind;
 use cssparser::Parser;
 use std::fmt::{self, Write};
 use style_traits::{CssWriter, ParseError, ToCss};
@@ -109,10 +108,7 @@ impl Default for ColorInterpolationMethod {
 }
 
 impl Parse for ColorInterpolationMethod {
-    fn parse<'i, 't>(
-        _: &ParserContext,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<Self, ParseError<'i>> {
+    fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         input.expect_ident_matching("in")?;
         let space = ColorSpace::parse(input)?;
         // https://drafts.csswg.org/css-color-4/#hue-interpolation
@@ -120,7 +116,7 @@ impl Parse for ColorInterpolationMethod {
         //     algorithm is selected by the host syntax, the default is shorter.
         let hue = if space.is_polar() {
             input
-                .try_parse(|input| -> Result<_, ParseError<'i>> {
+                .try_parse(|input| -> Result<_, ParseError> {
                     let hue = HueInterpolationMethod::parse(input)?;
                     input.expect_ident_matching("hue")?;
                     Ok(hue)
@@ -168,16 +164,14 @@ impl ColorMixItem {
 /// Mix N colors into one (left-to-right fold).
 pub fn mix_many(
     interpolation: ColorInterpolationMethod,
-    items: impl IntoIterator<Item = ColorMixItem>,
-    flags: ColorMixFlags,
+    items: &[ColorMixItem],
+    kind: ColorMixKind,
 ) -> AbsoluteColor {
-    let items = items.into_iter().collect::<ColorMixItemList<_>>();
-
-    // Convert a mix result into the syntax required by the flags:
+    // Convert a mix result into the syntax required by the mix kind:
     // - modern syntax when requested (converting legacy spaces like hsl/hwb to srgb), otherwise;
     // - legacy srgb when every mixed color used legacy syntax.
     let finalize = |result: AbsoluteColor| -> AbsoluteColor {
-        if flags.contains(ColorMixFlags::RESULT_IN_MODERN_SYNTAX) {
+        if kind.result_is_in_modern_syntax() {
             if result.is_legacy_syntax() {
                 // If the result *MUST* be in modern syntax, then make sure it is in a color space
                 // that allows the modern syntax. So hsl and hwb will be converted to srgb.
@@ -199,7 +193,7 @@ pub fn mix_many(
         return finalize(AbsoluteColor::TRANSPARENT_BLACK.to_color_space(interpolation.space));
     }
 
-    let normalize = flags.contains(ColorMixFlags::NORMALIZE_WEIGHTS);
+    let normalize = kind.normalizes_weights();
     let mut weight_scale = 1.0;
     let mut alpha_multiplier = 1.0;
     if normalize {
@@ -268,6 +262,24 @@ pub fn mix_many(
     finalize(result)
 }
 
+/// Mix `color` into `accumulated` as a single interpolation step.
+#[inline]
+pub(crate) fn interpolation_step(
+    interpolation: ColorInterpolationMethod,
+    accumulated: AbsoluteColor,
+    color: AbsoluteColor,
+    weight: f32,
+) -> AbsoluteColor {
+    mix_many(
+        interpolation,
+        &[
+            ColorMixItem::new(accumulated, 1.0 - weight),
+            ColorMixItem::new(color, weight),
+        ],
+        ColorMixKind::Weighted,
+    )
+}
+
 /// What the outcome of each component should be in a mix result.
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
@@ -323,17 +335,14 @@ impl AbsoluteColor {
         if matches!(source.color_space, S::Lab | S::Lch | S::Oklab | S::Oklch) {
             if matches!(self.color_space, S::Lab | S::Lch | S::Oklab | S::Oklch) {
                 self.flags |= source.flags & F::C0_IS_NONE;
-            } else if matches!(self.color_space, S::Hsl) {
-                if source.flags.contains(F::C0_IS_NONE) {
-                    self.flags.insert(F::C2_IS_NONE)
-                }
+            } else if matches!(self.color_space, S::Hsl) && source.flags.contains(F::C0_IS_NONE) {
+                self.flags.insert(F::C2_IS_NONE)
             }
         } else if matches!(source.color_space, S::Hsl)
             && matches!(self.color_space, S::Lab | S::Lch | S::Oklab | S::Oklch)
+            && source.flags.contains(F::C2_IS_NONE)
         {
-            if source.flags.contains(F::C2_IS_NONE) {
-                self.flags.insert(F::C0_IS_NONE)
-            }
+            self.flags.insert(F::C0_IS_NONE)
         }
 
         // Colorfulness     C, S
@@ -347,10 +356,10 @@ impl AbsoluteColor {
         if matches!(source.color_space, S::Hsl | S::Hwb) {
             if matches!(self.color_space, S::Hsl | S::Hwb) {
                 self.flags |= source.flags & F::C0_IS_NONE;
-            } else if matches!(self.color_space, S::Lch | S::Oklch) {
-                if source.flags.contains(F::C0_IS_NONE) {
-                    self.flags.insert(F::C2_IS_NONE)
-                }
+            } else if matches!(self.color_space, S::Lch | S::Oklch)
+                && source.flags.contains(F::C0_IS_NONE)
+            {
+                self.flags.insert(F::C2_IS_NONE)
             }
         } else if matches!(source.color_space, S::Lch | S::Oklch) {
             if matches!(self.color_space, S::Hsl | S::Hwb) {
@@ -385,10 +394,10 @@ fn mix_with_weights(
     let color_space = left.color_space;
 
     let outcomes = [
-        ComponentMixOutcome::from_colors(&left, &right, ColorFlags::C0_IS_NONE),
-        ComponentMixOutcome::from_colors(&left, &right, ColorFlags::C1_IS_NONE),
-        ComponentMixOutcome::from_colors(&left, &right, ColorFlags::C2_IS_NONE),
-        ComponentMixOutcome::from_colors(&left, &right, ColorFlags::ALPHA_IS_NONE),
+        ComponentMixOutcome::from_colors(left, right, ColorFlags::C0_IS_NONE),
+        ComponentMixOutcome::from_colors(left, right, ColorFlags::C1_IS_NONE),
+        ComponentMixOutcome::from_colors(left, right, ColorFlags::C2_IS_NONE),
+        ComponentMixOutcome::from_colors(left, right, ColorFlags::ALPHA_IS_NONE),
     ];
 
     // Convert both sides into just components.
@@ -396,9 +405,9 @@ fn mix_with_weights(
     let right = right.raw_components();
 
     let (result, result_flags) = interpolate_premultiplied(
-        &left,
+        left,
         left_weight,
-        &right,
+        right,
         right_weight,
         color_space.hue_index(),
         hue_interpolation,

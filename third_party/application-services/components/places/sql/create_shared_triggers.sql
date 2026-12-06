@@ -184,7 +184,7 @@ BEGIN
         OLD.rev_host,
         MAX(OLD.frecency, 0)
     )
-    ON CONFLICT(prefix, host) DO UPDATE
+    ON CONFLICT(host, prefix) DO UPDATE
         SET frecency = frecency + OLD.frecency
         WHERE OLD.frecency > 0;
 
@@ -211,7 +211,7 @@ BEGIN
         get_host_and_port(OLD.url),
         -MAX(OLD.frecency, 0)
     )
-    ON CONFLICT(prefix, host) DO UPDATE
+    ON CONFLICT(host, prefix) DO UPDATE
     SET frecency_delta = frecency_delta - OLD.frecency
     WHERE OLD.frecency > 0;
 END;
@@ -250,7 +250,7 @@ BEGIN
         get_host_and_port(NEW.url),
         MAX(NEW.frecency, 0) - MAX(OLD.frecency, 0)
     )
-    ON CONFLICT(prefix, host) DO UPDATE
+    ON CONFLICT(host, prefix) DO UPDATE
     SET frecency_delta = frecency_delta + EXCLUDED.frecency_delta;
 END;
 
@@ -324,7 +324,8 @@ END;
 -- Equivalent to `FOREIGN KEY(parent) ... ON DELETE CASCADE`. Since the
 -- BEFORE INSERT / UPDATE triggers already enforce the FOREIGN KEY
 -- relationship, we use an AFTER DELETE trigger for the ON DELETE
--- action to avoid extra work.
+-- action to avoid extra work. This relies on `recursive_triggers` being 
+-- enabled, otherwise only direct children are deleted (bug 2084607).
 CREATE TEMP TRIGGER moz_bookmarks_parent_afterdelete_trigger
 AFTER DELETE ON moz_bookmarks
 BEGIN

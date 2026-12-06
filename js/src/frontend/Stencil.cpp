@@ -68,7 +68,7 @@
 #include "vm/StencilEnums.h"  // ImmutableScriptFlagsEnum
 #include "vm/StringType.h"    // JSAtom, js::CopyChars
 
-#include "jit/JitHints-inl.h"          // JitHints::mightHaveEagerBaselineHint
+#include "jit/JitHints-inl.h"  // JitHints::mightHaveEagerBaselineHint, JitHints::mightHaveEagerBaselineInterpreterHint
 #include "jit/JitScript-inl.h"         // AutoKeepJitScripts constructor
 #include "vm/EnvironmentObject-inl.h"  // JSObject::enclosingEnvironment
 #include "vm/JSFunction-inl.h"         // JSFunction::create
@@ -515,7 +515,12 @@ bool ScopeContext::init(FrontendContext* fc, CompilationInput& input,
 
 void ScopeContext::computeThisEnvironment(const InputScope& enclosingScope) {
   uint32_t envCount = 0;
+  bool sawClassBody = false;
   for (InputScopeIter si(enclosingScope); si; si++) {
+    if (si.kind() == ScopeKind::ClassBody) {
+      sawClassBody = true;
+    }
+
     if (si.kind() == ScopeKind::Function) {
       // Arrow function inherit the "this" environment of the enclosing script,
       // so continue ignore them.
@@ -541,6 +546,7 @@ void ScopeContext::computeThisEnvironment(const InputScope& enclosingScope) {
 
         if (si.scope().isDerivedClassConstructor()) {
           allowSuperCall = true;
+          superCallInNestedClassBody = sawClassBody;
         }
 
         // Found the effective "this" environment, so stop.
@@ -2614,6 +2620,7 @@ static void FunctionsFromExistingLazy(CompilationInput& input,
 void CompilationStencil::borrowFromExtensibleCompilationStencil(
     ExtensibleCompilationStencil& extensibleStencil) {
   canLazilyParse = extensibleStencil.canLazilyParse;
+  useCounters = extensibleStencil.useCounters;
   functionKey = extensibleStencil.functionKey;
 
   // Borrow the vector content as span.
@@ -2644,6 +2651,7 @@ void CompilationStencil::borrowFromExtensibleCompilationStencil(
 void CompilationStencil::assertBorrowingFromExtensibleCompilationStencil(
     const ExtensibleCompilationStencil& extensibleStencil) const {
   MOZ_ASSERT(canLazilyParse == extensibleStencil.canLazilyParse);
+  MOZ_ASSERT(useCounters == extensibleStencil.useCounters);
   MOZ_ASSERT(functionKey == extensibleStencil.functionKey);
 
   AssertBorrowingSpan(scriptData, extensibleStencil.scriptData);
@@ -2712,7 +2720,8 @@ static bool MaybeDoEagerBaselineCompilations(JSContext* cx,
   jit::AutoKeepJitScripts keepJitScript(cx);
   RootedScript script(cx);
   Rooted<JSFunction*> fn(cx);
-  jit::BaselineCompileQueue& queue = cx->realm()->baselineCompileQueue();
+  jit::BaselineCompileQueue& queue =
+      cx->realm()->jitRealm().baselineCompileQueue();
 
   for (auto item :
        CompilationStencil::functionScriptStencils(stencil, gcOutput)) {
@@ -2727,6 +2736,15 @@ static bool MaybeDoEagerBaselineCompilations(JSContext* cx,
     // strategy is set.
     if (!doAggressive) {
       if (!jitHints->mightHaveEagerBaselineHint(script)) {
+        if (!jitHints->mightHaveEagerBaselineInterpreterHint(script)) {
+          continue;
+        }
+        if (!jit::CanBaselineInterpretScript(script)) {
+          continue;
+        }
+        if (!script->ensureHasJitScript(cx, keepJitScript)) {
+          return false;
+        }
         continue;
       }
     }
@@ -2882,6 +2900,13 @@ bool CompilationStencil::instantiateStencilAfterPreparation(
 
     if (isInitialParse) {
       LinkEnclosingLazyScript(stencil, gcOutput);
+    }
+  }
+
+  // Phase 7: Report use counters.
+  if (isInitialParse) {
+    for (JSUseCounter counter : stencil.useCounters) {
+      cx->runtime()->setUseCounter(cx->global(), counter);
     }
   }
 
@@ -3114,8 +3139,8 @@ bool CompilationStencil::delazifySelfHostedFunction(
       }
       MOZ_ASSERT(!script->hasBaselineScript());
 
-      // JSScript destroys its BaselineScript on finalize, so we need another
-      // copy here (for now)
+      // BaselineScript is owned by the JSScript so we need to copy the cached
+      // value (for now).
       jit::BaselineScript* baselineScript =
           jit::BaselineScript::Copy(cx, v->value());
       if (!baselineScript) {
@@ -3144,6 +3169,8 @@ bool CompilationStencil::delazifySelfHostedFunction(
         return false;
       }
 
+      // Compile the BaselineScript. The JitCode will be allocated in the atoms
+      // zone and the BaselineScript will be allocated in the target zone.
       jit::BaselineOptions options(
           {jit::BaselineOption::ForceMainThreadCompilation});
       jit::MethodStatus result =
@@ -3153,12 +3180,17 @@ bool CompilationStencil::delazifySelfHostedFunction(
       }
       MOZ_ASSERT(script->hasBaselineScript());
 
+      // Make a copy of the BaselineScript in the atoms zone to put in the
+      // cache.
+      AutoAllocInAtomsZone ar(cx);
       jit::BaselineScript* baselineScript =
           jit::BaselineScript::Copy(cx, script->baselineScript());
       if (!baselineScript) {
         return false;
       }
       if (!jitCache.put(jitCacheKey, baselineScript)) {
+        jit::BaselineScript::Destroy(cx->zone(), baselineScript);
+        ReportOutOfMemory(cx);
         return false;
       }
     } else {
@@ -3584,6 +3616,7 @@ bool ExtensibleCompilationStencil::cloneFromImpl(FrontendContext* fc,
   MOZ_ASSERT(alloc.isEmpty());
 
   canLazilyParse = other.canLazilyParse;
+  useCounters = other.useCounters;
   functionKey = other.functionKey;
 
   if (!CopyToVector(fc, scriptData, other.scriptData)) {
@@ -3709,6 +3742,7 @@ bool ExtensibleCompilationStencil::steal(FrontendContext* fc,
     auto& otherExtensible = other->ownedBorrowStencil;
 
     canLazilyParse = otherExtensible->canLazilyParse;
+    useCounters = otherExtensible->useCounters;
     functionKey = otherExtensible->functionKey;
 
     alloc.steal(&otherExtensible->alloc);
@@ -3744,6 +3778,7 @@ bool ExtensibleCompilationStencil::steal(FrontendContext* fc,
   MOZ_ASSERT(storageType == StorageType::Owned);
 
   canLazilyParse = other->canLazilyParse;
+  useCounters = other->useCounters;
   functionKey = other->functionKey;
 
 #ifdef DEBUG

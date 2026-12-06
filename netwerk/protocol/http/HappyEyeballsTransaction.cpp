@@ -11,6 +11,7 @@
 #include "HttpConnectionBase.h"
 #include "HttpLog.h"
 #include "nsHttpConnection.h"
+#include "nsHttpConnectionInfo.h"
 #include "nsHttpTransaction.h"
 #include "nsITLSSocketControl.h"
 #include "nsITransportSecurityInfo.h"
@@ -44,15 +45,15 @@ HappyEyeballsTransaction::HappyEyeballsTransaction(
 
 void HappyEyeballsTransaction::OnClientAuthCertificateRequested() {
   LOG(("HappyEyeballsTransaction::OnClientAuthCertificateRequested %p", this));
-  if (mClientAuthRequestedForwarder) {
-    mClientAuthRequestedForwarder();
+  if (ClientAuthForwarder forwarder = mClientAuthRequestedForwarder) {
+    forwarder();
   }
 }
 
 void HappyEyeballsTransaction::OnClientAuthCertificateSelected() {
   LOG(("HappyEyeballsTransaction::OnClientAuthCertificateSelected %p", this));
-  if (mClientAuthSelectedForwarder) {
-    mClientAuthSelectedForwarder();
+  if (ClientAuthForwarder forwarder = mClientAuthSelectedForwarder) {
+    forwarder();
   }
 }
 
@@ -75,13 +76,24 @@ void HappyEyeballsTransaction::OnTransportStatus(nsITransport* aTransport,
 
   // Forward to the owning HappyEyeballsConnectionAttempt for dedup +
   // propagation to the real transaction.
-  if (mStatusForwarder) {
-    mStatusForwarder(aTransport, aStatus, aProgress);
+  if (StatusForwarder forwarder = mStatusForwarder) {
+    forwarder(aTransport, aStatus, aProgress);
   }
 }
 
 bool HappyEyeballsTransaction::Do0RTT(bool aCanSendEarlyData) {
   if (!mZeroRttHandle) {
+    return false;
+  }
+
+  // For a proxy CONNECT / MASQUE (CONNECT-UDP) connection, this is the *outer*
+  // connection to the proxy. The real transaction's request must travel through
+  // the inner tunnel, not as TLS early data on the outer proxy hop. Mirror the
+  // legacy path, which drives the outer handshake with a NullHttpTransaction
+  // (no request data): decline 0-RTT here so the outer connection establishes
+  // cleanly and is then converted to a wildcard proxy connection, after which
+  // the real transaction is dispatched through CreateTunnelStream.
+  if (nsHttpConnectionInfo* ci = ConnectionInfo(); ci && ci->UsingConnect()) {
     return false;
   }
 
@@ -266,6 +278,13 @@ void HappyEyeballsTransaction::Transition(State aNext,
       MOZ_ASSERT(mState == State::Racing || mState == State::Adopted,
                  "Closed entry from Racing or Adopted only");
       mState = State::Closed;
+      // The forwarders hold the HappyEyeballsConnectionAttempt, which holds
+      // the real transaction and through it the connection. Drop them here,
+      // on the socket thread, as the establisher holding this HT may be
+      // released late on the main thread.
+      mStatusForwarder = nullptr;
+      mClientAuthRequestedForwarder = nullptr;
+      mClientAuthSelectedForwarder = nullptr;
       SpeculativeTransaction::Close(aReason);
       break;
   }

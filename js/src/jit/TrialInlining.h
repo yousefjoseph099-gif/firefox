@@ -110,6 +110,11 @@ class InliningRoot {
 class InlinableOpData {
  public:
   JSScript* target = nullptr;
+
+  // The callee function, if the stub guards on the function itself and not
+  // just the script.
+  JSFunction* targetFunction = nullptr;
+
   ICScript* icScript = nullptr;
   const uint8_t* endOfSharedPrefix = nullptr;
 };
@@ -118,6 +123,13 @@ class InlinableCallData : public InlinableOpData {
  public:
   ObjOperandId calleeOperand;
   CallFlags callFlags;
+
+  // For bound function calls, |calleeOperand| is the bound function and
+  // |boundTargetOperand| is the target we're inlining. numBoundArgs is
+  // currently always 0: see updateCallInfoForInlinedBoundCall.
+  bool isBound = false;
+  ObjOperandId boundTargetOperand;
+  uint32_t numBoundArgs = 0;
 };
 
 class InlinableGetterData : public InlinableOpData {

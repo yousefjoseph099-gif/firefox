@@ -58,6 +58,7 @@
 #include "mozAutoDocUpdate.h"
 #include "mozIDOMWindow.h"
 #include "mozilla/AlreadyAddRefed.h"
+#include "mozilla/AntiTrackingUtils.h"
 #include "mozilla/ArrayIterator.h"
 #include "mozilla/AsyncEventDispatcher.h"
 #include "mozilla/AtomArray.h"
@@ -97,6 +98,7 @@
 #include "mozilla/ManualNAC.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/MediaFeatureChange.h"
+#include "mozilla/MiscEvents.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/NullPrincipal.h"
 #include "mozilla/OriginAttributes.h"
@@ -115,6 +117,7 @@
 #include "mozilla/StaticPrefs_clipboard.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_network.h"
+#include "mozilla/StaticPrefs_pdfjs.h"
 #include "mozilla/dom/ReportDeliver.h"
 #include "mozilla/extensions/WebExtensionPolicy.h"
 #include "nsIOService.h"
@@ -123,6 +126,7 @@
 #ifdef FUZZING
 #  include "mozilla/StaticPrefs_fuzzing.h"
 #endif
+#include "mozilla/StaticPrefs_mathml.h"
 #include "mozilla/StaticPrefs_nglayout.h"
 #include "mozilla/StaticPrefs_privacy.h"
 #include "mozilla/StaticPrefs_test.h"
@@ -179,6 +183,7 @@
 #include "mozilla/dom/FileBlobImpl.h"
 #include "mozilla/dom/FileSystemSecurity.h"
 #include "mozilla/dom/FilteredNodeIterator.h"
+#include "mozilla/dom/FluentWarningMessage.h"
 #include "mozilla/dom/FormData.h"
 #include "mozilla/dom/FragmentOrElement.h"
 #include "mozilla/dom/FromParser.h"
@@ -200,9 +205,11 @@
 #include "mozilla/dom/NameSpaceConstants.h"
 #include "mozilla/dom/NodeBinding.h"
 #include "mozilla/dom/NodeInfo.h"
+#include "mozilla/dom/NodeOwnedObjectList.h"
 #include "mozilla/dom/PBrowser.h"
 #include "mozilla/dom/PContentChild.h"
 #include "mozilla/dom/PrototypeList.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/ReferrerPolicyBinding.h"
 #include "mozilla/dom/ReportingUtils.h"
 #include "mozilla/dom/Sanitizer.h"
@@ -240,8 +247,8 @@
 #endif
 #include "mozilla/dom/ContentList.h"
 #include "mozilla/intl/LocaleService.h"
+#include "mozilla/intl/Localization.h"
 #include "mozilla/ipc/ProtocolUtils.h"
-#include "mozilla/net/ChannelClassifierUtils.h"
 #include "mozilla/widget/IMEData.h"
 #include "nsAboutProtocolUtils.h"
 #include "nsArrayUtils.h"
@@ -297,7 +304,6 @@
 #include "nsICategoryManager.h"
 #include "nsIChannel.h"
 #include "nsIChannelEventSink.h"
-#include "nsIClassifiedChannel.h"
 #include "nsIConsoleService.h"
 #include "nsIContent.h"
 #include "nsIContentInlines.h"
@@ -386,7 +392,6 @@
 #include "nsPresContext.h"
 #include "nsQueryFrame.h"
 #include "nsQueryObject.h"
-#include "nsRange.h"
 #include "nsReadableUtils.h"
 #include "nsRefPtrHashtable.h"
 #include "nsSandboxFlags.h"
@@ -413,6 +418,7 @@
 #include "nsVariant.h"
 #include "nsWhitespaceTokenizer.h"
 #include "nsWidgetsCID.h"
+#include "nsXMLContentSerializer.h"
 #include "nsXPCOM.h"
 #include "nsXPCOMCID.h"
 #include "nsXULAppAPI.h"
@@ -459,6 +465,15 @@ static constexpr size_t kPropertiesFileCount =
 
 static StaticRefPtr<nsIStringBundle> sStringBundles[kPropertiesFileCount];
 
+static constexpr size_t kFluentResourceFileCount =
+    static_cast<size_t>(FluentResourceFile::_COUNT);
+
+// Indexed by [spoofEnglish][FluentResourceFile], e.g.
+// sLocalizations[true][size_t(FluentResourceFile::DOM)] is the en-US only
+// Localization for dom/dom.ftl.
+static StaticRefPtr<intl::Localization>
+    sLocalizations[2][kFluentResourceFileCount];
+
 nsIContentPolicy* nsContentUtils::sContentPolicyService;
 bool nsContentUtils::sTriedToGetContentPolicy = false;
 StaticRefPtr<nsIBidiKeyboard> nsContentUtils::sBidiKeyboard;
@@ -470,12 +485,6 @@ uint32_t nsContentUtils::sRunnersCountAtFirstBlocker = 0;
 nsIInterfaceRequestor* nsContentUtils::sSameOriginChecker = nullptr;
 
 bool nsContentUtils::sIsHandlingKeyBoardEvent = false;
-
-nsString* nsContentUtils::sShiftText = nullptr;
-nsString* nsContentUtils::sControlText = nullptr;
-nsString* nsContentUtils::sCommandOrWinText = nullptr;
-nsString* nsContentUtils::sAltText = nullptr;
-nsString* nsContentUtils::sModifierSeparator = nullptr;
 
 bool nsContentUtils::sInitialized = false;
 #ifndef RELEASE_OR_BETA
@@ -539,20 +548,23 @@ uint32_t nsContentUtils::sInnerOrOuterWindowSerialCounter = 0;
 
 INSTANTIATE_METHOD_FOR_CONST_RANGE_BOUNDARY_REFS(Maybe<int32_t>,
                                                  nsContentUtils::ComparePoints,
-                                                 TreeKind::DOM,
-                                                 NodeIndexCache*);
+                                                 TreeKind::DOM, NodeIndexCache*,
+                                                 const nsINode*);
 INSTANTIATE_METHOD_FOR_CONST_RANGE_BOUNDARY_REFS(Maybe<int32_t>,
                                                  nsContentUtils::ComparePoints,
                                                  TreeKind::ShadowIncludingDOM,
-                                                 NodeIndexCache*);
+                                                 NodeIndexCache*,
+                                                 const nsINode*);
 INSTANTIATE_METHOD_FOR_CONST_RANGE_BOUNDARY_REFS(Maybe<int32_t>,
                                                  nsContentUtils::ComparePoints,
                                                  TreeKind::Flat,
-                                                 NodeIndexCache*);
+                                                 NodeIndexCache*,
+                                                 const nsINode*);
 INSTANTIATE_METHOD_FOR_CONST_RANGE_BOUNDARY_REFS(Maybe<int32_t>,
                                                  nsContentUtils::ComparePoints,
                                                  TreeKind::FlatForSelection,
-                                                 NodeIndexCache*);
+                                                 NodeIndexCache*,
+                                                 const nsINode*);
 
 #undef INSTANTIATE_METHOD_FOR_CONST_RANGE_BOUNDARY_REFS
 #undef INSTANTIATE_METHOD_FOR_TREEKIND_TEMPLATE_PARAM
@@ -677,11 +689,6 @@ static constexpr nsAttrValue::EnumTableEntry
 };
 
 namespace {
-
-// Non-owning list of the managers nodes store themselves; the managers remove
-// themselves from it when deleted.  Documents keep their manager in
-// Document::mListenerManager and are not in this list.
-constinit DoublyLinkedList<EventListenerManager> sNodeEventListenerManagers;
 
 // A global hashtable to for keeping the arena alive for cross docGroup node
 // adoption.
@@ -958,6 +965,18 @@ constexpr TreeKind TreeKindToCompareChildren() {
   }
 }
 
+template <TreeKind aKind>
+static inline bool IsInclusiveDescendantForComparison(
+    const nsINode& aNode, const nsINode& aAncestor) {
+  for (const nsINode* node = &aNode; node;
+       node = GetParentNodeForComparison<aKind>::Get(node)) {
+    if (node == &aAncestor) {
+      return true;
+    }
+  }
+  return false;
+}
+
 template <class GetParentStruct>
 class MOZ_STACK_CLASS CommonAncestors final {
  public:
@@ -971,15 +990,24 @@ class MOZ_STACK_CLASS CommonAncestors final {
    * CanComputeIndex() returns false, ComputeChildIndex() nor GetChildCount() is
    * never used.
    */
-  CommonAncestors(const NodeType& aNode1, const NodeType& aNode2) {
+  CommonAncestors(const NodeType& aNode1, const NodeType& aNode2,
+                  const NodeType* aAncestorLimiter = nullptr) {
 #ifdef MOZ_DIAGNOSTIC_ASSERT_ENABLED
     mAssertNoGC.emplace();
 #endif  // #ifdef MOZ_DIAGNOSTIC_ASSERT_ENABLED
 
     AppendInclusiveAncestors(const_cast<NodeType*>(&aNode1),
-                             mInclusiveAncestors1);
+                             mInclusiveAncestors1, aAncestorLimiter);
+    if (aAncestorLimiter &&
+        mInclusiveAncestors1.LastElement() != aAncestorLimiter) {
+      return;
+    }
     AppendInclusiveAncestors(const_cast<NodeType*>(&aNode2),
-                             mInclusiveAncestors2);
+                             mInclusiveAncestors2, aAncestorLimiter);
+    if (aAncestorLimiter &&
+        mInclusiveAncestors2.LastElement() != aAncestorLimiter) {
+      return;
+    }
 
     // Find where the parent chain differs
     size_t depth1 = mInclusiveAncestors1.Length();
@@ -1033,10 +1061,14 @@ class MOZ_STACK_CLASS CommonAncestors final {
 
  private:
   static void AppendInclusiveAncestors(NodeType* aNode,
-                                       nsTArray<NodeType*>& aArrayOfParents) {
+                                       nsTArray<NodeType*>& aArrayOfParents,
+                                       const NodeType* aAncestorLimiter) {
     NodeType* node = aNode;
     while (node) {
       aArrayOfParents.AppendElement(node);
+      if (node == aAncestorLimiter) {
+        break;
+      }
       node = GetParentStruct::Get(node);
     }
   }
@@ -1190,7 +1222,7 @@ static constexpr nsLiteralCString kRfpPrefs[] = {
     "privacy.baselineFingerprintingProtection.overrides"_ns,
 };
 
-static void RecomputeResistFingerprintingAllDocs(const char*, void*) {
+static void OnResistFingerprintingPrefChanged(const char*, void*) {
   AutoTArray<RefPtr<Document>, 64> allDocuments;
   Document::GetAllInProcessDocuments(allDocuments);
   for (auto& doc : allDocuments) {
@@ -1202,6 +1234,10 @@ static void RecomputeResistFingerprintingAllDocs(const char*, void*) {
           MediaFeatureChangePropagation::JustThisDocument);
     }
   }
+  // Sandboxes are not tied to a document, so the loop above doesn't reach
+  // them. Their realms cache the RTP caller type at creation and must be
+  // refreshed explicitly.
+  xpc::RefreshSandboxesRTPCallerType();
 }
 
 // static
@@ -1289,7 +1325,7 @@ nsresult nsContentUtils::Init() {
   uio.forget(&sUserInteractionObserver);
 
   for (const auto& pref : kRfpPrefs) {
-    Preferences::RegisterCallback(RecomputeResistFingerprintingAllDocs, pref);
+    Preferences::RegisterCallback(OnResistFingerprintingPrefChanged, pref);
   }
 
   mozilla::dom::ReportDeliver::Initialize();
@@ -1317,68 +1353,37 @@ bool nsContentUtils::InitJSBytecodeMimeType() {
   return true;
 }
 
+static void FormatModifierString(const nsLiteralCString& aL10nId,
+                                 nsAString& aText) {
+  // If the message can't be formatted, the label is left empty.
+  if (NS_FAILED(nsContentUtils::FormatFluentString(
+          FluentResourceFile::TOOLKIT_KEYS, aL10nId, {}, aText))) {
+    aText.Truncate();
+  }
+}
+
 void nsContentUtils::GetShiftText(nsAString& text) {
-  if (!sShiftText) InitializeModifierStrings();
-  text.Assign(*sShiftText);
+  FormatModifierString("keyboard-key-shift"_ns, text);
 }
 
 void nsContentUtils::GetControlText(nsAString& text) {
-  if (!sControlText) InitializeModifierStrings();
-  text.Assign(*sControlText);
+  FormatModifierString("keyboard-key-control"_ns, text);
 }
 
 void nsContentUtils::GetCommandOrWinText(nsAString& text) {
-  if (!sCommandOrWinText) {
-    InitializeModifierStrings();
-  }
-  text.Assign(*sCommandOrWinText);
+  FormatModifierString("keyboard-key-command-or-win"_ns, text);
 }
 
 void nsContentUtils::GetAltText(nsAString& text) {
-  if (!sAltText) InitializeModifierStrings();
-  text.Assign(*sAltText);
+  FormatModifierString("keyboard-key-alt"_ns, text);
 }
 
 void nsContentUtils::GetModifierSeparatorText(nsAString& text) {
-  if (!sModifierSeparator) InitializeModifierStrings();
-  text.Assign(*sModifierSeparator);
-}
-
-void nsContentUtils::InitializeModifierStrings() {
-  // load the display strings for the keyboard accelerators
-  nsCOMPtr<nsIStringBundleService> bundleService =
-      mozilla::components::StringBundle::Service();
-  nsCOMPtr<nsIStringBundle> bundle;
-  DebugOnly<nsresult> rv = NS_OK;
-  if (bundleService) {
-    rv = bundleService->CreateBundle(
-        "chrome://global-platform/locale/platformKeys.properties",
-        getter_AddRefs(bundle));
-  }
-
-  NS_ASSERTION(
-      NS_SUCCEEDED(rv) && bundle,
-      "chrome://global/locale/platformKeys.properties could not be loaded");
-  nsAutoString shiftModifier;
-  nsAutoString commandOrWinModifier;
-  nsAutoString altModifier;
-  nsAutoString controlModifier;
-  nsAutoString modifierSeparator;
-  if (bundle) {
-    // macs use symbols for each modifier key, so fetch each from the bundle,
-    // which also covers i18n
-    bundle->GetStringFromName("VK_SHIFT", shiftModifier);
-    bundle->GetStringFromName("VK_COMMAND_OR_WIN", commandOrWinModifier);
-    bundle->GetStringFromName("VK_ALT", altModifier);
-    bundle->GetStringFromName("VK_CONTROL", controlModifier);
-    bundle->GetStringFromName("MODIFIER_SEPARATOR", modifierSeparator);
-  }
-  // if any of these don't exist, we get  an empty string
-  sShiftText = new nsString(std::move(shiftModifier));
-  sCommandOrWinText = new nsString(std::move(commandOrWinModifier));
-  sAltText = new nsString(std::move(altModifier));
-  sControlText = new nsString(std::move(controlModifier));
-  sModifierSeparator = new nsString(std::move(modifierSeparator));
+#ifdef XP_MACOSX
+  text.Truncate();
+#else
+  FormatModifierString("keyboard-key-modifier-separator"_ns, text);
+#endif
 }
 
 mozilla::EventClassID nsContentUtils::GetEventClassIDFromMessage(
@@ -2394,6 +2399,11 @@ void nsContentUtils::Shutdown() {
   for (StaticRefPtr<nsIStringBundle>& bundle : sStringBundles) {
     bundle = nullptr;
   }
+  for (auto& localizations : sLocalizations) {
+    for (StaticRefPtr<intl::Localization>& l10n : localizations) {
+      l10n = nullptr;
+    }
+  }
 
   NS_IF_RELEASE(sStringBundleService);
   NS_IF_RELEASE(sConsoleService);
@@ -2414,7 +2424,7 @@ void nsContentUtils::Shutdown() {
 
   // Managers left in the list remove themselves from it when they're deleted,
   // which can happen after this point.
-  NS_ASSERTION(sNodeEventListenerManagers.isEmpty(),
+  NS_ASSERTION(NodeOwnedObjectList<EventListenerManager>::IsEmpty(),
                "Node event listener manager list not empty at shutdown!");
 
   MOZ_ASSERT_IF(sDOMArenaHashtable, sDOMArenaHashtable->Count() == 0);
@@ -2425,17 +2435,6 @@ void nsContentUtils::Shutdown() {
                "How'd this happen?");
   delete sBlockedScriptRunners;
   sBlockedScriptRunners = nullptr;
-
-  delete sShiftText;
-  sShiftText = nullptr;
-  delete sControlText;
-  sControlText = nullptr;
-  delete sCommandOrWinText;
-  sCommandOrWinText = nullptr;
-  delete sAltText;
-  sAltText = nullptr;
-  delete sModifierSeparator;
-  sModifierSeparator = nullptr;
 
   delete sJSScriptBytecodeMimeType;
   sJSScriptBytecodeMimeType = nullptr;
@@ -2451,7 +2450,7 @@ void nsContentUtils::Shutdown() {
   }
 
   for (const auto& pref : kRfpPrefs) {
-    Preferences::UnregisterCallback(RecomputeResistFingerprintingAllDocs, pref);
+    Preferences::UnregisterCallback(OnResistFingerprintingPrefChanged, pref);
   }
 
   TextControlState::Shutdown();
@@ -4126,16 +4125,19 @@ Maybe<int32_t> nsContentUtils::CompareChildNodeAndChildOffset(
 template <TreeKind aKind>
 Maybe<int32_t> nsContentUtils::ComparePointsWithIndices(
     const nsINode* aParent1, uint32_t aOffset1, const nsINode* aParent2,
-    uint32_t aOffset2, NodeIndexCache* aIndexCache) {
+    uint32_t aOffset2, NodeIndexCache* aIndexCache,
+    const nsINode* aAncestorLimiter) {
   MOZ_ASSERT(aParent1);
   MOZ_ASSERT(aParent2);
 
   if (aParent1 == aParent2) {
+    MOZ_ASSERT_IF(aAncestorLimiter, IsInclusiveDescendantForComparison<aKind>(
+                                        *aParent1, *aAncestorLimiter));
     return Some(aOffset1 < aOffset2 ? -1 : (aOffset1 > aOffset2 ? 1 : 0));
   }
 
   const CommonAncestors<GetParentNodeForComparison<aKind>> commonAncestors(
-      *aParent1, *aParent2);
+      *aParent1, *aParent2, aAncestorLimiter);
   const nsINode* const closestCommonAncestor =
       commonAncestors.GetClosestCommonAncestor();
   if (MOZ_UNLIKELY(!closestCommonAncestor)) {
@@ -4333,7 +4335,8 @@ template <TreeKind aKind, typename PT1, typename RT1, typename PT2,
 Maybe<int32_t> nsContentUtils::ComparePoints(
     const RangeBoundaryBase<PT1, RT1>& aBoundary1,
     const RangeBoundaryBase<PT2, RT2>& aBoundary2,
-    NodeIndexCache* aIndexCache /* = nullptr */) {
+    NodeIndexCache* aIndexCache /* = nullptr */,
+    const nsINode* aAncestorLimiter /* = nullptr */) {
   if (!aBoundary1.IsSet() || !aBoundary2.IsSet()) {
     return Nothing{};
   }
@@ -4351,7 +4354,7 @@ Maybe<int32_t> nsContentUtils::ComparePoints(
     return ComparePointsWithIndices<aKind>(
         aBoundary1.GetContainer(), *aBoundary1.Offset(kValidOrInvalidOffsets1),
         aBoundary2.GetContainer(), *aBoundary2.Offset(kValidOrInvalidOffsets2),
-        aIndexCache);
+        aIndexCache, aAncestorLimiter);
   }
 
   // Otherwise, i.e., at least one RangeBoundaryBase stores the child node.
@@ -4364,6 +4367,10 @@ Maybe<int32_t> nsContentUtils::ComparePoints(
   // If we're comparing children in the same container, we don't need to compute
   // common ancestors.  So, we can skip it and just compare the children.
   if (aBoundary1.GetContainer() == aBoundary2.GetContainer()) {
+    MOZ_ASSERT_IF(aAncestorLimiter,
+                  IsInclusiveDescendantForComparison<aKind>(
+                      *aBoundary1.GetContainer(), *aAncestorLimiter));
+
     const nsIContent* const child1 = aBoundary1.GetChildAtOffset();
     MOZ_ASSERT_IF(child1, !child1->IsShadowRoot());
     const nsIContent* const child2 = aBoundary2.GetChildAtOffset();
@@ -4387,7 +4394,7 @@ Maybe<int32_t> nsContentUtils::ComparePoints(
   // don't have offset, so, we cannot use offset when we compare the boundaries
   // whose one is a descendant of the other.
   const CommonAncestors<GetParentNodeForComparison<aKind>> commonAncestors(
-      *aBoundary1.GetContainer(), *aBoundary2.GetContainer());
+      *aBoundary1.GetContainer(), *aBoundary2.GetContainer(), aAncestorLimiter);
 
   const nsINode* const closestCommonAncestor =
       commonAncestors.GetClosestCommonAncestor();
@@ -4768,7 +4775,7 @@ void nsContentUtils::GenerateStateKey(nsIContent* aContent, Document* aDocument,
           appendedForm = true;
         } else {
           KeyAppendString("fn"_ns, aKey);
-          int32_t index = htmlForms->IndexOf(formElement, false);
+          int32_t index = htmlForms->IndexOf(formElement);
           if (index <= -1) {
             //
             // XXX HACK this uses some state that was dumped into the document
@@ -4810,7 +4817,7 @@ void nsContentUtils::GenerateStateKey(nsIContent* aContent, Document* aDocument,
           generatedUniqueKey = true;
         } else {
           KeyAppendString("dn"_ns, aKey);
-          int32_t index = htmlFormControls->IndexOf(aContent, true);
+          int32_t index = htmlFormControls->IndexOf(aContent);
           if (index > -1) {
             KeyAppendInt(index, aKey);
             generatedUniqueKey = true;
@@ -5879,6 +5886,148 @@ nsresult nsContentUtils::FormatLocalizedString(
   return bundle->FormatStringFromName(aKey, aParams, aResult);
 }
 
+// Must line up with the enum values in |FluentResourceFile| enum. Each entry
+// lists the Fluent resources to load, including the ones referenced by the
+// messages, like branding.
+static const char* const gFluentResourceFilePaths[][2] = {
+    {"dom/dom.ftl"},
+    {"dom/deprecations.ftl"},
+    {"dom/dialogs.ftl", "branding/brand.ftl"},
+    {"dom/form-validation.ftl"},
+    {"dom/accessible.ftl"},
+    {"toolkit/global/keys.ftl"},
+};
+static_assert(std::size(gFluentResourceFilePaths) == kFluentResourceFileCount,
+              "gFluentResourceFilePaths must have an entry for each "
+              "FluentResourceFile");
+
+static nsresult FormatFluentStringImpl(FluentResourceFile aFile,
+                                       const nsACString& aL10nId,
+                                       const nsTArray<intl::FluentArg>& aArgs,
+                                       bool aSpoofEnglish, nsAString& aResult);
+
+class FormatFluentStringRunnable final : public WorkerMainThreadRunnable {
+ public:
+  FormatFluentStringRunnable(WorkerPrivate* aWorkerPrivate,
+                             FluentResourceFile aFile,
+                             const nsACString& aL10nId,
+                             const nsTArray<intl::FluentArg>& aArgs,
+                             bool aSpoofEnglish, nsAString& aLocalizedString)
+      : WorkerMainThreadRunnable(aWorkerPrivate,
+                                 "FormatFluentStringRunnable"_ns),
+        mFile(aFile),
+        mL10nId(aL10nId),
+        mArgs(aArgs),
+        mSpoofEnglish(aSpoofEnglish),
+        mLocalizedString(aLocalizedString) {
+    MOZ_ASSERT(aWorkerPrivate);
+    aWorkerPrivate->AssertIsOnWorkerThread();
+  }
+
+  bool MainThreadRun() override {
+    AssertIsOnMainThread();
+
+    mResult = FormatFluentStringImpl(mFile, mL10nId, mArgs, mSpoofEnglish,
+                                     mLocalizedString);
+    (void)NS_WARN_IF(NS_FAILED(mResult));
+    return true;
+  }
+
+  nsresult GetResult() const { return mResult; }
+
+ private:
+  const FluentResourceFile mFile;
+  const nsACString& mL10nId;
+  const nsTArray<intl::FluentArg>& mArgs;
+  const bool mSpoofEnglish;
+  nsresult mResult = NS_ERROR_FAILURE;
+  nsAString& mLocalizedString;
+};
+
+static already_AddRefed<intl::Localization> GetFluentLocalization(
+    FluentResourceFile aFile, bool aSpoofEnglish) {
+  MOZ_ASSERT(NS_IsMainThread());
+  StaticRefPtr<intl::Localization>& cached =
+      sLocalizations[aSpoofEnglish][size_t(aFile)];
+  if (!cached) {
+    AutoTArray<nsCString, 2> resIds;
+    for (const char* resId : gFluentResourceFilePaths[size_t(aFile)]) {
+      if (!resId) {
+        break;
+      }
+      resIds.AppendElement(nsDependentCString(resId));
+    }
+    if (aSpoofEnglish) {
+      // en-US Fluent resources are always packaged, including in repacks.
+      AutoTArray<nsCString, 1> langs = {nsRFPService::GetSpoofedJSLocale()};
+      cached = intl::Localization::Create(resIds, true, langs);
+    } else {
+      cached = intl::Localization::Create(resIds, true);
+    }
+  }
+  return do_AddRef(cached.get());
+}
+
+static nsresult FormatFluentStringImpl(FluentResourceFile aFile,
+                                       const nsACString& aL10nId,
+                                       const nsTArray<intl::FluentArg>& aArgs,
+                                       bool aSpoofEnglish, nsAString& aResult) {
+  if (!NS_IsMainThread()) {
+    // Localization objects are main-thread only.
+    WorkerPrivate* workerPrivate = GetCurrentThreadWorkerPrivate();
+    if (NS_WARN_IF(!workerPrivate)) {
+      return NS_ERROR_UNEXPECTED;
+    }
+
+    auto runnable = MakeRefPtr<FormatFluentStringRunnable>(
+        workerPrivate, aFile, aL10nId, aArgs, aSpoofEnglish, aResult);
+
+    runnable->Dispatch(workerPrivate, Canceling, IgnoreErrors());
+    return runnable->GetResult();
+  }
+
+  RefPtr<intl::Localization> l10n = GetFluentLocalization(aFile, aSpoofEnglish);
+
+  // A value can be formatted with errors, e.g. after falling back to en-US.
+  // Localization logs those errors and, in automation, also sets them on the
+  // ErrorResult, so only treat a missing value as a failure.
+  nsAutoCString value;
+  value.SetIsVoid(true);
+  l10n->FormatValueSync(aL10nId, aArgs, value, IgnoreErrors());
+  if (value.IsVoid()) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+  CopyUTF8toUTF16(value, aResult);
+  return NS_OK;
+}
+
+/* static */
+nsresult nsContentUtils::FormatFluentString(
+    FluentResourceFile aFile, const nsACString& aL10nId,
+    const nsTArray<intl::FluentArg>& aArgs, nsAString& aResult) {
+  return FormatFluentStringImpl(aFile, aL10nId, aArgs, false, aResult);
+}
+
+/* static */
+nsresult nsContentUtils::FormatMaybeLocalizedFluentString(
+    FluentResourceFile aFile, const nsACString& aL10nId,
+    const nsTArray<intl::FluentArg>& aArgs, nsIGlobalObject* aGlobal,
+    nsAString& aResult) {
+  bool spoofEnglish =
+      nsContentUtils::ShouldResistFingerprinting(aGlobal, RFPTarget::JSLocale);
+  return FormatFluentStringImpl(aFile, aL10nId, aArgs, spoofEnglish, aResult);
+}
+
+/* static */
+nsresult nsContentUtils::FormatMaybeLocalizedFluentString(
+    FluentResourceFile aFile, const nsACString& aL10nId,
+    const nsTArray<intl::FluentArg>& aArgs, const Document* aDocument,
+    nsAString& aResult) {
+  bool spoofEnglish = nsContentUtils::ShouldResistFingerprinting(
+      aDocument, RFPTarget::JSLocale);
+  return FormatFluentStringImpl(aFile, aL10nId, aArgs, spoofEnglish, aResult);
+}
+
 /* static */
 void nsContentUtils::LogSimpleConsoleError(const nsAString& aErrorText,
                                            const nsACString& aCategory,
@@ -5916,9 +6065,25 @@ nsresult nsContentUtils::ReportToConsole(
 }
 
 /* static */
+nsresult nsContentUtils::ReportToConsole(uint32_t aErrorFlags,
+                                         const nsACString& aCategory,
+                                         const Document* aDocument,
+                                         FluentResourceFile aFile,
+                                         const nsACString& aL10nId,
+                                         const nsTArray<intl::FluentArg>& aArgs,
+                                         const SourceLocation& aLoc) {
+  nsAutoString errorText;
+  nsresult rv = FormatFluentString(aFile, aL10nId, aArgs, errorText);
+  NS_ENSURE_SUCCESS(rv, rv);
+  return ReportToConsoleNonLocalized(errorText, aErrorFlags, aCategory,
+                                     aDocument, aLoc);
+}
+
+/* static */
 void nsContentUtils::ReportEmptyGetElementByIdArg(const Document* aDoc) {
   ReportToConsole(nsIScriptError::warningFlag, "DOM"_ns, aDoc,
-                  PropertiesFile::DOM_PROPERTIES, "EmptyGetElementByIdParam");
+                  FluentResourceFile::DOM,
+                  "dom-get-element-by-id-empty-param"_ns);
 }
 
 /* static */
@@ -5976,11 +6141,43 @@ static const char* kDeprecatedOperations[] = {
 
 }  // anonymous namespace
 
+// Deprecated operations whose warning has been migrated to Fluent, in
+// FluentResourceFile::DOM_DEPRECATIONS.
+static constexpr FluentWarningMessage<DeprecatedOperations>
+    kDeprecationFluentMessages[] = {
+        {DeprecatedOperations::eUseOfCaptureEvents,
+         "dom-deprecated-capture-events",
+         "https://developer.mozilla.org/docs/Web/API/EventTarget/"
+         "addEventListener",
+         {}},
+        {DeprecatedOperations::eUseOfReleaseEvents,
+         "dom-deprecated-release-events",
+         "https://developer.mozilla.org/docs/Web/API/EventTarget/"
+         "removeEventListener",
+         {}},
+        {DeprecatedOperations::eIDBObjectStoreMozGetAll,
+         "dom-deprecated-idb-object-store-moz-get-all",
+         nullptr,
+         {}},
+        {DeprecatedOperations::eMathML_DeprecatedMoExplicitAccent,
+         "dom-deprecated-mathml-mo-explicit-accent",
+         nullptr,
+         {"attribute", "element"}},
+};
+
+/* static */
+bool nsContentUtils::GetDeprecationFluentMessage(
+    DeprecatedOperations aOperation, const nsTArray<nsString>& aParams,
+    nsACString& aL10nId, nsTArray<intl::FluentArg>& aArgs) {
+  return GetFluentWarningMessage(kDeprecationFluentMessages, aOperation,
+                                 aParams, aL10nId, aArgs);
+}
+
 /* static */
 void nsContentUtils::ReportDeprecation(
-    nsIGlobalObject* aGlobal, const Document* aDoc, nsIURI* aURI,
-    DeprecatedOperations aOperation,
-    const mozilla::JSCallingLocation& aLocation) {
+    nsIGlobalObject* aGlobal, nsIURI* aURI, DeprecatedOperations aOperation,
+    const mozilla::JSCallingLocation& aLocation,
+    const nsTArray<nsString>& aParams) {
   MOZ_ASSERT(aGlobal);
   MOZ_ASSERT(aURI);
 
@@ -5992,14 +6189,24 @@ void nsContentUtils::ReportDeprecation(
   nsAutoString type;
   type.AppendASCII(operation);
 
-  nsAutoCString key;
-  key.AssignLiteral(operation, strlen(operation));
-  key.AppendLiteral("Warning");
-
   // XXX do we really want the localized string for deprecation report?
   nsAutoString msg;
-  nsresult rv = nsContentUtils::GetMaybeLocalizedString(
-      PropertiesFile::DOM_PROPERTIES, key.get(), aDoc, msg);
+  nsresult rv;
+  nsAutoCString l10nId;
+  AutoTArray<intl::FluentArg, 2> l10nArgs;
+  if (GetDeprecationFluentMessage(aOperation, aParams, l10nId, l10nArgs)) {
+    rv = FormatMaybeLocalizedFluentString(FluentResourceFile::DOM_DEPRECATIONS,
+                                          l10nId, l10nArgs, aGlobal, msg);
+  } else {
+    nsAutoCString key;
+    key.AssignLiteral(operation, strlen(operation));
+    key.AppendLiteral("Warning");
+    rv = FormatLocalizedString(
+        ShouldResistFingerprinting(aGlobal, RFPTarget::JSLocale)
+            ? PropertiesFile::DOM_PROPERTIES_en_US
+            : PropertiesFile::DOM_PROPERTIES,
+        key.get(), aParams, msg);
+  }
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return;
   }
@@ -6017,8 +6224,8 @@ void nsContentUtils::ReportDeprecation(
       new DeprecationReportBody(aGlobal, type, nullptr /* date */, msg,
                                 sourceFile, lineNumber, columnNumber);
 
-  ReportingUtils::Report(aGlobal, nsGkAtoms::deprecation, u"default"_ns,
-                         NS_ConvertUTF8toUTF16(url), body);
+  ReportingUtils::Report(aGlobal, nsGkAtoms::deprecation, "default"_ns, url,
+                         body);
 }
 
 void nsContentUtils::LogMessageToConsole(const char* aMsg) {
@@ -6296,6 +6503,10 @@ nsresult nsContentUtils::DispatchEvent(
   event->WidgetEventPtr()->mFlags.mOnlySystemGroupDispatch =
       aSystemGroupOnly == SystemGroupOnly::eYes;
 
+  // For the performance reason, aDoc may be set to a raw pointer because it's
+  // used only before dispatching the event. Therefore, we should not use aDoc
+  // anymore.
+  aDoc = nullptr;
   bool doDefault = aTarget->DispatchEvent(*event, CallerType::System, err);
   if (aDefaultAction) {
     *aDefaultAction = doDefault;
@@ -6304,13 +6515,10 @@ nsresult nsContentUtils::DispatchEvent(
 }
 
 // static
-nsresult nsContentUtils::DispatchEvent(Document* aDoc, EventTarget* aTarget,
-                                       WidgetEvent& aEvent,
-                                       EventMessage aEventMessage,
-                                       CanBubble aCanBubble,
-                                       Cancelable aCancelable, Trusted aTrusted,
-                                       bool* aDefaultAction,
-                                       ChromeOnlyDispatch aOnlyChromeDispatch) {
+nsresult nsContentUtils::DispatchEvent(
+    EventTarget* aTarget, WidgetEvent& aEvent, EventMessage aEventMessage,
+    CanBubble aCanBubble, Cancelable aCancelable, Trusted aTrusted,
+    bool* aDefaultAction, ChromeOnlyDispatch aOnlyChromeDispatch) {
   MOZ_ASSERT_IF(aOnlyChromeDispatch == ChromeOnlyDispatch::eYes,
                 aTrusted == Trusted::eYes);
 
@@ -6550,9 +6758,10 @@ void nsContentUtils::RequestFrameFocus(Element& aFrameElement, bool aCanRaise,
   RefPtr<Element> target = &aFrameElement;
   bool defaultAction = true;
   if (aCanRaise) {
-    DispatchEventOnlyToChrome(target->OwnerDoc(), target,
-                              u"framefocusrequested"_ns, CanBubble::eYes,
-                              Cancelable::eYes, &defaultAction);
+    RefPtr<Document> doc = target->OwnerDoc();
+    DispatchEventOnlyToChrome(doc, target, u"framefocusrequested"_ns,
+                              CanBubble::eYes, Cancelable::eYes,
+                              &defaultAction);
   }
   if (!defaultAction) {
     return;
@@ -6670,32 +6879,6 @@ void nsContentUtils::NotifyDevToolsOfNodeRemoval(nsINode& aRemovingNode) {
     const RefPtr<Document> doc = aRemovingNode.OwnerDoc();
     DispatchChromeEvent(doc, &aRemovingNode, u"devtoolschildremoved"_ns,
                         CanBubble::eNo, Cancelable::eNo);
-  }
-}
-
-void nsContentUtils::UnmarkGrayJSListenersInCCGenerationDocuments() {
-  for (EventListenerManager& mgr : sNodeEventListenerManagers) {
-    nsINode* n = static_cast<nsINode*>(mgr.GetTarget());
-    if (n && n->IsInComposedDoc() &&
-        nsCCUncollectableMarker::InGeneration(
-            n->OwnerDoc()->GetMarkedCCGeneration())) {
-      mgr.MarkForCC();
-    }
-  }
-}
-
-/* static */
-void nsContentUtils::AddNodeListenerManager(EventListenerManager* aManager) {
-  MOZ_ASSERT(NS_IsMainThread());
-  sNodeEventListenerManagers.pushBack(aManager);
-}
-
-/* static */
-void nsContentUtils::RemoveNodeListenerManager(EventListenerManager* aManager) {
-  MOZ_ASSERT(NS_IsMainThread());
-  // ~EventListenerManager passes here managers which are not in the list.
-  if (sNodeEventListenerManagers.ElementProbablyInList(aManager)) {
-    sNodeEventListenerManagers.remove(aManager);
   }
 }
 
@@ -6830,7 +7013,6 @@ already_AddRefed<DocumentFragment> nsContentUtils::CreateContextualFragment(
         if (name->NamespaceEquals(kNameSpaceID_XMLNS)) {
           info.mValue->ToString(uriStr);
 
-          // really want something like nsXMLContentSerializer::SerializeAttr
           tagName.AppendLiteral(" xmlns");  // space important
           if (name->GetPrefix()) {
             tagName.Append(char16_t(':'));
@@ -6840,7 +7022,12 @@ already_AddRefed<DocumentFragment> nsContentUtils::CreateContextualFragment(
             setDefaultNamespace = true;
           }
           tagName.AppendLiteral(R"(=")");
-          tagName.Append(uriStr);
+          if (!nsXMLContentSerializer::
+                  AppendAndTranslateEntitiesInXMLAttributeValue(uriStr,
+                                                                tagName)) {
+            aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
+            return nullptr;
+          }
           tagName.Append('"');
         }
       }
@@ -6854,7 +7041,12 @@ already_AddRefed<DocumentFragment> nsContentUtils::CreateContextualFragment(
         // namespace.
         info->GetNamespaceURI(uriStr);
         tagName.AppendLiteral(R"( xmlns=")");
-        tagName.Append(uriStr);
+        if (!nsXMLContentSerializer::
+                AppendAndTranslateEntitiesInXMLAttributeValue(uriStr,
+                                                              tagName)) {
+          aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
+          return nullptr;
+        }
         tagName.Append('"');
       }
     }
@@ -6877,35 +7069,51 @@ void nsContentUtils::DropFragmentParsers() {
 /* static */
 void nsContentUtils::XPCOMShutdown() { nsContentUtils::DropFragmentParsers(); }
 
-// https://wicg.github.io/sanitizer-api/#set-and-filter-html
+enum class ScriptingMode { Inert, Fragment };
+
+// https://html.spec.whatwg.org/#set-and-filter-html
+//
+// aSanitizerOptions is null for setHTMLUnsafe() without a sanitizer, the
+// spec's default of an empty SanitizerConfig with permissive defaults. That
+// sanitizer removes nothing, so the fragment is parsed straight into
+// aTarget's document instead of an inert one, unless privileged default
+// sanitization applies.
 static void SetAndFilterHTML(
     FragmentOrElement* aTarget, Element* aContext, const nsAString& aHTML,
-    const OwningSanitizerOrSanitizerConfigOrSanitizerPresets& aSanitizerOptions,
-    const bool aSafe, ErrorResult& aError) {
+    const OwningSanitizerOrSanitizerConfigOrSanitizerPresets* aSanitizerOptions,
+    nsContentUtils::SanitizerMode aSanitizerMode, ScriptingMode aScriptingMode,
+    ErrorResult& aError) {
+  const bool safe = aSanitizerMode == nsContentUtils::SanitizerMode::Safe;
+  MOZ_ASSERT_IF(safe, aSanitizerOptions);
+  const bool runScripts = aScriptingMode != ScriptingMode::Inert;
+  MOZ_ASSERT_IF(safe, !runScripts);
   const RefPtr<Document> doc = aTarget->OwnerDoc();
 
-  // Step 1. If safe and contextElement’s local name is "script" and
-  // contextElement’s namespace is the HTML namespace or the SVG namespace, then
-  // return.
-  if (aSafe && (aContext->IsHTMLElement(nsGkAtoms::script) ||
-                aContext->IsSVGElement(nsGkAtoms::script))) {
+  // Step 3. If safe and context's local name is "script" and context's
+  // namespace is the HTML namespace or the SVG namespace, then return.
+  if (safe && (aContext->IsHTMLElement(nsGkAtoms::script) ||
+               aContext->IsSVGElement(nsGkAtoms::script))) {
     nsContentUtils::ReportToConsole(nsIScriptError::warningFlag, "DOM"_ns, doc,
                                     PropertiesFile::DOM_PROPERTIES,
                                     "SetHTMLScript");
     return;
   }
 
-  // Step 2. Let sanitizer be the result of calling get a sanitizer instance
-  // from options with options and safe.
-  nsCOMPtr<nsIGlobalObject> global = aTarget->GetRelevantGlobal();
-  if (!global) {
-    aError.ThrowInvalidStateError("Missing owner global.");
-    return;
-  }
-  RefPtr<Sanitizer> sanitizer =
-      Sanitizer::GetInstance(global, aSanitizerOptions, aSafe, aError);
-  if (aError.Failed()) {
-    return;
+  // Step 4. Let sanitizer be the result of calling getting a sanitizer from
+  // options given safe.
+  RefPtr<Sanitizer> sanitizer;
+  if (aSanitizerOptions) {
+    nsCOMPtr<nsPIDOMWindowInner> window =
+        do_QueryInterface(aTarget->GetRelevantGlobal());
+    if (!window) {
+      aError.ThrowInvalidStateError("Missing owner global.");
+      return;
+    }
+    sanitizer =
+        Sanitizer::GetInstance(window, *aSanitizerOptions, safe, aError);
+    if (aError.Failed()) {
+      return;
+    }
   }
 
   aTarget->NotifyDevToolsOfRemovalsOfChildren();
@@ -6918,35 +7126,61 @@ static void SetAndFilterHTML(
   aTarget->RemoveAllChildren(true);
   mb.RemovalDone();
 
-  nsAutoScriptLoaderDisabler sld(doc);
-
-  // Step 3. Let newChildren be the result of the HTML fragment parsing
-  // algorithm steps given contextElement, html, and true.
-  // Step 4. Let fragment be a new DocumentFragment whose node document is
-  // contextElement’s node document.
-  // Step 5. For each node in newChildren, append node to fragment.
-
-  // We MUST NOT cause any requests during parsing, so we'll
-  // create an inert Document and parse into a new DocumentFragment.
-
-  RefPtr<Document> inertDoc = nsContentUtils::CreateInertHTMLDocument(doc);
-  if (!inertDoc) {
-    aError = NS_ERROR_FAILURE;
-    return;
+  // Step 5. Let scriptingMode be Inert.
+  // Step 6. If options["runScripts"] is true, set scriptingMode to Fragment.
+  // Step 7. Let fragment be the result of invoking the HTML fragment parsing
+  // algorithm given target, html, true, and scriptingMode.
+  //
+  // Inert marks the scripts as already started; Fragment leaves them to run
+  // when step 9 inserts them, like createContextualFragment().
+  Maybe<nsAutoScriptLoaderDisabler> scriptLoaderDisabler;
+  if (!runScripts) {
+    scriptLoaderDisabler.emplace(doc);
   }
 
-  RefPtr<DocumentFragment> fragment = new (inertDoc->NodeInfoManager())
-      DocumentFragment(inertDoc->NodeInfoManager());
+  // Parse into an inert document, so that no requests are made; as nothing the
+  // sanitizer removes can be allowed to make a request.
+  RefPtr<Document> parseDoc = doc;
+  if (sanitizer) {
+    parseDoc = nsContentUtils::CreateInertHTMLDocument(doc);
+    if (!parseDoc) {
+      aError = NS_ERROR_FAILURE;
+      return;
+    }
+  }
+  RefPtr<DocumentFragment> fragment = new (parseDoc->NodeInfoManager())
+      DocumentFragment(parseDoc->NodeInfoManager());
 
   nsAtom* contextLocalName = aContext->NodeInfo()->NameAtom();
   int32_t contextNameSpaceID = aContext->GetNameSpaceID();
   int32_t flags =
-      aSafe ? nsContentUtils::kParseFragmentNoSanitization
-            : nsContentUtils::kParseFragmentPrivilegedDefaultSanitization;
+      safe ? nsContentUtils::kParseFragmentNoSanitization
+           : nsContentUtils::kParseFragmentPrivilegedDefaultSanitization;
+
+  // https://html.spec.whatwg.org/#html-fragment-parsing-algorithm
+  // 11. Let root be the result of creating an element given document, 'html',
+  //     the HTML namespace, null, null, false, and context's custom element
+  //     registry.
+  //
+  // Not with a sanitizer: a registry would enqueue upgrade reactions for
+  // elements the sanitizer then drops, running their constructors. The inert
+  // document has no registry, so kept elements upgrade when inserted instead.
+  Maybe<RefPtr<CustomElementRegistry>> customElementRegistry;
+  if (!sanitizer &&
+      StaticPrefs::dom_scoped_custom_element_registries_enabled()) {
+    customElementRegistry.emplace(aContext->GetCustomElementRegistry());
+  }
+
+  const bool sanitizeWhileParsing =
+      sanitizer && StaticPrefs::dom_security_sanitizer_while_parsing();
+
   aError = nsContentUtils::ParseFragmentHTML(
       aHTML, fragment, contextLocalName, contextNameSpaceID,
-      /* aQuirks */ false, /* aPreventScriptExecution */ true, flags,
-      mozilla::Nothing());
+      doc->GetCompatibilityMode() == eCompatibility_NavQuirks,
+      /* aPreventScriptExecution */ !runScripts, flags,
+      std::move(customElementRegistry),
+      sanitizeWhileParsing ? sanitizer.get() : nullptr, aSanitizerMode,
+      nsContentUtils::DeclarativeShadowRoots::Allow);
   if (aError.Failed()) {
     return;
   }
@@ -6956,13 +7190,15 @@ static void SetAndFilterHTML(
   // mutation listeners on the fragment that comes from the parser.
   nsAutoScriptBlockerSuppressNodeRemoved scriptBlocker;
 
-  // Step 6. Run sanitize on fragment using sanitizer and safe.
-  sanitizer->Sanitize(fragment, aSafe, aError);
-  if (aError.Failed()) {
-    return;
+  if (sanitizer && !sanitizeWhileParsing) {
+    // Step 8. Sanitize fragment given sanitizer and safe.
+    sanitizer->Sanitize(fragment, safe, aError);
+    if (aError.Failed()) {
+      return;
+    }
   }
 
-  // Step 7. Replace all with fragment within target.
+  // Step 9. Replace all with fragment within target.
   aTarget->AppendChild(*fragment, aError);
   if (aError.Failed()) {
     return;
@@ -6976,11 +7212,10 @@ void nsContentUtils::SetHTML(FragmentOrElement* aTarget, Element* aContext,
                              const nsAString& aHTML,
                              const SetHTMLOptions& aOptions,
                              ErrorResult& aError) {
-  SetAndFilterHTML(aTarget, aContext, aHTML, aOptions.mSanitizer,
-                   /* aSafe */ true, aError);
+  SetAndFilterHTML(aTarget, aContext, aHTML, &aOptions.mSanitizer,
+                   SanitizerMode::Safe, ScriptingMode::Inert, aError);
 }
 
-/* https://html.spec.whatwg.org/#unsafely-set-html */
 /* https://html.spec.whatwg.org/#dom-shadowroot-sethtmlunsafe */
 /* https://html.spec.whatwg.org/#dom-element-sethtmlunsafe */
 /* static */
@@ -6994,6 +7229,8 @@ void nsContentUtils::SetHTMLUnsafe(
   // «Element setHTMLUnsafe» or «ShadowRoot setHTMLUnsafe», and «script»."
   constexpr nsLiteralString elementSink = u"Element setHTMLUnsafe"_ns;
   constexpr nsLiteralString shadowRootSink = u"ShadowRoot setHTMLUnsafe"_ns;
+  // Bug 2072122: Trusted Types readiness experiment only, to be removed.
+  aTarget->OwnerDoc()->RecordTrustedTypesHTMLSink(aSource.IsTrustedHTML());
   Maybe<nsAutoString> compliantStringHolder;
   const nsAString* compliantString =
       TrustedTypeUtils::GetTrustedTypesCompliantString(
@@ -7004,53 +7241,14 @@ void nsContentUtils::SetHTMLUnsafe(
     return;
   }
 
-  // Fallback to the more optimized code below without a sanitizer.
-  if (aOptions.mSanitizer.WasPassed()) {
-    return SetAndFilterHTML(aTarget, aContext, *compliantString,
-                            aOptions.mSanitizer.Value(), /* aSafe */ false,
-                            aError);
-  }
-
-  RefPtr<DocumentFragment> fragment;
-  {
-    MOZ_ASSERT(!sFragmentParsingActive,
-               "Re-entrant fragment parsing attempted.");
-    mozilla::AutoRestore<bool> guard(sFragmentParsingActive);
-    sFragmentParsingActive = true;
-    if (!sHTMLFragmentParser) {
-      NS_ADDREF(sHTMLFragmentParser = new nsHtml5StringParser());
-      // Now sHTMLFragmentParser owns the object
-    }
-
-    nsAtom* contextLocalName = aContext->NodeInfo()->NameAtom();
-    int32_t contextNameSpaceID = aContext->GetNameSpaceID();
-
-    // https://html.spec.whatwg.org/#html-fragment-parsing-algorithm
-    // 11. Let root be the result of creating an element given document,
-    //     'html', the HTML namespace, null, null, false, and context's
-    //     custom element registry.
-    Maybe<RefPtr<CustomElementRegistry>> customElementRegistry;
-    if (StaticPrefs::dom_scoped_custom_element_registries_enabled()) {
-      customElementRegistry.emplace(aContext->GetCustomElementRegistry());
-    }
-
-    RefPtr<Document> doc = aTarget->OwnerDoc();
-    fragment = doc->CreateDocumentFragment();
-
-    // XXX: Steps 1-3 are performed together by ParseFragment, which parses
-    // directly into the DocumentFragment.
-    nsresult rv = sHTMLFragmentParser->ParseFragment(
-        *compliantString, fragment, contextLocalName, contextNameSpaceID,
-        fragment->OwnerDoc()->GetCompatibilityMode() ==
-            eCompatibility_NavQuirks,
-        true, true, std::move(customElementRegistry));
-    if (NS_FAILED(rv)) {
-      NS_WARNING("Failed to parse fragment for SetHTMLUnsafe");
-    }
-  }
-
-  // Step 4. "Replace all with fragment within target."
-  aTarget->ReplaceChildren(fragment, IgnoreErrors());
+  // Step 3. Set and filter HTML given target, compliantHTML, options, and
+  // false.
+  SetAndFilterHTML(
+      aTarget, aContext, *compliantString,
+      aOptions.mSanitizer.WasPassed() ? &aOptions.mSanitizer.Value() : nullptr,
+      SanitizerMode::Unsafe,
+      aOptions.mRunScripts ? ScriptingMode::Fragment : ScriptingMode::Inert,
+      aError);
 }
 
 // We sanitize if the fragment occurs in a system privileged
@@ -7058,7 +7256,9 @@ void nsContentUtils::SetHTMLUnsafe(
 // Please note that about:blank and about:srcdoc inherit the security
 // context from the embedding context and hence are not loaded using
 // an about: scheme principal.
-bool ShouldSanitize(nsIPrincipal* aPrincipal, int32_t aFlags) {
+// static
+bool nsContentUtils::ShouldSanitizeFragment(nsIPrincipal* aPrincipal,
+                                            int32_t aFlags) {
   // We don't need to sanitize for setHTML(), which uses
   // kParseFragmentNoSanitization.
   if (aFlags == nsContentUtils::kParseFragmentNoSanitization) {
@@ -7117,7 +7317,11 @@ nsresult nsContentUtils::ParseFragmentHTML(
     nsAtom* aContextLocalName, int32_t aContextNamespace, bool aQuirks,
     bool aPreventScriptExecution, int32_t aFlags,
     mozilla::Maybe<RefPtr<mozilla::dom::CustomElementRegistry>>
-        aCustomElementRegistry) {
+        aCustomElementRegistry,
+    Sanitizer* aSanitizer, SanitizerMode aSanitizerMode,
+    DeclarativeShadowRoots aDeclarativeShadowRoots) {
+  MOZ_ASSERT(!aSanitizer ||
+             StaticPrefs::dom_security_sanitizer_while_parsing());
   if (nsContentUtils::sFragmentParsingActive) {
     MOZ_ASSERT_UNREACHABLE("Re-entrant fragment parsing attempted.");
     return NS_ERROR_DOM_INVALID_STATE_ERR;
@@ -7150,7 +7354,7 @@ nsresult nsContentUtils::ParseFragmentHTML(
   RefPtr<Document> doc = aTargetNode->OwnerDoc();
   RefPtr<DocumentFragment> fragment;
 
-  if (ShouldSanitize(nodePrincipal, aFlags)) {
+  if (ShouldSanitizeFragment(nodePrincipal, aFlags)) {
     if (!doc->IsLoadedAsData()) {
       doc = nsContentUtils::CreateInertHTMLDocument(doc);
       if (!doc) {
@@ -7164,7 +7368,9 @@ nsresult nsContentUtils::ParseFragmentHTML(
 
   nsresult rv = sHTMLFragmentParser->ParseFragment(
       aSourceBuffer, target, aContextLocalName, aContextNamespace, aQuirks,
-      aPreventScriptExecution, false, std::move(aCustomElementRegistry));
+      aPreventScriptExecution,
+      aDeclarativeShadowRoots == DeclarativeShadowRoots::Allow,
+      std::move(aCustomElementRegistry), aSanitizer, aSanitizerMode);
   NS_ENSURE_SUCCESS(rv, rv);
 
   if (fragment) {
@@ -7186,7 +7392,10 @@ nsresult nsContentUtils::ParseFragmentHTML(
 /* static */
 nsresult nsContentUtils::ParseDocumentHTML(
     const nsAString& aSourceBuffer, Document* aTargetDocument,
-    bool aScriptingEnabledForNoscriptParsing) {
+    bool aScriptingEnabledForNoscriptParsing, Sanitizer* aSanitizer,
+    SanitizerMode aSanitizerMode) {
+  MOZ_ASSERT(!aSanitizer ||
+             StaticPrefs::dom_security_sanitizer_while_parsing());
   if (nsContentUtils::sFragmentParsingActive) {
     MOZ_ASSERT_UNREACHABLE("Re-entrant fragment parsing attempted.");
     return NS_ERROR_DOM_INVALID_STATE_ERR;
@@ -7198,7 +7407,8 @@ nsresult nsContentUtils::ParseDocumentHTML(
     // Now sHTMLFragmentParser owns the object
   }
   nsresult rv = sHTMLFragmentParser->ParseDocument(
-      aSourceBuffer, aTargetDocument, aScriptingEnabledForNoscriptParsing);
+      aSourceBuffer, aTargetDocument, aScriptingEnabledForNoscriptParsing,
+      aSanitizer, aSanitizerMode);
   return rv;
 }
 
@@ -7242,7 +7452,7 @@ nsresult nsContentUtils::ParseFragmentXML(const nsAString& aSourceBuffer,
   }
 #endif
 
-  bool shouldSanitize = ShouldSanitize(nodePrincipal, aFlags);
+  bool shouldSanitize = ShouldSanitizeFragment(nodePrincipal, aFlags);
   if (shouldSanitize && !aDocument->IsLoadedAsData()) {
     doc = nsContentUtils::CreateInertXMLDocument(aDocument);
   } else {
@@ -7395,8 +7605,10 @@ nsresult nsContentUtils::SetNodeTextContent(
     // If we have a node, it must be a eTEXT and we reuse it.
     if (aContent->HasChildren()) {
       nsIContent* child = aContent->GetFirstChild();
-      nsresult rv = child->AsText()->SetText(aValue, true);
-      NS_ENSURE_SUCCESS(rv, rv);
+      ErrorResult rv;
+      child->AsText()->SetNodeValueInternal(aValue, rv,
+                                            aMutationEffectOnScript);
+      NS_ENSURE_TRUE(!rv.Failed(), rv.StealNSResult());
 
       // All the following nodes, if they exist, must be deleted.
       while (nsIContent* lastChild = aContent->GetLastChild()) {
@@ -7432,38 +7644,35 @@ nsresult nsContentUtils::SetNodeTextContent(
   return rv.StealNSResult();
 }
 
+template <typename CharT>
 static bool AppendNodeTextContentsRecurse(const nsINode* aNode,
-                                          nsAString& aResult,
+                                          nsTSubstring<CharT>& aResult,
                                           const fallible_t& aFallible) {
   for (nsIContent* child = aNode->GetFirstChild(); child;
        child = child->GetNextSibling()) {
     if (child->IsElement()) {
-      bool ok = AppendNodeTextContentsRecurse(child, aResult, aFallible);
-      if (!ok) {
+      if (!AppendNodeTextContentsRecurse(child, aResult, aFallible)) {
         return false;
       }
     } else if (Text* text = child->GetAsText()) {
-      bool ok = text->AppendTextTo(aResult, aFallible);
-      if (!ok) {
+      if (!text->AppendTextTo(aResult, aFallible)) {
         return false;
       }
     }
   }
-
   return true;
 }
 
-/* static */
-bool nsContentUtils::AppendNodeTextContent(const nsINode* aNode, bool aDeep,
-                                           nsAString& aResult,
-                                           const fallible_t& aFallible) {
+template <typename CharT>
+static bool AppendNodeTextContent(const nsINode* aNode, bool aDeep,
+                                  nsTSubstring<CharT>& aResult,
+                                  const fallible_t& aFallible) {
   if (const Text* text = aNode->GetAsText()) {
     return text->AppendTextTo(aResult, aFallible);
   }
   if (aDeep) {
     return AppendNodeTextContentsRecurse(aNode, aResult, aFallible);
   }
-
   for (nsIContent* child = aNode->GetFirstChild(); child;
        child = child->GetNextSibling()) {
     if (Text* text = child->GetAsText()) {
@@ -7474,6 +7683,19 @@ bool nsContentUtils::AppendNodeTextContent(const nsINode* aNode, bool aDeep,
     }
   }
   return true;
+}
+
+/* static */
+bool nsContentUtils::AppendNodeTextContent(const nsINode* aNode, bool aDeep,
+                                           nsAString& aResult,
+                                           const fallible_t& aFallible) {
+  return ::AppendNodeTextContent(aNode, aDeep, aResult, aFallible);
+}
+
+bool nsContentUtils::AppendNodeTextContent(const nsINode* aNode, bool aDeep,
+                                           nsACString& aResult,
+                                           const fallible_t& aFallible) {
+  return ::AppendNodeTextContent(aNode, aDeep, aResult, aFallible);
 }
 
 bool nsContentUtils::HasNonEmptyTextContent(
@@ -7612,7 +7834,9 @@ void nsContentUtils::TriggerLinkClick(
     nsAutoString fileName;
     if ((!aContent->IsHTMLElement(nsGkAtoms::a) &&
          !aContent->IsHTMLElement(nsGkAtoms::area) &&
-         !aContent->IsSVGElement(nsGkAtoms::a)) ||
+         !aContent->IsSVGElement(nsGkAtoms::a) &&
+         !(aContent->IsMathMLElement(nsGkAtoms::a) &&
+           StaticPrefs::mathml_a_element_enabled())) ||
         !aContent->AsElement()->GetAttr(nsGkAtoms::download, fileName) ||
         NS_FAILED(aContent->NodePrincipal()->CheckMayLoad(aLinkURI, true))) {
       fileName.SetIsVoid(true);  // No actionable download attribute was found.
@@ -7637,8 +7861,7 @@ void nsContentUtils::TriggerLinkClick(
 
 /* static */
 void nsContentUtils::TriggerLinkMouseOver(nsIContent* aContent,
-                                          nsIURI* aLinkURI,
-                                          const nsString& aTargetSpec) {
+                                          nsIURI* aLinkURI) {
   MOZ_ASSERT(aLinkURI, "No link URI");
 
   if (aContent->IsEditable() || !aContent->OwnerDoc()->LinkHandlingEnabled()) {
@@ -7651,7 +7874,7 @@ void nsContentUtils::TriggerLinkMouseOver(nsIContent* aContent,
     return;
   }
 
-  docShell->OnOverLink(aContent, aLinkURI, aTargetSpec);
+  docShell->OnOverLink(aContent, aLinkURI);
 
   if (nsPresContext* pc = aContent->OwnerDoc()->GetPresContext()) {
     pc->EventStateManager()->SetLinkOverFrame(aContent->GetPrimaryFrame());
@@ -7731,6 +7954,9 @@ void nsContentUtils::RemoveScriptBlocker() {
   uint32_t blockersCount = lastBlocker - firstBlocker;
   sRunnersCountAtFirstBlocker = 0;
   NS_ASSERTION(firstBlocker <= lastBlocker, "bad sRunnersCountAtFirstBlocker");
+  if (!blockersCount) {
+    return;
+  }
 
   while (firstBlocker < lastBlocker) {
     nsCOMPtr<nsIRunnable> runnable;
@@ -7752,7 +7978,25 @@ void nsContentUtils::RemoveScriptBlocker() {
   AutoRestore<bool> removingScriptBlockers(sRemovingScriptBlockers);
   sRemovingScriptBlockers = true;
 #endif
-  sBlockedScriptRunners->RemoveElementsAt(originalFirstBlocker, blockersCount);
+  MOZ_DIAGNOSTIC_ASSERT(!sScriptBlockerCount &&
+                        sBlockedScriptRunners->Length() == lastBlocker);
+  sBlockedScriptRunners->TruncateLength(originalFirstBlocker);
+}
+
+nsAutoMicroTaskForDocument::nsAutoMicroTaskForDocument(
+    const Document* aDocument)
+    : mContext(aDocument && aDocument->GetInnerWindow()
+                   ? CycleCollectedJSContext::Get()
+                   : nullptr) {
+  if (mContext) {
+    mContext->EnterMicroTask();
+  }
+}
+
+nsAutoMicroTaskForDocument::~nsAutoMicroTaskForDocument() {
+  if (mContext) {
+    mContext->LeaveMicroTask();
+  }
 }
 
 /* static */
@@ -8692,20 +8936,16 @@ bool nsContentUtils::AllowXULXBLForPrincipal(nsIPrincipal* aPrincipal) {
   return xpc::IsInAutomation() && IsSitePermAllow(aPrincipal, "allowXULXBL"_ns);
 }
 
-bool nsContentUtils::IsPDFJSEnabled() {
-  nsCOMPtr<nsIStreamConverter> conv = do_CreateInstance(
-      "@mozilla.org/streamconv;1?from=application/pdf&to=text/html");
-  return conv;
-}
+bool nsContentUtils::IsPDFJSEnabled() { return !StaticPrefs::pdfjs_disabled(); }
 
 bool nsContentUtils::IsPDFJS(nsIPrincipal* aPrincipal) {
   if (!aPrincipal || !aPrincipal->SchemeIs("resource")) {
     return false;
   }
-  nsAutoCString spec;
-  nsresult rv = aPrincipal->GetAsciiSpec(spec);
+  nsAutoCString originNoSuffix;
+  nsresult rv = aPrincipal->GetOriginNoSuffix(originNoSuffix);
   NS_ENSURE_SUCCESS(rv, false);
-  return spec.EqualsLiteral("resource://pdf.js/web/viewer.html");
+  return originNoSuffix.Equals("resource://pdf.js"_ns);
 }
 
 bool nsContentUtils::IsSystemOrPDFJS(JSContext* aCx, JSObject*) {
@@ -8971,7 +9211,7 @@ bool nsContentUtils::IsPointInSelection(
   const uint32_t rangeCount = aSelection.RangeCount();
   for (const uint32_t i : IntegerRange(rangeCount)) {
     MOZ_ASSERT(aSelection.RangeCount() == rangeCount);
-    RefPtr<const nsRange> range = aSelection.GetRangeAt(i);
+    RefPtr<const dom::Range> range = aSelection.GetRangeAt(i);
     if (NS_WARN_IF(!range)) {
       // Don't bail yet, iterate through them all
       continue;
@@ -8997,7 +9237,7 @@ void nsContentUtils::GetSelectionInTextControl(Selection* aSelection,
   // We don't care which end of this selection is anchor and which is focus.  In
   // fact, we explicitly want to know which is the _start_ and which is the
   // _end_, not anchor vs focus.
-  const nsRange* range = aSelection->GetAnchorFocusRange();
+  const dom::Range* range = aSelection->GetAnchorFocusRange();
   if (!range) {
     // Nothing selected
     aOutStartOffset = aOutEndOffset = 0;
@@ -9407,11 +9647,65 @@ bool nsContentUtils::GetNodeTextContent(const nsINode* aNode, bool aDeep,
   return AppendNodeTextContent(aNode, aDeep, aResult, aFallible);
 }
 
+bool nsContentUtils::GetNodeTextContent(const nsINode* aNode, bool aDeep,
+                                        nsACString& aResult,
+                                        const fallible_t& aFallible) {
+  aResult.Truncate();
+  return AppendNodeTextContent(aNode, aDeep, aResult, aFallible);
+}
+
 void nsContentUtils::GetNodeTextContent(const nsINode* aNode, bool aDeep,
                                         nsAString& aResult) {
   if (!GetNodeTextContent(aNode, aDeep, aResult, fallible)) {
     NS_ABORT_OOM(0);  // Unfortunately we don't know the allocation size
   }
+}
+
+void nsContentUtils::GetNodeTextContent(const nsINode* aNode, bool aDeep,
+                                        nsACString& aResult) {
+  if (!GetNodeTextContent(aNode, aDeep, aResult, fallible)) {
+    NS_ABORT_OOM(0);  // Unfortunately we don't know the allocation size
+  }
+}
+
+void nsContentUtils::GetHTMLAwareTextContent(const Element& aElement,
+                                             AltText aAltText,
+                                             nsAString& aResult) {
+  // https://html.spec.whatwg.org/#get-html-aware-text-content
+  // 1. Let text be the empty string.
+  nsAutoString text;
+
+  // 2. For each descendant in tree order.
+  for (nsIContent* child = aElement.GetFirstChild(); child;) {
+    // 2.1. Skip HTML and SVG script subtrees.
+    if (child->IsHTMLElement(nsGkAtoms::script) ||
+        child->IsSVGElement(nsGkAtoms::script)) {
+      child = child->GetNextNonChildNode(&aElement);
+      continue;
+    }
+    // 2.2. Append text node data.
+    if (Text* textChild = child->GetAsText()) {
+      textChild->AppendTextTo(text);
+    } else if (child->IsHTMLElement(nsGkAtoms::img)) {
+      // 2.3. Include alternative text when requested.
+      if (aAltText == AltText::Include) {
+        if (const nsAttrValue* alt =
+                child->AsElement()->GetParsedAttr(nsGkAtoms::alt)) {
+          DOMString value;
+          alt->ToString(value);
+          text.Append(value);
+        }
+      }
+      // 2.4. Skip image subtrees, even when alternative text is excluded.
+      child = child->GetNextNonChildNode(&aElement);
+      continue;
+    }
+    child = child->GetNextNode(&aElement);
+  }
+
+  // 3. Strip and collapse ASCII whitespace.
+  text.CompressWhitespace(true, true);
+  aResult = std::move(text);
 }
 
 void nsContentUtils::DestroyMatchString(void* aData) {
@@ -10198,7 +10492,11 @@ Maybe<BigBuffer> nsContentUtils::GetSurfaceData(DataSourceSurface& aSurface,
     return Nothing();
   }
 
-  BigBuffer surfaceData(maxBufLen);
+  BigBuffer surfaceData = BigBuffer::TryAlloc(maxBufLen);
+  if (surfaceData.Size() != maxBufLen) {
+    aSurface.Unmap();
+    return Nothing();
+  }
   memcpy(surfaceData.Data(), map.mData, bufLen);
   memset(surfaceData.Data() + bufLen, 0, maxBufLen - bufLen);
 
@@ -10355,6 +10653,37 @@ NS_IMPL_ISUPPORTS(SynthesizedEventCallback, nsISynthesizedEventCallback)
 
 }  // namespace
 
+EventMessage nsContentUtils::ContentCommandFromString(const nsAString& aType) {
+  if (aType.EqualsLiteral("cut")) {
+    return eContentCommandCut;
+  }
+  if (aType.EqualsLiteral("copy")) {
+    return eContentCommandCopy;
+  }
+  if (aType.EqualsLiteral("paste")) {
+    return eContentCommandPaste;
+  }
+  if (aType.EqualsLiteral("delete")) {
+    return eContentCommandDelete;
+  }
+  if (aType.EqualsLiteral("undo")) {
+    return eContentCommandUndo;
+  }
+  if (aType.EqualsLiteral("redo")) {
+    return eContentCommandRedo;
+  }
+  if (aType.EqualsLiteral("insertText")) {
+    return eContentCommandInsertText;
+  }
+  if (aType.EqualsLiteral("replaceText")) {
+    return eContentCommandReplaceText;
+  }
+  if (aType.EqualsLiteral("pasteTransferable")) {
+    return eContentCommandPasteTransferable;
+  }
+  return eVoidEvent;
+}
+
 Result<bool, nsresult> nsContentUtils::SynthesizeMouseEvent(
     mozilla::PresShell* aPresShell, nsIWidget* aWidget, const nsAString& aType,
     LayoutDeviceIntPoint& aRefPoint,
@@ -10416,10 +10745,13 @@ Result<bool, nsresult> nsContentUtils::SynthesizeMouseEvent(
         aMouseEventData.mInputSource != MouseEvent_Binding::MOZ_SOURCE_TOUCH;
   } else if (aType.EqualsLiteral("MozMouseHittest")) {
     msg = eMouseHitTest;
-  } else if (aType.EqualsLiteral("MozMouseExploreByTouch")) {
-    msg = eMouseExploreByTouch;
   } else {
     return Err(NS_ERROR_FAILURE);
+  }
+
+  if (aMouseEventData.mMovementX.WasPassed() !=
+      aMouseEventData.mMovementY.WasPassed()) {
+    return Err(NS_ERROR_INVALID_ARG);
   }
 
   Maybe<WidgetPointerEvent> pointerEvent;
@@ -10477,6 +10809,20 @@ Result<bool, nsresult> nsContentUtils::SynthesizeMouseEvent(
       aOptions.mIsDOMEventSynthesized;
   mouseOrPointerEvent.mExitFrom = std::move(exitFrom);
   mouseOrPointerEvent.mCallbackId = notifier.SaveCallback();
+  if (!aMouseEventData.mCommand.IsEmpty()) {
+    MOZ_ASSERT(XRE_IsParentProcess(),
+               "Command can only be specified from parent process.");
+    if (EventMessage contentCommand =
+            ContentCommandFromString(aMouseEventData.mCommand)) {
+      mouseOrPointerEvent.mCommand = contentCommand;
+    } else if (nsStaticAtom* atom =
+                   NS_GetStaticAtom(aMouseEventData.mCommand)) {
+      mouseOrPointerEvent.mCommand = atom;
+    } else {
+      MOZ_ASSERT_UNREACHABLE(
+          "Command should be a static atom or a valid content command.");
+    }
+  }
 
   nsPresContext* presContext = aPresShell->GetPresContext();
   if (!presContext) {
@@ -10485,6 +10831,11 @@ Result<bool, nsresult> nsContentUtils::SynthesizeMouseEvent(
 
   mouseOrPointerEvent.mRefPoint = aRefPoint;
   mouseOrPointerEvent.mIgnoreRootScrollFrame = aOptions.mIgnoreRootScrollFrame;
+  if (aMouseEventData.mMovementX.WasPassed()) {
+    MOZ_ASSERT(aMouseEventData.mMovementY.WasPassed());
+    mouseOrPointerEvent.mMovement.emplace(aMouseEventData.mMovementX.Value(),
+                                          aMouseEventData.mMovementY.Value());
+  }
 
   nsEventStatus status = nsEventStatus_eIgnore;
   if (aOptions.mToWindow) {
@@ -10666,8 +11017,8 @@ void nsContentUtils::FirePageHideEventForFrameLoaderSwap(
 
   for (uint32_t i = 0; i < kids.Length(); ++i) {
     if (kids[i]) {
-      FirePageHideEventForFrameLoaderSwap(kids[i], aChromeEventHandler,
-                                          aOnlySystemGroup);
+      FirePageHideEventForFrameLoaderSwap(
+          MOZ_KnownLive(kids[i]), aChromeEventHandler, aOnlySystemGroup);
     }
   }
 }
@@ -10690,8 +11041,9 @@ void nsContentUtils::FirePageShowEventForFrameLoaderSwap(
 
   for (uint32_t i = 0; i < kids.Length(); ++i) {
     if (kids[i]) {
-      FirePageShowEventForFrameLoaderSwap(kids[i], aChromeEventHandler,
-                                          aFireIfShowing, aOnlySystemGroup);
+      FirePageShowEventForFrameLoaderSwap(MOZ_KnownLive(kids[i]),
+                                          aChromeEventHandler, aFireIfShowing,
+                                          aOnlySystemGroup);
     }
   }
 
@@ -10791,7 +11143,9 @@ bool nsContentUtils::HasRelNoReferrer(const Element& aElement) {
   // rel=noreferrer is only supported in <a>, <area>, and <form>
   if (!aElement.IsAnyOfHTMLElements(nsGkAtoms::a, nsGkAtoms::area,
                                     nsGkAtoms::form) &&
-      !aElement.IsSVGElement(nsGkAtoms::a)) {
+      !aElement.IsSVGElement(nsGkAtoms::a) &&
+      !(aElement.IsMathMLElement(nsGkAtoms::a) &&
+        StaticPrefs::mathml_a_element_enabled())) {
     return false;
   }
 
@@ -10842,13 +11196,7 @@ bool nsContentUtils::IsThirdPartyTrackingResourceWindow(
     return false;
   }
 
-  nsCOMPtr<nsIClassifiedChannel> classifiedChannel =
-      do_QueryInterface(document->GetChannel());
-  if (!classifiedChannel) {
-    return false;
-  }
-
-  return classifiedChannel->IsThirdPartyTrackingResource();
+  return AntiTrackingUtils::IsThirdPartyTrackingChannel(document->GetChannel());
 }
 
 // static public
@@ -10861,17 +11209,7 @@ bool nsContentUtils::IsFirstPartyTrackingResourceWindow(
     return false;
   }
 
-  nsCOMPtr<nsIClassifiedChannel> classifiedChannel =
-      do_QueryInterface(document->GetChannel());
-  if (!classifiedChannel) {
-    return false;
-  }
-
-  uint32_t classificationFlags =
-      classifiedChannel->GetFirstPartyClassificationFlags();
-
-  return mozilla::net::ChannelClassifierUtils::IsTrackingClassificationFlag(
-      classificationFlags, NS_UsePrivateBrowsing(document->GetChannel()));
+  return AntiTrackingUtils::IsFirstPartyTrackingChannel(document->GetChannel());
 }
 
 namespace {
@@ -11608,40 +11946,49 @@ static bool StartSerializingShadowDOM(
 
   // 6. If shadow's slot assignment is "manual", then append "
   // shadowrootslotassignment="manual"".
-  if (StaticPrefs::dom_shadowdom_shadowRootSlotAssignment_enabled() &&
-      shadow->SlotAssignment() == SlotAssignmentMode::Manual) {
+  if (shadow->SlotAssignment() == SlotAssignmentMode::Manual) {
     aBuilder.Append(u" shadowrootslotassignment=\"manual\"");
   }
 
-  // 7. If shadow's slot assignment is "manual", then append "
-  // shadowrootslotassignment="manual"".
+  // 7. If shadow's clonable is set, then append " shadowrootclonable=""".
   if (shadow->Clonable()) {
     aBuilder.Append(u" shadowrootclonable=\"\"");
+  }
+
+  // 8. If shadow's reference target is non-null:
+  // 8.1. Append " shadowrootreferencetarget="".
+  // 8.2. Append shadow's reference target.
+  // 8.3. Append """.
+  if (StaticPrefs::dom_shadowdom_referenceTarget_enabled() &&
+      shadow->HasReferenceTarget()) {
+    aBuilder.Append(u" shadowrootreferencetarget=\"");
+    AppendEncodedAtomAttributeValue(shadow->ReferenceTarget(), aBuilder);
+    aBuilder.Append(u"\"");
   }
 
   auto isGlobalCustomElementRegistry = [](CustomElementRegistry* registry) {
     return registry && !registry->IsScoped();
   };
 
-  // 8. Let shouldAppendRegistryAttribute be the result of running these steps:
+  // 9. Let shouldAppendRegistryAttribute be the result of running these steps:
   const bool shouldAppendRegistryAttribute = [&]() {
     if (!StaticPrefs::dom_scoped_custom_element_registries_enabled()) {
       return false;
     }
 
-    // 8.1. Let documentRegistry be shadow's node document's custom element
+    // 9.1. Let documentRegistry be shadow's node document's custom element
     //    registry.
     CustomElementRegistry* documentRegistry =
         shadow->OwnerDoc()->GetCustomElementRegistry();
-    // 8.2. Let shadowRegistry be shadow's custom element registry.
+    // 9.2. Let shadowRegistry be shadow's custom element registry.
     CustomElementRegistry* shadowRegistry = shadow->GetCustomElementRegistry();
 
-    // 8.3. If documentRegistry is null and shadowRegistry is null, then return
+    // 9.3. If documentRegistry is null and shadowRegistry is null, then return
     //    false.
     if (!documentRegistry && !shadowRegistry) {
       return false;
     }
-    // 8.4. If documentRegistry is a global custom element registry and
+    // 9.4. If documentRegistry is a global custom element registry and
     //    shadowRegistry is a global custom element registry, then return
     //    false.
     else if (isGlobalCustomElementRegistry(documentRegistry) &&
@@ -11649,25 +11996,25 @@ static bool StartSerializingShadowDOM(
       return false;
     }
 
-    // 8.5. Return true.
+    // 9.5. Return true.
     return true;
   }();
 
-  // 9. If shouldAppendRegistryAttribute is true, then append "
+  // 10. If shouldAppendRegistryAttribute is true, then append "
   //    shadowrootcustomelementregistry=""".
   if (shouldAppendRegistryAttribute) {
     aBuilder.Append(u" shadowrootcustomelementregistry=\"\"");
   }
 
-  // 10. Append U+003E (>).
+  // 11. Append U+003E (>).
   aBuilder.Append(u">");
 
-  // 11. Append the value of running the HTML fragment serialization algorithm
+  // 12. Append the value of running the HTML fragment serialization algorithm
   //     with shadow, serializableShadowRoots, and shadowRoots (thus recursing
   //     into this algorithm for that element).
   // (Returning `true` tells the caller to continue).
   if (!shadow->HasChildren()) {
-    // 12. Append "</template>".
+    // 13. Append "</template>".
     aBuilder.Append(u"</template>");
     return false;
   }
@@ -11743,7 +12090,7 @@ static void SerializeNodeToMarkupInternal(
         aBuilder.Append(u" ");
         aBuilder.Append(
             static_cast<nsIContent*>(current)->GetCharacterDataBuffer());
-        aBuilder.Append(u">");
+        aBuilder.Append(u"?>");
         break;
       }
     }
@@ -12255,7 +12602,8 @@ nsresult nsContentUtils::NewXULOrHTMLElement(
       } else {
         NS_IF_ADDREF(*aResult = nsXULElement::Construct(nodeInfo.forget()));
       }
-      (*aResult)->SetCustomElementData(MakeUnique<CustomElementData>(typeAtom));
+      (*aResult)->SetCustomElementData(
+          std::make_unique<CustomElementData>(typeAtom));
       if (synchronousCustomElements) {
         // 4.3. "If synchronousCustomElements is true, then run this step while
         //       catching any exceptions: Upgrade result using definition."
@@ -12353,7 +12701,7 @@ nsresult nsContentUtils::NewXULOrHTMLElement(
       NS_IF_ADDREF(*aResult = nsXULElement::Construct(nodeInfo.forget()));
     }
     (*aResult)->SetCustomElementData(
-        MakeUnique<CustomElementData>(definition->mType));
+        std::make_unique<CustomElementData>(definition->mType));
     // 5.2.2. "Enqueue a custom element upgrade reaction given result and
     //         definition."
     nsContentUtils::EnqueueUpgradeReaction(*aResult, definition);
@@ -12385,7 +12733,8 @@ nsresult nsContentUtils::NewXULOrHTMLElement(
   //       custom element name or is is non-null, then set result's custom
   //       element state to "undefined"."
   if (isCustomElement) {
-    (*aResult)->SetCustomElementData(MakeUnique<CustomElementData>(typeAtom));
+    (*aResult)->SetCustomElementData(
+        std::make_unique<CustomElementData>(typeAtom));
     if (aCustomElementRegistry.isSome()) {
       // When an explicit custom element registry is provided, register for
       // upgrade on that registry (if non-null), not the document's.
@@ -12939,9 +13288,10 @@ uint32_t nsContentUtils::HtmlObjectContentTypeForMIMEType(
     return nsIObjectLoadingContent::TYPE_DOCUMENT;
   }
 
-  // Faking support of the PDF content as a document for EMBED tags
-  // when internal PDF viewer is enabled.
-  if (aMIMEType.LowerCaseEqualsLiteral(APPLICATION_PDF) && IsPDFJSEnabled()) {
+  // Faking support of the PDF content as a document for EMBED tags when the
+  // internal PDF viewer or the embedded PDF fallback is enabled.
+  if (aMIMEType.LowerCaseEqualsLiteral(APPLICATION_PDF) &&
+      (IsPDFJSEnabled() || StaticPrefs::pdfjs_embedFallback())) {
     // Sandboxed iframes are just never allowed to display plugins. In the
     // modern world, this just means "application/pdf".
     return aIsSandboxed ? nsIObjectLoadingContent::TYPE_FALLBACK
@@ -12969,11 +13319,7 @@ static constexpr uint64_t kIdBits = kIdTotalBits - kIdProcessBits;
 
 /* static */
 uint64_t nsContentUtils::GenerateProcessSpecificId(uint64_t aId) {
-  uint64_t processId = 0;
-  if (XRE_IsContentProcess()) {
-    ContentChild* cc = ContentChild::GetSingleton();
-    processId = cc->GetID();
-  }
+  uint64_t processId = XRE_GetChildID();
 
   MOZ_RELEASE_ASSERT(processId < (uint64_t(1) << kIdProcessBits));
   uint64_t processBits = processId & ((uint64_t(1) << kIdProcessBits) - 1);
@@ -12986,9 +13332,15 @@ uint64_t nsContentUtils::GenerateProcessSpecificId(uint64_t aId) {
 }
 
 /* static */
-std::tuple<uint64_t, uint64_t> nsContentUtils::SplitProcessSpecificId(
+std::tuple<GeckoChildID, uint64_t> nsContentUtils::SplitProcessSpecificId(
     uint64_t aId) {
-  return {aId >> kIdBits, aId & ((uint64_t(1) << kIdBits) - 1)};
+  return {GeckoChildID(aId >> kIdBits), aId & ((uint64_t(1) << kIdBits) - 1)};
+}
+
+/* static */
+bool nsContentUtils::IsProcessSpecificIdFrom(uint64_t aId,
+                                             GeckoChildID aChildID) {
+  return (aId >> kIdBits) == static_cast<uint64_t>(aChildID);
 }
 
 // Next process-local Tab ID.
@@ -13455,12 +13807,10 @@ bool nsContentUtils::IsURIInList(nsIURI* aURI, const nsCString& aList) {
     ToLowerCase(host);
 
     for (;;) {
-      int32_t index = token.Find(host);
-      if (index >= 0 &&
-          static_cast<uint32_t>(index) + host.Length() <= token.Length()) {
+      if (StringBeginsWith(token, host)) {
         // If we found a full match, return true.
-        size_t indexAfterHost = index + host.Length();
-        if (index == 0 && indexAfterHost == token.Length()) {
+        const auto indexAfterHost = host.Length();
+        if (indexAfterHost == token.Length()) {
           return true;
         }
         // If next character is '/', we need to check the path too.

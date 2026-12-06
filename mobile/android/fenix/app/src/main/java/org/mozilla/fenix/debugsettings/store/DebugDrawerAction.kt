@@ -4,6 +4,7 @@
 
 package org.mozilla.fenix.debugsettings.store
 
+import mozilla.components.feature.ipprotection.debug.IPProtectionLocationTools as IPProtectionLocationToolsScreen
 import mozilla.components.lib.state.Action
 import org.mozilla.fenix.debugsettings.addresses.AddressesTools as AddressesScreen
 import org.mozilla.fenix.debugsettings.autofill.AutofillTools
@@ -74,6 +75,12 @@ sealed class DebugDrawerAction : Action {
 
         /** [NavigateTo] action fired when the debug drawer needs to navigate to [DistributionScreen]. */
         object DistributionTools : NavigateTo()
+
+        /** [NavigateTo] action fired when the debug drawer needs to navigate to [IPProtectionLocationToolsScreen]. */
+        object IPProtectionLocationTools : NavigateTo()
+
+        /** [NavigateTo] action fired when the debug drawer needs to navigate to [ListenToPageTools]. */
+        object ListenToPageTools : NavigateTo()
     }
 
     /** [DebugDrawerAction] fired when a back navigation event occurs. */

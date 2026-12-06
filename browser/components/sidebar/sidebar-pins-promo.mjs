@@ -33,8 +33,7 @@ const TAB_DROP_TYPE = "application/x-moz-tabbrowser-tab";
  */
 export default class SidebarPinsPromo extends MozLitElement {
   static queries = {
-    card: ".promo-card",
-    closeButton: ".close-button",
+    card: ".pinned-tabs-promo",
   };
 
   constructor() {
@@ -53,20 +52,25 @@ export default class SidebarPinsPromo extends MozLitElement {
       false,
       () => this.requestUpdate()
     );
-    XPCOMUtils.defineLazyPreferenceGetter(
-      this,
-      "novaEnabled",
-      "browser.nova.enabled",
-      false,
-      () => this.requestUpdate()
-    );
     this.launcherObserver = new MutationObserver(() => this.requestUpdate());
   }
   #icons = [
-    { name: "firefox", src: "chrome://browser/skin/sidebar/firefox.svg" },
-    { name: "slack", src: "chrome://browser/skin/sidebar/slack.svg" },
-    { name: "foxy", src: "chrome://browser/skin/sidebar/foxy.svg" },
-    { name: "gmail", src: "chrome://browser/skin/sidebar/gmail.svg" },
+    {
+      name: "firefox",
+      src: "chrome://browser/skin/sidebar/firefox.svg",
+    },
+    {
+      name: "slack",
+      src: "chrome://browser/skin/sidebar/slack.svg",
+    },
+    {
+      name: "foxy",
+      src: "chrome://browser/skin/sidebar/kit-pinned-tabs-promo.svg",
+    },
+    {
+      name: "gmail",
+      src: "chrome://browser/skin/sidebar/gmail.svg",
+    },
   ];
 
   connectedCallback() {
@@ -125,6 +129,21 @@ export default class SidebarPinsPromo extends MozLitElement {
     );
   }
 
+  #promoTemplate() {
+    return html` <moz-promo
+      class="pinned-tabs-promo"
+      dismissable
+      imagealignment="center"
+      type="vibrant"
+      data-l10n-id="sidebar-pins-promo-text-2"
+      @promo:user-dismissed=${this.dismissDragToPinPromo}
+    >
+      <div class="icon-row" slot="image">
+        ${map(this.#icons, icon => this.#iconCellTemplate(icon))}
+      </div>
+    </moz-promo>`;
+  }
+
   /**
    * Wrap one of the icons to be shown in a dotted border box.
    *
@@ -147,9 +166,7 @@ export default class SidebarPinsPromo extends MozLitElement {
       this.verticalTabsEnabled &&
       lazy.SidebarManager.checkForPinnedTabsComplete &&
       !this.dragToPinPromoDismissed &&
-      window.SidebarController.sidebarMain.hasAttribute("expanded") &&
-      // Bug 2052309: temporarily remove promo when Nova is enabled.
-      !this.novaEnabled
+      window.SidebarController.sidebarMain.hasAttribute("expanded")
     );
   }
 
@@ -165,21 +182,7 @@ export default class SidebarPinsPromo extends MozLitElement {
         rel="stylesheet"
         href="chrome://browser/content/sidebar/sidebar-pins-promo.css"
       />
-      <moz-card class="promo-card">
-        <div class="promo-text" data-l10n-id="sidebar-pins-promo-text"></div>
-        <div class="icon-row">
-          ${map(this.#icons, icon => this.#iconCellTemplate(icon))}
-        </div>
-      </moz-card>
-      <moz-button
-        class="close-button"
-        iconsrc="resource://content-accessible/close-12.svg"
-        data-l10n-id="sidebar-panel-header-close-button"
-        @click=${this.dismissDragToPinPromo}
-        size="small"
-        type="icon ghost"
-      >
-      </moz-button>`;
+      ${this.#promoTemplate()}`;
   }
 }
 

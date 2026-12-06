@@ -31,6 +31,7 @@ import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
+import androidx.preference.R as preferenceR
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.lang.ref.WeakReference
@@ -87,6 +88,7 @@ import org.mozilla.fenix.nimbus.FxNimbus
 import org.mozilla.fenix.perf.ProfilerViewModel
 import org.mozilla.fenix.perf.ProfilerViewModelFactory
 import org.mozilla.fenix.settings.account.AccountUiView
+import org.mozilla.fenix.settings.account.SignInPromoPreference
 import org.mozilla.fenix.snackbar.FenixSnackbarDelegate
 import org.mozilla.fenix.snackbar.SnackbarBinding
 import org.mozilla.fenix.utils.Settings
@@ -154,6 +156,15 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment 
                 httpClient = requireComponents.core.client,
             )
 
+        requirePreference<SignInPromoPreference>(R.string.pref_key_sign_in_promo).onClick = {
+            SettingsMetrics.signIntoSync.add()
+            navigateFromSettings(
+                SettingsFragmentDirections.actionSettingsFragmentToTurnOnSyncFragment(
+                    entrypoint = FenixFxAEntryPoint.SettingsMenu
+                )
+            )
+        }
+
         addonFilePicker = AddonFilePicker(requireContext(), requireComponents.addonManager)
         addonFilePicker.registerForResults(this)
 
@@ -206,9 +217,6 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment 
             FxNimbus.features.translations.value().globalSettingsEnabled &&
                 components.core.store.state.translationEngine.isEngineSupported == true
 
-        findPreference<Preference>(getPreferenceKey(R.string.pref_key_page_summaries))?.isVisible =
-            components.settings.shakeToSummarizeFeatureFlagEnabled
-
         findPreference<Preference>(getPreferenceKey(R.string.pref_key_ai_controls))?.isVisible =
             requireComponents.settings.aiControlsFeatureFlagEnabled
     }
@@ -239,6 +247,7 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment 
                     tabsUseCases = components.useCases.tabsUseCases,
                     sendTabUseCases = null,
                     customTabSessionId = null,
+                    applicationScope = components.applicationScope,
                 ),
             owner = this,
             view = view,
@@ -279,7 +288,7 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment 
         )
 
         requireView()
-            .findViewById<RecyclerView>(R.id.recycler_view)
+            .findViewById<RecyclerView>(preferenceR.id.recycler_view)
             ?.hideInitialScrollBar(viewLifecycleOwner.lifecycleScope)
 
         args.preferenceToScrollTo?.let {
@@ -355,25 +364,19 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment 
     @Suppress("LongMethod", "CyclomaticComplexMethod")
     override fun onPreferenceTreeClick(preference: Preference): Boolean {
         // Hide the scrollbar so the animation looks smoother
-        val recyclerView = requireView().findViewById<RecyclerView>(R.id.recycler_view)
+        val recyclerView = requireView().findViewById<RecyclerView>(preferenceR.id.recycler_view)
         recyclerView.isVerticalScrollBarEnabled = false
 
         val directions: NavDirections? =
             when (preference.key) {
                 /* Top level account preferences.
                 Note: Only ONE of these preferences is visible at a time. */
-                resources.getString(R.string.pref_key_sign_in) -> {
-                    SettingsMetrics.signIntoSync.add()
-                    SettingsFragmentDirections.actionSettingsFragmentToTurnOnSyncFragment(
-                        entrypoint = FenixFxAEntryPoint.SettingsMenu
-                    )
-                }
-
                 resources.getString(R.string.pref_key_account) -> {
                     SettingsFragmentDirections.actionSettingsFragmentToAccountSettingsFragment()
                 }
 
-                resources.getString(R.string.pref_key_account_auth_error) -> {
+                resources.getString(R.string.pref_key_account_auth_error),
+                resources.getString(R.string.pref_key_account_error_card_auth) -> {
                     SettingsFragmentDirections.actionSettingsFragmentToAccountProblemFragment(
                         entrypoint = FenixFxAEntryPoint.SettingsMenu
                     )
@@ -670,6 +673,16 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment 
         setupTrackingProtectionPreference(settings)
         setupDnsOverHttpsPreference(settings)
         setupEmailMaskPreference(settings, requireComponents)
+        setupAutofillPreferences(settings)
+    }
+
+    private fun setupAutofillPreferences(settings: Settings) {
+        if (settings.isAutofillSupported) {
+            return
+        }
+
+        requirePreference<Preference>(R.string.pref_key_passwords).isVisible = false
+        requirePreference<Preference>(R.string.pref_key_credit_cards).isVisible = false
     }
 
     private val setToDefaultPromptRequestLauncher: ActivityResultLauncher<Intent> =

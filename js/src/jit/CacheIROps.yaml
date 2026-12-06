@@ -640,10 +640,10 @@
 - name: StringToAtom
   shared: true
   transpile: true
-  custom_writer: true
   cost_estimate: 4
   args:
     str: StringId
+    result: StringId
 
 - name: BooleanToNumber
   shared: true
@@ -851,14 +851,10 @@
     obj: ObjId
     offset: Int32Id
 
-- name: GuardNoAllocationMetadataBuilder
-  shared: true
-  transpile: true
-  cost_estimate: 1
-  args:
-    builderAddr: RawPointerField
-
-- name: GuardFunctionHasJitEntry
+# Guards HasJitEntryFlags().
+# In ICs, also guards that nargs <= JIT_ARGS_LENGTH_MAX.
+# When transpiled to MIR, we enforce that elsewhere.
+- name: GuardFunctionHasValidJitEntry
   shared: true
   transpile: true
   cost_estimate: 1
@@ -1129,7 +1125,7 @@
   cost_estimate: 2
   args:
     expando: ValId
-    shape: ShapeField
+    shape: WeakShapeField
 
 - name: StoreFixedSlot
   shared: false
@@ -2157,11 +2153,26 @@
   shared: false
   transpile: true
   cost_estimate: 3
+  inlining_candidate: true
   args:
     callee: ObjId
     target: ObjId
     argc: Int32Id
     flags: CallFlagsImm
+    numBoundArgs: UInt32Imm
+
+# Like CallBoundScriptedFunction, but the target is trial-inlined so we have to
+# push the inlined ICScript and use the non-Ion jit entry.
+- name: CallInlinedBoundFunction
+  shared: false
+  transpile: true
+  cost_estimate: 3
+  args:
+    callee: ObjId
+    target: ObjId
+    argc: Int32Id
+    flags: CallFlagsImm
+    icScript: ICScriptField
     numBoundArgs: UInt32Imm
 
 - name: CallWasmFunction
@@ -2289,8 +2300,6 @@
   transpile: true
   cost_estimate: 0
   args:
-    numFixedSlots: UInt32Imm
-    numDynamicSlots: UInt32Imm
     allocKind: AllocKindImm
     thisShape: ShapeField
     site: AllocSiteField
@@ -2321,7 +2330,15 @@
     obj: ObjId
     offset: RawInt32Field
 
-- name: LoadFixedSlotTypedResult
+- name: LoadReservedFixedSlotResult
+  shared: false
+  transpile: true
+  cost_estimate: 1
+  args:
+    obj: ObjId
+    offset: RawInt32Field
+
+- name: LoadReservedFixedSlotTypedResult
   shared: false
   transpile: true
   cost_estimate: 1
@@ -3865,6 +3882,24 @@
     templateObject: ObjectField
     utcTime: NumberId
 
+- name: UnpackTimeResult
+  shared: true
+  transpile: true
+  cost_estimate: 1
+  args:
+    packed: ValId
+    shift: UInt32Imm
+    mask: UInt32Imm
+
+- name: EpochMillisecondsResult
+  shared: true
+  transpile: true
+  cost_estimate: 2
+  args:
+    obj: ObjId
+    secondsOffset: UInt32Imm
+    nanosecondsOffset: UInt32Imm
+
 - name: ArrayFromArgumentsObjectResult
   shared: true
   transpile: true
@@ -3931,6 +3966,13 @@
     obj: ObjId
     id: IdField
     slot: RawInt32Field
+
+- name: AssertNoAllocationMetadataBuilder
+  shared: true
+  transpile: true
+  cost_estimate: 1
+  args:
+    hasBuilderAddr: RawPointerField
 
 #ifdef FUZZING_JS_FUZZILLI
 - name: FuzzilliHashResult

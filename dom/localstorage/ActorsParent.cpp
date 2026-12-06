@@ -8,6 +8,7 @@
 #include "LSCipherKeyManager.h"
 #include "LSInitializationTypes.h"
 #include "LSObject.h"
+#include "LSQuotaAccounting.h"
 #include "ReportInternalError.h"
 
 // Global includes
@@ -72,6 +73,8 @@
 #include "mozilla/dom/StorageDBUpdater.h"
 #include "mozilla/dom/StorageUtils.h"
 #include "mozilla/dom/ipc/IdType.h"
+#include "mozilla/dom/quota/ArtificialFailure.h"
+#include "mozilla/dom/quota/AssertionsImpl.h"
 #include "mozilla/dom/quota/CachingDatabaseConnection.h"
 #include "mozilla/dom/quota/CheckedUnsafePtr.h"
 #include "mozilla/dom/quota/Client.h"
@@ -229,7 +232,8 @@ static_assert(kSQLiteGrowthIncrement >= 0 &&
 constexpr auto kDataFileName = u"data.sqlite"_ns;
 
 /**
- * The journal corresponding to kDataFileName.  (We don't use WAL mode.)
+ * The journal corresponding to kDataFileName.  (We don't use WAL mode, except
+ * for encrypted databases, where the obfuscating VFS forces it.)
  * Currently only needed in QuotaClient::InitOrigin and only in DEBUG builds.
  * See the corresponding comment in QuotaClient::InitOrigin.
  */
@@ -280,19 +284,9 @@ static const uint32_t kUsageFileCookie = 0x420a420a;
  */
 const uint32_t kFlushTimeoutMs = 5000;
 
-const bool kDefaultShadowWrites = false;
 const uint32_t kDefaultSnapshotPrefill = 16384;
 const uint32_t kDefaultSnapshotGradualPrefill = 4096;
 const bool kDefaultClientValidation = true;
-/**
- * Should all mutations also be reflected in the "shadow" database, which is
- * the legacy webappsstore.sqlite database.  When this is enabled, users can
- * downgrade their version of Firefox and/or otherwise fall back to the legacy
- * implementation without loss of data.  (Older versions of Firefox will
- * recognize the presence of ls-archive.sqlite and purge it and the other
- * LocalStorage directories so privacy is maintained.)
- */
-const char kShadowWritesPref[] = "dom.storage.shadow_writes";
 /**
  * Byte budget for sending data down to the LSSnapshot instance when it is first
  * created.  If there is less data than this (measured by tallying the string
@@ -335,8 +329,7 @@ const uint32_t kPreparedDatastoreTimeoutMs = 20000;
  */
 #define LS_ARCHIVE_FILE_NAME u"ls-archive.sqlite"
 /**
- * The legacy LocalStorage database.  Its contents are maintained as our
- * "shadow" database so that LSNG can be disabled without loss of user data.
+ * The legacy LocalStorage database, also called the "shadow" database.
  */
 #define WEB_APPS_STORE_FILE_NAME u"webappsstore.sqlite"
 
@@ -539,10 +532,21 @@ Result<nsCOMPtr<mozIStorageConnection>, nsresult> OpenStorageConnection(
                              .SetQuery("cache=private"_ns + keyClause)
                              .Finalize(dbFileUrl)));
 
-    QM_TRY_RETURN(MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
-        nsCOMPtr<mozIStorageConnection>, storageService,
-        OpenDatabaseWithFileURL, dbFileUrl, ""_ns /* aTelemetryFilename */,
-        mozIStorageService::CONNECTION_DEFAULT));
+    QM_TRY_UNWRAP(
+        auto connection,
+        MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
+            nsCOMPtr<mozIStorageConnection>, storageService,
+            OpenDatabaseWithFileURL, dbFileUrl, ""_ns /* aTelemetryFilename */,
+            mozIStorageService::CONNECTION_DEFAULT));
+
+    // The obfuscating VFS puts encrypted databases in WAL mode, so closing
+    // would checkpoint, which is a write without a write lease. Encrypted
+    // databases only exist in private browsing, where the data is discarded
+    // at the end of the session, so no explicit checkpoint is needed either;
+    // the WAL is replayed if the database is reopened within the session.
+    QM_TRY(MOZ_TO_RESULT(connection->DisableCheckpointOnClose()));
+
+    return connection;
   }
 
   QM_TRY_RETURN(MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
@@ -704,12 +708,12 @@ Result<nsCOMPtr<mozIStorageConnection>, nsresult> CreateStorageConnection(
   return connection;
 }
 
-template <typename CorruptedFileHandler>
+template <typename CorruptedFileHandler, typename BeforeRecovery>
 Result<nsCOMPtr<mozIStorageConnection>, nsresult>
 CreateStorageConnectionWithRecovery(
     nsIFile& aDBFile, nsIFile& aUsageFile, const nsACString& aOrigin,
     CorruptedFileHandler&& aCorruptedFileHandler,
-    const Maybe<CipherKey>& aMaybeCipherKey) {
+    const Maybe<CipherKey>& aMaybeCipherKey, BeforeRecovery&& aBeforeRecovery) {
   QM_TRY_RETURN(QM_OR_ELSE_WARN_IF(
       // Expression.
       CreateStorageConnection(aDBFile, aUsageFile, aOrigin, aMaybeCipherKey),
@@ -717,8 +721,9 @@ CreateStorageConnectionWithRecovery(
       IsDatabaseCorruptionError,
       // Fallback.
       ([&aDBFile, &aUsageFile, &aOrigin, &aMaybeCipherKey,
-        &aCorruptedFileHandler](const nsresult rv)
+        &aCorruptedFileHandler, &aBeforeRecovery](const nsresult rv)
            -> Result<nsCOMPtr<mozIStorageConnection>, nsresult> {
+        QM_TRY(aBeforeRecovery());
         // Remove the usage file first (it might not exist at all due
         // to corrupted state, which is ignored here).
 
@@ -979,48 +984,6 @@ Result<nsCOMPtr<mozIStorageConnection>, nsresult> GetShadowStorageConnection(
       mozIStorageService::CONNECTION_DEFAULT));
 }
 
-nsresult AttachShadowDatabase(const nsAString& aBasePath,
-                              mozIStorageConnection* aConnection) {
-  AssertIsOnGlobalConnectionThread();
-  MOZ_ASSERT(!aBasePath.IsEmpty());
-  MOZ_ASSERT(aConnection);
-
-  QM_TRY_INSPECT(const auto& shadowFile, GetShadowFile(aBasePath));
-
-#ifdef DEBUG
-  {
-    QM_TRY_INSPECT(const bool& exists,
-                   MOZ_TO_RESULT_INVOKE_MEMBER(shadowFile, Exists));
-
-    MOZ_ASSERT(exists);
-  }
-#endif
-
-  QM_TRY_INSPECT(const auto& path, MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
-                                       nsString, shadowFile, GetPath));
-
-  QM_TRY_INSPECT(const auto& stmt,
-                 MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
-                     nsCOMPtr<mozIStorageStatement>, aConnection,
-                     CreateStatement, "ATTACH DATABASE :path AS shadow;"_ns));
-
-  QM_TRY(MOZ_TO_RESULT(stmt->BindStringByName("path"_ns, path)));
-
-  QM_TRY(MOZ_TO_RESULT(stmt->Execute()));
-
-  return NS_OK;
-}
-
-nsresult DetachShadowDatabase(mozIStorageConnection* aConnection) {
-  AssertIsOnGlobalConnectionThread();
-  MOZ_ASSERT(aConnection);
-
-  QM_TRY(MOZ_TO_RESULT(
-      aConnection->ExecuteSimpleSQL("DETACH DATABASE shadow"_ns)));
-
-  return NS_OK;
-}
-
 Result<nsCOMPtr<nsIFile>, nsresult> GetUsageFile(
     const nsAString& aDirectoryPath) {
   MOZ_ASSERT(IsOnIOThread() || IsOnGlobalConnectionThread());
@@ -1131,6 +1094,13 @@ Result<UsageInfo, nsresult> LoadUsageFile(nsIFile& aUsageFile) {
   QM_TRY_INSPECT(const uint64_t& usage,
                  MOZ_TO_RESULT_INVOKE_MEMBER(binaryStream, Read64));
 
+  // Any negative number (wrapped to an unsigned integer greater than INT64_MAX)
+  // means something went wrong: while we might have transient negative values
+  // during a session, they shouldn't be persisted to disk: this would indicate
+  // a bug.
+  QM_TRY(OkIf(usage < static_cast<uint64_t>(INT64_MAX)),
+         Err(NS_ERROR_FILE_CORRUPTED));
+
   return UsageInfo{DatabaseUsageType(Some(usage))};
 }
 
@@ -1159,23 +1129,19 @@ class DatastoreWriteOptimizer final : public LSWriteOptimizer<LSValue> {
 class ConnectionWriteOptimizer final : public LSWriteOptimizer<LSValue> {
  public:
   // Returns the usage as the success value.
-  Result<int64_t, nsresult> Perform(Connection* aConnection,
-                                    bool aShadowWrites);
+  Result<int64_t, nsresult> Perform(Connection* aConnection);
 
  private:
   /**
    * Handlers for specific mutations.  Each method knows how to `Perform` the
-   * manipulation against a `Connection` and the "shadow" database (legacy
-   * webappsstore.sqlite database that exists so LSNG can be disabled/safely
-   * downgraded from.)
+   * manipulation against a `Connection`.
    */
-  nsresult PerformInsertOrUpdate(Connection* aConnection, bool aShadowWrites,
-                                 const nsAString& aKey, const LSValue& aValue);
+  nsresult PerformInsertOrUpdate(Connection* aConnection, const nsAString& aKey,
+                                 const LSValue& aValue);
 
-  nsresult PerformDelete(Connection* aConnection, bool aShadowWrites,
-                         const nsAString& aKey);
+  nsresult PerformDelete(Connection* aConnection, const nsAString& aKey);
 
-  nsresult PerformTruncate(Connection* aConnection, bool aShadowWrites);
+  nsresult PerformTruncate(Connection* aConnection);
 };
 
 class DatastoreOperationBase : public Runnable {
@@ -1302,7 +1268,12 @@ class Connection final : public CachingDatabaseConnection {
   RefPtr<ConnectionThread> mConnectionThread;
   RefPtr<QuotaClient> mQuotaClient;
   nsCOMPtr<nsITimer> mFlushTimer;
-  UniquePtr<ArchivedOriginScope> mArchivedOriginScope;
+  // Set when Close is called while a flush is in progress. The close is then
+  // deferred until the flush finishes.
+  nsCOMPtr<nsIRunnable> mPendingCloseCallback;
+  RefPtr<CloseOp> mPendingCloseOp;
+  RefPtr<QuotaObject> mQuotaObject;
+  LSQuotaAccounting mQuotaAccounting;
   ConnectionWriteOptimizer mWriteOptimizer;
   // XXX Consider changing this to ClientMetadata.
   const OriginMetadata mOriginMetadata;
@@ -1319,6 +1290,10 @@ class Connection final : public CachingDatabaseConnection {
   const bool mDatabaseWasNotAvailable;
   bool mHasCreatedDatabase;
   bool mFlushScheduled;
+  // Includes the wait for a write lease.
+  bool mFlushInProgress;
+  bool mCloseDispatched = false;
+  bool mDatabaseUsageRecorded;
 #ifdef DEBUG
   bool mInUpdateBatch;
   bool mFinished;
@@ -1328,16 +1303,6 @@ class Connection final : public CachingDatabaseConnection {
   NS_INLINE_DECL_REFCOUNTING(mozilla::dom::Connection)
 
   void AssertIsOnOwningThread() const { NS_ASSERT_OWNINGTHREAD(Connection); }
-
-  QuotaClient* GetQuotaClient() const {
-    MOZ_ASSERT(mQuotaClient);
-
-    return mQuotaClient;
-  }
-
-  ArchivedOriginScope* GetArchivedOriginScope() const {
-    return mArchivedOriginScope.get();
-  }
 
   const nsCString& Origin() const { return mOriginMetadata.mOrigin; }
 
@@ -1354,6 +1319,44 @@ class Connection final : public CachingDatabaseConnection {
 
   //////////////////////////////////////////////////////////////////////////////
   // Methods which can only be called on the owning thread.
+
+  void SetQuotaObject(RefPtr<QuotaObject> aQuotaObject, int64_t aUsage = 0) {
+    AssertIsOnOwningThread();
+
+    if (aQuotaObject) {
+      MOZ_ASSERT(!mQuotaObject);
+      mQuotaAccounting = LSQuotaAccounting(aUsage);
+    }
+    mQuotaObject = std::move(aQuotaObject);
+  }
+
+  bool MaybeUpdateUsage(int64_t aUsage) {
+    AssertIsOnOwningThread();
+    MOZ_ASSERT(mQuotaObject);
+
+    if (!mQuotaObject->MaybeSetReservation(
+            mQuotaAccounting.ReservationFor(aUsage))) {
+      return false;
+    }
+    mQuotaAccounting.SetRequestedUsage(aUsage);
+    return true;
+  }
+
+  void NoteFlushed(bool aCommitted) {
+    AssertIsOnOwningThread();
+    MOZ_ASSERT(mQuotaObject);
+
+    const auto committedDelta = mQuotaAccounting.CompleteFlush(aCommitted);
+    const auto reservation = mQuotaAccounting.Reservation();
+    if (committedDelta || (!mDatabaseUsageRecorded && mHasCreatedDatabase)) {
+      // Creating the empty database commits zero usage even if its first
+      // transaction fails. Reopening must distinguish this from no database.
+      mQuotaObject->CommitReservation(committedDelta.valueOr(0), reservation);
+      mDatabaseUsageRecorded = true;
+    } else {
+      MOZ_ALWAYS_TRUE(mQuotaObject->MaybeSetReservation(reservation));
+    }
+  }
 
   // This method is used to asynchronously execute a connection datastore
   // operation on the connection thread.
@@ -1397,7 +1400,6 @@ class Connection final : public CachingDatabaseConnection {
   // Only created by ConnectionThread.
   Connection(ConnectionThread* aConnectionThread,
              const OriginMetadata& aOriginMetadata,
-             UniquePtr<ArchivedOriginScope>&& aArchivedOriginScope,
              bool aDatabaseWasNotAvailable,
              const Maybe<CipherKey>& aMaybeCipherKey);
 
@@ -1406,6 +1408,16 @@ class Connection final : public CachingDatabaseConnection {
   void ScheduleFlush();
 
   void Flush();
+
+  void DispatchFlush();
+
+  void DispatchFlushOp(Result<quota::WriteLease, nsresult> aWriteLease);
+
+  void FlushAndClose(nsIRunnable* aCallback);
+
+  void OnFlushFinished(nsresult aResultCode);
+
+  void AbandonWrites(nsresult aResultCode);
 
   static void FlushTimerCallback(nsITimer* aTimer, void* aClosure);
 };
@@ -1453,13 +1465,18 @@ class Connection::GetOrCreateTemporaryOriginDirectoryHelper final
 
 class Connection::FlushOp final : public ConnectionDatastoreOperationBase {
   ConnectionWriteOptimizer mWriteOptimizer;
-  bool mShadowWrites;
+  quota::WriteLease mWriteLease;
+  const int64_t mTotalDelta;
+  bool mCommitted = false;
 
  public:
-  FlushOp(Connection* aConnection, ConnectionWriteOptimizer&& aWriteOptimizer);
+  FlushOp(Connection* aConnection, ConnectionWriteOptimizer&& aWriteOptimizer,
+          quota::WriteLease aWriteLease);
 
  private:
   nsresult DoDatastoreWork() override;
+
+  void OnFailure(nsresult aResultCode) override;
 
   void Cleanup() override;
 };
@@ -1497,9 +1514,8 @@ class ConnectionThread final {
   void AssertIsOnConnectionThread();
 
   already_AddRefed<Connection> CreateConnection(
-      const OriginMetadata& aOriginMetadata,
-      UniquePtr<ArchivedOriginScope>&& aArchivedOriginScope,
-      bool aDatabaseWasNotAvailable, const Maybe<CipherKey>& aMaybeCipherKey);
+      const OriginMetadata& aOriginMetadata, bool aDatabaseWasNotAvailable,
+      const Maybe<CipherKey>& aMaybeCipherKey);
 
   void Shutdown();
 
@@ -1678,6 +1694,8 @@ class Datastore final
   void MaybeClose();
 
   void ConnectionClosedCallback();
+
+  void FinishConnectionClosed();
 
   void CleanupMetadata();
 
@@ -2329,7 +2347,7 @@ class PrepareDatastoreOp
   Maybe<CipherKey> mMaybeCipherKey;
   bool mInvalidated;
 
-#ifdef DEBUG
+#if defined(NIGHTLY_BUILD) || defined(DEBUG)
   int64_t mDEBUGUsage;
 #endif
 
@@ -2601,10 +2619,11 @@ class ArchivedOriginScope {
     UniquePtr<OriginAttributesPattern> mPattern;
 
     explicit Pattern(const OriginAttributesPattern& aPattern)
-        : mPattern(MakeUnique<OriginAttributesPattern>(aPattern)) {}
+        : mPattern(std::make_unique<OriginAttributesPattern>(aPattern)) {}
 
     Pattern(const Pattern& aOther)
-        : mPattern(MakeUnique<OriginAttributesPattern>(*aOther.mPattern)) {}
+        : mPattern(
+              std::make_unique<OriginAttributesPattern>(*aOther.mPattern)) {}
 
     Pattern(Pattern&& aOther) = default;
 
@@ -2727,7 +2746,7 @@ class QuotaClient final : public mozilla::dom::quota::Client {
     return mShadowDatabaseMutex;
   }
 
-  RefPtr<LSCipherKeyManager> GetOrCreateCipherKeyManager(
+  Result<RefPtr<LSCipherKeyManager>, nsresult> GetOrCreateCipherKeyManager(
       const OriginMetadata& aOriginMetadata);
 
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(mozilla::dom::QuotaClient, override)
@@ -2803,22 +2822,15 @@ class QuotaClient::MatchFunction final : public mozIStorageFunction {
 
 class MOZ_STACK_CLASS AutoWriteTransaction final {
   Connection* mConnection;
-  Maybe<MutexAutoLock> mShadowDatabaseLock;
-  bool mShadowWrites;
 
  public:
-  explicit AutoWriteTransaction(bool aShadowWrites);
+  AutoWriteTransaction();
 
   ~AutoWriteTransaction();
 
   nsresult Start(Connection* aConnection);
 
   nsresult Commit();
-
- private:
-  nsresult LockAndAttachShadowDatabase(Connection* aConnection);
-
-  nsresult DetachShadowDatabaseAndUnlock();
 };
 
 /*******************************************************************************
@@ -2875,7 +2887,6 @@ using ObserverHashtable =
 
 StaticAutoPtr<ObserverHashtable> gObservers;
 
-Atomic<bool> gShadowWrites(kDefaultShadowWrites);
 Atomic<int32_t, Relaxed> gSnapshotPrefill(kDefaultSnapshotPrefill);
 Atomic<int32_t, Relaxed> gSnapshotGradualPrefill(
     kDefaultSnapshotGradualPrefill);
@@ -2938,7 +2949,7 @@ nsresult LoadArchivedOrigins() {
           "SELECT DISTINCT originAttributes, originKey "
           "FROM webappsstore2;"_ns));
 
-  auto archivedOrigins = MakeUnique<ArchivedOriginHashtable>();
+  auto archivedOrigins = std::make_unique<ArchivedOriginHashtable>();
 
   // XXX Actually, this could use a hashtable variant of
   // CollectElementsWhileHasResult
@@ -2959,8 +2970,8 @@ nsresult LoadArchivedOrigins() {
                Err(NS_ERROR_FAILURE));
 
         archivedOrigins->InsertOrUpdate(
-            hashKey,
-            MakeUnique<ArchivedOriginInfo>(originAttributes, originNoSuffix));
+            hashKey, std::make_unique<ArchivedOriginInfo>(originAttributes,
+                                                          originNoSuffix));
 
         return Ok{};
       }));
@@ -3003,12 +3014,49 @@ Result<int64_t, nsresult> GetUsage(mozIStorageConnection& aConnection,
   QM_TRY_RETURN(MOZ_TO_RESULT_INVOKE_MEMBER(stmt, GetInt64, 0));
 }
 
-void ShadowWritesPrefChangedCallback(const char* aPrefName, void* aClosure) {
-  MOZ_ASSERT(NS_IsMainThread());
-  MOZ_ASSERT(!strcmp(aPrefName, kShadowWritesPref));
-  MOZ_ASSERT(!aClosure);
+// Unlike GetUsage, which returns the running counter maintained by
+// ConnectionWriteOptimizer (`database.usage`), this sums the actual rows and is
+// therefore the ground truth.
+Result<int64_t, nsresult> RecomputeUsage(mozIStorageConnection& aConnection) {
+  MOZ_ASSERT(IsOnIOThread() || IsOnGlobalConnectionThread());
 
-  gShadowWrites = Preferences::GetBool(aPrefName, kDefaultShadowWrites);
+  QM_TRY_INSPECT(const auto& stmt,
+                 CreateAndExecuteSingleStepStatement<
+                     SingleStepResult::ReturnNullIfNoResult>(
+                     aConnection,
+                     "SELECT total(utf16Length(key) + utf16_length) "
+                     "FROM data;"_ns));
+
+  QM_TRY(OkIf(stmt), Err(NS_ERROR_FAILURE));
+
+  QM_TRY_RETURN(MOZ_TO_RESULT_INVOKE_MEMBER(stmt, GetInt64, 0));
+}
+
+// Writes a recomputed usage to both places the flush path derives the next
+// usage from: the `database.usage` running counter (the next FlushOp does
+// `usage = usage + :delta` on top of it) and the usage file (read by
+// QuotaClient::InitOrigin). Fixing only the file would be undone by the next
+// flush.
+nsresult UpdateUsage(mozIStorageConnection& aConnection, nsIFile* aUsageFile,
+                     nsIFile* aUsageJournalFile, int64_t aUsage) {
+  MOZ_ASSERT(IsOnIOThread() || IsOnGlobalConnectionThread());
+  MOZ_ASSERT(aUsage >= 0);
+
+  QM_TRY_INSPECT(
+      const auto& stmt,
+      MOZ_TO_RESULT_INVOKE_MEMBER_TYPED(
+          nsCOMPtr<mozIStorageStatement>, aConnection, CreateStatement,
+          "UPDATE database SET usage = :usage;"_ns));
+
+  QM_TRY(MOZ_TO_RESULT(stmt->BindInt64ByName("usage"_ns, aUsage)));
+
+  QM_TRY(MOZ_TO_RESULT(stmt->Execute()));
+
+  QM_TRY(MOZ_TO_RESULT(UpdateUsageFile(aUsageFile, aUsageJournalFile, aUsage)));
+
+  QM_TRY(MOZ_TO_RESULT(aUsageJournalFile->Remove(/*recursive*/ false)));
+
+  return NS_OK;
 }
 
 void SnapshotPrefillPrefChangedCallback(const char* aPrefName, void* aClosure) {
@@ -3272,9 +3320,6 @@ void InitializeLocalStorage() {
 
     QM_WARNONLY_TRY(OkIf(ss));
   }
-
-  Preferences::RegisterCallbackAndCall(ShadowWritesPrefChangedCallback,
-                                       kShadowWritesPref);
 
   Preferences::RegisterCallbackAndCall(SnapshotPrefillPrefChangedCallback,
                                        kSnapshotPrefillPref);
@@ -3651,7 +3696,7 @@ void DatastoreWriteOptimizer::ApplyAndReset(
             // about the UpdateWithMove flag.
 
             aOrderedItems.RemoveElementAt(index);
-            entry.Data() = MakeUnique<InsertItemInfo>(
+            entry.Data() = std::make_unique<InsertItemInfo>(
                 updateItemInfo->SerialNumber(), updateItemInfo->GetKey(),
                 updateItemInfo->GetValue());
           } else {
@@ -3691,7 +3736,7 @@ void DatastoreWriteOptimizer::ApplyAndReset(
  ******************************************************************************/
 
 Result<int64_t, nsresult> ConnectionWriteOptimizer::Perform(
-    Connection* aConnection, bool aShadowWrites) {
+    Connection* aConnection) {
   AssertIsOnGlobalConnectionThread();
   MOZ_ASSERT(aConnection);
 
@@ -3699,11 +3744,11 @@ Result<int64_t, nsresult> ConnectionWriteOptimizer::Perform(
   // need to be sorted before being processed.
 
   if (mTruncateInfo) {
-    QM_TRY(MOZ_TO_RESULT(PerformTruncate(aConnection, aShadowWrites)));
+    QM_TRY(MOZ_TO_RESULT(PerformTruncate(aConnection)));
   }
 
   for (const auto& entry : mWriteInfos) {
-    const WriteInfo* const writeInfo = entry.GetWeak();
+    const WriteInfo* const writeInfo = entry.GetRawPtr();
 
     switch (writeInfo->GetType()) {
       case WriteInfo::InsertItem:
@@ -3711,9 +3756,9 @@ Result<int64_t, nsresult> ConnectionWriteOptimizer::Perform(
         const auto* const insertItemInfo =
             static_cast<const InsertItemInfo*>(writeInfo);
 
-        QM_TRY(MOZ_TO_RESULT(PerformInsertOrUpdate(
-            aConnection, aShadowWrites, insertItemInfo->GetKey(),
-            insertItemInfo->GetValue())));
+        QM_TRY(MOZ_TO_RESULT(
+            PerformInsertOrUpdate(aConnection, insertItemInfo->GetKey(),
+                                  insertItemInfo->GetValue())));
 
         break;
       }
@@ -3722,8 +3767,8 @@ Result<int64_t, nsresult> ConnectionWriteOptimizer::Perform(
         const auto* const deleteItemInfo =
             static_cast<const DeleteItemInfo*>(writeInfo);
 
-        QM_TRY(MOZ_TO_RESULT(PerformDelete(aConnection, aShadowWrites,
-                                           deleteItemInfo->GetKey())));
+        QM_TRY(MOZ_TO_RESULT(
+            PerformDelete(aConnection, deleteItemInfo->GetKey())));
 
         break;
       }
@@ -3753,8 +3798,7 @@ Result<int64_t, nsresult> ConnectionWriteOptimizer::Perform(
 }
 
 nsresult ConnectionWriteOptimizer::PerformInsertOrUpdate(
-    Connection* aConnection, bool aShadowWrites, const nsAString& aKey,
-    const LSValue& aValue) {
+    Connection* aConnection, const nsAString& aKey, const LSValue& aValue) {
   AssertIsOnGlobalConnectionThread();
   MOZ_ASSERT(aConnection);
 
@@ -3784,65 +3828,10 @@ nsresult ConnectionWriteOptimizer::PerformInsertOrUpdate(
         return Ok{};
       })));
 
-  if (!aShadowWrites) {
-    return NS_OK;
-  }
-
-  QM_TRY(MOZ_TO_RESULT(aConnection->ExecuteCachedStatement(
-      "INSERT OR REPLACE INTO shadow.webappsstore2 "
-      "(originAttributes, originKey, scope, key, value) "
-      "VALUES (:originAttributes, :originKey, :scope, :key, :value) "_ns,
-      [&aConnection, &aKey, &aValue](auto& stmt) -> Result<Ok, nsresult> {
-        using ConversionType = LSValue::ConversionType;
-        using CompressionType = LSValue::CompressionType;
-
-        const ArchivedOriginScope* const archivedOriginScope =
-            aConnection->GetArchivedOriginScope();
-
-        QM_TRY(MOZ_TO_RESULT(archivedOriginScope->BindToStatement(&stmt)));
-
-        QM_TRY(MOZ_TO_RESULT(stmt.BindUTF8StringByName(
-            "scope"_ns, Scheme0Scope(archivedOriginScope->OriginSuffix(),
-                                     archivedOriginScope->OriginNoSuffix()))));
-
-        QM_TRY(MOZ_TO_RESULT(stmt.BindStringByName("key"_ns, aKey)));
-
-        bool isCompressed =
-            CompressionType::UNCOMPRESSED != aValue.GetCompressionType();
-        bool isAlreadyConverted =
-            ConversionType::NONE != aValue.GetConversionType();
-
-        nsCString buffer;
-        const nsCString& valueBlob = aValue.AsCString();
-        if (isCompressed) {
-          QM_TRY(OkIf(SnappyUncompress(valueBlob, buffer)),
-                 Err(NS_ERROR_FAILURE));
-        }
-        const nsCString& value = isCompressed ? buffer : valueBlob;
-
-        // For shadow writes, we undo buffer swap and convert destructively
-        nsCString unconverted;
-        if (!isAlreadyConverted) {
-          nsString converted;
-          QM_TRY(OkIf(PutCStringBytesToString(value, converted)),
-                 Err(NS_ERROR_OUT_OF_MEMORY));
-          QM_TRY(OkIf(CopyUTF16toUTF8(converted, unconverted, fallible)),
-                 Err(NS_ERROR_OUT_OF_MEMORY));  // Corrupt invalid data
-        }
-        const nsCString& untransformed =
-            (!isAlreadyConverted) ? unconverted : value;
-
-        QM_TRY(MOZ_TO_RESULT(
-            stmt.BindUTF8StringByName("value"_ns, untransformed)));
-
-        return Ok{};
-      })));
-
   return NS_OK;
 }
 
 nsresult ConnectionWriteOptimizer::PerformDelete(Connection* aConnection,
-                                                 bool aShadowWrites,
                                                  const nsAString& aKey) {
   AssertIsOnGlobalConnectionThread();
   MOZ_ASSERT(aConnection);
@@ -3856,49 +3845,15 @@ nsresult ConnectionWriteOptimizer::PerformDelete(Connection* aConnection,
         return Ok{};
       })));
 
-  if (!aShadowWrites) {
-    return NS_OK;
-  }
-
-  QM_TRY(MOZ_TO_RESULT(aConnection->ExecuteCachedStatement(
-      "DELETE FROM shadow.webappsstore2 "
-      "WHERE originAttributes = :originAttributes "
-      "AND originKey = :originKey "
-      "AND key = :key;"_ns,
-      [&aConnection, &aKey](auto& stmt) -> Result<Ok, nsresult> {
-        QM_TRY(MOZ_TO_RESULT(
-            aConnection->GetArchivedOriginScope()->BindToStatement(&stmt)));
-
-        QM_TRY(MOZ_TO_RESULT(stmt.BindStringByName("key"_ns, aKey)));
-
-        return Ok{};
-      })));
-
   return NS_OK;
 }
 
-nsresult ConnectionWriteOptimizer::PerformTruncate(Connection* aConnection,
-                                                   bool aShadowWrites) {
+nsresult ConnectionWriteOptimizer::PerformTruncate(Connection* aConnection) {
   AssertIsOnGlobalConnectionThread();
   MOZ_ASSERT(aConnection);
 
   QM_TRY(MOZ_TO_RESULT(
       aConnection->ExecuteCachedStatement("DELETE FROM data;"_ns)));
-
-  if (!aShadowWrites) {
-    return NS_OK;
-  }
-
-  QM_TRY(MOZ_TO_RESULT(aConnection->ExecuteCachedStatement(
-      "DELETE FROM shadow.webappsstore2 "
-      "WHERE originAttributes = :originAttributes "
-      "AND originKey = :originKey;"_ns,
-      [&aConnection](auto& stmt) -> Result<Ok, nsresult> {
-        QM_TRY(MOZ_TO_RESULT(
-            aConnection->GetArchivedOriginScope()->BindToStatement(&stmt)));
-
-        return Ok{};
-      })));
 
   return NS_OK;
 }
@@ -4006,17 +3961,17 @@ ConnectionDatastoreOperationBase::Run() {
 
 Connection::Connection(ConnectionThread* aConnectionThread,
                        const OriginMetadata& aOriginMetadata,
-                       UniquePtr<ArchivedOriginScope>&& aArchivedOriginScope,
                        bool aDatabaseWasNotAvailable,
                        const Maybe<CipherKey>& aMaybeCipherKey)
     : mConnectionThread(aConnectionThread),
       mQuotaClient(QuotaClient::GetInstance()),
-      mArchivedOriginScope(std::move(aArchivedOriginScope)),
       mOriginMetadata(aOriginMetadata),
       mMaybeCipherKey(aMaybeCipherKey),
       mDatabaseWasNotAvailable(aDatabaseWasNotAvailable),
       mHasCreatedDatabase(false),
-      mFlushScheduled(false)
+      mFlushScheduled(false),
+      mFlushInProgress(false),
+      mDatabaseUsageRecorded(!aDatabaseWasNotAvailable)
 #ifdef DEBUG
       ,
       mInUpdateBatch(false),
@@ -4031,6 +3986,9 @@ Connection::Connection(ConnectionThread* aConnectionThread,
 Connection::~Connection() {
   AssertIsOnOwningThread();
   MOZ_ASSERT(!mFlushScheduled);
+  MOZ_ASSERT(!mFlushInProgress);
+  MOZ_ASSERT(!mPendingCloseCallback);
+  MOZ_ASSERT(!mPendingCloseOp);
   MOZ_ASSERT(!mInUpdateBatch);
   MOZ_ASSERT(mFinished);
 }
@@ -4046,19 +4004,23 @@ void Connection::Dispatch(ConnectionDatastoreOperationBase* aOp) {
 void Connection::Close(nsIRunnable* aCallback) {
   AssertIsOnOwningThread();
   MOZ_ASSERT(aCallback);
+  MOZ_ASSERT(!mPendingCloseCallback);
 
   if (mFlushScheduled) {
     MOZ_ASSERT(mFlushTimer);
     MOZ_ALWAYS_SUCCEEDS(mFlushTimer->Cancel());
 
-    Flush();
-
-    mFlushTimer = nullptr;
+    mFlushScheduled = false;
   }
 
-  RefPtr<CloseOp> op = new CloseOp(this, aCallback);
+  mFlushTimer = nullptr;
 
-  Dispatch(op);
+  if (mFlushInProgress) {
+    mPendingCloseCallback = aCallback;
+    return;
+  }
+
+  FlushAndClose(aCallback);
 }
 
 void Connection::SetItem(const nsString& aKey, const LSValue& aValue,
@@ -4191,7 +4153,8 @@ nsresult Connection::EnsureStorageConnection() {
   QM_TRY_UNWRAP(storageConnection,
                 CreateStorageConnectionWithRecovery(
                     *directoryEntry, *usageFile, Origin(),
-                    [] { MOZ_ASSERT_UNREACHABLE(); }, mMaybeCipherKey));
+                    [] { MOZ_ASSERT_UNREACHABLE(); }, mMaybeCipherKey,
+                    []() -> Result<Ok, nsresult> { return Ok{}; }));
 
   MOZ_ASSERT(mQuotaClient);
 
@@ -4264,8 +4227,11 @@ void Connection::ScheduleFlush() {
   }
 
   MOZ_ALWAYS_SUCCEEDS(mFlushTimer->InitWithNamedFuncCallback(
-      FlushTimerCallback, this, kFlushTimeoutMs, nsITimer::TYPE_ONE_SHOT,
-      "Connection::FlushTimerCallback"_ns));
+      FlushTimerCallback, this,
+      StaticPrefs::dom_storage_testing()
+          ? StaticPrefs::dom_storage_testing_flushDelayMs()
+          : kFlushTimeoutMs,
+      nsITimer::TYPE_ONE_SHOT, "Connection::FlushTimerCallback"_ns));
 
   mFlushScheduled = true;
 }
@@ -4274,13 +4240,130 @@ void Connection::Flush() {
   AssertIsOnOwningThread();
   MOZ_ASSERT(mFlushScheduled);
 
-  if (mWriteOptimizer.HasWrites()) {
-    RefPtr<FlushOp> op = new FlushOp(this, std::move(mWriteOptimizer));
+  mFlushScheduled = false;
 
+  if (!mWriteOptimizer.HasWrites()) {
+    return;
+  }
+
+  if (mFlushInProgress) {
+    ScheduleFlush();
+    return;
+  }
+
+  DispatchFlush();
+}
+
+void Connection::DispatchFlush() {
+  AssertIsOnOwningThread();
+  MOZ_ASSERT(mWriteOptimizer.HasWrites());
+  MOZ_ASSERT(!mFlushInProgress);
+
+  mFlushInProgress = true;
+
+  QuotaManager* quotaManager = QuotaManager::Get();
+  MOZ_ASSERT(quotaManager);
+
+  if (Maybe<quota::WriteLease> lease =
+          quotaManager->TryAcquireWriteLease(mOriginMetadata)) {
+    DispatchFlushOp(std::move(*lease));
+    return;
+  }
+
+  quotaManager->AcquireWriteLease(mOriginMetadata)
+      ->Then(
+          GetCurrentSerialEventTarget(), __func__,
+          [self = RefPtr(this)](
+              QuotaManager::WriteLeasePromise::ResolveOrRejectValue&& aValue) {
+            if (aValue.IsReject()) {
+              self->DispatchFlushOp(Err(aValue.RejectValue()));
+              return;
+            }
+
+            self->DispatchFlushOp(std::move(aValue.ResolveValue()));
+          });
+}
+
+void Connection::DispatchFlushOp(
+    Result<quota::WriteLease, nsresult> aWriteLease) {
+  AssertIsOnOwningThread();
+  MOZ_ASSERT(mFlushInProgress);
+
+  nsresult resultCode = NS_OK;
+  bool dispatched = false;
+  if (aWriteLease.isErr()) {
+    resultCode = aWriteLease.unwrapErr();
+    if (mPendingCloseOp) {
+      AbandonWrites(resultCode);
+    }
+  } else if (mWriteOptimizer.HasWrites()) {
+    RefPtr<FlushOp> op =
+        new FlushOp(this, std::move(mWriteOptimizer), aWriteLease.unwrap());
+    Dispatch(op);
+    dispatched = true;
+  }
+
+  if (mPendingCloseOp) {
+    mCloseDispatched = true;
+    RefPtr<CloseOp> op = std::move(mPendingCloseOp);
     Dispatch(op);
   }
 
-  mFlushScheduled = false;
+  if (!dispatched) {
+    OnFlushFinished(resultCode);
+  }
+}
+
+void Connection::FlushAndClose(nsIRunnable* aCallback) {
+  AssertIsOnOwningThread();
+  MOZ_ASSERT(aCallback);
+  MOZ_ASSERT(!mFlushScheduled);
+  MOZ_ASSERT(!mFlushInProgress);
+  MOZ_ASSERT(!mCloseDispatched);
+  MOZ_ASSERT(!mPendingCloseOp);
+
+  RefPtr<CloseOp> op = new CloseOp(this, aCallback);
+  if (mWriteOptimizer.HasWrites()) {
+    mPendingCloseOp = std::move(op);
+    DispatchFlush();
+  } else {
+    mCloseDispatched = true;
+    Dispatch(op);
+  }
+}
+
+void Connection::OnFlushFinished(nsresult aResultCode) {
+  AssertIsOnOwningThread();
+  MOZ_ASSERT(mFlushInProgress);
+
+  mFlushInProgress = false;
+
+  if (mPendingCloseCallback) {
+    nsCOMPtr<nsIRunnable> callback = std::move(mPendingCloseCallback);
+
+    FlushAndClose(callback);
+  } else if (mCloseDispatched) {
+    if (mWriteOptimizer.HasWrites()) {
+      AbandonWrites(aResultCode);
+    }
+  } else if (mWriteOptimizer.HasWrites() && !mFlushScheduled) {
+    ScheduleFlush();
+  }
+}
+
+void Connection::AbandonWrites(nsresult aResultCode) {
+  AssertIsOnOwningThread();
+  MOZ_ASSERT(mCloseDispatched || mPendingCloseOp);
+  MOZ_ASSERT(NS_FAILED(aResultCode));
+
+  if (mWriteOptimizer.HasWrites()) {
+    glean::localstorage_database::final_flush_data_loss.Add();
+    QM_SCOPED_CONTEXT("LSConnection::FinalFlushFailed::DataLoss"_ns);
+    // Report the known failure without interrupting close and reservation
+    // cleanup.
+    QM_WARNONLY_TRY(MOZ_TO_RESULT(aResultCode));
+    mWriteOptimizer.Reset();
+  }
 }
 
 // static
@@ -4350,23 +4433,26 @@ Connection::GetOrCreateTemporaryOriginDirectoryHelper::Run() {
 }
 
 Connection::FlushOp::FlushOp(Connection* aConnection,
-                             ConnectionWriteOptimizer&& aWriteOptimizer)
+                             ConnectionWriteOptimizer&& aWriteOptimizer,
+                             quota::WriteLease aWriteLease)
     : ConnectionDatastoreOperationBase(aConnection),
       mWriteOptimizer(std::move(aWriteOptimizer)),
-      mShadowWrites(gShadowWrites) {}
+      mWriteLease(std::move(aWriteLease)),
+      mTotalDelta(mWriteOptimizer.TotalDelta()) {
+  aConnection->mQuotaAccounting.BeginFlush(mTotalDelta);
+}
 
 nsresult Connection::FlushOp::DoDatastoreWork() {
   AssertIsOnGlobalConnectionThread();
   MOZ_ASSERT(mConnection);
 
-  AutoWriteTransaction autoWriteTransaction(mShadowWrites);
+  AutoWriteTransaction autoWriteTransaction;
 
   QM_TRY(MOZ_TO_RESULT(autoWriteTransaction.Start(mConnection)));
 
   {
     QM_SCOPED_CONTEXT("LSFlushOp::CommitFailed"_ns);
-    QM_TRY_INSPECT(const int64_t& usage,
-                   mWriteOptimizer.Perform(mConnection, mShadowWrites));
+    QM_TRY_INSPECT(const int64_t& usage, mWriteOptimizer.Perform(mConnection));
 
     QM_TRY_INSPECT(const auto& usageFile,
                    GetUsageFile(mConnection->DirectoryPath()));
@@ -4376,7 +4462,18 @@ nsresult Connection::FlushOp::DoDatastoreWork() {
 
     QM_TRY(MOZ_TO_RESULT(UpdateUsageFile(usageFile, usageJournalFile, usage)));
 
+    // For testing purposes only
+    QM_TRY(ArtificialFailure(
+        nsIQuotaArtificialFailure::CATEGORY_LOCAL_STORAGE_FLUSH));
+
+    QM_TRY(quota::ArtificialFailure(
+        nsIQuotaArtificialFailure::CATEGORY_LOCAL_STORAGE_FLUSH_COMMIT));
     QM_TRY(MOZ_TO_RESULT(autoWriteTransaction.Commit()));
+
+    mCommitted = true;
+
+    QM_TRY(quota::ArtificialFailure(
+        nsIQuotaArtificialFailure::CATEGORY_LOCAL_STORAGE_FLUSH_CLEANUP));
 
     QM_TRY(MOZ_TO_RESULT(usageJournalFile->Remove(false)));
   }
@@ -4384,12 +4481,29 @@ nsresult Connection::FlushOp::DoDatastoreWork() {
   return NS_OK;
 }
 
+void Connection::FlushOp::OnFailure(nsresult aResultCode) {
+  ConnectionDatastoreOperationBase::OnFailure(aResultCode);
+
+  // Cleanup or cancellation can fail after COMMIT. Never replay those writes.
+  if (!mCommitted) {
+    mConnection->mWriteOptimizer.MergeFrom(std::move(mWriteOptimizer));
+  }
+}
+
 void Connection::FlushOp::Cleanup() {
   AssertIsOnOwningThread();
+  MOZ_ASSERT(mConnection);
+
+  mConnection->NoteFlushed(mCommitted);
 
   mWriteOptimizer.Reset();
 
   MOZ_ASSERT(!mWriteOptimizer.HasWrites());
+
+  // NoteFlushed must hold the lease while CommitReservation updates usage.
+  mWriteLease = quota::WriteLease();
+
+  mConnection->OnFlushFinished(mCommitted ? NS_OK : ResultCode());
 
   ConnectionDatastoreOperationBase::Cleanup();
 }
@@ -4452,16 +4566,14 @@ void ConnectionThread::AssertIsOnConnectionThread() {
 }
 
 already_AddRefed<Connection> ConnectionThread::CreateConnection(
-    const OriginMetadata& aOriginMetadata,
-    UniquePtr<ArchivedOriginScope>&& aArchivedOriginScope,
-    bool aDatabaseWasNotAvailable, const Maybe<CipherKey>& aMaybeCipherKey) {
+    const OriginMetadata& aOriginMetadata, bool aDatabaseWasNotAvailable,
+    const Maybe<CipherKey>& aMaybeCipherKey) {
   AssertIsOnOwningThread();
   MOZ_ASSERT(!aOriginMetadata.mOrigin.IsEmpty());
   MOZ_DIAGNOSTIC_ASSERT(!mConnections.Contains(aOriginMetadata.mOrigin));
 
-  RefPtr<Connection> connection =
-      new Connection(this, aOriginMetadata, std::move(aArchivedOriginScope),
-                     aDatabaseWasNotAvailable, aMaybeCipherKey);
+  RefPtr<Connection> connection = new Connection(
+      this, aOriginMetadata, aDatabaseWasNotAvailable, aMaybeCipherKey);
   mConnections.InsertOrUpdate(aOriginMetadata.mOrigin, RefPtr{connection});
 
   return connection.forget();
@@ -4501,6 +4613,10 @@ Datastore::Datastore(const OriginMetadata& aOriginMetadata,
   AssertIsOnBackgroundThread();
 
   mValues.SwapElements(aValues);
+
+  if (mConnection) {
+    mConnection->SetQuotaObject(mQuotaObject, aUsage);
+  }
 }
 
 Datastore::~Datastore() {
@@ -5213,10 +5329,11 @@ bool Datastore::UpdateUsage(int64_t aDelta) {
     return false;
   }
 
-  // Check QuotaManager limits (group and global limit).
+  // Check QuotaManager limits (group and global limit). The space is only
+  // reserved here; it becomes recorded usage once a flush writes it to disk.
   MOZ_ASSERT(mQuotaObject);
 
-  if (!mQuotaObject->MaybeUpdateSize(newUsage, /* aTruncate */ true)) {
+  if (!mConnection->MaybeUpdateUsage(newUsage)) {
     return false;
   }
 
@@ -5243,23 +5360,59 @@ void Datastore::ConnectionClosedCallback() {
   MOZ_ASSERT(mClosed);
 
   // Release the quota object first.
+  mConnection->SetQuotaObject(nullptr);
   mQuotaObject = nullptr;
 
   bool databaseWasNotAvailable;
   bool hasCreatedDatabase;
   mConnection->GetFinishInfo(databaseWasNotAvailable, hasCreatedDatabase);
 
-  if (databaseWasNotAvailable && !hasCreatedDatabase) {
-    MOZ_ASSERT(mUsage == 0);
+  mConnection = nullptr;
 
+  if (databaseWasNotAvailable && !hasCreatedDatabase) {
     QuotaManager* quotaManager = QuotaManager::Get();
     MOZ_ASSERT(quotaManager);
 
-    quotaManager->ResetUsageForClient(
-        ClientMetadata{mOriginMetadata, mozilla::dom::quota::Client::LS});
+    // Resetting the client usage modifies the origin metadata, so the origin
+    // must be marked dirty on disk first. The directory lock is kept until
+    // that is done.
+    const ClientMetadata clientMetadata{mOriginMetadata,
+                                        mozilla::dom::quota::Client::LS};
+
+    if (Maybe<quota::WriteLease> lease =
+            quotaManager->TryAcquireWriteLease(mOriginMetadata)) {
+      quotaManager->ResetUsageForClient(clientMetadata);
+    } else {
+      quotaManager->AcquireWriteLease(mOriginMetadata)
+          ->Then(GetCurrentSerialEventTarget(), __func__,
+                 [self = RefPtr(this), clientMetadata](
+                     QuotaManager::WriteLeasePromise::ResolveOrRejectValue&&
+                         aValue) {
+                   // Without the lease the metadata must not be modified;
+                   // the stale zero usage entry is harmless.
+                   if (aValue.IsResolve()) {
+                     if (QuotaManager* quotaManager = QuotaManager::Get()) {
+                       quota::WriteLease lease =
+                           std::move(aValue.ResolveValue());
+
+                       quotaManager->ResetUsageForClient(clientMetadata);
+                     }
+                   }
+
+                   self->FinishConnectionClosed();
+                 });
+      return;
+    }
   }
 
-  mConnection = nullptr;
+  FinishConnectionClosed();
+}
+
+void Datastore::FinishConnectionClosed() {
+  AssertIsOnBackgroundThread();
+  MOZ_ASSERT(mDirectoryLockHandle);
+  MOZ_ASSERT(!mConnection);
+  MOZ_ASSERT(mClosed);
 
   // Now it's safe to release the directory lock and unregister itself from
   // the hashtable.
@@ -6622,7 +6775,7 @@ PrepareDatastoreOp::PrepareDatastoreOp(
               dom_storage_enable_migration_from_unsupported_legacy_implementation()),
       mDatabaseNotAvailable(false),
       mInvalidated(false)
-#ifdef DEBUG
+#if defined(NIGHTLY_BUILD) || defined(DEBUG)
       ,
       mDEBUGUsage(0)
 #endif
@@ -7022,13 +7175,17 @@ nsresult PrepareDatastoreOp::DatabaseWork() {
     QuotaManager* quotaManager = QuotaManager::Get();
     MOZ_ASSERT(quotaManager);
 
-    if (mOriginMetadata.mIsPrivate) {
+    mOriginMetadata.mIsEncrypted =
+        quotaManager->IsOriginEncrypted(mOriginMetadata);
+
+    if (mOriginMetadata.ShouldEncrypt()) {
       auto* lsClient =
           static_cast<QuotaClient*>(quotaManager->GetClient(quota::Client::LS));
-      auto cipherKeyManager =
-          lsClient->GetOrCreateCipherKeyManager(mOriginMetadata);
+      QM_TRY_UNWRAP(auto cipherKeyManager,
+                    lsClient->GetOrCreateCipherKeyManager(mOriginMetadata));
       MOZ_RELEASE_ASSERT(cipherKeyManager);
-      mMaybeCipherKey = Some(cipherKeyManager->Ensure());
+      QM_TRY_UNWRAP(auto key, cipherKeyManager->Ensure("db"_ns));
+      mMaybeCipherKey = Some(key);
     }
 
     const UsageInfo usageInfo = quotaManager->GetUsageForClient(
@@ -7052,6 +7209,19 @@ nsresult PrepareDatastoreOp::DatabaseWork() {
     // if mDatatabaseNotAvailable and mForPreload are both true).
     if (mForPreload && !hasUsage && !hasDataForMigration) {
       return DatabaseNotAvailable();
+    }
+
+    Maybe<quota::WriteLease> writeLease;
+    const auto ensureWriteLease = [&]() -> mozilla::Result<Ok, nsresult> {
+      if (!writeLease) {
+        QM_TRY_UNWRAP(auto lease, quotaManager->AcquireWriteLeaseOnIOThread(
+                                      mOriginMetadata));
+        writeLease.emplace(std::move(lease));
+      }
+      return Ok{};
+    };
+    if (hasDataForMigration) {
+      QM_TRY(ensureWriteLease());
     }
 
     // The origin directory doesn't need to be created when we don't have data
@@ -7142,7 +7312,7 @@ nsresult PrepareDatastoreOp::DatabaseWork() {
 
                          mUsage = 0;
                        },
-                       mMaybeCipherKey)));
+                       mMaybeCipherKey, ensureWriteLease)));
 
     QM_TRY(MOZ_TO_RESULT(VerifyDatabaseInformation(connection)));
 
@@ -7399,8 +7569,7 @@ nsresult PrepareDatastoreOp::BeginLoadData() {
   }
 
   mConnection = gConnectionThread->CreateConnection(
-      mOriginMetadata, std::move(mArchivedOriginScope),
-      /* aDatabaseWasNotAvailable */ false, mMaybeCipherKey);
+      mOriginMetadata, /* aDatabaseWasNotAvailable */ false, mMaybeCipherKey);
   MOZ_ASSERT(mConnection);
 
   // Must set this before dispatching otherwise we will race with the
@@ -7508,7 +7677,14 @@ void PrepareDatastoreOp::GetResponse(LSRequestResponse& aResponse) {
   }
 
   if (!mDatastore) {
-    MOZ_ASSERT(mUsage == mDEBUGUsage);
+#if defined(NIGHTLY_BUILD) || defined(DEBUG)
+    // mUsage (derived from the cached usage file/SQL column) and mDEBUGUsage
+    // (a genuine recompute from the actual preloaded row contents) are
+    // independent trackers of the same value; confirm they still agree (see
+    // bug 1585978).
+    quota::ReportUsageDriftIfAny(mUsage, mDEBUGUsage,
+                                 "LS.mUsagePreloadDrift"_ns);
+#endif
 
     RefPtr<QuotaObject> quotaObject;
 
@@ -7523,8 +7699,8 @@ void PrepareDatastoreOp::GetResponse(LSRequestResponse& aResponse) {
       }
 
       mConnection = gConnectionThread->CreateConnection(
-          mOriginMetadata, std::move(mArchivedOriginScope),
-          /* aDatabaseWasNotAvailable */ true, mMaybeCipherKey);
+          mOriginMetadata, /* aDatabaseWasNotAvailable */ true,
+          mMaybeCipherKey);
       MOZ_ASSERT(mConnection);
     }
 
@@ -7559,7 +7735,7 @@ void PrepareDatastoreOp::GetResponse(LSRequestResponse& aResponse) {
     gPreparedDatastores = new PreparedDatastoreHashtable();
   }
   const auto& preparedDatastore = gPreparedDatastores->InsertOrUpdate(
-      mDatastoreId, MakeUnique<PreparedDatastore>(
+      mDatastoreId, std::make_unique<PreparedDatastore>(
                         mDatastore, ContentParentHandle(), Origin(),
                         mDatastoreId, /* aForPreload */ mForPreload));
 
@@ -7790,7 +7966,7 @@ nsresult PrepareDatastoreOp::LoadDataOp::DoDatastoreWork() {
         mPrepareDatastoreOp->mValues.InsertOrUpdate(key, value);
         mPrepareDatastoreOp->mSizeOfKeys += key.Length();
         mPrepareDatastoreOp->mSizeOfItems += key.Length() + value.Length();
-#ifdef DEBUG
+#if defined(NIGHTLY_BUILD) || defined(DEBUG)
         mPrepareDatastoreOp->mDEBUGUsage += key.Length() + value.UTF16Length();
 #endif
 
@@ -8431,22 +8607,33 @@ QuotaClient::~QuotaClient() {
   sInstance = nullptr;
 }
 
-RefPtr<LSCipherKeyManager> QuotaClient::GetOrCreateCipherKeyManager(
+Result<RefPtr<LSCipherKeyManager>, nsresult>
+QuotaClient::GetOrCreateCipherKeyManager(
     const OriginMetadata& aOriginMetadata) {
   AssertIsOnIOThread();
 
-  // We intentionally return nullptr (rather than MOZ_ASSERT) for non-private
-  // origins so this can be called unconditionally from code paths shared
-  // between private and non-private modes; callers treat a nullptr return as
-  // "no cipher key needed". Asserting here would also make it harder for
-  // tests to exercise the unencrypted path through the same entry point.
-  if (!aOriginMetadata.mIsPrivate) {
-    return nullptr;
+  auto& cipherKeyManagers = IOThreadData()->mCipherKeyManagers;
+  const auto& origin = aOriginMetadata.mOrigin;
+  if (aOriginMetadata.mIsPrivate) {
+    return RefPtr<LSCipherKeyManager>(
+        cipherKeyManagers.LookupOrInsertWith(origin, [] {
+          return LSCipherKeyManager::CreateEphemeral("LSCipherKeyManager");
+        }));
   }
 
-  const auto& origin = aOriginMetadata.mOrigin;
-  return IOThreadData()->mCipherKeyManagers.LookupOrInsertWith(
-      origin, [] { return new LSCipherKeyManager("LSCipherKeyManager"); });
+  if (!aOriginMetadata.mIsEncrypted) {
+    return RefPtr<LSCipherKeyManager>(nullptr);
+  }
+
+  if (auto entry = cipherKeyManagers.Lookup(origin)) {
+    return RefPtr<LSCipherKeyManager>(entry.Data());
+  }
+
+  QM_TRY_UNWRAP(auto cipherKeyManager,
+                quota::QuotaManager::Get()->GetOrCreateCipherKeyManager(
+                    origin, quota::Client::LS));
+  cipherKeyManagers.InsertOrUpdate(origin, cipherKeyManager);
+  return cipherKeyManager;
 }
 
 mozilla::dom::quota::Client::Type QuotaClient::GetType() {
@@ -8510,14 +8697,16 @@ Result<UsageInfo, nsresult> QuotaClient::InitOrigin(
   QM_TRY_INSPECT(const bool& fileExists, ExistsAsFile(*file));
 
   Maybe<CipherKey> maybeCipherKey;
-  if (aOriginMetadata.mIsPrivate) {
-    auto cipherKeyManager = GetOrCreateCipherKeyManager(aOriginMetadata);
+  if (aOriginMetadata.ShouldEncrypt()) {
+    QM_TRY_UNWRAP(auto cipherKeyManager,
+                  GetOrCreateCipherKeyManager(aOriginMetadata));
     MOZ_RELEASE_ASSERT(cipherKeyManager);
-    maybeCipherKey = Some(cipherKeyManager->Ensure());
+    QM_TRY_UNWRAP(auto key, cipherKeyManager->Ensure("db"_ns));
+    maybeCipherKey = Some(key);
   }
 
-  QM_TRY_INSPECT(
-      const UsageInfo& res,
+  QM_TRY_UNWRAP(
+      auto res,
       ([fileExists, usageFileExists, &file, &usageFile, &usageJournalFile,
         &aOriginMetadata, &maybeCipherKey]() -> Result<UsageInfo, nsresult> {
         if (fileExists) {
@@ -8530,19 +8719,22 @@ Result<UsageInfo, nsresult> QuotaClient::InitOrigin(
               ([&file, &usageFile, &usageJournalFile, &aOriginMetadata,
                 &maybeCipherKey](
                    const nsresult) -> Result<UsageInfo, nsresult> {
-                QM_TRY_INSPECT(const auto& connection,
-                               CreateStorageConnectionWithRecovery(
-                                   *file, *usageFile, aOriginMetadata.mOrigin,
-                                   [] {}, maybeCipherKey));
+                QM_TRY_INSPECT(
+                    const auto& connection,
+                    CreateStorageConnectionWithRecovery(
+                        *file, *usageFile, aOriginMetadata.mOrigin, [] {},
+                        maybeCipherKey,
+                        []() -> Result<Ok, nsresult> { return Ok{}; }));
 
+                // The usage file is missing or corrupted (which includes a
+                // negative value persisted by a drifted running counter), so
+                // rebuild the usage from the rows rather than from
+                // `database.usage`, which drifts together with the file.
                 QM_TRY_INSPECT(const int64_t& usage,
-                               GetUsage(*connection,
-                                        /* aArchivedOriginScope */ nullptr));
+                               RecomputeUsage(*connection));
 
-                QM_TRY(MOZ_TO_RESULT(
-                    UpdateUsageFile(usageFile, usageJournalFile, usage)));
-
-                QM_TRY(MOZ_TO_RESULT(usageJournalFile->Remove(false)));
+                QM_TRY(MOZ_TO_RESULT(UpdateUsage(*connection, usageFile,
+                                                 usageJournalFile, usage)));
 
                 MOZ_ASSERT(usage >= 0);
                 return UsageInfo{DatabaseUsageType(Some(uint64_t(usage)))};
@@ -8597,6 +8789,12 @@ Result<UsageInfo, nsresult> QuotaClient::InitOrigin(
       }));
 #endif
 
+  if (fileExists) {
+    QM_TRY_INSPECT(const int64_t& lastModifiedTime,
+                   MOZ_TO_RESULT_INVOKE_MEMBER(file, GetLastModifiedTime));
+    res.UpdateLastModifiedTime(lastModifiedTime * int64_t(PR_USEC_PER_MSEC));
+  }
+
   return res;
 }
 
@@ -8646,8 +8844,9 @@ nsresult QuotaClient::AboutToClearOrigins(
   // data is still in the archive database), so the origin access time hasn't
   // been updated either. In the end, the origin would be evicted despite the
   // fact that there was recent local storage activity.
-  // So this method clears the archived data and shadow database entries for
-  // given origin scope, but only if it's a privacy-related origin clearing.
+  // So this method clears the archived data for given origin scope, and the
+  // shadow database when clearing everything, but only if it's a
+  // privacy-related origin clearing.
 
   if (!aPersistenceScope.Matches(PersistenceScope::CreateFromSet(
           PERSISTENCE_TYPE_DEFAULT, PERSISTENCE_TYPE_PRIVATE))) {
@@ -8662,8 +8861,6 @@ nsresult QuotaClient::AboutToClearOrigins(
       aOriginScope.GetOrigin() == quota::GetOriginForChrome()) {
     return NS_OK;
   }
-
-  const bool shadowWrites = gShadowWrites;
 
   QM_TRY_INSPECT(const auto& archivedOriginScope,
                  CreateArchivedOriginScope(aOriginScope));
@@ -8727,11 +8924,6 @@ nsresult QuotaClient::AboutToClearOrigins(
                            CreateStatement, "BEGIN IMMEDIATE;"_ns));
 
         QM_TRY(MOZ_TO_RESULT(stmt->Execute()));
-      }
-
-      if (shadowWrites) {
-        QM_TRY(MOZ_TO_RESULT(
-            PerformDelete(connection, "main"_ns, archivedOriginScope.get())));
       }
 
       if (hasDataForRemoval) {
@@ -9102,8 +9294,7 @@ QuotaClient::MatchFunction::OnFunctionCall(
  * AutoWriteTransaction
  ******************************************************************************/
 
-AutoWriteTransaction::AutoWriteTransaction(bool aShadowWrites)
-    : mConnection(nullptr), mShadowWrites(aShadowWrites) {
+AutoWriteTransaction::AutoWriteTransaction() : mConnection(nullptr) {
   AssertIsOnGlobalConnectionThread();
 
   MOZ_COUNT_CTOR(mozilla::dom::AutoWriteTransaction);
@@ -9116,10 +9307,6 @@ AutoWriteTransaction::~AutoWriteTransaction() {
 
   if (mConnection) {
     QM_WARNONLY_TRY(QM_TO_RESULT(mConnection->RollbackWriteTransaction()));
-
-    if (mShadowWrites) {
-      QM_WARNONLY_TRY(QM_TO_RESULT(DetachShadowDatabaseAndUnlock()));
-    }
   }
 }
 
@@ -9127,10 +9314,6 @@ nsresult AutoWriteTransaction::Start(Connection* aConnection) {
   AssertIsOnGlobalConnectionThread();
   MOZ_ASSERT(aConnection);
   MOZ_ASSERT(!mConnection);
-
-  if (mShadowWrites) {
-    QM_TRY(MOZ_TO_RESULT(LockAndAttachShadowDatabase(aConnection)));
-  }
 
   QM_TRY(MOZ_TO_RESULT(aConnection->BeginWriteTransaction()));
 
@@ -9145,48 +9328,7 @@ nsresult AutoWriteTransaction::Commit() {
 
   QM_TRY(MOZ_TO_RESULT(mConnection->CommitWriteTransaction()));
 
-  if (mShadowWrites) {
-    QM_TRY(MOZ_TO_RESULT(DetachShadowDatabaseAndUnlock()));
-  }
-
   mConnection = nullptr;
-
-  return NS_OK;
-}
-
-nsresult AutoWriteTransaction::LockAndAttachShadowDatabase(
-    Connection* aConnection) {
-  AssertIsOnGlobalConnectionThread();
-  MOZ_ASSERT(aConnection);
-  MOZ_ASSERT(!mConnection);
-  MOZ_ASSERT(mShadowDatabaseLock.isNothing());
-  MOZ_ASSERT(mShadowWrites);
-
-  QuotaManager* quotaManager = QuotaManager::Get();
-  MOZ_ASSERT(quotaManager);
-
-  mShadowDatabaseLock.emplace(
-      aConnection->GetQuotaClient()->ShadowDatabaseMutex());
-
-  QM_TRY(MOZ_TO_RESULT(AttachShadowDatabase(
-      quotaManager->GetBasePath(), &aConnection->MutableStorageConnection())));
-
-  return NS_OK;
-}
-
-nsresult AutoWriteTransaction::DetachShadowDatabaseAndUnlock() {
-  AssertIsOnGlobalConnectionThread();
-  MOZ_ASSERT(mConnection);
-  MOZ_ASSERT(mShadowDatabaseLock.isSome());
-  MOZ_ASSERT(mShadowWrites);
-
-  nsCOMPtr<mozIStorageConnection> storageConnection =
-      mConnection->StorageConnection();
-  MOZ_ASSERT(storageConnection);
-
-  QM_TRY(MOZ_TO_RESULT(DetachShadowDatabase(storageConnection)));
-
-  mShadowDatabaseLock.reset();
 
   return NS_OK;
 }

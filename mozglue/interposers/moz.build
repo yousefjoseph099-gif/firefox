@@ -15,6 +15,11 @@ if CONFIG["MOZ_CRASHREPORTER"]:
         "pthread_create_interposer.cpp",
     ]
 
+if CONFIG["MOZ_TSAN"] and CONFIG["OS_TARGET"] == "Linux":
+    UNIFIED_SOURCES += [
+        "syscall_interposer.cpp",
+    ]
+
 if CONFIG["MOZ_SANDBOX"]:
     EXPORTS.mozilla += [
         "pthread_atfork.h",
@@ -32,3 +37,7 @@ if CONFIG["MOZ_LINKER"]:
 OS_LIBS += CONFIG["DL_LIBS"]
 
 FINAL_LIBRARY = "mozglue"
+
+SOURCE_HEADERS += [
+    "InterposerHelper.h",
+]

@@ -14,6 +14,7 @@
 #include "mozilla/ipc/UtilityProcessSandboxing.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/RemoteMediaManagerParent.h"
+#include "mozilla/StaticPrefs_dom.h"
 
 #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
 #  include "mozilla/Sandbox.h"
@@ -137,11 +138,13 @@ bool UtilityProcessChild::Init(mozilla::ipc::UntypedEndpoint&& aEndpoint,
 
   // Notify the parent process that we have finished our init and that it can
   // now resolve the pending promise of process startup
-  SendInitCompleted();
+  if (!StaticPrefs::dom_ipc_utilityProcess_testing_skipInitCompleted()) {
+    SendInitCompleted();
 
-  PROFILER_MARKER_UNTYPED(
-      "UtilityProcessChild::SendInitCompleted", IPC,
-      MarkerOptions(MarkerTiming::IntervalUntilNowFrom(mChildStartTime)));
+    PROFILER_MARKER_UNTYPED(
+        "UtilityProcessChild::SendInitCompleted", IPC,
+        MarkerOptions(MarkerTiming::IntervalUntilNowFrom(mChildStartTime)));
+  }
 
   RunOnShutdown(
       [sandboxKind = mSandbox] {
@@ -164,8 +167,8 @@ void CGSShutdownServerConnections();
 
 mozilla::ipc::IPCResult UtilityProcessChild::RecvInit(
     const Maybe<FileDescriptor>& aBrokerFd,
-    const bool& aCanRecordReleaseTelemetry,
-    const bool& aIsReadyForBackgroundProcessing) {
+    [[maybe_unused]] const bool& aCanRecordReleaseTelemetry,
+    [[maybe_unused]] const bool& aIsReadyForBackgroundProcessing) {
   // Do this now (before closing WindowServer on macOS) to avoid risking
   // blocking in GetCurrentProcess() called on that platform
   mozilla::ipc::SetThisProcessName("Utility Process");
@@ -231,7 +234,7 @@ mozilla::ipc::IPCResult UtilityProcessChild::RecvRequestMemoryReport(
   return IPC_OK();
 }
 
-#if defined(NIGHTLY_BUILD) && !defined(MOZ_NO_SMART_CARDS)
+#if !defined(MOZ_NO_SMART_CARDS)
 IPCResult UtilityProcessChild::RecvStartPKCS11ModuleService(
     Endpoint<PPKCS11ModuleChild>&& aEndpoint, nsCString&& aProfilePath) {
   auto child = MakeRefPtr<psm::PKCS11ModuleChild>();
@@ -243,7 +246,7 @@ IPCResult UtilityProcessChild::RecvStartPKCS11ModuleService(
   mPKCS11ModuleInstance = std::move(child);
   return IPC_OK();
 }
-#endif  // NIGHTLY_BUILD && !MOZ_NO_SMART_CARDS
+#endif  // !MOZ_NO_SMART_CARDS
 
 #if defined(MOZ_SANDBOX) && defined(MOZ_DEBUG) && defined(ENABLE_TESTS)
 mozilla::ipc::IPCResult UtilityProcessChild::RecvInitSandboxTesting(
@@ -308,17 +311,14 @@ mozilla::ipc::IPCResult UtilityProcessChild::RecvStartJSOracleService(
 }
 
 #ifndef ANDROID
-mozilla::ipc::IPCResult UtilityProcessChild::RecvStartHWInferenceService(
-    Endpoint<PHWInferenceChild>&& aEndpoint) {
+already_AddRefed<hwinference::PHWInferenceChild>
+UtilityProcessChild::AllocPHWInferenceChild() {
   PROFILER_MARKER_UNTYPED(
-      "UtilityProcessChild::RecvStartHWInferenceService", OTHER,
+      "UtilityProcessChild::AllocPHWInferenceChild", OTHER,
       MarkerOptions(MarkerTiming::IntervalUntilNowFrom(mChildStartTime)));
 
   mHWInferenceInstance = MakeRefPtr<hwinference::HWInferenceChild>();
-  if (!aEndpoint.Bind(mHWInferenceInstance)) {
-    return IPC_FAIL(this, "Invalid endpoint");
-  }
-  return IPC_OK();
+  return do_AddRef(mHWInferenceInstance);
 }
 #endif  // !ANDROID
 
@@ -379,6 +379,44 @@ UtilityProcessChild::RecvUnblockUntrustedModulesThread() {
 }
 #endif  // defined(XP_WIN)
 
+mozilla::ipc::IPCResult UtilityProcessChild::RecvShutdown() {
+  // Send the last bits of Glean data over to the main process. Doing this in
+  // ActorDestroy would be too late: our channel is already gone by then.
+  glean::FlushFOGData(
+      [](ByteBuf&& aBuf) { glean::SendFOGData(std::move(aBuf)); });
+
+  if (mProfilerController) {
+    ProfileAndAdditionalInformation shutdownProfileAndAdditionalInformation =
+        mProfilerController->GrabShutdownProfileAndShutdown();
+    mProfilerController = nullptr;
+
+    if (const size_t len =
+            shutdownProfileAndAdditionalInformation.InlineIPCSize();
+        len >= size_t(IPC::Channel::kMaximumMessageSize)) {
+      shutdownProfileAndAdditionalInformation.mProfile = nsPrintfCString(
+          "*Profile from pid %u bigger (%zu) than IPC max (%zu)",
+          unsigned(profiler_current_process_id().ToNumber()), len,
+          size_t(IPC::Channel::kMaximumMessageSize));
+      shutdownProfileAndAdditionalInformation.mAdditionalInformation.reset();
+    }
+
+    // Send the shutdown profile to the parent process through our own
+    // message channel, which we know will survive for long enough.
+    (void)SendShutdownProfile(
+        std::move(shutdownProfileAndAdditionalInformation));
+  }
+
+  // Now tell the parent to actually destroy our channel, which will end our
+  // process. This is expected to be the last event the parent will ever
+  // process for this UtilityProcessChild.
+  //
+  // Note that we deliberately don't call Close() ourselves here: that would
+  // immediately trigger ActorDestroy(), which exits the process, potentially
+  // killing it before the messages we sent above have been delivered.
+  (void)SendFinishShutdown();
+  return IPC_OK();
+}
+
 void UtilityProcessChild::ActorDestroy(ActorDestroyReason aWhy) {
 #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
   DestroySandboxProfiler();
@@ -389,14 +427,12 @@ void UtilityProcessChild::ActorDestroy(ActorDestroyReason aWhy) {
     ipc::ProcessChild::QuickExit();
   }
 
-  // Send the last bits of Glean data over to the main process.
-  glean::FlushFOGData(
-      [](ByteBuf&& aBuf) { glean::SendFOGData(std::move(aBuf)); });
-
 #ifndef NS_FREE_PERMANENT_DATA
   ProcessChild::QuickExit();
 #else
 
+  // RecvShutdown normally did this already, but it doesn't run if the parent
+  // could not ask us to shut down gracefully.
   if (mProfilerController) {
     mProfilerController->Shutdown();
     mProfilerController = nullptr;
@@ -410,13 +446,19 @@ void UtilityProcessChild::ActorDestroy(ActorDestroyReason aWhy) {
 
   mJSOracleInstance = nullptr;
 
+#  ifndef ANDROID
+  // A managed actor holds its manager; keeping it alive here would keep this
+  // process' toplevel alive too.
+  mHWInferenceInstance = nullptr;
+#  endif  // !ANDROID
+
 #  ifdef XP_WIN
   mWindowsUtilsInstance = nullptr;
 #  endif
 
-#  if defined(NIGHTLY_BUILD) && !defined(MOZ_NO_SMART_CARDS)
+#  if !defined(MOZ_NO_SMART_CARDS)
   mPKCS11ModuleInstance = nullptr;
-#  endif  // NIGHTLY_BUILD && !MOZ_NO_SMART_CARDS
+#  endif  // !MOZ_NO_SMART_CARDS
 
   // Wait until all RemoteMediaManagerParent have closed.
   // It is still possible some may not have clean up yet, and we might hit

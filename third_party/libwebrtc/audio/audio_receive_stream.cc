@@ -18,9 +18,9 @@
 #include <span>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "api/audio/audio_frame.h"
 #include "api/audio/audio_mixer.h"
@@ -33,7 +33,6 @@
 #include "api/rtp_headers.h"
 #include "api/scoped_refptr.h"
 #include "api/sequence_checker.h"
-#include "api/transport/rtp/rtp_source.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "audio/audio_send_stream.h"
@@ -83,9 +82,9 @@ std::unique_ptr<voe::ChannelReceiveInterface> CreateChannelReceive(
     const Environment& env,
     AudioState* audio_state,
     NetEqFactory* neteq_factory,
-    const AudioReceiveStreamInterface::Config& config,
+    AudioReceiveStreamInterface::Config& config,
     PacketRouter* packet_router) {
-  RTC_DCHECK(audio_state);
+  RTC_DCHECK(audio_state != nullptr);
   internal::AudioState* internal_audio_state =
       static_cast<internal::AudioState*>(audio_state);
   return voe::CreateChannelReceive(
@@ -95,7 +94,9 @@ std::unique_ptr<voe::ChannelReceiveInterface> CreateChannelReceive(
       config.jitter_buffer_min_delay_ms, config.enable_non_sender_rtt,
       config.decoder_factory, std::move(config.frame_decryptor),
       config.crypto_options, std::move(config.frame_transformer),
-      config.rtp.rtcp_event_observer, packet_router, config.rtp.local_ssrc);
+      std::move(config.on_first_packet), config.rtp.rtcp_event_observer,
+      packet_router, config.rtp.local_ssrc,
+      std::move(config.on_frame_delivered_callback));
 }
 }  // namespace
 
@@ -103,67 +104,71 @@ AudioReceiveStreamImpl::AudioReceiveStreamImpl(
     const Environment& env,
     PacketRouter* absl_nonnull packet_router,
     NetEqFactory* absl_nullable neteq_factory,
-    const AudioReceiveStreamInterface::Config& config,
+    AudioReceiveStreamInterface::Config config,
     const scoped_refptr<AudioState>& audio_state)
-    : AudioReceiveStreamImpl(env,
-                             config,
-                             audio_state,
-                             CreateChannelReceive(env,
-                                                  audio_state.get(),
-                                                  neteq_factory,
-                                                  config,
-                                                  packet_router)) {}
+    : env_(env),
+      config_(std::move(config)),
+      audio_state_(audio_state),
+      channel_receive_(CreateChannelReceive(env,
+                                            audio_state.get(),
+                                            neteq_factory,
+                                            config_,
+                                            packet_router)) {
+  Initialize();
+}
 
 AudioReceiveStreamImpl::AudioReceiveStreamImpl(
     const Environment& env,
-    const AudioReceiveStreamInterface::Config& config,
+    AudioReceiveStreamInterface::Config config,
     const scoped_refptr<AudioState>& audio_state,
     absl_nonnull std::unique_ptr<voe::ChannelReceiveInterface> channel_receive)
     : env_(env),
-      config_(config),
+      config_(std::move(config)),
       audio_state_(audio_state),
       channel_receive_(std::move(channel_receive)) {
-  RTC_LOG(LS_INFO) << "AudioReceiveStreamImpl: " << config.rtp.remote_ssrc;
-  RTC_DCHECK(config.decoder_factory);
-  RTC_DCHECK(config.rtcp_send_transport);
-  RTC_DCHECK(audio_state_);
-  RTC_DCHECK(channel_receive_);
+  Initialize();
+}
+
+void AudioReceiveStreamImpl::Initialize() {
+  RTC_LOG(LS_INFO) << "AudioReceiveStreamImpl: " << config_.rtp.remote_ssrc;
+  RTC_DCHECK(config_.decoder_factory != nullptr);
+  RTC_DCHECK(config_.rtcp_send_transport != nullptr);
+  RTC_DCHECK(audio_state_ != nullptr);
+  RTC_DCHECK(channel_receive_ != nullptr);
   RTC_DCHECK_EQ(config_.rtp.remote_ssrc, channel_receive_->remote_ssrc());
 
   // Complete configuration.
   // TODO(solenberg): Config NACK history window (which is a packet count),
   // using the actual packet size for the configured codec.
-  channel_receive_->SetNACKStatus(config.rtp.nack.rtp_history_ms != 0,
-                                  config.rtp.nack.rtp_history_ms / 20);
-  channel_receive_->SetRtcpMode(config.rtp.rtcp_mode);
-  channel_receive_->SetReceiveCodecs(config.decoder_map);
+  channel_receive_->SetNACKStatus(config_.rtp.nack.rtp_history_ms != 0,
+                                  config_.rtp.nack.rtp_history_ms / 20);
+  channel_receive_->SetRtcpMode(config_.rtp.rtcp_mode);
+  channel_receive_->SetReceiveCodecs(config_.decoder_map);
   // `frame_transformer` and `frame_decryptor` have been given to
   // `channel_receive_` already.
 }
 
 AudioReceiveStreamImpl::~AudioReceiveStreamImpl() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_LOG(LS_INFO) << "~AudioReceiveStreamImpl: " << remote_ssrc();
   Stop();
 }
 
 void AudioReceiveStreamImpl::RegisterWithTransport(
     RtpStreamReceiverControllerInterface* receiver_controller) {
-  RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_DCHECK(!rtp_stream_receiver_);
   rtp_stream_receiver_ = receiver_controller->CreateReceiver(
       remote_ssrc(), channel_receive_.get());
 }
 
 void AudioReceiveStreamImpl::UnregisterFromTransport() {
-  RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   rtp_stream_receiver_.reset();
 }
 
-
-
 void AudioReceiveStreamImpl::Start() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   if (playing_) {
     return;
   }
@@ -174,7 +179,7 @@ void AudioReceiveStreamImpl::Start() {
 }
 
 void AudioReceiveStreamImpl::Stop() {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   if (!playing_) {
     return;
   }
@@ -185,26 +190,26 @@ void AudioReceiveStreamImpl::Stop() {
 }
 
 bool AudioReceiveStreamImpl::IsRunning() const {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return playing_;
 }
 
 void AudioReceiveStreamImpl::SetDepacketizerToDecoderFrameTransformer(
     scoped_refptr<FrameTransformerInterface> frame_transformer) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   channel_receive_->SetDepacketizerToDecoderFrameTransformer(
       std::move(frame_transformer));
 }
 
 void AudioReceiveStreamImpl::SetDecoderMap(
     std::map<int, SdpAudioFormat> decoder_map) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   config_.decoder_map = std::move(decoder_map);
   channel_receive_->SetReceiveCodecs(config_.decoder_map);
 }
 
 void AudioReceiveStreamImpl::SetNackHistory(int history_ms) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   RTC_DCHECK_GE(history_ms, 0);
 
   if (config_.rtp.nack.rtp_history_ms == history_ms)
@@ -217,7 +222,7 @@ void AudioReceiveStreamImpl::SetNackHistory(int history_ms) {
 }
 
 void AudioReceiveStreamImpl::SetRtcpMode(RtcpMode mode) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
 
   if (config_.rtp.rtcp_mode == mode)
     return;
@@ -227,22 +232,20 @@ void AudioReceiveStreamImpl::SetRtcpMode(RtcpMode mode) {
 }
 
 void AudioReceiveStreamImpl::SetNonSenderRttMeasurement(bool enabled) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   config_.enable_non_sender_rtt = enabled;
   channel_receive_->SetNonSenderRttMeasurement(enabled);
 }
 
 void AudioReceiveStreamImpl::SetFrameDecryptor(
     scoped_refptr<FrameDecryptorInterface> frame_decryptor) {
-  // TODO(bugs.webrtc.org/11993): This is called via WebRtcAudioReceiveStream,
-  // expect to be called on the network thread.
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   channel_receive_->SetFrameDecryptor(std::move(frame_decryptor));
 }
 
 AudioReceiveStreamInterface::Stats AudioReceiveStreamImpl::GetStats(
     bool get_and_clear_legacy_stats) const {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   AudioReceiveStreamInterface::Stats stats;
   stats.remote_ssrc = remote_ssrc();
 
@@ -342,38 +345,34 @@ AudioReceiveStreamInterface::Stats AudioReceiveStreamImpl::GetStats(
 }
 
 void AudioReceiveStreamImpl::SetSink(AudioSinkInterface* sink) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   channel_receive_->SetSink(sink);
 }
 
 void AudioReceiveStreamImpl::SetGain(float gain) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   channel_receive_->SetChannelOutputVolumeScaling(gain);
 }
 
 void AudioReceiveStreamImpl::SetJitterBufferMaxPackets(size_t max_packets) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   channel_receive_->SetMaximumBufferPackets(max_packets);
 }
 
 void AudioReceiveStreamImpl::SetJitterBufferFastAccelerate(
     bool fast_accelerate) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   channel_receive_->SetFastAccelerate(fast_accelerate);
 }
 
 bool AudioReceiveStreamImpl::SetBaseMinimumPlayoutDelayMs(int delay_ms) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return channel_receive_->SetBaseMinimumPlayoutDelayMs(delay_ms);
 }
 
 int AudioReceiveStreamImpl::GetBaseMinimumPlayoutDelayMs() const {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return channel_receive_->GetBaseMinimumPlayoutDelayMs();
-}
-
-std::vector<RtpSource> AudioReceiveStreamImpl::GetSources() const {
-  return channel_receive_->GetSources();
 }
 
 AudioMixer::Source::AudioFrameInfo
@@ -391,48 +390,44 @@ int AudioReceiveStreamImpl::PreferredSampleRate() const {
 }
 
 uint32_t AudioReceiveStreamImpl::id() const {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return remote_ssrc();
 }
 
 std::optional<Syncable::Info> AudioReceiveStreamImpl::GetInfo() const {
-  // TODO(bugs.webrtc.org/11993): This is called via RtpStreamsSynchronizer,
-  // expect to be called on the network thread.
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return channel_receive_->GetSyncInfo();
 }
 
 std::optional<Syncable::PlayoutInfo>
 AudioReceiveStreamImpl::GetPlayoutRtpTimestamp() const {
-  // Called on video capture thread.
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return channel_receive_->GetPlayoutRtpTimestamp();
 }
 
 void AudioReceiveStreamImpl::SetEstimatedPlayoutNtpTimestamp(NtpTime ntp_time,
                                                              Timestamp time) {
-  // Called on video capture thread.
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   channel_receive_->SetEstimatedPlayoutNtpTimestamp(ntp_time, time);
 }
 
 bool AudioReceiveStreamImpl::SetMinimumPlayoutDelay(TimeDelta delay) {
-  // TODO(bugs.webrtc.org/11993): This is called via RtpStreamsSynchronizer,
-  // expect to be called on the network thread.
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return channel_receive_->SetMinimumPlayoutDelay(delay);
 }
 
 void AudioReceiveStreamImpl::DeliverRtcp(std::span<const uint8_t> packet) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   channel_receive_->ReceivedRTCPPacket(packet.data(), packet.size());
 }
 
 void AudioReceiveStreamImpl::SetSyncGroup(absl::string_view sync_group) {
-  RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   config_.sync_group = std::string(sync_group);
 }
 
 const std::string& AudioReceiveStreamImpl::sync_group() const {
-  RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
   return config_.sync_group;
 }
 

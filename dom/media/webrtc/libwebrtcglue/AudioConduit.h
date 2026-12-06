@@ -6,6 +6,7 @@
 #define AUDIO_SESSION_H_
 
 #include "MediaConduitInterface.h"
+#include "modules/rtp_rtcp/source/source_tracker.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/RWLock.h"
 #include "mozilla/ReentrantMonitor.h"
@@ -206,6 +207,9 @@ class WebrtcAudioConduit : public AudioSessionConduit,
   // Should only be called from Shutdown()
   void SetIsShutdown();
 
+  // Call thread only. Tells the call whether our transport can carry media.
+  void UpdateNetworkState(bool aReady);
+
   // Are SSRC changes without signaling allowed or not.
   // Call thread only.
   bool mAllowSsrcChange = true;
@@ -225,6 +229,10 @@ class WebrtcAudioConduit : public AudioSessionConduit,
   // Written only on the Call thread. Guarded by mLock, except for reads on the
   // Call thread.
   webrtc::AudioReceiveStreamInterface* mRecvStream;
+
+  // Fed by mRecvStreamConfig.on_frame_delivered_callback. Call thread only,
+  // since webrtc::SourceTracker itself is not thread-safe.
+  webrtc::SourceTracker mSourceTracker;
 
   // Accessed only on the Call thread.
   webrtc::AudioSendStream::Config mSendStreamConfig;
@@ -332,6 +340,10 @@ class WebrtcAudioConduit : public AudioSessionConduit,
   // Whether the conduit is shutdown or not.
   // Call thread only.
   bool mIsShutdown = false;
+
+  // Whether we have told the call that our transport can carry media.
+  // Call thread only.
+  bool mNetworkReady = false;
 };
 
 }  // namespace mozilla

@@ -16,12 +16,11 @@
 #include "nsFmtString.h"
 #include "nsIContent.h"
 
-class nsRange;
-
 namespace mozilla {
 namespace dom {
 class CrossShadowBoundaryRange;
-}
+class Range;
+}  // namespace dom
 
 template <typename T, typename U>
 class EditorDOMPointBase;
@@ -60,9 +59,23 @@ using ConstRawRangeBoundary =
     RangeBoundaryBase<const nsINode*, const nsIContent*>;
 
 /**
+ * Whether the range boundary is for the start or end boundary of a range.
+ */
+enum class RangeBoundarySide : bool { Start, End };
+
+inline auto format_as(const RangeBoundarySide aSide) {
+  return aSide == RangeBoundarySide::Start ? "Start" : "End";
+}
+
+inline std::ostream& operator<<(std::ostream& aStream,
+                                const RangeBoundarySide aSide) {
+  return aStream << format_as(aSide);
+}
+
+/**
  * There are two ways of ensuring that `mRef` points to the correct node.
  * In most cases, the `RangeBoundary` is used by an object that is a
- * `MutationObserver` (i.e. `nsRange`) and replaces its `RangeBoundary`
+ * `MutationObserver` (i.e. `dom::Range`) and replaces its `RangeBoundary`
  * objects when its parent chain changes.
  * However, there are Ranges which are not `MutationObserver`s (i.e.
  * `StaticRange`). `mRef` may become invalid when a DOM mutation happens.
@@ -113,7 +126,7 @@ class RangeBoundaryBase {
   template <typename T, typename U>
   friend class EditorDOMPointBase;
 
-  friend nsRange;
+  friend dom::Range;
 
   friend class mozilla::dom::CrossShadowBoundaryRange;
 
@@ -233,7 +246,7 @@ class RangeBoundaryBase {
       MOZ_ASSERT(IsValidParent(mParent, mRef),
                  "Initializing RangeBoundary with invalid value");
     } else {
-      mOffset.emplace(0);
+      SetCachedOffset(0);
     }
   }
 
@@ -253,7 +266,8 @@ class RangeBoundaryBase {
                     TreeKind aTreeKind = TreeKind::DOM)
       : mParent(aContainer),
         mRef(nullptr),
-        mOffset(mozilla::Some(aOffset)),
+        mOffsetValue(aOffset),
+        mHasOffset(true),
         mSetBy(aSetBy),
         mTreeKind(aTreeKind) {
     MOZ_ASSERT(
@@ -323,8 +337,8 @@ class RangeBoundaryBase {
     }
     MOZ_ASSERT(IsSet());
     if (!mParent->IsContainerNode()) {
-      MOZ_ASSERT(mOffset);
-      return RangeBoundaryBase(mParent, *mOffset, mSetBy,
+      MOZ_ASSERT(mHasOffset);
+      return RangeBoundaryBase(mParent, mOffsetValue, mSetBy,
                                TreeKind::FlatForSelection);
     }
     enum class ChildKind : bool { ChildAtOffset, Ref };
@@ -459,8 +473,8 @@ class RangeBoundaryBase {
     }
     MOZ_ASSERT(IsSet());
     if (!mParent->IsContainerNode()) {
-      MOZ_ASSERT(mOffset);
-      return RangeBoundaryBase(mParent, *mOffset, mSetBy, TreeKind::DOM);
+      MOZ_ASSERT(mHasOffset);
+      return RangeBoundaryBase(mParent, mOffsetValue, mSetBy, TreeKind::DOM);
     }
     // If we're pointing a child node, let's recompute the point in the non-flat
     // tree from the child node.
@@ -489,7 +503,8 @@ class RangeBoundaryBase {
                     TreeKind aTreeKind = TreeKind::DOM)
       : mParent(const_cast<nsINode*>(aContainer)),
         mRef(const_cast<nsIContent*>(aRef)),
-        mOffset(mozilla::Some(aOffset)),
+        mOffsetValue(aOffset),
+        mHasOffset(true),
         mSetBy(aSetBy),
         mTreeKind(aTreeKind) {
     MOZ_ASSERT(IsSetAndValid());
@@ -513,9 +528,17 @@ class RangeBoundaryBase {
                     RangeBoundarySetBy aSetBy)
       : mParent(aOther.mParent),
         mRef(aOther.mRef),
-        mOffset(aOther.mOffset),
+        mOffsetValue(aOther.mOffsetValue),
+        mHasOffset(aOther.HasValidCachedOffset()),
         mSetBy(aSetBy),
-        mTreeKind(aOther.mTreeKind) {}
+        mTreeKind(aOther.mTreeKind),
+        mOffsetGeneration(aOther.mOffsetGeneration) {
+    // Like CopyFrom(), do not keep a stale offset as the source of truth.
+    if (IsSetByOffset() && !mHasOffset && mParent) {
+      SetCachedOffset(aOther.Offset(
+          RangeBoundaryBase<PT, RT>::OffsetFilter::kValidOrInvalidOffsets));
+    }
+  }
 
   /**
    * This method may return `nullptr` in two cases:
@@ -533,19 +556,19 @@ class RangeBoundaryBase {
       return mRef;
     }
     MOZ_ASSERT(mParent);
-    MOZ_ASSERT(mOffset);
+    MOZ_ASSERT(mHasOffset);
 
     // `mRef` may have become invalid due to some DOM mutation,
     // which is not monitored here. Therefore, we need to validate `mRef`
     // manually.
     const uint32_t parentLength = GetLength(mParent);
-    if (*mOffset > parentLength) {
+    if (mOffsetValue > parentLength) {
       // offset > child count means that the range boundary has become invalid
       // due to a DOM mutation.
       mRef = nullptr;
-    } else if (*mOffset == parentLength) {
+    } else if (mOffsetValue == parentLength) {
       mRef = GetLastChild(mParent);
-    } else if (*mOffset) {
+    } else if (mOffsetValue) {
       // validate and update `mRef`.
       // If `ComputeIndexOf()` returns `Nothing`, then `mRef` is not a child of
       // `mParent` anymore.
@@ -553,8 +576,9 @@ class RangeBoundaryBase {
       // needs to be updated.
       const Maybe<uint32_t> indexOfRefObject =
           mRef ? ComputeIndexOf(mParent, mRef, mTreeKind) : Nothing();
-      if (indexOfRefObject.isNothing() || *mOffset != *indexOfRefObject + 1) {
-        mRef = GetChildAt(mParent, *mOffset - 1);
+      if (indexOfRefObject.isNothing() ||
+          mOffsetValue != *indexOfRefObject + 1) {
+        mRef = GetChildAt(mParent, mOffsetValue - 1);
       }
     } else {
       mRef = nullptr;
@@ -578,7 +602,7 @@ class RangeBoundaryBase {
     }
     RawRefType* const ref = Ref();
     if (!ref) {
-      if (!MaybeMutationObserved() && *mOffset != 0) {
+      if (!MaybeMutationObserved() && mOffsetValue != 0) {
         // This means that this boundary is invalid.
         // `mOffset` is out of bounds.
         return nullptr;
@@ -618,7 +642,7 @@ class RangeBoundaryBase {
     }
     RawRefType* const ref = Ref();
     if (!ref) {
-      if (!MaybeMutationObserved() && *mOffset != 0) {
+      if (!MaybeMutationObserved() && mOffsetValue != 0) {
         // This means that this boundary is invalid.
         // `mOffset` is out of bounds.
         return nullptr;
@@ -659,7 +683,7 @@ class RangeBoundaryBase {
   /**
    * Return true if this has already computed/set offset.
    */
-  [[nodiscard]] bool HasOffset() const { return mOffset.isSome(); }
+  [[nodiscard]] bool HasOffset() const { return HasValidCachedOffset(); }
 
   enum class OffsetFilter { kValidOffsets, kValidOrInvalidOffsets };
 
@@ -674,23 +698,24 @@ class RangeBoundaryBase {
     switch (aOffsetFilter) {
       case OffsetFilter::kValidOffsets: {
         if (IsSetAndValid()) {
-          MOZ_ASSERT_IF(IsSetByOffset(), mOffset);
-          if (!mOffset && IsSetByRef()) {
+          MOZ_ASSERT_IF(IsSetByOffset(), mHasOffset);
+          if (IsSetByRef() && !HasValidCachedOffset()) {
             DetermineOffsetFromReference();
           }
         }
-        return IsSetByOffset() && *mOffset > GetLength(mParent) ? Nothing{}
-                                                                : mOffset;
+        return IsSetByOffset() && mOffsetValue > GetLength(mParent)
+                   ? Nothing{}
+                   : ValidCachedOffset();
       }
       case OffsetFilter::kValidOrInvalidOffsets: {
-        MOZ_ASSERT_IF(IsSetByOffset(), mOffset.isSome());
-        if (mOffset.isSome()) {
-          return mOffset;
+        MOZ_ASSERT_IF(IsSetByOffset(), mHasOffset);
+        if (Maybe<uint32_t> offset = ValidCachedOffset()) {
+          return offset;
         }
         if (mParent && IsSetByRef()) {
           DetermineOffsetFromReference();
-          if (mOffset.isSome()) {
-            return mOffset;
+          if (Maybe<uint32_t> offset = ValidCachedOffset()) {
+            return offset;
           }
         }
 
@@ -731,7 +756,7 @@ class RangeBoundaryBase {
       }
     }
 
-    aStream << ", mOffset=" << aRangeBoundary.mOffset;
+    aStream << ", mOffset=" << aRangeBoundary.CachedOffset();
     aStream << ", mSetBy=" << (aRangeBoundary.IsSetByRef() ? "Ref" : "Offset");
     aStream << ", mTreeKind=" << aRangeBoundary.mTreeKind;
     aStream << " }";
@@ -749,7 +774,7 @@ class RangeBoundaryBase {
     MOZ_ASSERT(mRef);
     MOZ_ASSERT(IsValidParent(mParent, mRef));
     MOZ_ASSERT(IsSetByRef());
-    MOZ_ASSERT(mOffset.isNothing());
+    MOZ_ASSERT(!HasValidCachedOffset());
 
     if (mRef->IsBeingRemoved()) {
       // ComputeIndexOf would return nothing because mRef has already been
@@ -766,7 +791,40 @@ class RangeBoundaryBase {
             *this, YesOrNo(mRef && mRef->IsInShadowTree()))
             .get());
     MOZ_ASSERT(*index != UINT32_MAX);
-    mOffset.emplace(MOZ_LIKELY(index.isSome()) ? *index + 1u : 0u);
+    SetCachedOffset(MOZ_LIKELY(index.isSome()) ? *index + 1u : 0u);
+  }
+
+  Maybe<uint32_t> CachedOffset() const {
+    return mHasOffset ? Some(mOffsetValue) : Nothing();
+  }
+
+  // The cached offset if it is still valid, without computing it.
+  Maybe<uint32_t> ValidCachedOffset() const {
+    return HasValidCachedOffset() ? Some(mOffsetValue) : Nothing();
+  }
+
+  void SetCachedOffset(uint32_t aOffset) const {
+    mOffsetValue = aOffset;
+    mHasOffset = true;
+    mOffsetGeneration = nsINode::ChildListGeneration();
+  }
+
+  void SetCachedOffset(const Maybe<uint32_t>& aOffset) const {
+    if (aOffset) {
+      SetCachedOffset(*aOffset);
+    } else {
+      mHasOffset = false;
+    }
+  }
+
+  /**
+   * If the boundary is set by a ref, mOffset is a cache of the index of mRef.
+   * Any child list change can make the cache stale, so it is valid only while
+   * nsINode::ChildListGeneration() does not change.
+   */
+  [[nodiscard]] bool HasValidCachedOffset() const {
+    return mHasOffset && (!IsSetByRef() || !mRef ||
+                          mOffsetGeneration == nsINode::ChildListGeneration());
   }
 
   RawRefType* GetNextSibling(const nsIContent* aCurrentNode) const {
@@ -904,11 +962,11 @@ class RangeBoundaryBase {
       return;
     }
     if (!mRef) {
-      MOZ_ASSERT(mOffset.isSome() && mOffset.value() == 0,
+      MOZ_ASSERT(mHasOffset && mOffsetValue == 0,
                  "Invalidating offset of invalid RangeBoundary?");
       return;
     }
-    mOffset.reset();
+    mHasOffset = false;
   }
 
  public:
@@ -924,7 +982,7 @@ class RangeBoundaryBase {
     }
 
     if (!mRef) {
-      MOZ_ASSERT(mOffset.isSome() && mOffset.value() == 0,
+      MOZ_ASSERT(mHasOffset && mOffsetValue == 0,
                  "Invalidating offset of invalid RangeBoundary?");
       return;
     }
@@ -933,10 +991,10 @@ class RangeBoundaryBase {
       mParent = shadowRoot;
     }
 
-    mOffset = Some(0);
+    SetCachedOffset(0);
   }
 
-  bool IsSet() const { return mParent && (mRef || mOffset.isSome()); }
+  bool IsSet() const { return mParent && (mRef || mHasOffset); }
 
   [[nodiscard]] bool IsSetAndInComposedDoc() const {
     return IsSet() && mParent->IsInComposedDoc();
@@ -955,15 +1013,16 @@ class RangeBoundaryBase {
       return IsValidParent(GetContainer(), Ref()) && !Ref()->IsBeingRemoved();
     }
 
-    MOZ_ASSERT(mOffset.isSome());
-    return *mOffset <= ComputeLength(mParent, mTreeKind);
+    MOZ_ASSERT(mHasOffset);
+    return mOffsetValue <= ComputeLength(mParent, mTreeKind);
   }
 
   bool IsStartOfContainer() const {
     // We're at the first point in the container if we don't have a reference,
     // and our offset is 0. If we don't have a Ref, we should already have an
     // offset, so we can just directly fetch it.
-    return IsSetByRef() ? !Ref() && mOffset.value() == 0 : mOffset.value() == 0;
+    MOZ_ASSERT(mHasOffset || (IsSetByRef() && Ref()));
+    return IsSetByRef() ? !Ref() && mOffsetValue == 0 : mOffsetValue == 0;
   }
 
   bool IsEndOfContainer() const {
@@ -972,7 +1031,7 @@ class RangeBoundaryBase {
     // container. If we don't have a Ref, then we should already have an offset,
     // so we can just directly fetch it.
     return IsSetByRef() && Ref() ? !GetNextSibling(Ref())
-                                 : mOffset.value() == GetLength(mParent);
+                                 : mOffsetValue == GetLength(mParent);
   }
 
   // Convenience methods for switching between the two types
@@ -991,8 +1050,10 @@ class RangeBoundaryBase {
     if (this != &aOther) {
       mParent = aOther.mParent;
       mRef = aOther.mRef;
-      mOffset = aOther.mOffset;
+      mOffsetValue = aOther.mOffsetValue;
+      mHasOffset = aOther.mHasOffset;
       mSetBy = aOther.mSetBy;
+      mOffsetGeneration = aOther.mOffsetGeneration;
     }
     return *this;
   }
@@ -1013,25 +1074,27 @@ class RangeBoundaryBase {
     }
 
     mSetBy = aSetBy;
-    if (IsSetByOffset() && aOther.mOffset.isNothing()) {
+    if (IsSetByOffset() && !aOther.HasValidCachedOffset()) {
       // "Fix" the offset from mRef if and only if we won't be updated for
       // further mutations and aOther has not computed the offset of its mRef.
       // XXX What should we do if aOther is not updated for mutations and
       // mOffset has already been invalid?
-      mOffset = aOther.Offset(
-          RangeBoundaryBase<PT, RT>::OffsetFilter::kValidOrInvalidOffsets);
-      MOZ_DIAGNOSTIC_ASSERT(mOffset.isSome());
+      SetCachedOffset(aOther.Offset(
+          RangeBoundaryBase<PT, RT>::OffsetFilter::kValidOrInvalidOffsets));
+      MOZ_DIAGNOSTIC_ASSERT(mHasOffset);
     } else {
-      mOffset = aOther.mOffset;
+      mOffsetValue = aOther.mOffsetValue;
+      mHasOffset = aOther.mHasOffset;
+      mOffsetGeneration = aOther.mOffsetGeneration;
     }
     // If the mutation will be observed but the other does not have proper
     // mRef for its mOffset, we need to compute mRef like the constructor
     // which takes aOffset.
-    if (IsSetByRef() && !mRef && mParent && mOffset.isSome() && *mOffset) {
-      if (*mOffset == mParent->GetChildCount()) {
+    if (IsSetByRef() && !mRef && mParent && mHasOffset && mOffsetValue) {
+      if (mOffsetValue == mParent->GetChildCount()) {
         mRef = GetLastChild(mParent);
       } else {
-        mRef = GetChildAt(mParent, *mOffset - 1);
+        mRef = GetChildAt(mParent, mOffsetValue - 1);
       }
     }
     return *this;
@@ -1081,7 +1144,7 @@ class RangeBoundaryBase {
                (IsSetByRef() && (mRef || mParent->IsContainerNode())) ||
                // If offset is not set, we would compute mOffset from mRef.
                // So, mRef is "fixed" for now.
-               mOffset.isNothing());
+               !mHasOffset);
   }
 
   [[nodiscard]] bool IsSetByOffset() const {
@@ -1090,18 +1153,25 @@ class RangeBoundaryBase {
   [[nodiscard]] bool IsSetByRef() const { return static_cast<bool>(mSetBy); }
 
   /**
-   * If nsRange stores mutations for RangeBoundary instances, mSetBy is always
-   * "Ref".  However, it's the default behavior of RangeBoundaryBase so that
-   * even if this returns true, the mutations may not be observed actually.
+   * If dom::Range stores mutations for RangeBoundary instances, mSetBy is
+   * always "Ref".  However, it's the default behavior of RangeBoundaryBase so
+   * that even if this returns true, the mutations may not be observed actually.
    */
   [[nodiscard]] bool MaybeMutationObserved() const { return IsSetByRef(); }
 
   ParentType mParent;
   mutable RefType mRef;
 
-  mutable mozilla::Maybe<uint32_t> mOffset;
+  // The offset if mHasOffset is true. The value and the flag are separate
+  // members instead of a Maybe<uint32_t>, so that the flag shares a word with
+  // mSetBy and mTreeKind, and mOffsetGeneration fits without padding.
+  mutable uint32_t mOffsetValue = 0;
+  mutable bool mHasOffset = false;
   RangeBoundarySetBy mSetBy;
   const TreeKind mTreeKind;
+  // nsINode::ChildListGeneration() when the offset was set. See
+  // HasValidCachedOffset().
+  mutable uint64_t mOffsetGeneration = nsINode::ChildListGeneration();
 };
 
 template <typename ParentType, typename RefType>

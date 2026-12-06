@@ -5,7 +5,7 @@
 #include "DMABUFTextureHostOGL.h"
 
 #include "GLContextEGL.h"
-#include "mozilla/webrender/RenderDMABUFTextureHost.h"
+#include "mozilla/webrender/RenderLinuxTextureHost.h"
 #include "mozilla/webrender/RenderThread.h"
 #include "mozilla/webrender/WebRenderAPI.h"
 #include "mozilla/widget/DMABufFormats.h"
@@ -14,14 +14,13 @@
 namespace mozilla::layers {
 
 DMABUFTextureHostOGL::DMABUFTextureHostOGL(TextureFlags aFlags,
-                                           const SurfaceDescriptor& aDesc)
-    : TextureHost(TextureHostType::DMABUF, aFlags) {
+                                           const SurfaceDescriptorDMABuf& aDesc)
+    : TextureHost(TextureHostType::DMABUF, aFlags), mDescriptor(aDesc) {
   MOZ_COUNT_CTOR(DMABUFTextureHostOGL);
 
   // DMABufSurface::CreateDMABufSurface() can fail, for instance when we're run
   // out of file descriptors.
-  mSurface =
-      DMABufSurface::CreateDMABufSurface(aDesc.get_SurfaceDescriptorDMABuf());
+  mSurface = DMABufSurface::CreateDMABufSurface(aDesc);
 }
 
 DMABUFTextureHostOGL::~DMABUFTextureHostOGL() {
@@ -33,6 +32,15 @@ gfx::SurfaceFormat DMABUFTextureHostOGL::GetFormat() const {
     return gfx::SurfaceFormat::UNKNOWN;
   }
   return mSurface->GetFormat();
+}
+
+already_AddRefed<gfx::DataSourceSurface> DMABUFTextureHostOGL::GetAsSurface(
+    gfx::DataSourceSurface* aSurface) {
+  if (!mSurface) {
+    return nullptr;
+  }
+  // DMABufSurface reads back through a blit, so it cannot reuse aSurface.
+  return mSurface->GetAsSourceSurface();
 }
 
 gfx::YUVColorSpace DMABUFTextureHostOGL::GetYUVColorSpace() const {
@@ -77,7 +85,7 @@ void DMABUFTextureHostOGL::CreateRenderTexture(
   if (!mSurface) {
     return;
   }
-  RefPtr texture = MakeRefPtr<wr::RenderDMABUFTextureHost>(mSurface);
+  RefPtr texture = MakeRefPtr<wr::RenderLinuxTextureHost>(mSurface);
   wr::RenderThread::Get()->RegisterExternalImage(aExternalImageId,
                                                  texture.forget());
 }
@@ -185,9 +193,7 @@ void DMABUFTextureHostOGL::PushDisplayItems(
   }
   bool preferCompositorSurface =
       aFlags.contains(PushDisplayItemFlag::PREFER_COMPOSITOR_SURFACE);
-  bool supportsDirectComposition =
-      widget::GetGlobalDMABufFormats()->SupportsDirectComposition(
-          mSurface->GetFormat());
+  bool supportsDirectComposition = mSurface->SupportsDirectComposition();
 
   switch (mSurface->GetFormat()) {
     case gfx::SurfaceFormat::R8G8B8X8:
@@ -249,6 +255,10 @@ void DMABUFTextureHostOGL::PushDisplayItems(
       MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     }
   }
+}
+
+SurfaceDescriptor DMABUFTextureHostOGL::GetSurfaceDescriptor() {
+  return mDescriptor;
 }
 
 }  // namespace mozilla::layers

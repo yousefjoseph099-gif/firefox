@@ -8,6 +8,7 @@
 #include <array>
 #include <bitset>
 #include <cctype>
+#include <memory>
 
 #include "AccessCheck.h"
 #include "CompositableHost.h"
@@ -35,6 +36,7 @@
 #include "mozilla/SVGObserverUtils.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Services.h"
+#include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/StaticPrefs_webgl.h"
 #include "mozilla/dom/BindingUtils.h"
 #include "mozilla/dom/ContentChild.h"
@@ -67,7 +69,6 @@
 #include "WebGLBuffer.h"
 #include "WebGLChild.h"
 #include "WebGLContextLossHandler.h"
-#include "WebGLContextUtils.h"
 #include "WebGLExtensions.h"
 #include "WebGLFormats.h"
 #include "WebGLFramebuffer.h"
@@ -143,6 +144,7 @@ WebGLContext::WebGLContext(HostWebGLContext* host,
       mPrincipalKey(desc.principalKey),
       mContextLossHandler(this),
       mRequestedSize(desc.size) {
+  mColorWriteMasks.fill(0xf);
   if (host) {
     host->mContext = this;
   }
@@ -242,14 +244,7 @@ void ClientWebGLContext::MarkCanvasDirty() {
 }
 
 void WebGLContext::OnMemoryPressure() {
-  bool shouldLoseContext = mLoseContextOnMemoryPressure;
-
-  if (!mCanLoseContextInForeground &&
-      ProcessPriorityManager::CurrentProcessIsForeground()) {
-    shouldLoseContext = false;
-  }
-
-  if (shouldLoseContext) LoseContext();
+  if (mLoseContextOnMemoryPressure) LoseContext();
 }
 
 // --
@@ -358,14 +353,14 @@ bool WebGLContext::CreateAndInitGL(
     tryNativeGL = false;
   }
 
-  if (StaticPrefs::webgl_disable_angle() ||
+  if (StaticPrefs::webgl_disable_angle_AtStartup() ||
       PR_GetEnv("MOZ_WEBGL_FORCE_OPENGL") || useEGL) {
     tryNativeGL = true;
     tryANGLE = false;
   }
 #elif defined(XP_MACOSX)
   if (gfx::gfxVars::AllowMetalAngleWebGL() &&
-      !StaticPrefs::webgl_disable_angle() &&
+      !StaticPrefs::webgl_disable_angle_AtStartup() &&
       // Metal does not expose a software renderer. Fall back to native (CGL) if
       // a hardware context is forbidden.
       !(flags & gl::CreateContextFlags::FORBID_HARDWARE)) {
@@ -441,7 +436,7 @@ bool WebGLContext::CreateAndInitGL(
 
   const auto val = StaticPrefs::webgl_debug_incomplete_tex_color();
   if (val) {
-    mIncompleteTexOverride.reset(new gl::Texture(*gl));
+    mIncompleteTexOverride = std::make_unique<gl::Texture>(*gl);
     const gl::ScopedBindTexture autoBind(gl, mIncompleteTexOverride->name);
     const auto heapVal = std::make_unique<uint32_t>(val);
     gl->fTexImage2D(LOCAL_GL_TEXTURE_2D, 0, LOCAL_GL_RGBA, 1, 1, 0,
@@ -668,6 +663,11 @@ RefPtr<WebGLContext> WebGLContext::Create(HostWebGLContext* host,
   out->limits = *webgl->mLimits;
   out->uploadableSdTypes = webgl->mUploadableSdTypes;
   out->vendor = webgl->gl->Vendor();
+#if defined(MOZ_AARCH64) && defined(XP_MACOSX)
+  // Blit uploads can cause application freezes on the native GL driver on apple
+  // silicon. See bug 1800573.
+  out->supportsDomBlitUploads = webgl->gl->IsMetalANGLE();
+#endif
   out->optionalRenderableFormatBits = webgl->mOptionalRenderableFormatBits;
 
   return webgl;
@@ -775,13 +775,12 @@ void WebGLContext::FinishInit() {
 void WebGLContext::InitUploadableSdTypes() {
   webgl::EnumMask<layers::SurfaceDescriptor::Type> types;
   types[layers::SurfaceDescriptor::TSurfaceDescriptorBuffer] = true;
-  // Only support canvas surface interchange if using AC2D. This guarantees
-  // that WebGL and AC2D commands are sequenced and processed on the same
-  // thread, so that there is no mal-ordering between AC2D and WebGL
-  // processing. We can flush out AC2D commands to produce a surface in time
-  // for WebGL to use without requiring any blocking to occur.
+  // CanvasTranslator resolves these descriptors by replaying pending AC2D
+  // events on the canvas render thread. The translator event queue must be
+  // enabled for this to work.
   types[layers::SurfaceDescriptor::TSurfaceDescriptorCanvasSurface] =
-      gfx::gfxVars::UseAcceleratedCanvas2D();
+      gfx::gfxVars::UseAcceleratedCanvas2D() &&
+      StaticPrefs::gfx_canvas_remote_use_canvas_translator_event_AtStartup();
   // This is conditional on not using the Compositor thread because we may
   // need to synchronize with the RDD process over the PVideoBridge protocol
   // to wait for the texture to be available in the compositor process. We
@@ -806,6 +805,7 @@ void WebGLContext::InitUploadableSdTypes() {
     types[layers::SurfaceDescriptor::TSurfaceDescriptorMacIOSurface] = true;
   }
   if (kIsAndroid) {
+    types[layers::SurfaceDescriptor::TAndroidImageReaderImageDescriptor] = true;
     types[layers::SurfaceDescriptor::TSurfaceTextureDescriptor] = true;
   }
   if (kIsLinux) {
@@ -911,7 +911,7 @@ ScopedPrepForResourceClear::ScopedPrepForResourceClear(
 
   // "The clear operation always uses the front stencil write mask
   //  when clearing the stencil buffer."
-  webgl.DoColorMask(Some(0), 0b1111);
+  webgl.DoColorMask(Nothing(), 0b1111);
   gl->fDepthMask(true);
   gl->fStencilMaskSeparate(LOCAL_GL_FRONT, 0xffffffff);
 
@@ -930,7 +930,13 @@ ScopedPrepForResourceClear::~ScopedPrepForResourceClear() {
     gl->fEnable(LOCAL_GL_RASTERIZER_DISCARD);
   }
 
-  webgl.DoColorMask(Some(0), webgl.mColorWriteMask0);
+  if (webgl.IsExtensionEnabled(WebGLExtensionID::OES_draw_buffers_indexed)) {
+    for (const auto i : IntegerRange(webgl.MaxValidDrawBuffers())) {
+      webgl.DoColorMask(Some(i), webgl.mColorWriteMasks[i]);
+    }
+  } else {
+    webgl.DoColorMask(Nothing(), webgl.mColorWriteMasks[0]);
+  }
   gl->fDepthMask(webgl.mDepthWriteMask);
   gl->fStencilMaskSeparate(LOCAL_GL_FRONT, webgl.mStencilWriteMaskFront);
 
@@ -1216,7 +1222,7 @@ void InitSwapChain(gl::GLContext& gl, gl::SwapChain& swapChain,
   }
   if (!swapChain.mFactory) {
     NS_WARNING("Failed to make an ideal SurfaceFactory.");
-    swapChain.mFactory = MakeUnique<gl::SurfaceFactory_Basic>(gl);
+    swapChain.mFactory = std::make_unique<gl::SurfaceFactory_Basic>(gl);
   }
   MOZ_ASSERT(swapChain.mFactory);
   if (useAsync) {
@@ -1356,8 +1362,9 @@ bool WebGLContext::PushRemoteTexture(
       if (!mHost) {
         return onFailure();
       }
-      auto pid = mHost->mOwner->OtherPid();
-      mRemoteTextureOwner = MakeRefPtr<layers::RemoteTextureOwnerClient>(pid);
+      auto childID = mHost->mOwner->OtherChildID();
+      mRemoteTextureOwner =
+          MakeRefPtr<layers::RemoteTextureOwnerClient>(childID);
     }
     ownerClient = mRemoteTextureOwner;
   }
@@ -1393,15 +1400,6 @@ bool WebGLContext::PushRemoteTexture(
   Maybe<layers::SurfaceDescriptor> desc;
   if (surf) {
     desc = surf->ToSurfaceDescriptor();
-    // Move surface's GpuFence to the SurfaceDescriptor. Done here rather than
-    // in SharedSurface_MacIOSurface::ToSurfaceDescriptor() as we know this
-    // surface will not be sent cross process, but that's not true for all
-    // callers of SharedSurface::ToSurfaceDescriptor().
-    if (desc && desc->type() ==
-                    layers::SurfaceDescriptor::TSurfaceDescriptorMacIOSurface) {
-      auto& ioDesc = desc->get_SurfaceDescriptorMacIOSurface();
-      ioDesc.gpuFence() = surf->TakeGpuFence();
-    }
   }
   if (!desc) {
     if (surf && surf->mDesc.type != gl::SharedSurfaceType::Basic) {
@@ -1491,8 +1489,8 @@ void WebGLContext::EnsureContextLostRemoteTextureOwner(
     if (!mHost) {
       return;
     }
-    auto pid = mHost->mOwner->OtherPid();
-    mRemoteTextureOwner = MakeRefPtr<layers::RemoteTextureOwnerClient>(pid);
+    auto childID = mHost->mOwner->OtherChildID();
+    mRemoteTextureOwner = MakeRefPtr<layers::RemoteTextureOwnerClient>(childID);
   }
 
   layers::RemoteTextureOwnerId ownerId = options.remoteTextureOwnerId;
@@ -2006,8 +2004,11 @@ const gl::MozFramebuffer* WebGLContext::GetDefaultFBForRead(
 
 bool WebGLContext::BindDefaultFBForRead() {
   const auto fb = GetDefaultFBForRead();
-  if (!fb) return false;
-  gl->fBindFramebuffer(LOCAL_GL_READ_FRAMEBUFFER, fb->mFB);
+  if (!fb) {
+    return false;
+  }
+  // Bind draw too, NVIDIA is very slow at CopyTexSubImage2D with draw FB 0.
+  gl->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, fb->mFB);
   return true;
 }
 
@@ -2027,7 +2028,7 @@ void WebGLContext::DoColorMask(Maybe<GLuint> i, const uint8_t bitmask) const {
 
 ScopedDrawCallWrapper::ScopedDrawCallWrapper(WebGLContext& webgl)
     : mWebGL(webgl) {
-  uint8_t driverColorMask0 = mWebGL.mColorWriteMask0;
+  uint8_t driverColorMask0 = mWebGL.mColorWriteMasks[0];
   bool driverDepthTest = mWebGL.mDepthTestEnabled;
   bool driverStencilTest = mWebGL.mStencilTestEnabled;
   const auto& fb = mWebGL.mBoundDrawFramebuffer;
@@ -2490,9 +2491,11 @@ static std::vector<std::string> ExplodeName(const std::string& str) {
 // #define DUMP_MakeLinkResult
 
 webgl::LinkActiveInfo GetLinkActiveInfo(
-    gl::GLContext& gl, const GLuint prog, const bool webgl2,
+    mozilla::WebGLContext& webgl, const GLuint prog, const bool webgl2,
     const std::unordered_map<std::string, std::string>& nameUnmap) {
   webgl::LinkActiveInfo ret;
+  gl::GLContext& gl = *webgl.gl;
+
   [&]() {
     const auto fnGetProgramui = [&](const GLenum pname) {
       GLint ret = 0;
@@ -2554,11 +2557,42 @@ webgl::LinkActiveInfo GetLinkActiveInfo(
             std::string(stringBuffer.data(), lengthWithoutNull);
         const auto userName = fnUnmapName(mappedName);
 
-        auto loc = gl.fGetAttribLocation(prog, mappedName.c_str());
-        if (mappedName.find("gl_") == 0) {
+        auto locationIndex = gl.fGetAttribLocation(prog, mappedName.c_str());
+        if (mappedName.starts_with("gl_")) {
           // Bug 1328559: Appears problematic on ANGLE and OSX, but not Linux or
           // Win+GL.
-          loc = -1;
+          locationIndex = -1;
+        }
+
+        // when location is valid, check that it is not larger than max vertex
+        // attributes
+        if (locationIndex >= 0) {
+          GLint maxVertexAttribs;
+          gl.fGetIntegerv(LOCAL_GL_MAX_VERTEX_ATTRIBS, &maxVertexAttribs);
+          // An example:
+          // Base location is 3
+          // locations used is 2
+          // maxVertexAttribs is 5
+          // The attrib occupies these indices:
+          //         [3, 4]
+          // The available slots:
+          // 0, 1, 2, 3, 4
+          // The outcome is: OK
+          const size_t maxLocationOffset =
+              MaxLocationIndexOffsetByElemType(elemType);
+          const size_t locationBaseIndex = static_cast<size_t>(locationIndex);
+          const size_t lastLocationIndex =
+              locationBaseIndex + maxLocationOffset;
+
+          // last location index must be in the range of [0..maxVertexAttribs-1]
+          const bool lastLocationIndexValid =
+              lastLocationIndex < static_cast<size_t>(maxVertexAttribs);
+          if (!lastLocationIndexValid) {
+            gfxCriticalNote
+                << "Driver assigned attribute last location index "
+                << lastLocationIndex
+                << " is larger than maxVertexAttribs: " << maxVertexAttribs;
+          }
         }
 
 #ifdef DUMP_MakeLinkResult
@@ -2569,7 +2603,7 @@ webgl::LinkActiveInfo GetLinkActiveInfo(
         info.elemType = elemType;
         info.elemCount = elemCount;
         info.name = userName;
-        info.location = loc;
+        info.location = locationIndex;
         info.baseType = webgl::ToAttribBaseType(info.elemType);
         ret.activeAttribs.push_back(std::move(info));
       }
@@ -2829,7 +2863,7 @@ GLint WebGLContext::GetFragDataLocation(const WebGLProgram& prog,
 
   if (gl->WorkAroundDriverBugs() && gl->IsMesa()) {
     // Mesa incorrectly generates INVALID_OPERATION for gl_ prefixes here.
-    if (mappedName.find("gl_") == 0) {
+    if (mappedName.starts_with("gl_")) {
       return -1;
     }
   }

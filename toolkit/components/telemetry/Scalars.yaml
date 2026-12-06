@@ -5,357 +5,6 @@
 # This file contains a definition of the scalar probes that are recorded in Telemetry.
 # They are submitted with the "main" pings and can be inspected in about:telemetry.
 
-# The following section contains the accessibility scalars.
-a11y:
-  always_underline_links:
-    bug_numbers:
-      - 1835194
-    description: >
-      Bool tracking if the user has always underline links enabled in firefox.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - accessibility@mozilla.com
-      - mreschenberg@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-    keyed: false
-
-  HCM_background:
-    bug_numbers:
-      - 1694717
-    description: >
-      Unsigned int tracking the user's prefered background color \
-      (logged when HCM is enabled).
-    expires: never
-    kind: uint
-    notification_emails:
-      - accessibility@mozilla.com
-      - mreschenberg@mozilla.com
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-    keyed: false
-
-  HCM_foreground:
-    bug_numbers:
-      - 1694717
-    description: >
-      Unsigned int tracking the user's prefered foreground color \
-      (logged when HCM is enabled).
-    expires: never
-    kind: uint
-    notification_emails:
-      - accessibility@mozilla.com
-      - mreschenberg@mozilla.com
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-    keyed: false
-
-  backplate:
-    bug_numbers:
-      - 1539212
-    description: >
-      Boolean tracking if the user has the backplate preference enabled or disabled.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - accessibility@mozilla.com
-      - mreschenberg@mozilla.com
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-    keyed: false
-
-  instantiators:
-    bug_numbers:
-      - 1323069
-      - 1462238
-    description: >
-      The leaf name and version number of the binary for the process responsible
-      for remotely instantiating a11y.
-    expires: never
-    kind: string
-    notification_emails:
-      - accessibility@mozilla.com
-      - jteh@mozilla.com
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-    keyed: false
-
-  invert_colors:
-    bug_numbers:
-      - 1794626
-    description: >
-      Boolean tracking if the user has an invert colors OS
-      setting enabled.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - accessibility@mozilla.com
-      - mreschenberg@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-    keyed: false
-
-  theme:
-    bug_numbers:
-      - 1022528
-    description: >
-      OS high contrast or other accessibility theme is enabled.
-      The result is split into keys which represent the values of
-      browser.display.document_color_use: "default", "always", or "never".
-    keyed: true
-    expires: never
-    kind: boolean
-    notification_emails:
-      - accessibility@mozilla.com
-      - eisaacson@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-
-installation.firstSeen:
-  failure_reason:
-    bug_numbers:
-      - 1811374
-      - 2026437
-    description: >
-      Only sent if unable to collect firstSeen data. Can have
-      value "NotFoundError" if file not found or other values
-      depending on the failure reason.
-    keyed: false
-    expires: "164"
-    kind: string
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  installer_type:
-    bug_numbers:
-      - 1811374
-    description: >
-      The type of installer used to install Firefox.
-      The value is one of "stub", "full", or "msix"
-    keyed: false
-    expires: "164"
-    kind: string
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  version:
-    bug_numbers:
-      - 1811374
-    description: >
-      The application version installed by the installer
-      (not necessarily the current version)
-    keyed: false
-    expires: "164"
-    kind: string
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  admin_user:
-    bug_numbers:
-      - 1811374
-    description: >
-      Whether the installer is running from an elevated admin user
-    keyed: false
-    expires: "164"
-    kind: boolean
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  install_existed:
-    bug_numbers:
-      - 1811374
-    description: >
-      'Whether there was already an install in this location'
-    keyed: false
-    expires: "164"
-    kind: boolean
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  profdir_existed:
-    bug_numbers:
-      - 1811374
-    description: >
-      'Whether the top-level profile directory existed'
-    keyed: false
-    expires: "164"
-    kind: boolean
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  other_inst:
-    bug_numbers:
-      - 1811374
-    description: >
-      'Whether there was already any non-MSIX install on this system'
-    keyed: false
-    expires: "164"
-    kind: boolean
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  other_msix_inst:
-    bug_numbers:
-      - 1811374
-    description: >
-      'Whether there was already any MSIX install on this system'
-    keyed: false
-    expires: "164"
-    kind: boolean
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  silent:
-    bug_numbers:
-      - 1811374
-    description: >
-      (optional, present if installer_type is "full")
-      Whether this was a silent install
-    keyed: false
-    expires: "164"
-    kind: boolean
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  from_msi:
-    bug_numbers:
-      - 1811374
-    description: >
-      (optional, present if installer_type is "full")
-      Whether this was an MSI install
-    keyed: false
-    expires: "164"
-    kind: boolean
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
-  default_path:
-    bug_numbers:
-      - 1811374
-    description: >
-      (optional, present if installer_type is "full")
-      Whether the default path was used
-    keyed: false
-    expires: "164"
-    kind: boolean
-    notification_emails:
-      - rtestard@mozilla.com
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    record_into_store:
-      - 'new-profile'
-
 # The following section contains the browser engagement scalars.
 browser.engagement:
   max_concurrent_tab_count:
@@ -715,38 +364,6 @@ browser.engagement:
     record_in_processes:
       - 'main'
 
-  session_time_including_suspend:
-    bug_numbers:
-      - 1205985
-    description: >
-      The duration of the session in milliseconds, including the time the device
-      was suspended.
-    expires: never
-    kind: uint
-    notification_emails:
-      - padenot@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-
-  session_time_excluding_suspend:
-    bug_numbers:
-      - 1205985
-    description: >
-      The duration of the session in milliseconds, excluding the time the device
-      was suspended.
-    expires: never
-    kind: uint
-    notification_emails:
-      - padenot@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-
 
 # The following section contains the browser engagement scalars.
 browser.engagement.navigation:
@@ -754,7 +371,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from the urlbar (awesomebar),
+      The count of URI loads triggered in a subsession from the urlbar (awesomebar),
       broken down by the originating action.
     expires: never
     kind: uint
@@ -773,7 +390,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1732429
     description: >
-      The count URI loads triggered in a subsession from the urlbar via handoff,
+      The count of URI loads triggered in a subsession from the urlbar via handoff,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -809,7 +426,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1654680
     description: >
-      The count URI loads triggered in a subsession from the urlbar's search
+      The count of URI loads triggered in a subsession from the urlbar's search
       mode, broken down by the originating action.
     expires: never
     kind: uint
@@ -827,7 +444,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from the searchbar,
+      The count of URI loads triggered in a subsession from the searchbar,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -846,7 +463,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from about:home,
+      The count of URI loads triggered in a subsession from about:home,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -865,7 +482,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from about:newtab,
+      The count of URI loads triggered in a subsession from about:newtab,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -884,7 +501,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from the contextmenu,
+      The count of URI loads triggered in a subsession from the contextmenu,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -903,7 +520,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1492233
     description: >
-      The count URI loads triggered in a subsession from a webextension.
+      The count of URI loads triggered in a subsession from a webextension.
     expires: never
     kind: uint
     keyed: true
@@ -1430,144 +1047,6 @@ browser.ui.interaction:
     record_in_processes:
       - 'main'
 
-security:
-  https_only_mode_enabled:
-    bug_numbers:
-      - 1620244
-    description: >
-      Measures user retention of the HTTPS-Only Mode.
-      0 = never enabled, 1 = enabled, 2 = disabled (but was enabled)
-    expires: never
-    kind: uint
-    notification_emails:
-      - julianwels@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-  https_only_mode_enabled_pbm:
-    bug_numbers:
-      - 1647719
-    description: >
-      Measures user retention of the HTTPS-Only Mode in Private Browsing.
-      0 = https-only never enabled in PBM,
-      1 = https-only enabled in PBM,
-      2 = https-only disabled in PBM (but was enabled)
-    expires: never
-    kind: uint
-    notification_emails:
-      - julianwels@mozilla.com
-      - ckerschb@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-  global_privacy_control_enabled:
-    bug_numbers:
-      - 1734185
-    description: >
-      Measures user retention of the Global Privacy Control.
-      0 = never enabled, 1 = enabled, 2 = disabled (but was enabled)
-    expires: never
-    kind: uint
-    notification_emails:
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-
-pwmgr:
-  potentially_breached_passwords:
-    bug_numbers:
-      - 1577808
-    description: >
-      The number of potentially breached passwords, as determined by
-      LoginBreaches.getPotentialBreachesByLoginGUID.
-    expires: never
-    kind: uint
-    notification_emails:
-      - seceng-telemetry@mozilla.com
-      - passwords-dev@mozilla.org
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-
-contentblocking:
-  cryptomining_blocking_enabled:
-    bug_numbers:
-      - 1522919
-    description: >
-      True if cryptominer blocking is enabled globally at startup.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - aedelstein@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - main
-  fingerprinting_blocking_enabled:
-    bug_numbers:
-      - 1522919
-    description: >
-      True if fingerprinter blocking is enabled globally at startup.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - aedelstein@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - main
-  category:
-    bug_numbers:
-      - 1529425
-    description: >
-      This scalar reports the value of the content blocking category pref (0 = "standard", 1 = "strict", 2 = "custom", 3 = some other value, this is not supported).
-    expires: never
-    kind: uint
-    notification_emails:
-      - aedelstein@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - main
-  trackers_blocked_count:
-    bug_numbers:
-      - 1577030
-      - 1610894
-      - 1645088
-      - 1678209
-    description: >
-      A count of the number of tracking events blocked.
-    expires: never
-    kind: uint
-    notification_emails:
-      - ewright@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-
 datasanitization:
   privacy_sanitize_sanitizeOnShutdown:
     bug_numbers:
@@ -1745,25 +1224,6 @@ datasanitization:
       - ewright@mozilla.com
       - seceng-telemetry@mozilla.com
     release_channel_collection: opt-in
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-  session_permission_exceptions:
-    bug_numbers:
-      - 1589753
-      - 1617241
-      - 1645089
-      - 1678210
-      - 1744559
-    description: >
-      A count of how many "session" cookie exceptions a user has set.
-    expires: never
-    kind: uint
-    notification_emails:
-      - emz@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
     products:
       - 'firefox'
     record_in_processes:
@@ -2026,103 +1486,6 @@ os.environment:
     record_in_processes:
       - main
 
-  launch_method:
-    bug_numbers:
-      - 1685213
-      - 1725298
-      - 1754656
-    description: >
-      Records how Firefox was started on Windows.
-      Currently will be one of "Desktop", "DesktopPrivate",
-      "StartMenu" (including pins), "StartMenuPrivate",
-      "Taskbar", "TaskbarPrivate", "OtherShortcut", or "Other"
-    expires: never
-    kind: string
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-      - rtestard@mozilla.com
-      - shong@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - firefox
-    record_in_processes:
-      - main
-
-  launched_to_handle:
-    bug_numbers:
-      - 1243603
-      - 1781984
-    description: >
-      Records counts for when Firefox was launched afresh (i.e., was not already
-      running) to handle a file type or protocol with `-osint -url ...`.  The
-      result is split into keys which represent the file extension: currently,
-      the set of file types Firefox registers to handle, namely ".avif", ".htm",
-      ".html", ".pdf", ".shtml", ".xht", ".xhtml", ".svg", ".webp", and the set
-      of protocol schemes that Firefox registers to handle, namely "about",
-      "http", "https", "mailto".  If Firefox was launched to handle a file type
-      or protocol it does not register to handle by default, the count is
-      recorded as ".<other extension>" or "<other protocol>", respectively
-      (neither of which are valid extension or protocol identifiers).
-    keyed: true
-    expires: never
-    kind: uint
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - firefox
-    record_in_processes:
-      - main
-
-  invoked_to_handle:
-    bug_numbers:
-      - 1243603
-      - 1781984
-    description: >
-      Records counts for when Firefox was invoked (i.e., was already running and
-      was not launched) to handle a file type or protocol with `-osint -url
-      ...`.  The result is split into keys which represent the file extension:
-      currently, the set of file types Firefox registers to handle, namely
-      ".avif", ".htm", ".html", ".pdf", ".shtml", ".xht", ".xhtml", ".svg",
-      ".webp", and the set of protocol schemes that Firefox registers to handle,
-      namely "about", "http", "https", "mailto".  If Firefox was invoked to
-      handle a file type or protocol it does not register to handle by default,
-      the count is recorded as ".<other extension>" or "<other protocol>",
-      respectively (neither of which are valid extension or protocol
-      identifiers).
-    keyed: true
-    expires: never
-    kind: uint
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - firefox
-    record_in_processes:
-      - main
-
-  is_default_handler:
-    bug_numbers:
-      - 1743914
-      - 1781984
-      - 1842290
-    description: >
-      Records whether Firefox was the default handler for particular file types
-      or protocols.  The result is split into keys which represent the file
-      extension or scheme: currently, a subset of the file types Firefox
-      registers to handle, namely ".pdf" and "mailto" as protocol. In the
-      future, more file types may be recorded.
-    keyed: true
-    expires: never
-    kind: boolean
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - firefox
-    record_in_processes:
-      - main
-
   is_kept_in_dock:
     bug_numbers:
       - 1715348
@@ -2131,37 +1494,6 @@ os.environment:
     kind: boolean
     notification_emails:
       - elee@mozilla.com
-      - shong@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - firefox
-    record_in_processes:
-      - main
-
-  is_taskbar_pinned:
-    bug_numbers:
-      - 1685213
-      - 1725298
-    description: Whether the non-Private Browsing version of this app was pinned to taskbar on startup
-    expires: never
-    kind: boolean
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-      - shong@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - firefox
-    record_in_processes:
-      - main
-
-  is_taskbar_pinned_private:
-    bug_numbers:
-      - 1751038
-    description: Whether the Private Browsing version of this app was pinned to taskbar on startup
-    expires: never
-    kind: boolean
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
       - shong@mozilla.com
     release_channel_collection: opt-out
     products:
@@ -2185,43 +1517,6 @@ preferences:
       - 'firefox'
     record_in_processes:
       - main
-webrtc.video:
-  recv_codec_used:
-    bug_numbers:
-      - 1556766
-    description: >
-      The video codec used for receiving video on a WebRTC call.
-    expires: "never"
-    kind: uint
-    keyed: true
-    notification_emails:
-      - dminor@mozilla.com
-      - nohlmeier@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'content'
-
-  send_codec_used:
-    bug_numbers:
-      - 1556766
-    description: >
-      The video codec used for sending video on a WebRTC call.
-    expires: "never"
-    kind: uint
-    keyed: true
-    notification_emails:
-      - dminor@mozilla.com
-      - nohlmeier@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'content'
-
 media:
   element_in_page_count:
     bug_numbers:
@@ -2230,7 +1525,7 @@ media:
       - 1570634
       - 1652108
     description: >
-      The number of times a document hierarchy contained at least one HTMLMediaElement. In addition, the telemetry probe 'MIXED_CONTENT_UNBLOCK_COUNTER' records the total number of loaded top level content documents, which can help us calculate the result of the percentage of documents using media.
+      The number of times a document hierarchy contained at least one HTMLMediaElement.
     expires: never
     kind: uint
     notification_emails:
@@ -2336,93 +1631,6 @@ dom.contentprocess:
       - 'firefox'
     record_in_processes:
       - 'main'
-  os_priority_lowered:
-    bug_numbers:
-      - 1538987
-    description: >
-      The number of times a content process has had its OS priority lowered
-      due to only containing background tabs without audible media playing.
-    expires: never
-    kind: uint
-    notification_emails:
-      - mconley@mozilla.com
-      - gsvelto@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-  os_priority_raised:
-    bug_numbers:
-      - 1538987
-    description: >
-      The number of times a content process has had its OS priority raised
-      due to containing at least one foregrounded tab, or a tab with audible
-      media has started playing in it.
-    expires: never
-    kind: uint
-    notification_emails:
-      - mconley@mozilla.com
-      - gsvelto@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-  os_priority_change_considered:
-    bug_numbers:
-      - 1538987
-    description: >
-      The number of times we've had the opportunity to change content process
-      priority due to a tab switch or a tab being opened.
-    expires: never
-    kind: uint
-    notification_emails:
-      - mconley@mozilla.com
-      - gsvelto@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-
-# The following section contains parent process base counters.
-dom.parentprocess:
-  private_window_used:
-    bug_numbers:
-      - 1491047
-    description: >
-      Whether a private browsing window has been used in the session.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - seceng-telemetry@mozilla.com
-      - ehsan+telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-
-  process_launch_errors:
-    bug_numbers:
-      - 1819311
-    description: >
-      Collect precise set of error code and calling site upon process creation failure path.
-    expires: "never"
-    kind: uint
-    keyed: true
-    notification_emails:
-      - alissy@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
 
 mozstorage:
   sqlitejsm_transaction_timeout:
@@ -2598,77 +1806,6 @@ telemetry.discarded:
       - 'fennec'
     record_in_processes:
       - 'all_childs'
-
-# The following section contains graphics-related scalars.
-gfx.hdr:
-  windows_display_colorspace_bitfield:
-    bug_numbers:
-      - 1514840
-      - 1690597
-    description: >
-      A bitfield representation of the available DXGI color spaces of the connected displays on Windows.
-      See (https://docs.microsoft.com/en-us/windows/desktop/api/dxgicommon/ne-dxgicommon-dxgi_color_space_type)
-      for definitions of color spaces. Each N'th bit of this scalar indicates whether the DXGI color space with
-      index 'N' is available on at least one connected monitor.
-    keyed: false
-    kind: uint
-    expires: never
-    notification_emails:
-      - gfx-telemetry-alerts@mozilla.com
-      - jmuizelaaar@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-
-gfx:
-  os_compositor:
-    bug_numbers:
-      - 1623492
-    description: >
-      Boolean indicating whether the os compositor is being used by WebRender.
-      Only collected in the first subsession.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - gfx-telemetry-alerts@mozilla.com
-      - jmuizelaar@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-  linux_window_protocol:
-    bug_numbers:
-      - 1645732
-    description: >
-      Windowing protocol on Linux. Can be Wayland, WaylandDRM, XWayland, or X11
-    expires: never
-    kind: string
-    notification_emails:
-      - gfx-telemetry-alerts@mozilla.com
-      - aosmond@mozilla.com
-      - mkaply@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-  supports_hdr:
-    bug_numbers:
-      - 1798067
-    description: >
-      Does the hardware support accurate display of HDR content
-    expires: never
-    kind: boolean
-    notification_emails:
-      - gfx-telemetry-alerts@mozilla.com
-      - bwerth@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
 
 # The following section contains scalars for printing.
 printing:
@@ -2846,44 +1983,6 @@ printing:
       - 'main'
 
 widget:
-  ime_name_on_windows:
-    bug_numbers:
-      - 1215818
-    description: >
-      Locale ID and name of IME which was selected by users on Windows.  This
-      does NOT collect legacy IMM-IME names since we cannot get readable names
-      and we do not support IMM-IME so aggressively because IME vendors
-      should've already released TIP for TSF for supporting Windows 8 or later
-      completely.
-    keyed: true
-    expires: never
-    kind: boolean
-    notification_emails:
-      - mnakano.birchill@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-
-  ime_name_on_windows_inserted_crlf:
-    bug_numbers:
-      - 1865256
-    description:
-      Same data as ime_name_on_windows, but only collecting IME names which
-      inserted CRLF to check whether the feature works.
-    keyed: true
-    expires: never
-    kind: boolean
-    notification_emails:
-      - mnakano.birchill@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-
   dark_mode:
     bug_numbers:
       - 1601846
@@ -2956,119 +2055,6 @@ widget:
     record_in_processes:
       - 'main'
 
-update:
-  bitshresult:
-    bug_numbers:
-      - 1343669
-      - 1540193
-      - 1520321
-    description: >
-      If a BITS download fails on the Windows side (that is to say, BITS
-      ecounters an error rather than Firefox failing to interact with BITS),
-      it will likely give an hresult error indicating what happened. This probe
-      reports those error codes to allow us to see if BITS is commonly failing
-      on some systems. This probe is keyed on the type of update download,
-      either "PARTIAL" or "COMPLETE".
-    expires: never
-    kind: uint
-    keyed: true
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-      - bytesized@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - main
-
-  move_result:
-    bug_numbers:
-      - 353804
-    description: >
-      Firefox keeps downloading updates in a different place from updates that
-      are ready to install. Once the download completes, the resulting file has
-      to be moved from the downloading update directory to the ready update
-      directory. This probe counts the results that we get when attempting to
-      perform this file move. Valid values for the keys for this probe are
-      stored in the MOVE_RESULT_* values in UpdateTelemetry.sys.mjs.
-    expires: never
-    kind: uint
-    keyed: true
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-      - bytesized@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-
-  no_window_auto_restarts:
-    bug_numbers:
-      - 1720742
-    description: >
-      On macOS, all browser windows can be closed without exiting Firefox. If
-      there is an update pending in that case, and we can install it silently,
-      we restart automatically in order to do so. This probe counts the number
-      of times the browser restarts to silently install a pending update.
-    expires: never
-    kind: uint
-    keyed: false
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-      - bytesized@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-
-  suppress_prompts:
-    bug_numbers:
-      - 1749155
-    description: >
-      When an update is available and app.update.auto is disabled, a popup is
-      opened prompting the user to download and install the update. The pref
-      app.update.suppressPrompts causes Firefox Nightly to wait up to 7 days
-      before showing the prompt, instead showing a badge and banner in the
-      meantime. It also prevents Nightly from showing update restart prompts,
-      instead showing a badge and banner immediately. This value is set for
-      the users who set this pref to true.
-    expires: never
-    kind: boolean
-    keyed: false
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-      - bytesized@mozilla.com
-    release_channel_collection: opt-in
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-
-  version_pin:
-    bug_numbers:
-      - 1762957
-    description: >
-      The AppUpdatePin Enterprise Policy controls the maximum version that the
-      browser can update to. If the policy is set, this probe will report the
-      policy's value. The possible policy values are "X." and "X.Y.", where
-      X is the pinned major version and Y is the pinned minor version.
-    expires: never
-    kind: string
-    keyed: false
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-      - bytesized@mozilla.com
-      - telemetry-client-dev@thunderbird.net
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'thunderbird'
-    record_in_processes:
-      - main
-
 browser.search.content:
   urlbar:
     bug_numbers:
@@ -3096,7 +2082,7 @@ browser.search.content:
     bug_numbers:
       - 1732429
     description: >
-      The count URI loads triggered in a subsession from the urlbar via handoff,
+      The count of URI loads triggered in a subsession from the urlbar via handoff,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -3363,7 +2349,7 @@ browser.search.withads:
     bug_numbers:
       - 1732429
     description: >
-      The count URI loads triggered in a subsession from the urlbar via handoff,
+      The count of URI loads triggered in a subsession from the urlbar via handoff,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -3598,7 +2584,7 @@ browser.search.adclicks:
     bug_numbers:
       - 1732429
     description: >
-      The count URI loads triggered in a subsession from the urlbar via handoff,
+      The count of URI loads triggered in a subsession from the urlbar via handoff,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -3884,7 +2870,7 @@ startup:
     description: >
       The version of the profiles.ini database loaded during startup. A value
       of "0" is used to indicate that no file was present during startup.
-    expires: "156"
+    expires: "176"
     keyed: false
     kind: string
     notification_emails:
@@ -3910,7 +2896,7 @@ startup:
     description: >
       This records the number of known profiles after startup completes. This
       includes any profiles that were created during startup.
-    expires: "156"
+    expires: "176"
     keyed: false
     kind: uint
     notification_emails:
@@ -3960,32 +2946,6 @@ startup:
       - 'firefox'
     record_in_processes:
       - 'main'
-
-script.preloader:
-  mainthread_recompile:
-    bug_numbers:
-      - 1364235
-      - 1590385
-      - 1623098
-      - 1649954
-      - 1689257
-      - 1754639
-    description:
-      How many times we ended up recompiling a script from the script preloader
-      on the main thread.
-    expires: "never"
-    keyed: false
-    kind: uint
-    notification_emails:
-      - dothayer@mozilla.com
-      - plawless@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-      - 'content'
 
 # The following section is for the "deletion-request" ping (bug 1585410). All the
 # extra identifiers other than `client_id` could be added here.
@@ -4399,52 +3359,6 @@ urlbar.searchmode:
     record_in_processes:
       - main
 
-urlbar.zeroprefix:
-  abandonment:
-    bug_numbers:
-      - 1806765
-    description: >
-      Counts how many times the zero-prefix urlbar results panel was abandoned.
-    expires: never
-    kind: uint
-    notification_emails:
-      - fx-search-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-  engagement:
-    bug_numbers:
-      - 1806765
-    description: >
-      Counts how many times a result was picked in the zero-prefix urlbar
-      results panel.
-    expires: never
-    kind: uint
-    notification_emails:
-      - fx-search-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-  exposure:
-    bug_numbers:
-      - 1806765
-    description: >
-      Counts how many times the zero-prefix urlbar results panel was shown to
-      the user.
-    expires: never
-    kind: uint
-    notification_emails:
-      - fx-search-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-
 quickaction:
   picked:
     bug_numbers:
@@ -4502,21 +3416,6 @@ urlbar.unifiedsearchbutton:
       - main
 
 migration:
-  uninstaller_profile_refresh:
-    bug_numbers:
-      - 1634115
-      - 1672585
-    description: >
-      Set when a profile refresh is initiated from the uninstaller.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - application-update-telemetry-alerts@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
   discovered_migrators:
     bug_numbers:
       - 1825655
@@ -4912,21 +3811,6 @@ telemetry.test:
       - 'thunderbird'
     record_in_processes:
       - 'rdd'
-
-  socket_only_uint:
-    bug_numbers:
-      - 1486033
-    description: A testing uint scalar; not meant to be touched.
-    expires: never
-    kind: uint
-    notification_emails:
-      - telemetry-client-dev@mozilla.com
-    products:
-      - 'firefox'
-      - 'fennec'
-      - 'thunderbird'
-    record_in_processes:
-      - 'socket'
 
   utility_only_uint:
     bug_numbers:

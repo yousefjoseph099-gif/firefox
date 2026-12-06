@@ -13,7 +13,7 @@ import {
   FxviewTabListBase,
   FxviewTabRowBase,
 } from "chrome://browser/content/firefoxview/fxview-tab-list.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://global/content/elements/moz-button.mjs";
 
 /**
@@ -426,16 +426,6 @@ export class OpenTabsTabRow extends FxviewTabRowBase {
     </span>`;
   }
 
-  #getContainerClasses() {
-    let containerClasses = ["fxview-tab-row-container-indicator", "icon"];
-    if (this.containerObj) {
-      let { icon, color } = this.containerObj;
-      containerClasses.push(`identity-icon-${icon}`);
-      containerClasses.push(`identity-color-${color}`);
-    }
-    return containerClasses;
-  }
-
   muteOrUnmuteTab(e) {
     e?.preventDefault();
     // If the tab has no sound playing, the mute/unmute button will be removed when toggled.
@@ -491,7 +481,7 @@ export class OpenTabsTabRow extends FxviewTabRowBase {
       : tabList.tabItems;
     return html`${when(
       tabsToCheck.some(tab => tab.containerObj),
-      () => html`<span class=${this.#getContainerClasses().join(" ")}></span>`
+      () => this.containerIndicatorTemplate()
     )}`;
   }
 
@@ -514,6 +504,14 @@ export class OpenTabsTabRow extends FxviewTabRowBase {
       >
         ${this.#faviconTemplate()}
       </moz-button>
+      ${when(
+        this.containerObj,
+        () =>
+          html`<span
+            class="fxview-tab-row-pinned-context-line identity-color-${this
+              .containerObj.color}"
+          ></span>`
+      )}
     `;
   }
 

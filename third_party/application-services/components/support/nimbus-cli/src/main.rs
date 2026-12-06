@@ -13,17 +13,21 @@ mod updater;
 mod value_utils;
 mod version_utils;
 
-use anyhow::{bail, Result};
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
 use clap::Parser;
-use cli::{Cli, CliCommand, ExperimentArgs, OpenArgs};
-use sources::{ExperimentListSource, ExperimentSource, ManifestSource};
-use std::{ffi::OsString, path::PathBuf};
+
+use crate::cli::{Cli, CliCommand, ExperimentArgs, OpenArgs};
+use crate::config::App;
+use crate::sources::{ExperimentListSource, ExperimentSource, ManifestSource};
 
 pub(crate) static USER_AGENT: &str =
     concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"),);
 
 fn main() -> Result<()> {
-    viaduct_hyper::viaduct_init_backend_hyper();
+    viaduct_backend_rust::viaduct_init_backend_rust();
     let cmds = get_commands_from_cli(std::env::args_os())?;
     for c in cmds {
         let success = cmd::process_cmd(&c)?;
@@ -53,12 +57,12 @@ where
 
     // Validating the command line args. Most of this should be done with clap,
     // but for everything else there's:
-    cli.command.check_valid()?;
+    cli.command.check_valid(cli.app)?;
 
     // Validating experiments against manifests
     commands.push(AppCommand::try_validate(&cli)?);
 
-    if cli.command.should_kill() {
+    if cli.command.should_kill(cli.app) {
         let app = LaunchableApp::try_from(&cli)?;
         commands.push(AppCommand::Kill { app });
     }
@@ -77,13 +81,13 @@ enum LaunchableApp {
         package_name: String,
         activity_name: String,
         device_id: Option<String>,
-        scheme: Option<String>,
-        open_deeplink: Option<String>,
+        scheme: String,
+        open_deeplink: String,
     },
     Ios {
         device_id: String,
         app_id: String,
-        scheme: Option<String>,
+        scheme: String,
     },
 }
 
@@ -113,13 +117,13 @@ impl NimbusApp {
 impl From<&Cli> for NimbusApp {
     fn from(value: &Cli) -> Self {
         Self {
-            channel: value.channel.clone(),
-            app_name: value.app.clone(),
+            channel: value.channel.as_ref().map(ToString::to_string),
+            app_name: value.app.as_ref().map(ToString::to_string),
         }
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum AppCommand {
     ApplyFile {
         app: LaunchableApp,
@@ -169,8 +173,7 @@ enum AppCommand {
     },
 
     FmlPassthrough {
-        args: Vec<OsString>,
-        cwd: PathBuf,
+        cmd: nimbus_fml::command_line::CliCmd,
     },
 
     Info {
@@ -361,10 +364,11 @@ impl TryFrom<&Cli> for AppCommand {
 
                 AppCommand::FetchList { list, file: output }
             }
-            CliCommand::Fml { args } => {
-                let cwd = std::env::current_dir().expect("Current Working Directory is not set");
-                AppCommand::FmlPassthrough { args, cwd }
-            }
+
+            CliCommand::Fml { args } => AppCommand::FmlPassthrough {
+                cmd: nimbus_fml::command_line::CliCmd::from_args(args)?,
+            },
+
             CliCommand::Info { experiment, output } => AppCommand::Info {
                 experiment: ExperimentSource::try_from(&experiment)?,
                 output,
@@ -398,7 +402,7 @@ impl TryFrom<&Cli> for AppCommand {
                 let experiment = ExperimentSource::try_from(cli)?;
                 let first = files
                     .first()
-                    .ok_or_else(|| anyhow::Error::msg("Need at least one file to make a branch"))?;
+                    .context("Need at least one file to make a branch")?;
                 let branch = feature_utils::slug(first)?;
 
                 Self::Enroll {
@@ -434,7 +438,7 @@ impl TryFrom<&Cli> for AppCommand {
 }
 
 impl CliCommand {
-    fn check_valid(&self) -> Result<()> {
+    fn check_valid(&self, maybe_app: Option<App>) -> Result<()> {
         // Check validity of the OpenArgs.
         if let Some(open) = self.open_args() {
             if open.reset_app || !open.passthrough.is_empty() {
@@ -452,7 +456,27 @@ impl CliCommand {
             if open.deeplink.is_some() {
                 const ERR: &str = "does not work with --deeplink";
                 if open.output.is_some() {
-                    bail!(format!("{} {}", "--output", ERR));
+                    bail!("--output {ERR}");
+                }
+            }
+
+            if let Some(app) = maybe_app {
+                match app {
+                    App::Fenix => {
+                        if !open.legacy_open_mode
+                            && open.deeplink.is_some()
+                            && !matches!(self, Self::Open { .. })
+                        {
+                            bail!(
+                                "--deeplink requires --legacy-open for fenix and is not compatible with newer releases"
+                            );
+                        }
+                    }
+
+                    _ if open.legacy_open_mode => {
+                        bail!("--legacy-open-mode is not supported for {app}");
+                    }
+                    _ => {}
                 }
             }
         }
@@ -474,7 +498,7 @@ impl CliCommand {
         }
     }
 
-    fn should_kill(&self) -> bool {
+    fn should_kill(&self, maybe_app: Option<App>) -> bool {
         if let Some(open) = self.open_args() {
             let using_links = open.pbcopy || open.pbpaste;
             let output_to_file = open.output.is_some();
@@ -483,6 +507,19 @@ impl CliCommand {
             } else {
                 false
             };
+
+            if !open.legacy_open_mode {
+                match (maybe_app, &self) {
+                    (Some(App::Fenix), Self::Open { no_clobber, .. }) => {
+                        return !using_links && !no_clobber && !output_to_file;
+                    }
+                    (Some(App::Fenix), _) => {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+
             !using_links && !no_clobber && !output_to_file
         } else {
             matches!(self, Self::ResetApp)
@@ -506,6 +543,7 @@ pub(crate) struct AppOpenArgs {
     pbpaste: bool,
 
     output: Option<PathBuf>,
+    legacy_open_mode: bool,
 }
 
 impl From<OpenArgs> for AppOpenArgs {
@@ -516,6 +554,7 @@ impl From<OpenArgs> for AppOpenArgs {
             pbcopy: value.pbcopy,
             pbpaste: value.pbpaste,
             output: value.output,
+            legacy_open_mode: value.legacy_open_mode,
         }
     }
 }
@@ -535,14 +574,15 @@ impl AppOpenArgs {
 mod unit_tests {
     use crate::sources::ExperimentListFilter;
 
+    use super::config::Channel;
     use super::*;
 
     #[test]
     fn test_launchable_app() -> Result<()> {
-        fn cli(app: &str, channel: &str) -> Cli {
+        fn cli(app: App, channel: Channel) -> Cli {
             Cli {
-                app: Some(app.to_string()),
-                channel: Some(channel.to_string()),
+                app: Some(app),
+                channel: Some(channel),
                 device_id: None,
                 command: CliCommand::ResetApp,
             }
@@ -550,108 +590,55 @@ mod unit_tests {
         fn android(
             package: &str,
             activity: &str,
-            scheme: Option<&str>,
-            open_deeplink: Option<&str>,
+            scheme: &str,
+            open_deeplink: &str,
         ) -> LaunchableApp {
             LaunchableApp::Android {
                 package_name: package.to_string(),
                 activity_name: activity.to_string(),
                 device_id: None,
-                scheme: scheme.map(str::to_string),
-                open_deeplink: open_deeplink.map(str::to_string),
+                scheme: scheme.into(),
+                open_deeplink: open_deeplink.into(),
             }
         }
-        fn ios(id: &str, scheme: Option<&str>) -> LaunchableApp {
+        fn ios(id: &str, scheme: &str) -> LaunchableApp {
             LaunchableApp::Ios {
                 app_id: id.to_string(),
                 device_id: "booted".to_string(),
-                scheme: scheme.map(str::to_string),
+                scheme: scheme.into(),
             }
         }
 
         // Firefox for Android, a.k.a. fenix
         assert_eq!(
-            LaunchableApp::try_from(&cli("fenix", "developer"))?,
-            android(
-                "org.mozilla.fenix.debug",
-                ".App",
-                Some("fenix-dev"),
-                Some("open")
-            )
+            LaunchableApp::try_from(&cli(App::Fenix, Channel::Developer))?,
+            android("org.mozilla.fenix.debug", ".App", "fenix-dev", "open")
         );
         assert_eq!(
-            LaunchableApp::try_from(&cli("fenix", "nightly"))?,
-            android(
-                "org.mozilla.fenix",
-                ".App",
-                Some("fenix-nightly"),
-                Some("open")
-            )
+            LaunchableApp::try_from(&cli(App::Fenix, Channel::Nightly))?,
+            android("org.mozilla.fenix", ".App", "fenix-nightly", "open")
         );
         assert_eq!(
-            LaunchableApp::try_from(&cli("fenix", "beta"))?,
-            android(
-                "org.mozilla.firefox_beta",
-                ".App",
-                Some("fenix-beta"),
-                Some("open")
-            )
+            LaunchableApp::try_from(&cli(App::Fenix, Channel::Beta))?,
+            android("org.mozilla.firefox_beta", ".App", "fenix-beta", "open")
         );
         assert_eq!(
-            LaunchableApp::try_from(&cli("fenix", "release"))?,
-            android("org.mozilla.firefox", ".App", Some("fenix"), Some("open"))
+            LaunchableApp::try_from(&cli(App::Fenix, Channel::Release))?,
+            android("org.mozilla.firefox", ".App", "fenix", "open")
         );
 
         // Firefox for iOS
         assert_eq!(
-            LaunchableApp::try_from(&cli("firefox_ios", "developer"))?,
-            ios("org.mozilla.ios.Fennec", Some("fennec"))
+            LaunchableApp::try_from(&cli(App::FirefoxIos, Channel::Developer))?,
+            ios("org.mozilla.ios.Fennec", "fennec")
         );
         assert_eq!(
-            LaunchableApp::try_from(&cli("firefox_ios", "beta"))?,
-            ios("org.mozilla.ios.FirefoxBeta", Some("firefox-beta"))
+            LaunchableApp::try_from(&cli(App::FirefoxIos, Channel::Beta))?,
+            ios("org.mozilla.ios.FirefoxBeta", "firefox-beta")
         );
         assert_eq!(
-            LaunchableApp::try_from(&cli("firefox_ios", "release"))?,
-            ios("org.mozilla.ios.Firefox", Some("firefox-internal"))
-        );
-
-        // Focus for Android
-        assert_eq!(
-            LaunchableApp::try_from(&cli("focus_android", "developer"))?,
-            android(
-                "org.mozilla.focus.debug",
-                "org.mozilla.focus.activity.MainActivity",
-                None,
-                None,
-            )
-        );
-        assert_eq!(
-            LaunchableApp::try_from(&cli("focus_android", "nightly"))?,
-            android(
-                "org.mozilla.focus.nightly",
-                "org.mozilla.focus.activity.MainActivity",
-                None,
-                None,
-            )
-        );
-        assert_eq!(
-            LaunchableApp::try_from(&cli("focus_android", "beta"))?,
-            android(
-                "org.mozilla.focus.beta",
-                "org.mozilla.focus.activity.MainActivity",
-                None,
-                None,
-            )
-        );
-        assert_eq!(
-            LaunchableApp::try_from(&cli("focus_android", "release"))?,
-            android(
-                "org.mozilla.focus",
-                "org.mozilla.focus.activity.MainActivity",
-                None,
-                None,
-            )
+            LaunchableApp::try_from(&cli(App::FirefoxIos, Channel::Release))?,
+            ios("org.mozilla.ios.Firefox", "firefox-internal")
         );
 
         Ok(())
@@ -704,16 +691,28 @@ mod unit_tests {
 
     fn fenix() -> LaunchableApp {
         LaunchableApp::Android {
-            package_name: "org.mozilla.fenix.debug".to_string(),
-            activity_name: ".App".to_string(),
+            package_name: "org.mozilla.fenix.debug".into(),
+            activity_name: ".App".into(),
             device_id: None,
-            scheme: Some("fenix-dev".to_string()),
-            open_deeplink: Some("open".to_string()),
+            scheme: "fenix-dev".into(),
+            open_deeplink: "open".into(),
+        }
+    }
+
+    fn firefox_ios() -> LaunchableApp {
+        LaunchableApp::Ios {
+            app_id: "org.mozilla.ios.Fennec".into(),
+            device_id: "foobar".into(),
+            scheme: "fennec".into(),
         }
     }
 
     fn fenix_params() -> NimbusApp {
         NimbusApp::new("fenix", "developer")
+    }
+
+    fn firefox_ios_params() -> NimbusApp {
+        NimbusApp::new("firefox_ios", "developer")
     }
 
     fn fenix_old_manifest_with_ref(ref_: &str) -> ManifestSource {
@@ -790,7 +789,7 @@ mod unit_tests {
         }
     }
 
-    fn for_app(app: &str, list: ExperimentListSource) -> ExperimentListSource {
+    fn for_app(app: App, list: ExperimentListSource) -> ExperimentListSource {
         ExperimentListSource::Filtered {
             filter: ExperimentListFilter::for_app(app),
             inner: Box::new(list),
@@ -819,7 +818,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_enroll() -> Result<()> {
+    fn test_enroll_fenix_legacy() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -831,6 +830,7 @@ mod unit_tests {
             "--branch",
             "my-branch",
             "--no-validate",
+            "--legacy-open",
         ])?;
 
         let expected = vec![
@@ -845,7 +845,10 @@ mod unit_tests {
                 preserve_targeting: false,
                 preserve_bucketing: false,
                 preserve_nimbus_db: false,
-                open: Default::default(),
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..Default::default()
+                },
             },
         ];
         assert_eq!(expected, observed);
@@ -853,7 +856,144 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_enroll_with_reset_app() -> Result<()> {
+    fn test_enroll_fenix() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "enroll",
+            "my-experiment",
+            "--branch",
+            "my-branch",
+            "--no-validate",
+        ])?;
+        let expected = vec![
+            AppCommand::NoOp,
+            AppCommand::Enroll {
+                app: fenix(),
+                params: fenix_params(),
+                experiment: experiment("my-experiment"),
+                rollouts: Default::default(),
+                branch: "my-branch".to_string(),
+                preserve_targeting: false,
+                preserve_bucketing: false,
+                preserve_nimbus_db: false,
+                open: Default::default(),
+            },
+        ];
+
+        assert_eq!(expected, observed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_enroll_ios() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "firefox_ios",
+            "--channel",
+            "developer",
+            "--device-id",
+            "foobar",
+            "enroll",
+            "my-experiment",
+            "--branch",
+            "my-branch",
+            "--no-validate",
+        ])?;
+
+        assert_eq!(
+            &observed,
+            &[
+                AppCommand::NoOp,
+                AppCommand::Kill { app: firefox_ios() },
+                AppCommand::Enroll {
+                    app: firefox_ios(),
+                    params: firefox_ios_params(),
+                    experiment: ExperimentSource::FromApiV6 {
+                        slug: "my-experiment".to_string(),
+                        endpoint: config::api_v6_production_server()
+                    },
+                    rollouts: Default::default(),
+                    branch: "my-branch".to_string(),
+                    preserve_targeting: false,
+                    preserve_bucketing: false,
+                    preserve_nimbus_db: false,
+                    open: Default::default(),
+                }
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_enroll_ios_legacy() {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "firefox_ios",
+            "--channel",
+            "release",
+            "enroll",
+            "my-experiment",
+            "--branch",
+            "my-branch",
+            "--no-validate",
+            "--legacy-open",
+        ]);
+
+        assert_eq!(
+            observed.unwrap_err().to_string(),
+            "--legacy-open-mode is not supported for firefox_ios"
+        );
+    }
+
+    #[test]
+    fn test_enroll_with_reset_app_fenix_legacy() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "enroll",
+            "my-experiment",
+            "--branch",
+            "my-branch",
+            "--reset-app",
+            "--no-validate",
+            "--legacy-open",
+        ])?;
+
+        let expected = vec![
+            AppCommand::NoOp,
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Reset { app: fenix() },
+            AppCommand::Enroll {
+                app: fenix(),
+                params: fenix_params(),
+                experiment: experiment("my-experiment"),
+                rollouts: Default::default(),
+                branch: "my-branch".to_string(),
+                preserve_targeting: false,
+                preserve_bucketing: false,
+                preserve_nimbus_db: false,
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_enroll_with_reset_app_fenix() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -870,7 +1010,6 @@ mod unit_tests {
 
         let expected = vec![
             AppCommand::NoOp,
-            AppCommand::Kill { app: fenix() },
             AppCommand::Reset { app: fenix() },
             AppCommand::Enroll {
                 app: fenix(),
@@ -889,7 +1028,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_enroll_with_validate() -> Result<()> {
+    fn test_enroll_with_validate_fenix_legacy() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -901,6 +1040,7 @@ mod unit_tests {
             "--branch",
             "my-branch",
             "--reset-app",
+            "--legacy-open",
         ])?;
 
         let expected = vec![
@@ -920,6 +1060,47 @@ mod unit_tests {
                 preserve_targeting: false,
                 preserve_bucketing: false,
                 preserve_nimbus_db: false,
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_enroll_with_validate_fenix() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "enroll",
+            "my-experiment",
+            "--branch",
+            "my-branch",
+            "--reset-app",
+        ])?;
+
+        let expected = vec![
+            AppCommand::ValidateExperiment {
+                params: fenix_params(),
+                manifest: fenix_manifest(),
+                experiment: experiment("my-experiment"),
+            },
+            AppCommand::Reset { app: fenix() },
+            AppCommand::Enroll {
+                app: fenix(),
+                params: fenix_params(),
+                experiment: experiment("my-experiment"),
+                rollouts: Default::default(),
+                branch: "my-branch".to_string(),
+                preserve_targeting: false,
+                preserve_bucketing: false,
+                preserve_nimbus_db: false,
                 open: Default::default(),
             },
         ];
@@ -928,7 +1109,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_enroll_with_deeplink() -> Result<()> {
+    fn test_enroll_with_deeplink_fenix_legacy() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -942,6 +1123,7 @@ mod unit_tests {
             "--no-validate",
             "--deeplink",
             "host/path?key=value",
+            "--legacy-open",
         ])?;
 
         let expected = vec![
@@ -956,7 +1138,10 @@ mod unit_tests {
                 preserve_targeting: false,
                 preserve_bucketing: false,
                 preserve_nimbus_db: false,
-                open: with_deeplink("host/path?key=value"),
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..with_deeplink("host/path?key=value")
+                },
             },
         ];
         assert_eq!(expected, observed);
@@ -964,7 +1149,81 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_enroll_with_passthrough() -> Result<()> {
+    fn test_enroll_with_deeplink_fenix() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "enroll",
+            "my-experiment",
+            "--branch",
+            "my-branch",
+            "--no-validate",
+            "--deeplink",
+            "host/path?key=value",
+        ]);
+
+        assert_eq!(
+            observed.unwrap_err().to_string(),
+            "--deeplink requires --legacy-open for fenix and is not compatible with newer releases"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_enroll_with_passthrough_fenix_legacy() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "enroll",
+            "my-experiment",
+            "--branch",
+            "my-branch",
+            "--no-validate",
+            "--legacy-open",
+            "--",
+            "--start-profiler",
+            "./profile.file",
+            "{}",
+            "--esn",
+            "TEST_FLAG",
+        ])?;
+
+        let expected = vec![
+            AppCommand::NoOp,
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Enroll {
+                app: fenix(),
+                params: fenix_params(),
+                experiment: experiment("my-experiment"),
+                rollouts: Default::default(),
+                branch: "my-branch".to_string(),
+                preserve_targeting: false,
+                preserve_bucketing: false,
+                preserve_nimbus_db: false,
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..with_passthrough(&[
+                        "--start-profiler",
+                        "./profile.file",
+                        "{}",
+                        "--esn",
+                        "TEST_FLAG",
+                    ])
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_enroll_with_passthrough_fenix() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -986,7 +1245,6 @@ mod unit_tests {
 
         let expected = vec![
             AppCommand::NoOp,
-            AppCommand::Kill { app: fenix() },
             AppCommand::Enroll {
                 app: fenix(),
                 params: fenix_params(),
@@ -1174,7 +1432,232 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_test_feature() -> Result<()> {
+    fn test_test_feature_fenix_legacy() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "test-feature",
+            "my-feature",
+            "./my-branch.json",
+            "./my-treatment.json",
+            "--legacy-open",
+        ])?;
+
+        let expected = vec![
+            AppCommand::ValidateExperiment {
+                params: fenix_params(),
+                manifest: fenix_manifest(),
+                experiment: feature_experiment(
+                    "my-feature",
+                    &["./my-branch.json", "./my-treatment.json"],
+                ),
+            },
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Enroll {
+                app: fenix(),
+                params: fenix_params(),
+                experiment: feature_experiment(
+                    "my-feature",
+                    &["./my-branch.json", "./my-treatment.json"],
+                ),
+                rollouts: Default::default(),
+                branch: "my-branch".to_string(),
+                preserve_targeting: false,
+                preserve_bucketing: false,
+                preserve_nimbus_db: false,
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+
+        // With a specific version of the manifest.
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "test-feature",
+            "my-feature",
+            "./my-branch.json",
+            "./my-treatment.json",
+            "--version",
+            "114",
+            "--legacy-open",
+        ])?;
+
+        let expected = vec![
+            AppCommand::ValidateExperiment {
+                params: fenix_params(),
+                manifest: fenix_old_manifest_with_ref("releases_v114"),
+                experiment: feature_experiment(
+                    "my-feature",
+                    &["./my-branch.json", "./my-treatment.json"],
+                ),
+            },
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Enroll {
+                app: fenix(),
+                params: fenix_params(),
+                experiment: feature_experiment(
+                    "my-feature",
+                    &["./my-branch.json", "./my-treatment.json"],
+                ),
+                rollouts: Default::default(),
+                branch: "my-branch".to_string(),
+                preserve_targeting: false,
+                preserve_bucketing: false,
+                preserve_nimbus_db: false,
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+
+        // With a specific version of the manifest, via a ref.
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "test-feature",
+            "my-feature",
+            "./my-branch.json",
+            "./my-treatment.json",
+            "--ref",
+            "my-tag",
+            "--legacy-open",
+        ])?;
+
+        let expected = vec![
+            AppCommand::ValidateExperiment {
+                params: fenix_params(),
+                manifest: fenix_manifest_with_ref("my-tag"),
+                experiment: feature_experiment(
+                    "my-feature",
+                    &["./my-branch.json", "./my-treatment.json"],
+                ),
+            },
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Enroll {
+                app: fenix(),
+                params: fenix_params(),
+                experiment: feature_experiment(
+                    "my-feature",
+                    &["./my-branch.json", "./my-treatment.json"],
+                ),
+                rollouts: Default::default(),
+                branch: "my-branch".to_string(),
+                preserve_targeting: false,
+                preserve_bucketing: false,
+                preserve_nimbus_db: false,
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+
+        // With a file on disk
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "test-feature",
+            "my-feature",
+            "./my-branch.json",
+            "./my-treatment.json",
+            "--manifest",
+            "./manifest.fml.yaml",
+            "--legacy-open",
+        ])?;
+
+        let expected = vec![
+            AppCommand::ValidateExperiment {
+                params: fenix_params(),
+                manifest: manifest_from_file("./manifest.fml.yaml"),
+                experiment: feature_experiment(
+                    "my-feature",
+                    &["./my-branch.json", "./my-treatment.json"],
+                ),
+            },
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Enroll {
+                app: fenix(),
+                params: fenix_params(),
+                experiment: feature_experiment(
+                    "my-feature",
+                    &["./my-branch.json", "./my-treatment.json"],
+                ),
+                rollouts: Default::default(),
+                branch: "my-branch".to_string(),
+                preserve_targeting: false,
+                preserve_bucketing: false,
+                preserve_nimbus_db: false,
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "test-feature",
+            "my-feature",
+            "./my-branch.json",
+            "./my-treatment.json",
+            "--no-validate",
+            "--deeplink",
+            "host/path?key=value",
+            "--legacy-open",
+        ])?;
+
+        let expected = vec![
+            AppCommand::NoOp,
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Enroll {
+                app: fenix(),
+                params: fenix_params(),
+                experiment: feature_experiment(
+                    "my-feature",
+                    &["./my-branch.json", "./my-treatment.json"],
+                ),
+                rollouts: Default::default(),
+                branch: "my-branch".to_string(),
+                preserve_targeting: false,
+                preserve_bucketing: false,
+                preserve_nimbus_db: false,
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..with_deeplink("host/path?key=value")
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_test_feature_fenix() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -1196,7 +1679,6 @@ mod unit_tests {
                     &["./my-branch.json", "./my-treatment.json"],
                 ),
             },
-            AppCommand::Kill { app: fenix() },
             AppCommand::Enroll {
                 app: fenix(),
                 params: fenix_params(),
@@ -1238,7 +1720,6 @@ mod unit_tests {
                     &["./my-branch.json", "./my-treatment.json"],
                 ),
             },
-            AppCommand::Kill { app: fenix() },
             AppCommand::Enroll {
                 app: fenix(),
                 params: fenix_params(),
@@ -1280,7 +1761,6 @@ mod unit_tests {
                     &["./my-branch.json", "./my-treatment.json"],
                 ),
             },
-            AppCommand::Kill { app: fenix() },
             AppCommand::Enroll {
                 app: fenix(),
                 params: fenix_params(),
@@ -1322,7 +1802,6 @@ mod unit_tests {
                     &["./my-branch.json", "./my-treatment.json"],
                 ),
             },
-            AppCommand::Kill { app: fenix() },
             AppCommand::Enroll {
                 app: fenix(),
                 params: fenix_params(),
@@ -1353,27 +1832,12 @@ mod unit_tests {
             "--no-validate",
             "--deeplink",
             "host/path?key=value",
-        ])?;
+        ]);
 
-        let expected = vec![
-            AppCommand::NoOp,
-            AppCommand::Kill { app: fenix() },
-            AppCommand::Enroll {
-                app: fenix(),
-                params: fenix_params(),
-                experiment: feature_experiment(
-                    "my-feature",
-                    &["./my-branch.json", "./my-treatment.json"],
-                ),
-                rollouts: Default::default(),
-                branch: "my-branch".to_string(),
-                preserve_targeting: false,
-                preserve_bucketing: false,
-                preserve_nimbus_db: false,
-                open: with_deeplink("host/path?key=value"),
-            },
-        ];
-        assert_eq!(expected, observed);
+        assert_eq!(
+            observed.unwrap_err().to_string(),
+            "--deeplink requires --legacy-open for fenix and is not compatible with newer releases"
+        );
 
         Ok(())
     }
@@ -1402,7 +1866,36 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_open_with_reset() -> Result<()> {
+    fn test_open_with_reset_fenix_legacy() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "open",
+            "--reset-app",
+            "--legacy-open",
+        ])?;
+
+        let expected = vec![
+            AppCommand::NoOp,
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Reset { app: fenix() },
+            AppCommand::Open {
+                app: fenix(),
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_open_with_reset_fenix() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -1427,7 +1920,37 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_open_with_deeplink() -> Result<()> {
+    fn test_open_with_deeplink_fenix_legacy() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "open",
+            "--deeplink",
+            "host/path",
+            "--legacy-open",
+        ])?;
+
+        let expected = vec![
+            AppCommand::NoOp,
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Open {
+                app: fenix(),
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..with_deeplink("host/path")
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_open_with_deeplink_fenix() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -1453,7 +1976,46 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_open_with_passthrough_params() -> Result<()> {
+    fn test_open_with_passthrough_params_fenix_legacy() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "open",
+            "--legacy-open",
+            "--",
+            "--start-profiler",
+            "./profile.file",
+            "{}",
+            "--esn",
+            "TEST_FLAG",
+        ])?;
+
+        let expected = vec![
+            AppCommand::NoOp,
+            AppCommand::Kill { app: fenix() },
+            AppCommand::Open {
+                app: fenix(),
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..with_passthrough(&[
+                        "--start-profiler",
+                        "./profile.file",
+                        "{}",
+                        "--esn",
+                        "TEST_FLAG",
+                    ])
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_open_with_passthrough_params_fenix() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -1552,7 +2114,7 @@ mod unit_tests {
             AppCommand::NoOp,
             AppCommand::FetchList {
                 list: for_app(
-                    "fenix",
+                    App::Fenix,
                     ExperimentListSource::FromRecipes {
                         recipes: vec![experiment("my-experiment")],
                     },
@@ -1579,7 +2141,7 @@ mod unit_tests {
             AppCommand::NoOp,
             AppCommand::FetchList {
                 list: for_app(
-                    "fenix",
+                    App::Fenix,
                     ExperimentListSource::FromRecipes {
                         recipes: vec![experiment("my-experiment-1"), experiment("my-experiment-2")],
                     },
@@ -1622,7 +2184,7 @@ mod unit_tests {
             AppCommand::NoOp,
             AppCommand::FetchList {
                 list: for_app(
-                    "fenix",
+                    App::Fenix,
                     ExperimentListSource::FromRemoteSettings {
                         endpoint: config::rs_production_server(),
                         is_preview: false,
@@ -1779,12 +2341,12 @@ mod unit_tests {
 
     #[test]
     fn test_list_filter() -> Result<()> {
-        let observed = get_commands_from_cli(["nimbus-cli", "--app", "my-app", "list"])?;
+        let observed = get_commands_from_cli(["nimbus-cli", "--app", "fenix", "list"])?;
         let expected = vec![
             AppCommand::NoOp,
             AppCommand::List {
                 list: for_app(
-                    "my-app",
+                    App::Fenix,
                     ExperimentListSource::FromRemoteSettings {
                         endpoint: config::rs_production_server(),
                         is_preview: false,
@@ -1812,7 +2374,7 @@ mod unit_tests {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
-            "my-app",
+            "fenix",
             "list",
             "--feature",
             "messaging",
@@ -1821,7 +2383,7 @@ mod unit_tests {
             AppCommand::NoOp,
             AppCommand::List {
                 list: for_app(
-                    "my-app",
+                    App::Fenix,
                     for_feature(
                         "messaging",
                         ExperimentListSource::FromRemoteSettings {
@@ -1889,7 +2451,36 @@ mod unit_tests {
     }
 
     #[test]
-    fn test_jexl() -> Result<()> {
+    fn test_jexl_fenix_legacy() -> Result<()> {
+        let observed = get_commands_from_cli([
+            "nimbus-cli",
+            "--app",
+            "fenix",
+            "--channel",
+            "developer",
+            "eval-jexl",
+            "locale == 'en-US'",
+            "--legacy-open",
+        ])?;
+
+        let expected = vec![
+            AppCommand::NoOp,
+            AppCommand::Kill { app: fenix() },
+            AppCommand::EvalJexl {
+                app: fenix(),
+                expression: "locale == 'en-US'".to_string(),
+                open: AppOpenArgs {
+                    legacy_open_mode: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_eq!(expected, observed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_jexl_fenix() -> Result<()> {
         let observed = get_commands_from_cli([
             "nimbus-cli",
             "--app",
@@ -1902,7 +2493,6 @@ mod unit_tests {
 
         let expected = vec![
             AppCommand::NoOp,
-            AppCommand::Kill { app: fenix() },
             AppCommand::EvalJexl {
                 app: fenix(),
                 expression: "locale == 'en-US'".to_string(),

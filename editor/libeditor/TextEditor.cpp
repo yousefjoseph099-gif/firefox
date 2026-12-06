@@ -646,6 +646,14 @@ bool TextEditor::IsCopyToClipboardAllowedInternal() const {
     return true;
   }
 
+  // The reveal button makes the value visible to the user, so copying it
+  // leaks nothing they cannot already read off the screen.
+  if (const Element* const textControlElement = GetExposedRoot()) {
+    if (textControlElement->State().HasState(ElementState::REVEALED)) {
+      return true;
+    }
+  }
+
   // If we're a password editor, we should allow selected text to be copied
   // to the clipboard only when selection range is in unmasked range.
   if (IsAllMasked() || IsMaskingPassword() || !UnmaskedLength()) {
@@ -912,7 +920,7 @@ nsresult TextEditor::OnBlur(const EventTarget* aEventTarget) {
 nsresult TextEditor::SetAttributeOrEquivalent(Element* aElement,
                                               nsAtom* aAttribute,
                                               const nsAString& aValue,
-                                              bool aSuppressTransaction) {
+                                              bool /*aSuppressTransaction*/) {
   if (NS_WARN_IF(!aElement) || NS_WARN_IF(!aAttribute)) {
     return NS_ERROR_INVALID_ARG;
   }
@@ -931,9 +939,8 @@ nsresult TextEditor::SetAttributeOrEquivalent(Element* aElement,
   return EditorBase::ToGenericNSResult(rv);
 }
 
-nsresult TextEditor::RemoveAttributeOrEquivalent(Element* aElement,
-                                                 nsAtom* aAttribute,
-                                                 bool aSuppressTransaction) {
+nsresult TextEditor::RemoveAttributeOrEquivalent(
+    Element* aElement, nsAtom* aAttribute, bool /*aSuppressTransaction*/) {
   if (NS_WARN_IF(!aElement) || NS_WARN_IF(!aAttribute)) {
     return NS_ERROR_INVALID_ARG;
   }
@@ -1014,9 +1021,17 @@ void TextEditor::MaskString(nsString& aString, const Text& aTextNode,
   MOZ_ASSERT(aTextNode.HasFlag(NS_MAYBE_MASKED));
   MOZ_ASSERT(aStartOffsetInString == 0 || aStartOffsetInText == 0);
 
-  uint32_t unmaskStart = UINT32_MAX, unmaskLength = 0;
   const TextEditor* const textEditor =
       nsContentUtils::GetExtantTextEditorFromAnonymousNode(&aTextNode);
+  if (textEditor) {
+    // The reveal button shows the whole value, so nothing should be masked.
+    const Element* const textControlElement = textEditor->GetExposedRoot();
+    if (textControlElement &&
+        textControlElement->State().HasState(ElementState::REVEALED)) {
+      return;
+    }
+  }
+  uint32_t unmaskStart = UINT32_MAX, unmaskLength = 0;
   if (textEditor && textEditor->UnmaskedLength() > 0) {
     unmaskStart = textEditor->UnmaskedStart();
     unmaskLength = textEditor->UnmaskedLength();
@@ -1080,7 +1095,6 @@ nsresult TextEditor::SetUnmaskRangeInternal(uint32_t aStart, uint32_t aLength,
   // If we're not a password editor, return error since this call does not
   // make sense.
   if (!IsPasswordEditor() || NS_WARN_IF(!mPasswordMaskData)) {
-    mPasswordMaskData->CancelTimer(PasswordMaskData::ReleaseTimer::Yes);
     return NS_ERROR_NOT_AVAILABLE;
   }
 
@@ -1180,7 +1194,8 @@ char16_t TextEditor::PasswordMask() {
   return ret;
 }
 
-MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP TextEditor::Notify(nsITimer* aTimer) {
+MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP
+TextEditor::Notify(nsITimer* /*aTimer*/) {
   // Check whether our text editor's password flag was changed before this
   // "hide password character" timer actually fires.
   if (!IsPasswordEditor() || NS_WARN_IF(!mPasswordMaskData)) {
@@ -1203,10 +1218,8 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP TextEditor::Notify(nsITimer* aTimer) {
 
   if (StaticPrefs::editor_password_testing_mask_delay()) {
     if (RefPtr<Element> target = GetInputEventTargetElement()) {
-      RefPtr<Document> document = target->OwnerDoc();
       DebugOnly<nsresult> rvIgnored = nsContentUtils::DispatchTrustedEvent(
-          document, target, u"MozLastInputMasked"_ns, CanBubble::eYes,
-          Cancelable::eNo);
+          target, u"MozLastInputMasked"_ns, CanBubble::eYes, Cancelable::eNo);
       NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
                            "nsContentUtils::DispatchTrustedEvent("
                            "MozLastInputMasked) failed, but ignored");
@@ -1221,7 +1234,7 @@ NS_IMETHODIMP TextEditor::GetName(nsACString& aName) {
   return NS_OK;
 }
 
-void TextEditor::WillDeleteText(uint32_t aCurrentLength,
+void TextEditor::WillDeleteText(uint32_t /*aCurrentLength*/,
                                 uint32_t aRemoveStartOffset,
                                 uint32_t aRemoveLength) {
   MOZ_ASSERT(IsEditActionDataAvailable());
@@ -1293,7 +1306,7 @@ void TextEditor::WillDeleteText(uint32_t aCurrentLength,
   // If removing range is after the unmasked range, keep it.
 }
 
-nsresult TextEditor::DidInsertText(uint32_t aNewLength,
+nsresult TextEditor::DidInsertText(uint32_t /*aNewLength*/,
                                    uint32_t aInsertedOffset,
                                    uint32_t aInsertedLength) {
   MOZ_ASSERT(IsEditActionDataAvailable());

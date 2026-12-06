@@ -14,7 +14,6 @@
 
 #include "GLContextTypes.h"
 #include "TextInputHandler.h"
-#include "gfxQuartzSurface.h"
 #include "mozilla/DataMutex.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/Mutex.h"
@@ -139,6 +138,9 @@ class WidgetRenderingContext;
 
   // Whether the drag and drop was performed.
   BOOL mPerformedDrag;
+
+  // Window zoomed state as of the most recent single click
+  BOOL mZoomStateAtLastSingleClick;
 
   // Holds our drag service across multiple drag calls. The reference to the
   // service is obtained when the mouse enters the view and is released when

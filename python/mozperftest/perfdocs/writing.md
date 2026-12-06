@@ -24,9 +24,11 @@ This is the list of fields:
 - **name**: name of the test [mandatory]
 - **description**: short description [mandatory]
 - **longDescription**: longer description
-- **options**: options used to run the test
-- **supportedBrowsers**: list of supported browsers (or "Any")
-- **supportedPlatforms**: list of supported platforms (or "Any")
+- **options**: options used to run the test, see [Options](#options)
+- **supportedBrowsers**: browsers the test is meant for (or "Any"),
+  informational only since the browser is set with `--app`
+- **supportedPlatforms**: platforms the test is meant for (or "Any"),
+  informational only since CI task definitions decide where it runs
 - **tags**: a list of tags that describe the test
 
 Most tests are registered using tests manifests and the **PERFTESTS_MANIFESTS**
@@ -34,6 +36,38 @@ variable in `moz.build` files - it's good practice to name this file
 `perftest.toml`. **This doesn't apply to mochitest tests**, they should use the manifest variable of the respective flavour/subsuite that the test is running in.
 
 Example of such a file: {searchfox}`testing/performance/perftest.toml`
+
+## Options
+
+`options` maps `default`, and optionally `linux`, `mac` or `win`, to
+`./mach perftest` arguments written with underscores (`--perfherder-metrics`
+becomes `perfherder_metrics`). The command line overrides the platform entry,
+which overrides `default`.
+
+```
+options: {
+  default: { perfherder: true, verbose: true },
+  mac: { verbose: false },
+},
+```
+
+## Alerting
+
+Alerting is off by default. Turn it on per metric in `perfherder_metrics`;
+each entry applies to the reported metrics whose name contains its `name`:
+
+```
+perfherder_metrics: [
+  { name: "speed", unit: "ms", shouldAlert: true, alertThreshold: 5 },
+],
+```
+
+Other settings are `alertSeverity` (`critical`, `subcritical` or `normal`)
+and `lowerIsBetter`. Custom script metrics alert unless they set
+`"shouldAlert": false`.
+
+Alerts come from repositories such as autoland, never try, and are triaged by
+the [performance sheriffs](perf-sheriffing.md).
 
 ## XPCShell
 
@@ -122,7 +156,16 @@ Only the GeckoView Test Runner, and GeckoView Example are currently supported in
 
 ### Mochitest Tests in CI
 
-To run your test in CI, you may need to modify the `_TRY_MAPPING` variable {searchfox}`found here <mozilla-central/rev/7d1b5c88343879056168aa710a9ee743392604c0:python/mozperftest/mozperftest/utils.py#299>`. This will allow us to find your test file in CI, and is needed because the file mappings differ from local runs. The mapping maps the top-level folder of the test to it's location in CI. To find this location/mapping, download the `target.mochitest.tests.tar.zst` archive from the build task and search for your test file in it.
+To run your test in CI, you may need to modify the `_TRY_MAPPING` variable {searchfox}`found here <mozilla-central/rev/7d1b5c88343879056168aa710a9ee743392604c0:python/mozperftest/mozperftest/utils.py#299>`. This will allow us to find your test file in CI, and is needed because the file mappings differ from local runs. The mapping maps the top-level folder of the test to it's location in CI. To find this location/mapping, download the `target.mochitest-perftest.tests.tar.zst` archive from the build task and search for your test file in it.
+
+On desktop, the perftest tasks fetch `target.mochitest-perftest.tests.tar.zst` instead of the full mochitest archive. It only contains the mochitest harness, the directories that have a `perftest.toml` manifest, and the files those manifests include with `!/` entries in `support-files`. If your test loads a file from another directory, for example a shared head file or a test page, add it with a `!/` entry (globs are allowed), otherwise it will be missing in CI without any error:
+
+```
+support-files = [
+  "head.js",
+  "!/toolkit/components/translations/tests/browser/translations-bencher-en.html",
+]
+```
 
 The Mochitest test that is written can also be run as a unit test, however, if this is not desired, set the `disabled = reason` flag in the test TOML file to prevent it from running there. {searchfox}`See here for an example <mozilla-central/rev/7d1b5c88343879056168aa710a9ee743392604c0:toolkit/components/ml/tests/browser/perftest.toml#7>`.
 
@@ -170,7 +213,7 @@ Once everything is setup for your shell script test, you can run it with the fol
 
 ## Alert
 
-This flavor/layer enables running all tests that produced a performance alert locally. It can either run the basic test without any options, or it can run the exact same command that was used to run the test in CI by passing the `--alert-exact` option. The `--alert-tests` option can also be used to specify which tests should be run from the alert.
+This flavor/layer enables running all tests that produced a performance alert locally. Each test is run with the same options that were used to run it in CI, which are retrieved from the task that produced the alert (or the task on the previous push if the alert's push has none). Pass `--alert-basic` to run the basic test without the CI options instead; Raptor tests still get the app used in CI, and mozperftest tests always use the CI options. The `--alert-tests` option can also be used to specify which tests should be run from the alert. Android tests start the Mozilla test emulator when no device is connected.
 
 The following command can be used as a sample to run all the tests of a given alert number:
 
@@ -192,7 +235,7 @@ and collect various metrics.
 
 Full documentation is available [here](https://www.sitespeed.io/documentation/sitespeed.io/scripting/)
 
-The mozilla-central repository has a few performance tests script in
+The Firefox repository has a few performance tests script in
 `testing/performance` and more should be added in components in the future.
 
 By convention, a performance test is prefixed with **perftest\_** to be
@@ -265,6 +308,8 @@ A Python module can be used to run functions during a run lifecycle. Available h
 - **before_iterations(args)** runs before everything is started. Gets the args, which
   can be changed. The **args** argument also contains a **virtualenv** variable that
   can be used for installing Python packages (e.g. through {searchfox}`install_package <python/mozperftest/mozperftest/utils.py#115-144>`).
+  This runs both for the hooks module given on the command line, and for a hooks
+  module a test declares in its own options.
 - **before_runs(env)** runs before the test is launched. Can be used to
   change the running environment.
 - **after_runs(env)** runs after the test is done.
@@ -292,6 +337,13 @@ common_options = [("processStartTime", "true"),
 
 def before_runs(env, **kw):
     add_options(env, common_options)
+```
+
+A test can also declare its own hooks module in its options, which is the
+preferred way for a test to install the Python packages it needs:
+
+```
+#options: {"default": {"hooks": "testing/performance/mobile-startup/hooks_opencv.py"}}
 ```
 
 To use this hook module, it can be passed to the `--hooks` option:

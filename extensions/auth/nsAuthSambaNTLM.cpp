@@ -8,6 +8,7 @@
 #include "nspr.h"
 #include "prenv.h"
 #include "prerror.h"
+#include "mozilla/Atomics.h"
 #include "mozilla/glean/SecurityManagerSslMetrics.h"
 #include "mozilla/Base64.h"
 
@@ -179,22 +180,33 @@ nsresult nsAuthSambaNTLM::SpawnNTLMAuthHelper() {
 }
 
 NS_IMETHODIMP
-nsAuthSambaNTLM::Init(const nsACString& serviceName, uint32_t serviceFlags,
+nsAuthSambaNTLM::Init(const nsACString& /*serviceName*/, uint32_t serviceFlags,
                       const nsAString& domain, const nsAString& username,
                       const nsAString& password) {
   NS_ASSERTION(username.IsEmpty() && domain.IsEmpty() && password.IsEmpty(),
                "unexpected credentials");
 
-  static bool sTelemetrySent = false;
-  if (!sTelemetrySent) {
+  // Init runs on background threads, so several auths may reach this
+  // concurrently.
+  static mozilla::Atomic<bool> sTelemetrySent{false};
+  if (sTelemetrySent.compareExchange(false, true)) {
     mozilla::glean::security::ntlm_module_used.AccumulateSingleSample(
         serviceFlags & nsIAuthModule::REQ_PROXY_AUTH
             ? NTLM_MODULE_SAMBA_AUTH_PROXY
             : NTLM_MODULE_SAMBA_AUTH_DIRECT);
-    sTelemetrySent = true;
   }
 
   return NS_OK;
+}
+
+NS_IMETHODIMP
+nsAuthSambaNTLM::InitAsync(const nsACString& /*aServiceName*/,
+                           uint32_t /*aServiceFlags*/,
+                           const nsAString& /*aDomain*/,
+                           const nsAString& /*aUsername*/,
+                           const nsAString& /*aPassword*/,
+                           nsIAuthModuleInitCallback* /*aCallback*/) {
+  return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
@@ -235,14 +247,14 @@ nsAuthSambaNTLM::GetNextToken(const void* inToken, uint32_t inTokenLen,
 }
 
 NS_IMETHODIMP
-nsAuthSambaNTLM::Unwrap(const void* inToken, uint32_t inTokenLen,
-                        void** outToken, uint32_t* outTokenLen) {
+nsAuthSambaNTLM::Unwrap(const void* /*inToken*/, uint32_t /*inTokenLen*/,
+                        void** /*outToken*/, uint32_t* /*outTokenLen*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
-nsAuthSambaNTLM::Wrap(const void* inToken, uint32_t inTokenLen,
-                      bool confidential, void** outToken,
-                      uint32_t* outTokenLen) {
+nsAuthSambaNTLM::Wrap(const void* /*inToken*/, uint32_t /*inTokenLen*/,
+                      bool /*confidential*/, void** /*outToken*/,
+                      uint32_t* /*outTokenLen*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }

@@ -36,7 +36,6 @@ const UTF8_MODEL = {
   modelFile: "byte-fallback.gguf",
   modelRevision: "main",
   backend: "llama.cpp",
-  numContext: 128,
 };
 
 async function runUtf8Generation({ minOutputBufferSize, nPredict }) {
@@ -88,7 +87,10 @@ add_task(async function test_ml_llama_utf8_valid_buffered() {
  * converted to JS individually. The runner must reassemble the codepoint.
  */
 add_task(async function test_ml_llama_utf8_split_across_chunks() {
-  const text = await runUtf8Generation({ minOutputBufferSize: 1, nPredict: 3 });
+  const text = await runUtf8Generation({
+    minOutputBufferSize: 1,
+    nPredict: 3,
+  });
   Assert.equal(
     text,
     "嗣",

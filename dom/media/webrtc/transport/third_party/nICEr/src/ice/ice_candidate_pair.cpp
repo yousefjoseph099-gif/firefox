@@ -166,12 +166,12 @@ int nr_ice_candidate_pair_create(nr_ice_peer_ctx *pctx, nr_ice_candidate *lcand,
     return(_status);
   }
 
-int nr_ice_candidate_pair_destroy(nr_ice_cand_pair **pairp)
+void nr_ice_candidate_pair_destroy(nr_ice_cand_pair **pairp)
   {
     nr_ice_cand_pair *pair;
 
     if(!pairp || !*pairp)
-      return(0);
+      return;
 
     pair=*pairp;
     *pairp=0;
@@ -195,7 +195,6 @@ int nr_ice_candidate_pair_destroy(nr_ice_cand_pair **pairp)
     NR_async_timer_cancel(pair->restart_nominated_cb_timer);
 
     free(pair);
-    return(0);
   }
 
 int nr_ice_candidate_pair_unfreeze(nr_ice_peer_ctx *pctx, nr_ice_cand_pair *pair)
@@ -220,8 +219,6 @@ static void nr_ice_candidate_pair_stun_cb(NR_SOCKET s, int how, void *cb_arg)
     nr_transport_addr *response_src;
     nr_transport_addr response_dst;
     nr_stun_message_attribute *attr;
-
-    pair->stun_cb_timer=0;
 
     r_log(LOG_ICE,LOG_DEBUG,"ICE-PEER(%s)/STREAM(%s)/CAND-PAIR(%s): STUN cb on pair addr = %s",
       pair->pctx->label,pair->local->stream->label,pair->codeword,pair->as_string);
@@ -295,10 +292,19 @@ static void nr_ice_candidate_pair_stun_cb(NR_SOCKET s, int how, void *cb_arg)
           nr_ice_candidate_pair_set_state(pair->pctx,pair,NR_ICE_PAIR_STATE_FAILED);
           break;
         }
-        else if(!nr_transport_addr_cmp(&pair->local->addr,&pair->stun_client->results.ice_binding_response.mapped_addr,NR_TRANSPORT_ADDR_CMP_MODE_ALL)){
+        /* Active TCP connections bind an ephemeral port that differs from
+           the candidate's, so only their address has to match. */
+        else if(!nr_transport_addr_cmp(&pair->local->addr,&pair->stun_client->results.ice_binding_response.mapped_addr,
+                  pair->local->tcp_type == TCP_TYPE_ACTIVE ?
+                    NR_TRANSPORT_ADDR_CMP_MODE_ADDR : NR_TRANSPORT_ADDR_CMP_MODE_ALL)){
           nr_ice_candidate_pair_set_state(pair->pctx,pair,NR_ICE_PAIR_STATE_SUCCEEDED);
         }
         else if(pair->stun_client->state == NR_STUN_CLIENT_STATE_DONE) {
+          if (pair->local->stream->obsolete) {
+            r_log(LOG_ICE,LOG_DEBUG,"ICE-PEER(%s)/CAND-PAIR(%s): ignore mapped address %s for obsolete stream on pair %s",pair->pctx->label,pair->codeword,pair->stun_client->results.ice_binding_response.mapped_addr.as_string,pair->as_string);
+            goto done;
+          }
+
           /* OK, this didn't correspond to a pair on the check list, but
              it probably matches one of our candidates */
 
@@ -408,6 +414,14 @@ static void nr_ice_candidate_pair_stun_cb(NR_SOCKET s, int how, void *cb_arg)
     return;
   }
 
+static void nr_ice_candidate_pair_stun_timer_cb(NR_SOCKET s, int how, void *cb_arg)
+  {
+    nr_ice_cand_pair *pair=(nr_ice_cand_pair*)cb_arg;
+
+    pair->stun_cb_timer=0;
+    nr_ice_candidate_pair_stun_cb(s,how,cb_arg);
+  }
+
 static void nr_ice_candidate_pair_restart(nr_ice_peer_ctx *pctx, nr_ice_cand_pair *pair)
   {
     int r,_status;
@@ -437,8 +451,9 @@ static void nr_ice_candidate_pair_restart(nr_ice_peer_ctx *pctx, nr_ice_cand_pai
   abort:
     if(_status){
       /* Don't fire the CB, but schedule it to fire ASAP */
-      assert(!pair->stun_cb_timer);
-      NR_ASYNC_TIMER_SET(0,nr_ice_candidate_pair_stun_cb,pair, &pair->stun_cb_timer);
+      NR_async_timer_cancel(pair->stun_cb_timer);
+      pair->stun_cb_timer=0;
+      NR_ASYNC_TIMER_SET(0,nr_ice_candidate_pair_stun_timer_cb,pair, &pair->stun_cb_timer);
       _status=0;
     }
   }

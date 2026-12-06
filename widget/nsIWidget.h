@@ -18,6 +18,7 @@
 #include "mozilla/Maybe.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/TimeStamp.h"
+#include "mozilla/TouchSwipeState.h"
 #include "mozilla/TypedEnumBits.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/gfx/Matrix.h"
@@ -25,6 +26,7 @@
 #include "mozilla/image/Resolution.h"
 #include "mozilla/layers/LayersTypes.h"
 #include "mozilla/layers/ScrollableLayerGuid.h"
+#include "mozilla/layers/TouchCounter.h"
 #include "mozilla/layers/ZoomConstraints.h"
 #include "mozilla/widget/IMEData.h"
 #include "mozilla/widget/InitData.h"
@@ -54,6 +56,8 @@
 class nsIBidiKeyboard;
 class nsIRollupListener;
 class nsIContent;
+class nsIGtkIMContextEmulator;
+class nsIGtkIMETester;
 class nsMenuPopupFrame;
 class nsIRunnable;
 class nsIWidget;
@@ -72,6 +76,7 @@ class WidgetGUIEvent;
 class WidgetInputEvent;
 class WidgetKeyboardEvent;
 enum ScreenRotation : uint8_t;
+enum class SwipeInputSource : uint8_t;
 enum class ColorScheme : uint8_t;
 enum class NativeKeyBindingsType : uint8_t;
 enum class WindowButtonType : uint8_t;
@@ -82,6 +87,7 @@ enum class HapticFeedbackType : uint8_t {
   ShortPress = 0,
   LongPress = 1,
   TextHandleMove = 2,
+  ThresholdCrossing = 3,
 
   End,  // Not a feedback type, only to mark the upper boundary
 };
@@ -284,6 +290,25 @@ enum nsCursor {  ///(normal cursor,       usually rendered as an arrow)
  * After the OS wakes up, this topic is notified.
  */
 #define NS_WIDGET_WAKE_OBSERVER_TOPIC "wake_notification"
+
+/**
+ * After the user session's screen gets locked, this topic is notified.
+ * Currently only notified on macOS and Windows.
+ */
+#define NS_WIDGET_SCREEN_LOCK_OBSERVER_TOPIC "screen_lock_notification"
+
+/**
+ * After the user session's screen gets unlocked, this topic is notified.
+ * Currently only notified on macOS and Windows.
+ */
+#define NS_WIDGET_SCREEN_UNLOCK_OBSERVER_TOPIC "screen_unlock_notification"
+
+/**
+ * After the screensaver starts, this topic is notified. The screen may or may
+ * not get locked later on. Currently only notified on macOS.
+ */
+#define NS_WIDGET_SCREENSAVER_START_OBSERVER_TOPIC \
+  "screensaver_start_notification"
 
 /**
  * Before the OS suspends the current process, this topic is notified.  Some
@@ -1099,6 +1124,23 @@ class nsIWidget : public nsSupportsWeakReference {
    */
   virtual void SetSupportsNativeFullscreen(bool aSupportsNativeFullscreen) {}
 
+  /**
+   * Keep the user from switching to another application while this window
+   * hides the OS chrome in fullscreen, as a locked down kiosk window does.
+   * Quitting stays available, so the machine can always be recovered.
+   *
+   * Ignored on child widgets and on non-Mac platforms.
+   */
+  virtual void SetPreventAppSwitching(bool aShouldPreventAppSwitching) {}
+
+  /**
+   * Let this window be shown on top of another application's native
+   * fullscreen Space. This is a one-off and cannot be undone.
+   *
+   * Ignored on child widgets and on non-Mac platforms.
+   */
+  virtual void SetFloatsOverFullscreenApplications() {}
+
   enum WindowAnimationType {
     eGenericWindowAnimation,
     eDocumentWindowAnimation
@@ -1253,12 +1295,10 @@ class nsIWidget : public nsSupportsWeakReference {
    */
   virtual void ReportSwipeStarted(uint64_t aInputBlockId, bool aStartSwipe);
 
-  // Returns true if |aPanInput| event was used for SwipeTracker, false
-  // otherwise.
-  bool MayStartSwipeForNonAPZ(const mozilla::PanGestureInput& aPanInput);
   void TrackScrollEventAsSwipe(const mozilla::PanGestureInput& aSwipeStartEvent,
                                uint32_t aAllowedDirections,
-                               uint64_t aInputBlockId);
+                               uint64_t aInputBlockId,
+                               mozilla::SwipeInputSource aInputSource);
   struct SwipeInfo {
     bool wantsSwipe;
     uint32_t allowedDirections;
@@ -1266,7 +1306,7 @@ class nsIWidget : public nsSupportsWeakReference {
   SwipeInfo SendMayStartSwipe(const mozilla::PanGestureInput& aSwipeStartEvent);
   // Returns a WidgetWheelEvent which needs to be handled by APZ regardless of
   // whether |aPanInput| event was used for SwipeTracker or not.
-  mozilla::WidgetWheelEvent MayStartSwipeForAPZ(
+  mozilla::WidgetWheelEvent MayStartSwipe(
       const mozilla::PanGestureInput& aPanInput,
       const mozilla::layers::APZEventResult& aApzResult);
 
@@ -1293,6 +1333,23 @@ class nsIWidget : public nsSupportsWeakReference {
    * Internal methods
    */
   virtual void* GetNativeData(uint32_t aDataType) = 0;
+
+  /**
+   * Called when APZ tells the swipable directions of the touch block
+   * |aInputBlockId|, which it could not tell synchronously when it received
+   * an input of that block.
+   */
+  void ReceiveTouchSwipableDirections(uint64_t aInputBlockId,
+                                      mozilla::SideBits aSwipableDirections);
+
+  // A structure that groups the statuses from APZ dispatch and content
+  // dispatch.
+  struct ContentAndAPZEventStatus {
+    // Either of these may not be set if the event was not dispatched
+    // to APZ or to content.
+    nsEventStatus mApzStatus = nsEventStatus_eIgnore;
+    nsEventStatus mContentStatus = nsEventStatus_eIgnore;
+  };
 
  protected:
   nsIWidget();
@@ -1354,7 +1411,16 @@ class nsIWidget : public nsSupportsWeakReference {
    * be called from the main thread, and if APZ is enabled, that must also be
    * the APZ controller thread.
    */
-  void DispatchTouchInput(mozilla::MultiTouchInput& aInput);
+  ContentAndAPZEventStatus DispatchTouchInput(mozilla::MultiTouchInput& aInput);
+
+  void MayStartSwipeForTouchInput(
+      const mozilla::MultiTouchInput& aInput,
+      const mozilla::layers::APZEventResult& aResult);
+  void HandleTouchInputAsSwipe(const mozilla::MultiTouchInput& aInput);
+  bool IsTouchSwipeEnabled() const;
+  bool MayTriggerSwipe(const mozilla::MultiTouchInput& aInput);
+  void HandleTouchInputForSwipe(const mozilla::MultiTouchInput& aInput,
+                                const mozilla::layers::APZEventResult& aResult);
 
   /**
    * Dispatch the given PanGestureInput through APZ to Gecko (if APZ is enabled)
@@ -1478,15 +1544,6 @@ class nsIWidget : public nsSupportsWeakReference {
    */
   virtual bool DispatchWindowEvent(mozilla::WidgetGUIEvent& event);
 
-  // A structure that groups the statuses from APZ dispatch and content
-  // dispatch.
-  struct ContentAndAPZEventStatus {
-    // Either of these may not be set if the event was not dispatched
-    // to APZ or to content.
-    nsEventStatus mApzStatus = nsEventStatus_eIgnore;
-    nsEventStatus mContentStatus = nsEventStatus_eIgnore;
-  };
-
   /**
    * Dispatches an event that must be handled by APZ first, when APZ is
    * enabled. If invoked in the child process, it is forwarded to the
@@ -1536,6 +1593,13 @@ class nsIWidget : public nsSupportsWeakReference {
   virtual void SetWindowClass(const nsAString& xulWinType,
                               const nsAString& xulWinClass,
                               const nsAString& xulWinName) {}
+
+  /**
+   * Changes the window class given to SetWindowClass, leaving the window type
+   * and name as they are. Used when the window class changes after the window
+   * has been shown.
+   */
+  virtual void UpdateWindowClass(const nsAString& aXulWinClass) {}
 
   virtual void SetIsEarlyBlankWindow(bool) {}
 
@@ -1697,12 +1761,14 @@ class nsIWidget : public nsSupportsWeakReference {
    *                          In device pixels, the origin at the top left of
    *                          the primary display.
    * @param aNativeMessage    Platform native message.
-   * @param aDeltaX           The delta value for X direction.  If the native
-   *                          message doesn't indicate X direction scrolling,
+   * @param aDeltaX           The delta value for X direction, positive when
+   *                          scrolling to the left.  If the native message
+   *                          doesn't indicate X direction scrolling, this
    *                          this may be ignored.
-   * @param aDeltaY           The delta value for Y direction.  If the native
-   *                          message doesn't indicate Y direction scrolling,
-   *                          this may be ignored.
+   * @param aDeltaY           The delta value for Y direction, positive when
+   *                          scrolling up.  If the native message doesn't
+   *                          indicate Y direction scrolling, this may be
+   *                          ignored.
    * @param aDeltaZ           The delta value for Z direction.  If the native
    *                          message doesn't indicate Z direction scrolling,
    *                          this may be ignored.
@@ -1721,7 +1787,7 @@ class nsIWidget : public nsSupportsWeakReference {
   }
 
   /*
-   * TouchpadGesturePhase states for SynthesizeNativeTouchPadPinch and
+   * TouchpadGesturePhase states for SynthesizeNativeTouchpadPinch and
    * SynthesizeNativeTouchpadPan. Match phase states in nsIDOMWindowUtils.idl.
    */
   enum TouchpadGesturePhase {
@@ -1754,10 +1820,10 @@ class nsIWidget : public nsSupportsWeakReference {
   /*
    * See nsIDOMWindowUtils.sendNativeTouchpadPinch().
    */
-  virtual nsresult SynthesizeNativeTouchPadPinch(
+  virtual nsresult SynthesizeNativeTouchpadPinch(
       TouchpadGesturePhase aEventPhase, float aScale,
       LayoutDeviceIntPoint aPoint, int32_t aModifierFlags) {
-    MOZ_CRASH("SynthesizeNativeTouchPadPinch not implemented on this platform");
+    MOZ_CRASH("SynthesizeNativeTouchpadPinch not implemented on this platform");
     return NS_ERROR_UNEXPECTED;
   }
 
@@ -1807,12 +1873,12 @@ class nsIWidget : public nsSupportsWeakReference {
   virtual void StartAsyncScrollbarDrag(const AsyncDragMetrics& aDragMetrics);
 
   /**
-   * Notify APZ to start autoscrolling.
+   * Notify APZ to start autoscrolling. APZ may still reject the autoscroll,
+   * in which case it notifies content itself.
    * @param aAnchorLocation the location of the autoscroll anchor
    * @param aGuid identifies the scroll frame to be autoscrolled
-   * @return true if APZ has been successfully notified
    */
-  bool StartAsyncAutoscroll(const ScreenPoint& aAnchorLocation,
+  void StartAsyncAutoscroll(const ScreenPoint& aAnchorLocation,
                             const ScrollableLayerGuid& aGuid);
 
   /**
@@ -1992,6 +2058,29 @@ class nsIWidget : public nsSupportsWeakReference {
   /**
    * This is used for native menu system testing.
    *
+   * Returns the key equivalent carried by the native menu item built from the
+   * element with id aElementId, as "<modifiers>|<key>", or the empty string if
+   * it has none. Fails if no menu item was built from that element.
+   */
+  virtual nsresult GetNativeMenuItemKeyEquivalent(const nsAString& aElementId,
+                                                  nsAString& aResult) {
+    return NS_ERROR_NOT_IMPLEMENTED;
+  }
+
+  /**
+   * This is used for native menu system testing.
+   *
+   * Returns the title of the native menu item built from the element with id
+   * aElementId. Fails if no menu item was built from that element.
+   */
+  virtual nsresult GetNativeMenuItemTitle(const nsAString& aElementId,
+                                          nsAString& aResult) {
+    return NS_ERROR_NOT_IMPLEMENTED;
+  }
+
+  /**
+   * This is used for native menu system testing.
+   *
    * Updates a native menu at the position specified by the index string.
    * The index string is a string of positive integers separated by the "|"
    * (pipe) character.
@@ -2087,6 +2176,15 @@ class nsIWidget : public nsSupportsWeakReference {
    * instance too.
    */
   const IMENotificationRequests& IMENotificationRequestsRef();
+
+  virtual already_AddRefed<nsIGtkIMETester> AttachGtkIMEEmulator(
+      nsIGtkIMContextEmulator* aEmulator) {
+    MOZ_ASSERT_UNREACHABLE("Only supported on GTK nsWindow.");
+    return nullptr;
+  }
+  virtual void DetachGtkIMEEmulator(nsIGtkIMContextEmulator* aEmulator) {
+    MOZ_ASSERT_UNREACHABLE("Only supported on GTK nsWindow.");
+  }
 
   bool ComputeShouldAccelerate();
   virtual bool WidgetTypeSupportsAcceleration() { return true; }
@@ -2294,10 +2392,6 @@ class nsIWidget : public nsSupportsWeakReference {
       const nsTArray<mozilla::FontRange>& aFontRangeArray,
       const bool aIsVertical, const LayoutDeviceIntPoint& aPoint) {}
 
-  virtual void RequestFxrOutput() {
-    MOZ_ASSERT(false, "This function should only execute in Windows");
-  }
-
   /**
    * NotifyCompositorScrollUpdates notify widget about an update to the
    * composited scroll offset and zoom
@@ -2416,6 +2510,7 @@ class nsIWidget : public nsSupportsWeakReference {
   PopupType mPopupType;
   SizeConstraints mSizeConstraints;
   bool mHasRemoteContent;
+  mozilla::TouchSwipeState mTouchSwipeState;
 
   struct FullscreenSavedState {
     DesktopRect windowRect;
@@ -2429,13 +2524,6 @@ class nsIWidget : public nsSupportsWeakReference {
   // if the window is fully occluded (rendering may be paused in response)
   bool mIsFullyOccluded;
   bool mNeedFastSnaphot;
-  // This flag is only used when APZ is off. It indicates that the current pan
-  // gesture was processed as a swipe. Sometimes the swipe animation can finish
-  // before momentum events of the pan gesture have stopped firing, so this
-  // flag tells us that we shouldn't allow the remaining events to cause
-  // scrolling. It is reset to false once a new gesture starts (as indicated by
-  // a PANGESTURE_(MAY)START event).
-  bool mCurrentPanGestureBelongsToSwipe;
 
   mozilla::widget::PiPType mPiPType;
 

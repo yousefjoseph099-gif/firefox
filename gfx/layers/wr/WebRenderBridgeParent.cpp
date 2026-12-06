@@ -49,6 +49,7 @@
 #include "mozilla/widget/CompositorWidget.h"
 #include "mozmemory.h"
 #include "nsExceptionHandler.h"
+#include "nsXULAppAPI.h"
 
 #ifdef XP_WIN
 #  include "mozilla/gfx/DeviceManagerDx.h"
@@ -167,57 +168,66 @@ namespace mozilla::layers {
 
 using namespace mozilla::gfx;
 
-#ifdef MOZ_MEMORY
-static bool sAllocAsjustmentTaskCancelled = false;
-static bool sIncreasedDirtyPageThreshold = false;
+static bool sRenderIdleCheckExtended = false;
+static bool sRenderIdleCheckPending = false;
 
-static void ResetDirtyPageModifier();
+static void NotifyRenderThreadIfIdle();
 
-static void ScheduleResetMaxDirtyPageModifier() {
+static void ScheduleRenderIdleCheck() {
   NS_DelayedDispatchToCurrentThread(
-      NewRunnableFunction("ResetDirtyPageModifier", &ResetDirtyPageModifier),
+      NewRunnableFunction("NotifyRenderThreadIfIdle",
+                          &NotifyRenderThreadIfIdle),
       100  // In ms.
   );
 }
 
-static void NeedIncreasedMaxDirtyPageModifier() {
-  if (sIncreasedDirtyPageThreshold) {
-    sAllocAsjustmentTaskCancelled = true;
+// Called whenever a transaction goes to WebRender. The render thread is told
+// once no further transaction followed within the check delay. In the parent
+// process, releasing dirty pages to the OS is left to the deferred purge of the
+// main thread. The GPU process has no deferred purge (bug 2097635), so there we
+// raise the dirty page threshold while transactions flow and release the
+// excess once they stop.
+static void NoteRenderActivity() {
+  if (sRenderIdleCheckPending) {
+    sRenderIdleCheckExtended = true;
     return;
   }
 
-  moz_set_max_dirty_page_modifier(3);
-  sIncreasedDirtyPageThreshold = true;
+#ifdef MOZ_MEMORY
+  if (XRE_IsGPUProcess()) {
+    moz_set_max_dirty_page_modifier(3);
+  }
+#endif
 
-  ScheduleResetMaxDirtyPageModifier();
+  sRenderIdleCheckPending = true;
+  ScheduleRenderIdleCheck();
 }
 
-static void ResetDirtyPageModifier() {
-  if (!sIncreasedDirtyPageThreshold) {
+static void NotifyRenderThreadIfIdle() {
+  if (!sRenderIdleCheckPending) {
     return;
   }
 
-  if (sAllocAsjustmentTaskCancelled) {
-    sAllocAsjustmentTaskCancelled = false;
-    ScheduleResetMaxDirtyPageModifier();
+  if (sRenderIdleCheckExtended) {
+    sRenderIdleCheckExtended = false;
+    ScheduleRenderIdleCheck();
     return;
   }
-
-  moz_set_max_dirty_page_modifier(0);
 
   wr::RenderThread* renderThread = wr::RenderThread::Get();
   if (renderThread && !renderThread->HasShutdown()) {
     renderThread->NotifyIdle();
   }
 
-  jemalloc_free_excess_dirty_pages();
-
-  sIncreasedDirtyPageThreshold = false;
-}
-#else
-// Don't bother doing anything of the memory allocator doesn't support this.
-static void NeedIncreasedMaxDirtyPageModifier() {}
+#ifdef MOZ_MEMORY
+  if (XRE_IsGPUProcess()) {
+    moz_set_max_dirty_page_modifier(0);
+    jemalloc_free_excess_dirty_pages();
+  }
 #endif
+
+  sRenderIdleCheckPending = false;
+}
 
 LazyLogModule gWebRenderBridgeParentLog("WebRenderBridgeParent");
 #define LOG(...) \
@@ -375,7 +385,10 @@ WebRenderBridgeParent::WebRenderBridgeParent(
       wr::AsUint64(mPipelineId), wr::AsUint64(mLateInit->mApi->GetId()),
       IsRootWebRenderBridgeParent());
 
-  mLateInit->mAsyncImageManager->AddPipeline(mPipelineId, this);
+  SharedSurfacesParent::AddIdNamespace(
+      mLateInit->mIdNamespace,
+      aCompositorBridge->GetCompositorManager()->GetNamespace());
+  RegisterPipeline();
   mRemoteTextureTxnScheduler =
       RemoteTextureTxnScheduler::Create(aCompositorBridge);
 }
@@ -410,7 +423,7 @@ already_AddRefed<WebRenderBridgeParent> WebRenderBridgeParent::CreateDestroyed(
 }
 
 bool WebRenderBridgeParent::EnsureInitialized() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   if (mDestroyed) {
     return false;
   }
@@ -423,7 +436,7 @@ bool WebRenderBridgeParent::EnsureInitialized() {
 void WebRenderBridgeParent::FinishInitialization(
     RefPtr<wr::WebRenderAPI>&& aApi,
     RefPtr<AsyncImagePipelineManager>&& aImageMgr) {
-  MOZ_ASSERT(NS_IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(NS_IsInCompositorThread());
   MOZ_ASSERT(IsRootWebRenderBridgeParent());
   MOZ_ASSERT(mLateInit.isNothing());
   LOG("WebRenderBridgeParent::FinishInitialization() PipelineId %" PRIx64
@@ -437,7 +450,10 @@ void WebRenderBridgeParent::FinishInitialization(
       .mCompositorScheduler = new CompositorVsyncScheduler(this, mWidget),
       .mIdNamespace = aApi->GetNamespace(),
   });
-  mLateInit->mAsyncImageManager->AddPipeline(mPipelineId, this);
+  SharedSurfacesParent::AddIdNamespace(
+      mLateInit->mIdNamespace,
+      mCompositorBridge->GetCompositorManager()->GetNamespace());
+  RegisterPipeline();
 
   UpdateDebugFlags();
   UpdateQualitySettings();
@@ -473,7 +489,7 @@ void WebRenderBridgeParent::FinishInitializationError(nsCString&& aError) {
 }
 
 already_AddRefed<wr::WebRenderAPI> WebRenderBridgeParent::GetWebRenderAPI() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   if (EnsureInitialized()) {
     return do_AddRef(mLateInit->mApi);
   }
@@ -481,7 +497,7 @@ already_AddRefed<wr::WebRenderAPI> WebRenderBridgeParent::GetWebRenderAPI() {
 }
 
 AsyncImagePipelineManager* WebRenderBridgeParent::AsyncImageManager() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   if (EnsureInitialized()) {
     return mLateInit->mAsyncImageManager;
   }
@@ -489,7 +505,7 @@ AsyncImagePipelineManager* WebRenderBridgeParent::AsyncImageManager() {
 }
 
 CompositorVsyncScheduler* WebRenderBridgeParent::CompositorScheduler() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   if (EnsureInitialized()) {
     return mLateInit->mCompositorScheduler.get();
   }
@@ -558,6 +574,37 @@ void WebRenderBridgeParent::Destroy() {
     entry.second->OnReleased();
   }
   mCompositables.clear();
+
+  if (mLateInit->mApi) {
+    // Blobs already submitted for this namespace may still be rasterizing on
+    // the scene builder thread, resolving their external image IDs against the
+    // namespace's mapping. A notification is delivered once the scene builder
+    // has processed everything queued before this transaction, so the mapping
+    // outlives that rasterization. Any checkpoint means we are done with it,
+    // including TransactionDropped, which WebRender guarantees for a
+    // notification it never delivers.
+    class RemoveIdNamespaceNotification final : public wr::NotificationHandler {
+     public:
+      explicit RemoveIdNamespaceNotification(
+          const wr::IdNamespace& aIdNamespace)
+          : mIdNamespace(aIdNamespace) {}
+
+      void Notify(wr::Checkpoint) override {
+        SharedSurfacesParent::RemoveIdNamespace(mIdNamespace);
+      }
+
+     private:
+      wr::IdNamespace mIdNamespace;
+    };
+
+    wr::TransactionBuilder txn(mLateInit->mApi);
+    txn.SetLowPriority(true);
+    txn.Notify(wr::Checkpoint::SceneBuilt,
+               std::make_unique<RemoveIdNamespaceNotification>(
+                   mLateInit->mIdNamespace));
+    mLateInit->mApi->SendTransaction(txn);
+  }
+
   ClearResources();
 #ifdef MOZ_WIDGET_ANDROID
   if (mScreenPixelsRequest) {
@@ -605,7 +652,7 @@ static bool ReadRawFont(const OpAddRawFont& aOp, wr::ShmSegmentsReader& aReader,
     return false;
   }
   gfxOTSExpandingMemoryStream<WROTSAlloc> output(lengthHint);
-  gfxOTSContext otsContext;
+  gfxOTSContext otsContext(/* aDropShapingTables = */ true);
   if (!otsContext.Process(&output, source.Data(), source.Length())) {
     gfxCriticalNote << "Failed sanitizing font " << aOp.key().mHandle;
     return false;
@@ -614,6 +661,67 @@ static bool ReadRawFont(const OpAddRawFont& aOp, wr::ShmSegmentsReader& aReader,
 
   aUpdates.AddRawFont(aOp.key(), bytes, aOp.fontIndex());
   return true;
+}
+
+static bool ValidateFontDescriptor(wr::Vec<uint8_t>& aBytes,
+                                   uint32_t& aFontIndex) {
+  gfx::FontType fontType =
+#ifdef WIN32
+      gfx::FontType::DWRITE
+#elif defined(XP_DARWIN)
+      gfx::FontType::MAC
+#elif defined(MOZ_WIDGET_GTK)
+      gfx::FontType::FONTCONFIG
+#elif defined(MOZ_WIDGET_ANDROID)
+      gfx::FontType::FREETYPE
+#else
+      gfx::FontType::UNKNOWN
+#endif
+      ;
+
+  std::string path;
+  if (!gfx::Factory::ValidateUnscaledFontDescriptor(
+          fontType, aBytes.Data(), aBytes.Length(), path, aFontIndex)) {
+    return false;
+  }
+  if (!path.empty()) {
+    aBytes.Clear();
+    aBytes.PushBytes(Range<uint8_t>((uint8_t*)path.c_str(), path.length()));
+  }
+  return true;
+}
+
+already_AddRefed<WebRenderBridgeParent>
+WebRenderBridgeParent::FindSnapshotSourceBridge(
+    const wr::IdNamespace& aNamespace) {
+  // The source namespace is this bridge's own, so no lookup is needed.
+  if (aNamespace == mLateInit->mIdNamespace) {
+    return do_AddRef(this);
+  }
+  RefPtr<WebRenderBridgeParent> source;
+  bool done = false;
+  CompositorBridgeParent::WithIndirectLayerTreesLock(
+      [&](const StaticMonitorAutoLock& aLock) {
+        CompositorBridgeParent::ForEachLayerTreeStateUnderLock(
+            aLock,
+            [&](LayersId, CompositorBridgeParent::LayerTreeState& aState) {
+              WebRenderBridgeParent* bridge = aState.mWrBridge;
+              if (done || !bridge || bridge == this || !bridge->mLateInit ||
+                  !(bridge->mLateInit->mIdNamespace == aNamespace)) {
+                return;
+              }
+              // Namespaces are unique, so no other bridge can match.
+              done = true;
+              // Unlike pids, child ids are never reused. Each WebRender window
+              // has its own resource cache.
+              if (bridge->OtherChildID() == OtherChildID() &&
+                  bridge->mLateInit->mApi->GetId() ==
+                      mLateInit->mApi->GetId()) {
+                source = bridge;
+              }
+            });
+      });
+  return source.forget();
 }
 
 bool WebRenderBridgeParent::UpdateResources(
@@ -632,6 +740,10 @@ bool WebRenderBridgeParent::UpdateResources(
       break;
     }
   }
+
+  // The snapshots of one adoption come from one bridge. Find it only once.
+  Maybe<wr::IdNamespace> adoptSourceNamespace;
+  bool adoptSourceFound = false;
 
   bool success = true;
   for (const auto& cmd : aResourceUpdates) {
@@ -677,8 +789,9 @@ bool WebRenderBridgeParent::UpdateResources(
 
         wr::Vec<uint8_t> bytes;
         if (reader.Read(op.bytes(), bytes)) {
-          aUpdates.AddBlobImage(op.key(), op.descriptor(), mBlobTileSize, bytes,
-                                wr::ToDeviceIntRect(op.visibleRect()));
+          aUpdates.AddBlobImage(op.key(), op.descriptor(),
+                                op.tiling() ? op.tiling() : mBlobTileSize,
+                                bytes, wr::ToDeviceIntRect(op.visibleRect()));
         } else {
           gfxCriticalNote << "TOpAddBlobImage failed";
           success = false;
@@ -721,6 +834,33 @@ bool WebRenderBridgeParent::UpdateResources(
           break;
         }
         aUpdates.AddSnapshotImage(op.key());
+        break;
+      }
+      case OpUpdateResource::TOpAdoptSnapshotImage: {
+        const auto& op = cmd.get_OpAdoptSnapshotImage();
+        if (NS_WARN_IF(!MatchesNamespace(wr::AsImageKey(op.key())))) {
+          break;
+        }
+        const wr::IdNamespace fromNamespace =
+            wr::AsImageKey(op.fromKey()).mNamespace;
+        if (adoptSourceNamespace != Some(fromNamespace)) {
+          adoptSourceNamespace = Some(fromNamespace);
+          RefPtr<WebRenderBridgeParent> source =
+              FindSnapshotSourceBridge(fromNamespace);
+          adoptSourceFound = !!source;
+          // The transaction that captured the snapshots can still wait in
+          // the queue of the source bridge, for example for remote textures.
+          // Send it to WebRender before the adoption.
+          if (source && source != this) {
+            source->FlushPendingWrTransactionEventsWithWait();
+          }
+        }
+        // The source bridge can already be gone if the old document was torn
+        // down before the restored document adopted the snapshots.
+        if (NS_WARN_IF(!adoptSourceFound)) {
+          break;
+        }
+        aUpdates.AdoptSnapshotImage(op.fromKey(), op.key());
         break;
       }
       case OpUpdateResource::TOpDeleteSnapshotImage: {
@@ -778,8 +918,10 @@ bool WebRenderBridgeParent::UpdateResources(
         }
 
         wr::Vec<uint8_t> bytes;
-        if (reader.Read(op.bytes(), bytes)) {
-          aUpdates.AddFontDescriptor(op.key(), bytes, op.fontIndex());
+        uint32_t fontIndex = op.fontIndex();
+        if (reader.Read(op.bytes(), bytes) &&
+            ValidateFontDescriptor(bytes, fontIndex)) {
+          aUpdates.AddFontDescriptor(op.key(), bytes, fontIndex);
         } else {
           gfxCriticalNote << "TOpAddFontDescriptor failed";
           success = false;
@@ -942,12 +1084,17 @@ bool WebRenderBridgeParent::PushExternalImageForTexture(
       return false;
     }
 
+    auto it = mTextureHosts.find(wr::AsUint64(aKey));
+    if ((it != mTextureHosts.end()) != aIsUpdate) {
+      gfxCriticalNote << "PushExternalImageForTexture: "
+                      << (aIsUpdate ? "update of unknown" : "re-add of known")
+                      << " image key: " << wr::AsUint64(aKey);
+      return false;
+    }
+
     Range<wr::ImageKey> keys(&aKey, 1);
     wrTexture->PushResourceUpdates(aResources, op, keys,
                                    wrTexture->GetExternalImageKey());
-    auto it = mTextureHosts.find(wr::AsUint64(aKey));
-    MOZ_ASSERT((it == mTextureHosts.end() && !aIsUpdate) ||
-               (it != mTextureHosts.end() && aIsUpdate));
     if (it != mTextureHosts.end()) {
       // Release Texture if it exists.
       ReleaseTextureOfImage(aKey);
@@ -1034,7 +1181,7 @@ bool WebRenderBridgeParent::UpdateSharedExternalImage(
     // previous external image ID. This can happen when an image is animated,
     // and it is changing the external image that the animation points to.
     if (!aScheduleRelease) {
-      aScheduleRelease = MakeUnique<ScheduleSharedSurfaceRelease>(this);
+      aScheduleRelease = std::make_unique<ScheduleSharedSurfaceRelease>(this);
     }
     aScheduleRelease->Add(aKey, it->second);
     it->second = aExtId;
@@ -1073,8 +1220,8 @@ void WebRenderBridgeParent::ObserveSharedSurfaceRelease(
     // We failed to receive a checkpoint notification, so we are releasing these
     // surfaces blind. Let's wait until the next epoch to complete releasing.
     for (const auto& pair : aPairs) {
-      mLateInit->mAsyncImageManager->HoldExternalImage(mPipelineId, mWrEpoch,
-                                                       pair.id);
+      mLateInit->mAsyncImageManager->HoldExternalImage(
+          mPipelineId, mPipelineGeneration, mWrEpoch, pair.id);
     }
     return;
   }
@@ -1303,7 +1450,7 @@ void WebRenderBridgeParent::SetAPZSampleTime() {
 
 bool WebRenderBridgeParent::SetDisplayList(
     const LayoutDeviceRect& aRect, ipc::ByteBuf&& aDLItems,
-    ipc::ByteBuf&& aSpatialTreeDL,
+    ipc::ByteBuf&& aSpatialTreeDL, ipc::ByteBuf&& aInternerDelta,
     const wr::BuiltDisplayListDescriptor& aDLDesc,
     const nsTArray<OpUpdateResource>& aResourceUpdates,
     const nsTArray<RefCountedShmem>& aSmallShmems,
@@ -1315,6 +1462,7 @@ bool WebRenderBridgeParent::SetDisplayList(
 
   wr::Vec<uint8_t> dlItems(std::move(aDLItems));
   wr::Vec<uint8_t> dlSpatialTreeData(std::move(aSpatialTreeDL));
+  wr::Vec<uint8_t> dlInternerDelta(std::move(aInternerDelta));
 
   if (IsRootWebRenderBridgeParent()) {
     LayoutDeviceIntSize widgetSize = mWidget->GetClientSize();
@@ -1328,8 +1476,11 @@ bool WebRenderBridgeParent::SetDisplayList(
     pipelineId = gfx::GetTemporaryWebRenderPipelineId(pipelineId);
   }
 
+  if (StaticPrefs::gfx_webrender_enforce_embed_policy_AtStartup()) {
+    aTxn.SetEmbedPolicy(pipelineId, ComputeEmbedPolicy());
+  }
   aTxn.SetDisplayList(aWrEpoch, mLateInit->mIdNamespace, pipelineId, aDLDesc,
-                      dlItems, dlSpatialTreeData);
+                      dlItems, dlSpatialTreeData, dlInternerDelta);
 
   if (aRenderOffscreen) {
     aTxn.RenderOffscreen(pipelineId);
@@ -1339,17 +1490,80 @@ bool WebRenderBridgeParent::SetDisplayList(
   }
 
   if (!IsRootWebRenderBridgeParent() && !aRenderOffscreen) {
-    aTxn.Notify(wr::Checkpoint::SceneBuilt, MakeUnique<SceneBuiltNotification>(
-                                                this, aWrEpoch, aTxnStartTime));
+    aTxn.Notify(wr::Checkpoint::SceneBuilt,
+                std::make_unique<SceneBuiltNotification>(this, aWrEpoch,
+                                                         aTxnStartTime));
   }
 
-  NeedIncreasedMaxDirtyPageModifier();
+  NoteRenderActivity();
 
   mLateInit->mApi->SendTransaction(aTxn);
 
   // We will schedule generating a frame after the scene
   // build is done, so we don't need to do it here.
   return success;
+}
+
+// Clear every referent id that the parent process's own record of the frame
+// tree doesn't confirm as embedded by aOwnLayersId. An unregistered referent
+// is cleared too: it may just be stale, but LayersIds are allocated
+// predictably, so it may also name one that isn't allocated yet.
+static void ClearUnconfirmedReferentIds(WebRenderScrollData& aScrollData,
+                                        LayersId aOwnLayersId) {
+  for (size_t i = 0; i < aScrollData.GetLayerCount(); i++) {
+    WebRenderLayerScrollData* layer = aScrollData.GetLayerData(i);
+    Maybe<LayersId> referent = layer->GetReferentId();
+    if (!referent) {
+      continue;
+    }
+    LayersId embedder;
+    bool found = CompositorBridgeParent::CallWithLayerTreeState(
+        *referent, [&](CompositorBridgeParent::LayerTreeState& aState) {
+          embedder = aState.mEmbedderLayersId;
+        });
+    if (!found || embedder != aOwnLayersId) {
+      layer->ClearReferentId();
+    }
+  }
+}
+
+// Edit out of the incoming scroll data anything the parent process can tell is
+// wrong, so that what's left is safe to use even if the sender is compromised.
+// A root WebRenderBridgeParent has nothing to check: its transactions come
+// from the parent process, and its referents can legitimately be unregistered
+// while layer trees re-register after a GPU process restart.
+void WebRenderBridgeParent::SanitizeScrollData(
+    WebRenderScrollData& aScrollData) {
+  if (IsRootWebRenderBridgeParent()) {
+    return;
+  }
+  ClearUnconfirmedReferentIds(aScrollData, GetLayersId());
+}
+
+Maybe<nsTArray<uint32_t>> WebRenderBridgeParent::ComputeEmbedPolicy() const {
+  if (IsRootWebRenderBridgeParent()) {
+    return Nothing();
+  }
+  nsTArray<uint32_t> namespaces;
+  if (mCompositorBridge) {
+    namespaces.AppendElement(mCompositorBridge->GetNamespace());
+  }
+  CompositorBridgeParent::CollectEmbeddedChildNamespaces(GetLayersId(),
+                                                         namespaces);
+  return Some(std::move(namespaces));
+}
+
+void WebRenderBridgeParent::RefreshEmbedPolicy() {
+  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  // Before initialization no display list was sent, and the first one carries
+  // the policy.
+  if (mDestroyed || !mLateInit || IsRootWebRenderBridgeParent()) {
+    return;
+  }
+  wr::TransactionBuilder txn(mLateInit->mApi);
+  txn.SetLowPriority(true);
+  txn.SetEmbedPolicy(mPipelineId, ComputeEmbedPolicy());
+  mLateInit->mApi->SendTransaction(txn);
 }
 
 bool WebRenderBridgeParent::ProcessDisplayListData(
@@ -1360,13 +1574,18 @@ bool WebRenderBridgeParent::ProcessDisplayListData(
                              mRemoteTextureTxnScheduler, mFwdTransactionId);
   Maybe<wr::AutoTransactionSender> sender;
 
-  if (aDisplayList.mScrollData && !aDisplayList.mScrollData->Validate()) {
-    // If the scroll data is invalid, the entire transaction needs to be dropped
-    // because the scroll data and the display list cross-reference each other.
-    MOZ_ASSERT(
-        false,
-        "Content sent malformed scroll data (or validation check has a bug)");
-    aValidTransaction = false;
+  if (aDisplayList.mScrollData) {
+    if (!aDisplayList.mScrollData->ValidateShape()) {
+      // If the scroll data is malformed, the entire transaction needs to be
+      // dropped because the scroll data and the display list cross-reference
+      // each other.
+      MOZ_ASSERT(false,
+                 "Content sent malformed scroll data (or validation check "
+                 "has a bug)");
+      aValidTransaction = false;
+    } else {
+      SanitizeScrollData(*aDisplayList.mScrollData);
+    }
   }
 
   if (!aValidTransaction) {
@@ -1389,10 +1608,12 @@ bool WebRenderBridgeParent::ProcessDisplayListData(
   success =
       ProcessWebRenderParentCommands(aDisplayList.mCommands, txn) && success;
 
-  if (aDisplayList.mDLItems && aDisplayList.mDLSpatialTree) {
+  if (aDisplayList.mDLItems && aDisplayList.mDLSpatialTree &&
+      aDisplayList.mDLInternerDelta) {
     success = SetDisplayList(
                   aDisplayList.mRect, std::move(aDisplayList.mDLItems.ref()),
                   std::move(aDisplayList.mDLSpatialTree.ref()),
+                  std::move(aDisplayList.mDLInternerDelta.ref()),
                   aDisplayList.mDLDesc, aDisplayList.mResourceUpdates,
                   aDisplayList.mSmallShmems, aDisplayList.mLargeShmems,
                   aTxnStartTime, txn, aWrEpoch, aVsyncId, aRenderOffscreen) &&
@@ -1518,7 +1739,7 @@ bool WebRenderBridgeParent::ProcessEmptyTransactionUpdates(
     // There are resource updates, then we update Epoch of transaction.
     txn.UpdateEpoch(mPipelineId, mWrEpoch);
     *aScheduleComposite = true;
-    NeedIncreasedMaxDirtyPageModifier();
+    NoteRenderActivity();
   } else {
     // If TransactionBuilder does not have resource updates nor display list,
     // ScheduleGenerateFrame is not triggered via SceneBuilder and there is no
@@ -1527,7 +1748,9 @@ bool WebRenderBridgeParent::ProcessEmptyTransactionUpdates(
     RollbackWrEpoch();
   }
 
-  if (!txn.IsEmpty()) {
+  // Async image ops queued for this transaction must be sent with it, rather
+  // than being picked up by a later one.
+  if (!txn.IsEmpty() || mLateInit->mApi->HasPendingAsyncImageWork()) {
     mLateInit->mApi->SendTransaction(txn);
   }
 
@@ -1659,7 +1882,7 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvParentCommands(
   wr::TransactionBuilder txn(mLateInit->mApi);
   txn.SetLowPriority(!IsRootWebRenderBridgeParent());
   bool success = ProcessWebRenderParentCommands(aCommands, txn);
-  NeedIncreasedMaxDirtyPageModifier();
+  NoteRenderActivity();
   mLateInit->mApi->SendTransaction(txn);
 
   if (!success) {
@@ -1798,7 +2021,7 @@ bool WebRenderBridgeParent::ProcessWebRenderParentCommands(
 }
 
 void WebRenderBridgeParent::FlushSceneBuilds() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
   // Since we are sending transactions through the scene builder thread, we need
   // to block until all the inflight transactions have been processed. This
@@ -1822,7 +2045,7 @@ void WebRenderBridgeParent::FlushSceneBuilds() {
 }
 
 void WebRenderBridgeParent::FlushFrameGeneration(wr::RenderReasons aReasons) {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   MOZ_ASSERT(IsRootWebRenderBridgeParent());  // This function is only useful on
                                               // the root WRBP
 
@@ -1838,7 +2061,7 @@ void WebRenderBridgeParent::FlushFrameGeneration(wr::RenderReasons aReasons) {
 }
 
 void WebRenderBridgeParent::FlushFramePresentation() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
   // This sends a message to the render backend thread to send a message
   // to the renderer thread, and waits for that message to be processed. So
@@ -1912,6 +2135,8 @@ void WebRenderBridgeParent::UpdateParameters() {
     mLateInit->mApi->SetBatchingLookback(count);
     mLateInit->mApi->SetInt(wr::IntParameter::BatchedUploadThreshold,
                             gfxVars::WebRenderBatchedUploadThreshold());
+    mLateInit->mApi->SetInt(wr::IntParameter::PathAaSamples,
+                            gfxVars::WebRenderPathAaSamples());
     float slow_cpu_frame = gfxVars::WebRenderSlowCpuFrameThreshold();
     mLateInit->mApi->SetFloat(wr::FloatParameter::SlowCpuFrameThreshold,
                               slow_cpu_frame);
@@ -2063,6 +2288,13 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvGetSnapshot(
     return IPC_FAIL_NO_REASON(this);
   }
 
+  // Snapshots must include async remote texture frames that are not ready yet,
+  // which would otherwise only be shown by a later composite. Applying them
+  // may update the scene, so do so before flushing the scene builds.
+  if (mLateInit->mAsyncImageManager->WaitForPendingRemoteTextures()) {
+    FlushFrameGeneration(wr::RenderReasons::SNAPSHOT);
+  }
+
   FlushSceneBuilds();
   FlushFrameGeneration(wr::RenderReasons::SNAPSHOT);
   mLateInit->mApi->Readback(start, size, bufferTexture->GetFormat(),
@@ -2100,7 +2332,7 @@ void WebRenderBridgeParent::AddPipelineIdForCompositable(
       break;
     case CompositableHandleOwner::ImageBridge: {
       RefPtr<ImageBridgeParent> imageBridge =
-          ImageBridgeParent::GetInstance(OtherPid());
+          ImageBridgeParent::GetInstance(OtherChildID());
       if (!imageBridge) {
         return;
       }
@@ -2118,6 +2350,17 @@ void WebRenderBridgeParent::AddPipelineIdForCompositable(
   if (!wrHost) {
     gfxCriticalNote
         << "Incompatible CompositableHost at WebRenderBridgeParent.";
+    return;
+  }
+
+  // The AsyncImagePipelineManager is shared by every bridge composited into
+  // this window, including the window's root pipeline. A pipeline id must not
+  // collide with one that is already registered there, possibly by another
+  // bridge. Pipeline ids are never legitimately reused, so reject collisions
+  // outright.
+  if (mLateInit->mAsyncImageManager->HasPipeline(aPipelineId)) {
+    gfxCriticalNote << "Content attempted AddPipelineIdForCompositable with "
+                       "pipelineId already registered";
     return;
   }
 
@@ -2170,8 +2413,8 @@ void WebRenderBridgeParent::DeleteImage(const ImageKey& aKey,
 
   auto it = mSharedSurfaceIds.find(wr::AsUint64(aKey));
   if (it != mSharedSurfaceIds.end()) {
-    mLateInit->mAsyncImageManager->HoldExternalImage(mPipelineId, mWrEpoch,
-                                                     it->second);
+    mLateInit->mAsyncImageManager->HoldExternalImage(
+        mPipelineId, mPipelineGeneration, mWrEpoch, it->second);
     mSharedSurfaceIds.erase(it);
   }
 
@@ -2192,8 +2435,8 @@ void WebRenderBridgeParent::ReleaseTextureOfImage(const wr::ImageKey& aKey) {
     wrTexture = (*it).second->AsWebRenderTextureHost();
   }
   if (wrTexture) {
-    mLateInit->mAsyncImageManager->HoldExternalImage(mPipelineId, mWrEpoch,
-                                                     wrTexture);
+    mLateInit->mAsyncImageManager->HoldExternalImage(
+        mPipelineId, mPipelineGeneration, mWrEpoch, wrTexture);
   }
   mTextureHosts.erase(id);
 }
@@ -2205,7 +2448,7 @@ void WebRenderBridgeParent::MaybeNotifyOfLayers(
   }
 
   aBuilder.Notify(wr::Checkpoint::SceneBuilt,
-                  MakeUnique<ScheduleObserveLayersUpdate>(
+                  std::make_unique<ScheduleObserveLayersUpdate>(
                       mCompositorBridge, GetLayersId(), aWillHaveLayers));
   mLastNotifiedHasLayers = aWillHaveLayers;
 }
@@ -2255,6 +2498,9 @@ wr::Epoch WebRenderBridgeParent::UpdateWebRender(
   // Update id name space to identify obsoleted keys.
   // Since usage of invalid keys could cause crash in webrender.
   mLateInit->mIdNamespace = aApi->GetNamespace();
+  SharedSurfacesParent::AddIdNamespace(
+      mLateInit->mIdNamespace,
+      mCompositorBridge->GetCompositorManager()->GetNamespace());
   // XXX Remove it when webrender supports sharing/moving Keys between different
   // webrender instances.
   // XXX It requests client to update/reallocate webrender related resources,
@@ -2276,7 +2522,7 @@ wr::Epoch WebRenderBridgeParent::UpdateWebRender(
   mLateInit->mAsyncImageManager = aImageMgr;
 
   // Register pipeline to updated AsyncImageManager.
-  mLateInit->mAsyncImageManager->AddPipeline(mPipelineId, this);
+  RegisterPipeline();
 
   LOG("WebRenderBridgeParent::UpdateWebRender() PipelineId %" PRIx64
       " Id %" PRIx64 " root %d",
@@ -2340,6 +2586,9 @@ void WebRenderBridgeParent::ScheduleForcedGenerateFrame(
 }
 
 mozilla::ipc::IPCResult WebRenderBridgeParent::RecvCapture() {
+  if (!IsRootWebRenderBridgeParent()) {
+    return IPC_FAIL(this, "Capture is only allowed on the root bridge");
+  }
   if (EnsureInitialized()) {
     mLateInit->mApi->Capture();
   }
@@ -2348,6 +2597,10 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvCapture() {
 
 mozilla::ipc::IPCResult WebRenderBridgeParent::RecvStartCaptureSequence(
     const uint32_t& aFlags) {
+  if (!IsRootWebRenderBridgeParent()) {
+    return IPC_FAIL(this,
+                    "StartCaptureSequence is only allowed on the root bridge");
+  }
   if (EnsureInitialized()) {
     mLateInit->mApi->StartCaptureSequence(aFlags);
   }
@@ -2355,6 +2608,10 @@ mozilla::ipc::IPCResult WebRenderBridgeParent::RecvStartCaptureSequence(
 }
 
 mozilla::ipc::IPCResult WebRenderBridgeParent::RecvStopCaptureSequence() {
+  if (!IsRootWebRenderBridgeParent()) {
+    return IPC_FAIL(this,
+                    "StopCaptureSequence is only allowed on the root bridge");
+  }
   if (EnsureInitialized()) {
     mLateInit->mApi->StopCaptureSequence();
   }
@@ -2721,7 +2978,7 @@ void WebRenderBridgeParent::MaybeGenerateFrame(VsyncId aId,
   wr::RenderThread::Get()->IncPendingFrameCount(mLateInit->mApi->GetId(), aId,
                                                 start);
 
-  NeedIncreasedMaxDirtyPageModifier();
+  NoteRenderActivity();
 
   mLateInit->mApi->SendTransaction(fastTxn);
 
@@ -3037,19 +3294,20 @@ void WebRenderBridgeParent::ClearResources() {
     WebRenderTextureHost* wrTexture = entry.second->AsWebRenderTextureHost();
     MOZ_ASSERT(wrTexture);
     if (wrTexture) {
-      mLateInit->mAsyncImageManager->HoldExternalImage(mPipelineId, wrEpoch,
-                                                       wrTexture);
+      mLateInit->mAsyncImageManager->HoldExternalImage(
+          mPipelineId, mPipelineGeneration, wrEpoch, wrTexture);
     }
   }
   mTextureHosts.clear();
 
   for (const auto& entry : mSharedSurfaceIds) {
-    mLateInit->mAsyncImageManager->HoldExternalImage(mPipelineId, mWrEpoch,
-                                                     entry.second);
+    mLateInit->mAsyncImageManager->HoldExternalImage(
+        mPipelineId, mPipelineGeneration, mWrEpoch, entry.second);
   }
   mSharedSurfaceIds.clear();
 
-  mLateInit->mAsyncImageManager->RemovePipeline(mPipelineId, wrEpoch);
+  mLateInit->mAsyncImageManager->RemovePipeline(mPipelineId,
+                                                mPipelineGeneration, wrEpoch);
 
   wr::TransactionBuilder txn(mLateInit->mApi);
   txn.SetLowPriority(true);
@@ -3109,9 +3367,7 @@ void WebRenderBridgeParent::NotifyNotUsed(PTextureParent* aTexture,
   MOZ_ASSERT_UNREACHABLE("unexpected to be called");
 }
 
-base::ProcessId WebRenderBridgeParent::GetChildProcessId() {
-  return OtherPid();
-}
+GeckoChildID WebRenderBridgeParent::GetChildID() { return OtherChildID(); }
 
 dom::ContentParentId WebRenderBridgeParent::GetContentId() {
   MOZ_ASSERT(mCompositorBridge);
@@ -3119,7 +3375,7 @@ dom::ContentParentId WebRenderBridgeParent::GetContentId() {
 }
 
 bool WebRenderBridgeParent::IsSameProcess() const {
-  return OtherPid() == base::GetCurrentProcId();
+  return OtherChildID() == XRE_GetChildID();
 }
 
 mozilla::ipc::IPCResult WebRenderBridgeParent::RecvNewCompositable(
@@ -3162,10 +3418,27 @@ TextureFactoryIdentifier WebRenderBridgeParent::GetTextureFactoryIdentifier() {
   return ident;
 }
 
+Maybe<TextureFactoryIdentifier>
+WebRenderBridgeParent::MaybeGetTextureFactoryIdentifier() {
+  if (mDestroyed || mLateInit.isNothing() || !mLateInit->mApi) {
+    return Nothing();
+  }
+  return Some(GetTextureFactoryIdentifier());
+}
+
 wr::Epoch WebRenderBridgeParent::GetNextWrEpoch() {
   MOZ_RELEASE_ASSERT(mWrEpoch.mHandle != UINT32_MAX);
   mWrEpoch.mHandle++;
   return mWrEpoch;
+}
+
+void WebRenderBridgeParent::RegisterPipeline() {
+  auto registration =
+      mLateInit->mAsyncImageManager->AddPipeline(mPipelineId, this);
+  mPipelineGeneration = registration.mGeneration;
+  if (mWrEpoch.mHandle < registration.mMinEpoch.mHandle) {
+    mWrEpoch = registration.mMinEpoch;
+  }
 }
 
 void WebRenderBridgeParent::RollbackWrEpoch() {
@@ -3204,7 +3477,7 @@ WebRenderBridgeParent::GetWebRenderBridgeParentRef() {
 WebRenderBridgeParentRef::WebRenderBridgeParentRef(
     WebRenderBridgeParent* aWebRenderBridge)
     : mWebRenderBridge(aWebRenderBridge) {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   MOZ_ASSERT(mWebRenderBridge);
 }
 
@@ -3213,12 +3486,12 @@ RefPtr<WebRenderBridgeParent> WebRenderBridgeParentRef::WrBridge() {
 }
 
 void WebRenderBridgeParentRef::Clear() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   mWebRenderBridge = nullptr;
 }
 
 WebRenderBridgeParentRef::~WebRenderBridgeParentRef() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   MOZ_ASSERT(!mWebRenderBridge);
 }
 

@@ -31,6 +31,10 @@ if (is_ios) {
   import("//chromium/build/config/ios/rules.gni")
 }
 
+if (is_android) {
+  import("//third_party/jni_zero/jni_zero.gni")
+}
+
 if (is_mac) {
   import("//chromium/build/config/mac/rules.gni")
 }
@@ -93,8 +97,8 @@ declare_args() {
 
   # Setting this to false will require the API user to pass in their own
   # SSLCertificateVerifier to verify the certificates presented from a
-  # TLS-TURN server. In return disabling this saves around 100kb in the binary.
-  rtc_builtin_ssl_root_certificates = true
+  # TLS-TURN server.
+  rtc_builtin_ssl_root_certificates = !build_with_chromium
 
   # Disable this to avoid building the Opus audio codec.
   rtc_include_opus = true
@@ -108,7 +112,7 @@ declare_args() {
 
   # Used to specify an external Jsoncpp include path when not compiling the
   # library that comes with WebRTC (i.e. rtc_build_json == 0).
-  rtc_jsoncpp_root = "//third_party/jsoncpp/source/include"
+  rtc_jsoncpp_root = "//third_party/jsoncpp/src/include"
 
   # Used to specify an external OpenSSL include path when not compiling the
   # library that comes with WebRTC (i.e. rtc_build_ssl == 0).
@@ -301,6 +305,11 @@ declare_args() {
   # Disabled when building with Chromium or Mozilla.
   rtc_include_tests = !build_with_chromium && !build_with_mozilla
 
+  # Set this to false to skip generating standalone <target>_bin executables for
+  # each rtc_cc_test target in addition to linking them into their
+  # rtc_test_suite.
+  rtc_build_cc_test_bins = true
+
   # Set this to false to skip building code that also requires X11 extensions
   # such as Xdamage, Xfixes.
   rtc_use_x11_extensions = rtc_use_x11
@@ -331,6 +340,20 @@ declare_args() {
 
   # Enable gRPC used for negotiation in multiprocess tests
   rtc_enable_grpc = rtc_enable_protobuf && (is_linux || is_mac)
+
+  # Enables writing perf results as Catapult HistogramSet protos, the format
+  # uploaded to the Chrome Perf Dashboard. When false, perf results are only
+  # printed to stdout and ChromePerfDashboardMetricsExporter::Export() fails.
+  rtc_use_catapult_histograms = rtc_enable_protobuf
+
+  # Enable the Rust port of OpenH264 (`//third_party/openh264rs`) alongside
+  # Cisco's C++ OpenH264 encoder in Chromium builds.
+  if (build_with_chromium) {
+    rtc_use_rust_openh264 = media_use_rust_openh264 && rtc_use_h264 &&
+                            rtc_rust && !rtc_system_openh264
+  } else {
+    rtc_use_rust_openh264 = false
+  }
 }
 
 # Enable liboam only on non-mozilla builds.
@@ -396,14 +419,20 @@ rtc_add_configs = rtc_common_configs
 rtc_prod_configs = [ webrtc_root + ":rtc_prod_config" ]
 rtc_library_impl_config = [ webrtc_root + ":library_impl_config" ]
 
-set_defaults("rtc_test") {
+set_defaults("_rtc_test") {
   configs = rtc_add_configs
   public_deps = rtc_common_public_deps  # no-presubmit-check TODO(webrtc:8603)
   suppressed_configs = []
 }
 
+set_defaults("rtc_xctest") {
+  configs = rtc_add_configs
+  suppressed_configs = []
+}
+
 set_defaults("rtc_cc_test") {
   configs = rtc_add_configs
+  suppressed_configs = []
 }
 
 set_defaults("rtc_library") {
@@ -499,20 +528,17 @@ absl_define_config = "//libwebrtc/third_party/abseil-cpp:absl_define_config"
 # targets that are testonly.
 absl_flags_config = webrtc_root + ":absl_flags_configs"
 
-# WebRTC wrapper of Chromium's test() template. This template just adds some
-# WebRTC only configuration in order to avoid to duplicate it for every WebRTC
-# target.
-# The parameter `is_xctest` is different from the one in the Chromium's test()
-# template (and it is not forwarded to it). In rtc_test(), the argument
-# `is_xctest` is used to avoid to take dependencies that are not needed
-# in case the test is a real XCTest (using the XCTest framework).
-template("rtc_test") {
+# WebRTC wrapper of Chromium's test() template, which adds the WebRTC specific
+# configuration. It is private to this file (GN doesn't import templates whose
+# name starts with an underscore) and only used by rtc_cc_test and
+# rtc_test_suite: test binaries must be defined with these templates, or with
+# rtc_xctest() for iOS tests using the XCTest framework.
+template("_rtc_test") {
   test(target_name) {
     forward_variables_from(invoker,
                            "*",
                            [
                              "configs",
-                             "is_xctest",
                              "public_configs",
                              "suppressed_configs",
                              "visibility",
@@ -550,25 +576,18 @@ template("rtc_test") {
         "//chromium/build/android/gtest_apk:native_test_instrumentation_test_runner_java",
         webrtc_root + "sdk/android:native_test_jni_onload",
         webrtc_root + "sdk/android:base_java",
+        webrtc_root + "sdk/android:native_unittests_java",
         webrtc_root + "test:native_test_java",
         webrtc_root + "test:native_test_support",
         "//third_party/jni_zero:jni_zero_java",
       ]
     }
 
-    if (defined(invoker.is_xctest) && invoker.is_xctest) {
-      # XCTest bundles are launched by the XCTest harness and provide their own
-      # UIApplicationMain entry point.
-      deps += [ webrtc_root + "test:test_main_xctest" ]
-    } else {
-      deps += [ webrtc_root + "test:test_main" ]
-    }
+    deps += [ webrtc_root + "test:test_main" ]
 
-    # Build //test:google_test_runner_objc when the test is not a real XCTest.
+    # On iOS, GoogleTest tests are run by //test:google_test_runner_objc.
     if (is_ios && rtc_include_tests) {
-      if (!defined(invoker.is_xctest) || !invoker.is_xctest) {
-        xctest_module_target = "//test:google_test_runner_objc"
-      }
+      xctest_module_target = "//test:google_test_runner_objc"
     }
 
     assert(
@@ -588,16 +607,37 @@ template("rtc_test") {
         deps += [ "//third_party/abseil-cpp:absl" ]
       }
     }
+  }
+}
 
-    # TODO(crbug.com/webrtc/13556): Adding the .app folder in the runtime_deps
-    # shoulnd't be necessary. this code should be removed and the same solution
-    # as Chromium should be used.
-    if (is_ios) {
-      if (!defined(invoker.data)) {
-        data = []
-      }
-      data += [ "${root_out_dir}/${target_name}.app" ]
+# WebRTC wrapper of Chromium's test() template for iOS tests written with the
+# XCTest framework (XCTestCase) instead of GoogleTest. They are launched by the
+# XCTest harness, so they depend on //test:test_main_xctest, which provides the
+# UIApplicationMain entry point, instead of //test:test_main.
+template("rtc_xctest") {
+  assert(is_ios, "rtc_xctest() is only supported on iOS.")
+
+  test(target_name) {
+    forward_variables_from(invoker,
+                           "*",
+                           [
+                             "configs",
+                             "public_configs",
+                             "suppressed_configs",
+                           ])
+    configs += invoker.configs
+    configs -= rtc_remove_configs
+    configs -= invoker.suppressed_configs
+    public_configs = [
+      rtc_common_inherited_config,
+      absl_include_config,
+      absl_define_config,
+      absl_flags_config,
+    ]
+    if (defined(invoker.public_configs)) {
+      public_configs += invoker.public_configs
     }
+    deps += [ webrtc_root + "test:test_main_xctest" ]
   }
 }
 
@@ -1092,7 +1132,13 @@ template("rtc_executable") {
 }
 
 template("rtc_shared_library") {
-  shared_library(target_name) {
+  if (is_android) {
+    target_type = "shared_library_with_jni"
+  } else {
+    target_type = "shared_library"
+  }
+
+  target(target_type, target_name) {
     forward_variables_from(invoker,
                            "*",
                            [
@@ -1333,6 +1379,7 @@ if (is_mac || is_ios) {
 
     if (is_mac) {
       headers_dir = "Versions/A/Headers"
+
       copy("copy_umbrella_header_$this_target_name") {
         sources = [ umbrella_header_path ]
         outputs = [
@@ -1375,6 +1422,14 @@ if (is_android && !build_with_mozilla) {
                                "suppressed_configs",
                                "visibility",
                              ])
+      if (defined(invoker.shared_libraries)) {
+        if (!defined(srcjar_deps)) {
+          srcjar_deps = []
+        }
+        foreach(_dep, invoker.shared_libraries) {
+          srcjar_deps += [ "${_dep}__jni_registration" ]
+        }
+      }
     }
   }
 
@@ -1397,9 +1452,10 @@ if (is_android && !build_with_mozilla) {
 #
 # This template generates:
 # 1. A static library containing the test sources.
-# 2. An executable to run the test locally.
-# 3. A verification step to ensure the test is included in at least one
-#    `rtc_test_suite` (when not building with Chromium).
+# 2. Optionally (when `rtc_build_cc_test_bins = true`), an executable to run
+#    the test locally.
+# 3. Metadata to ensure the test is included in at least one `rtc_test_suite`
+#    (when not building with Chromium).
 #
 # Arguments:
 #   sources: List of source files.
@@ -1413,8 +1469,6 @@ template("rtc_cc_test") {
     forward_variables_from(invoker,
                            "*",
                            [
-                             "public_configs",
-                             "suppressed_configs",
                              "deps",
                              "visibility",
                            ])
@@ -1438,21 +1492,24 @@ template("rtc_cc_test") {
     }
   }
 
-  _path_from_webrtc_root = rebase_path(".", webrtc_root)
-  if (_path_from_webrtc_root == ".") {
-    _binary_name = "${target_name}_bin"
-  } else {
-    _binary_name = string_replace(_path_from_webrtc_root, "/", "_") + "_" +
-                   target_name + "_bin"
-  }
-  rtc_test("${target_name}_bin") {
-    testonly = true
+  if (rtc_build_cc_test_bins) {
+    _path_from_webrtc_root = rebase_path(".", webrtc_root)
+    if (_path_from_webrtc_root == ".") {
+      _binary_name = "${target_name}_bin"
+    } else {
+      _binary_name = string_replace(_path_from_webrtc_root, "/", "_") + "_" +
+                     target_name + "_bin"
+    }
 
-    # Output into the target's directory.
-    output_name = _binary_name
-    deps = [ ":${_lib_target_name}" ]
-    if (defined(invoker.data_deps)) {
-      data_deps = invoker.data_deps
+    _rtc_test("${target_name}_bin") {
+      testonly = true
+
+      # Output into the target's directory.
+      output_name = _binary_name
+      deps = [ ":${_lib_target_name}" ]
+      if (defined(invoker.data_deps)) {
+        data_deps = invoker.data_deps
+      }
     }
   }
 }
@@ -1466,7 +1523,6 @@ template("rtc_cc_test") {
 #
 # Arguments:
 #   tests: List of rtc_cc_test targets to include in this suite.
-#   deps: Additional dependencies (e.g. groups of tests).
 template("rtc_test_suite") {
   if (defined(invoker.testonly)) {
     testonly = invoker.testonly
@@ -1524,7 +1580,7 @@ template("rtc_test_suite") {
 
   assert(!defined(invoker.deps), "rtc_test_suite does not allow deps")
 
-  rtc_test(_suite_name) {
+  _rtc_test(_suite_name) {
     testonly = true
     deps = invoker.tests
     deps += [ ":${_suite_name}_verify_metadata" ]
@@ -1542,6 +1598,7 @@ template("rtc_rust_library") {
   assert(
       !defined(invoker.cxx_bindings),
       "cxx_bindings are not allowed in rtc_rust_library. Use rtc_rust_cxx_bridge instead.")
+
   rust_static_library(target_name) {
     forward_variables_from(invoker,
                            "*",
@@ -1570,6 +1627,7 @@ template("rtc_rust_unittest") {
     assert(
         !defined(invoker.crate_name),
         "Custom crate_name is not allowed in WebRTC. Use webrtc::import! instead.")
+
     rust_unit_test(target_name) {
       forward_variables_from(invoker,
                              "*",
@@ -1663,7 +1721,7 @@ template("rtc_rust_cxx_bridge") {
 
 # Defines a suite of Rust unit tests.
 template("rtc_rust_test_suite") {
-  if (can_build_rust_unit_tests) {
+  if (rtc_rust && can_build_rust_unit_tests) {
     rust_unit_tests_group(target_name) {
       forward_variables_from(invoker, "*")
     }

@@ -1,8 +1,8 @@
 use alloc::{format, string::String, vec::Vec};
 
 use glow::HasContext;
-use parking_lot::{Mutex, RwLock};
 use wasm_bindgen::{JsCast, JsValue};
+use wgpu_sync::{Mutex, RwLock};
 
 use super::TextureFormatDesc;
 
@@ -264,6 +264,7 @@ impl Surface {
         &self,
         _suf_texture: super::Texture,
         context: &AdapterContext,
+        _damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
         let gl = &context.glow_context;
         let swapchain = self.swapchain.read();

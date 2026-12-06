@@ -7,7 +7,6 @@ imply_option("MOZ_SERVICES_HEALTHREPORT", True)
 imply_option("MOZ_SERVICES_SYNC", True)
 imply_option("MOZ_DEDICATED_PROFILES", True)
 imply_option("MOZ_BLOCK_PROFILE_DOWNGRADE", True)
-imply_option("MOZ_NORMANDY", True)
 imply_option("MOZ_PROFILE_MIGRATOR", True)
 
 
@@ -54,6 +53,71 @@ imply_option("MOZ_STUB_INSTALLER", True, when=requires_stub_installer)
 include("../toolkit/moz.configure")
 
 
+@depends("--enable-maintenance-service", when=target_is_windows)
+@imports(_from="mozbuild.nsis", _import="installer_files")
+def nsis_installer_files(maintenance_service):
+    return list(installer_files(maintenance_service=bool(maintenance_service)))
+
+
+set_config("NSIS_INSTALLER_FILES", nsis_installer_files)
+
+
+@depends("MOZ_STUB_INSTALLER", when=target_is_windows)
+@imports(_from="mozbuild.nsis", _import="NSIS_BRANDING_FILES")
+@imports(_from="mozbuild.nsis", _import="NSIS_STUB_BRANDING_FILES")
+def nsis_branding_files(stub_installer):
+    files = list(NSIS_BRANDING_FILES)
+    if stub_installer:
+        files += NSIS_STUB_BRANDING_FILES
+    return files
+
+
+set_config("NSIS_BRANDING_FILES", nsis_branding_files)
+
+
+@depends(target, when=target_is_windows)
+def nsis_sfx_module(target):
+    if target.cpu == "aarch64":
+        return "other-licenses/7zstub/firefox/7zSD.ARM64.sfx"
+    return "other-licenses/7zstub/firefox/7zSD.Win32.sfx"
+
+
+set_config("NSIS_SFX_MODULE", nsis_sfx_module)
+
+
+@depends(
+    milestone.app_version,
+    moz_app_name,
+    moz_app_displayname,
+    "--enable-default-browser-agent",
+    push_notification_helper_flag,
+    when=target_is_windows,
+)
+@imports("shlex")
+def nsis_installer_defines(
+    app_version,
+    app_name,
+    app_displayname,
+    default_browser_agent,
+    push_notification_helper,
+):
+    defines = [
+        f"-DAPP_VERSION={app_version}",
+        f"-DMOZ_APP_NAME={app_name}",
+        f"-DMOZ_TOAST_APP_NAME={app_name.title()}",
+        f"-DMOZ_APP_DISPLAYNAME={app_displayname}",
+    ]
+    if default_browser_agent:
+        defines.append("-DMOZ_DEFAULT_BROWSER_AGENT=1")
+    if push_notification_helper:
+        defines.append("-DMOZ_PUSH_NOTIFICATION_HELPER=1")
+    # Quote each define so values containing spaces remain one argument.
+    return " ".join(shlex.quote(d) for d in defines)
+
+
+set_config("NSIS_INSTALLER_DEFINES", nsis_installer_defines)
+
+
 @depends(
     moz_app_name,
     moz_app_displayname,
@@ -68,11 +132,11 @@ include("../toolkit/moz.configure")
     moz_eme_process_name,
     moz_gpu_process_name,
     moz_pkcs11_process_name,
-    milestone.is_nightly,
     disable_smart_cards,
     target,
     "--enable-default-browser-agent",
     notification_server_flag,
+    push_notification_helper_flag,
     nsis,
     llvm_symbolizer,
     clang_rt_asan_lib_path,
@@ -102,11 +166,11 @@ def package_manifest_defines(
     eme_process_name,
     gpu_process_name,
     pkcs11_process_name,
-    is_nightly,
     no_smart_cards,
     target,
     default_browser_agent,
     notification_server,
+    push_notification_helper,
     makensis,
     llvm_symbolizer,
     clang_rt_asan_lib_path,
@@ -145,7 +209,7 @@ def package_manifest_defines(
         defines.append("-DMOZ_ARTIFACT_BUILDS=1")
     if angle_renderer:
         defines.append("-DMOZ_ANGLE_RENDERER=1")
-    if is_nightly and not no_smart_cards:
+    if not no_smart_cards:
         defines.append(f"-DMOZ_PKCS11_PROCESS_NAME={pkcs11_process_name or ''}")
     if target.os == "Android" or target.kernel in ("WINNT", "Darwin"):
         defines.append("-DMOZ_SHARED_MOZGLUE=1")
@@ -153,6 +217,8 @@ def package_manifest_defines(
         defines.append("-DMOZ_DEFAULT_BROWSER_AGENT=1")
     if notification_server:
         defines.append("-DMOZ_NOTIFICATION_SERVER=1")
+    if push_notification_helper:
+        defines.append("-DMOZ_PUSH_NOTIFICATION_HELPER=1")
     if makensis:
         defines.append("-DHAVE_MAKENSISU=1")
     if llvm_symbolizer:

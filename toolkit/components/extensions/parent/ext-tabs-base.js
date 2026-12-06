@@ -118,10 +118,12 @@ class TabBase {
 
     let wgp = this.browsingContext.currentWindowGlobal;
 
-    let blur =
-      wgp.documentPrincipal.isSystemPrincipal ||
-      (wgp.documentPrincipal.addonId &&
-        wgp.documentPrincipal.addonId !== this.extension.id);
+    let blur = !this.extension.policy.canAccessDocument(
+      wgp,
+      WebExtensionPolicy.ACCESS_WITHOUT_HOST_PERMISSIONS |
+        WebExtensionPolicy.ACCESS_FILE_WITH_OPT_IN |
+        WebExtensionPolicy.ACCESS_OWN_EXTENSION
+    );
 
     if (blur && options?.rect) {
       return options.format === "jpeg" ? GRAY_1PX_JPEG : BLACK_1PX_PNG;
@@ -1480,7 +1482,7 @@ class TabTrackerBase extends EventEmitter {
    *
    * @param {integer} _tabId
    *        The numeric ID of the tab to return.
-   * @param {*} _default
+   * @param {any} _default
    *        The value to return if no tab exists with the given ID.
    *
    * @returns {NativeTab}
@@ -2420,7 +2422,7 @@ class WindowManagerBase {
    *
    * @param {DOMWindow} window
    *        The browser window to convert.
-   * @param {*} args
+   * @param {any} args
    *        Additional arguments to be passed to {@link WindowBase#convert}.
    *
    * @returns {object}

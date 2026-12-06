@@ -12,6 +12,8 @@
 // PeerConnection and the underlying media engine, as well as tests that check
 // the media-related aspects of SDP.
 
+#include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -23,10 +25,12 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/strings/string_view.h"
 #include "api/create_modular_peer_connection_factory.h"
 #include "api/environment/environment.h"
 #include "api/jsep.h"
 #include "api/media_types.h"
+#include "api/payload_type.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtc_error.h"
 #include "api/rtc_event_log/rtc_event_log_factory.h"
@@ -35,6 +39,8 @@
 #include "api/rtp_transceiver_direction.h"
 #include "api/rtp_transceiver_interface.h"
 #include "api/scoped_refptr.h"
+#include "api/test/rtc_error_matchers.h"
+#include "api/video_codecs/sdp_video_format.h"
 #include "media/base/codec.h"
 #include "media/base/fake_media_engine.h"
 #include "media/base/media_channel.h"
@@ -50,19 +56,16 @@
 #include "pc/rtp_transceiver.h"
 #include "pc/session_description.h"
 #include "pc/test/enable_fake_media.h"
+#include "pc/test/full_codec_matrix.h"
 #include "pc/test/mock_peer_connection_observers.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/ref_counted_object.h"
 #include "rtc_base/thread.h"
+#include "rtc_base/virtual_socket_server.h"
 #include "test/create_test_environment.h"
+#include "test/gmock.h"
 #include "test/gtest.h"
 #include "test/run_loop.h"
-#ifdef WEBRTC_ANDROID
-#include "pc/test/android_test_initializer.h"
-#endif
-#include "api/test/rtc_error_matchers.h"
-#include "rtc_base/virtual_socket_server.h"
-#include "test/gmock.h"
 
 namespace webrtc {
 
@@ -70,10 +73,15 @@ using RTCConfiguration = PeerConnectionInterface::RTCConfiguration;
 using RTCOfferAnswerOptions = PeerConnectionInterface::RTCOfferAnswerOptions;
 using ::testing::Bool;
 using ::testing::Combine;
+using ::testing::Contains;
 using ::testing::ElementsAre;
+using ::testing::Field;
 using ::testing::Gt;
 using ::testing::HasSubstr;
 using ::testing::NotNull;
+using ::testing::SizeIs;
+using ::testing::StrCaseEq;
+using ::testing::UnorderedElementsAreArray;
 using ::testing::Values;
 
 RtpTransceiver* RtpTransceiverInternal(
@@ -139,11 +147,7 @@ class PeerConnectionMediaBaseTest : public ::testing::Test {
   explicit PeerConnectionMediaBaseTest(SdpSemantics sdp_semantics)
       : vss_(new VirtualSocketServer()),
         main_(vss_.get()),
-        sdp_semantics_(sdp_semantics) {
-#ifdef WEBRTC_ANDROID
-    InitializeAndroidObjects();
-#endif
-  }
+        sdp_semantics_(sdp_semantics) {}
 
   WrapperPtr CreatePeerConnection() {
     return CreatePeerConnection(RTCConfiguration());
@@ -169,7 +173,6 @@ class PeerConnectionMediaBaseTest : public ::testing::Test {
     PeerConnectionFactoryDependencies factory_dependencies;
 
     factory_dependencies.network_thread = Thread::Current();
-    factory_dependencies.worker_thread = Thread::Current();
     factory_dependencies.signaling_thread = Thread::Current();
     EnableFakeMedia(factory_dependencies, std::move(media_engine));
     factory_dependencies.event_log_factory =
@@ -1625,6 +1628,111 @@ TEST_F(PeerConnectionMediaTestUnifiedPlan,
 }
 
 TEST_F(PeerConnectionMediaTestUnifiedPlan,
+       SetCodecPreferencesAudioRemovingOpusDropsRed) {
+  auto fake_engine = std::make_unique<FakeMediaEngine>();
+  std::vector<Codec> audio_codecs = {
+      CreateAudioCodec(111, kOpusCodecName, 48000, 2),
+      CreateAudioCodec(63, kRedCodecName, 48000, 2),
+      CreateAudioCodec(0, kPcmuCodecName, 8000, 1),
+      CreateAudioCodec(8, kPcmaCodecName, 8000, 1),
+  };
+  audio_codecs[1].params[std::string(kCodecParamNotInNameValueFormat)] =
+      "111/111";
+  fake_engine->SetAudioCodecs(audio_codecs);
+
+  auto caller = CreatePeerConnectionWithAudio(std::move(fake_engine));
+
+  auto transceiver = caller->pc()->GetTransceivers().front();
+  auto caps =
+      caller->pc_factory()->GetRtpSenderCapabilities(MediaType::AUDIO).codecs;
+
+  // Prefer RED, filter opus.
+  std::vector<RtpCodecCapability> preferred;
+  for (const auto& codec : caps) {
+    if (codec.name == kRedCodecName) {
+      preferred.push_back(codec);
+    }
+  }
+  for (const auto& codec : caps) {
+    if (codec.name != kRedCodecName && codec.name != kOpusCodecName) {
+      preferred.push_back(codec);
+    }
+  }
+  EXPECT_THAT(transceiver->SetCodecPreferences(preferred), IsRtcOk());
+
+  auto offer = caller->CreateOffer();
+  const std::vector<Codec>& offered_codecs =
+      offer->description()->contents()[0].media_description()->codecs();
+
+  auto has_codec = [&](absl::string_view name) {
+    return absl::c_any_of(
+        offered_codecs, [&](const Codec& codec) { return codec.name == name; });
+  };
+
+  EXPECT_TRUE(has_codec(kPcmuCodecName));
+  EXPECT_TRUE(has_codec(kPcmaCodecName));
+  // RED was not removed via sCP but depends on opus which was removed
+  // so neither is part of the generated offer.
+  EXPECT_FALSE(has_codec(kOpusCodecName));
+  EXPECT_FALSE(has_codec(kRedCodecName));
+}
+
+TEST_F(PeerConnectionMediaTestUnifiedPlan,
+       SetCodecPreferencesAudioRemovingOpusDropsRedInAnswer) {
+  auto make_engine = [] {
+    auto fake_engine = std::make_unique<FakeMediaEngine>();
+    std::vector<Codec> audio_codecs = {
+        CreateAudioCodec(111, kOpusCodecName, 48000, 2),
+        CreateAudioCodec(63, kRedCodecName, 48000, 2),
+        CreateAudioCodec(0, kPcmuCodecName, 8000, 1),
+        CreateAudioCodec(8, kPcmaCodecName, 8000, 1),
+    };
+    audio_codecs[1].params[std::string(kCodecParamNotInNameValueFormat)] =
+        "111/111";
+    fake_engine->SetAudioCodecs(audio_codecs);
+    return fake_engine;
+  };
+  auto caller = CreatePeerConnectionWithAudio(make_engine());
+  auto callee = CreatePeerConnectionWithAudio(make_engine());
+
+  ASSERT_TRUE(callee->SetRemoteDescription(caller->CreateOfferAndSetAsLocal()));
+
+  auto transceiver = callee->pc()->GetTransceivers().front();
+  auto caps =
+      callee->pc_factory()->GetRtpSenderCapabilities(MediaType::AUDIO).codecs;
+
+  // Prefer RED, filter opus.
+  std::vector<RtpCodecCapability> preferred;
+  for (const auto& codec : caps) {
+    if (codec.name == kRedCodecName) {
+      preferred.push_back(codec);
+    }
+  }
+  for (const auto& codec : caps) {
+    if (codec.name != kRedCodecName && codec.name != kOpusCodecName) {
+      preferred.push_back(codec);
+    }
+  }
+  EXPECT_THAT(transceiver->SetCodecPreferences(preferred), IsRtcOk());
+
+  auto answer = callee->CreateAnswer();
+  const std::vector<Codec>& answer_codecs =
+      answer->description()->contents()[0].media_description()->codecs();
+
+  auto has_codec = [&](absl::string_view name) {
+    return absl::c_any_of(
+        answer_codecs, [&](const Codec& codec) { return codec.name == name; });
+  };
+
+  EXPECT_TRUE(has_codec(kPcmuCodecName));
+  EXPECT_TRUE(has_codec(kPcmaCodecName));
+  // RED was not removed via sCP but depends on opus which was removed
+  // so neither is part of the generated answer.
+  EXPECT_FALSE(has_codec(kOpusCodecName));
+  EXPECT_FALSE(has_codec(kRedCodecName));
+}
+
+TEST_F(PeerConnectionMediaTestUnifiedPlan,
        SetCodecPreferencesVideoRejectsAudioCodec) {
   auto caller = CreatePeerConnectionWithVideo();
 
@@ -2039,6 +2147,59 @@ TEST_F(PeerConnectionMediaTestUnifiedPlan,
       GetFirstVideoContentDescription(reoffer->description())->codecs().size());
 }
 
+// A codec that is sent and received at different levels is listed twice, with
+// entries that only differ in level, when an application passes both its
+// sender and its receiver capabilities to setCodecPreferences(). Both entries
+// match the codec, which must end up in the offer and in the answer once.
+TEST_F(PeerConnectionMediaTestUnifiedPlan,
+       SetCodecPreferencesWithSendAndReceiveLevelsOfCodec) {
+  // H264 Constrained Baseline, sent at level 3.1 and received at level 5.2.
+  Codec h264_send = CreateVideoCodec(100, kH264CodecName);
+  h264_send.SetParam(kH264FmtpProfileLevelId, "42e01f");
+  h264_send.SetParam(kH264FmtpPacketizationMode, "1");
+  Codec h264_recv = h264_send;
+  h264_recv.SetParam(kH264FmtpProfileLevelId, "42e034");
+  const Codec rtx = CreateVideoRtxCodec(101, 100);
+  auto make_engine = [&] {
+    auto engine = std::make_unique<FakeMediaEngine>();
+    engine->SetVideoSendCodecs({h264_send, rtx});
+    engine->SetVideoRecvCodecs({h264_recv, rtx});
+    return engine;
+  };
+  auto caller = CreatePeerConnectionWithVideo(make_engine());
+  auto callee = CreatePeerConnectionWithVideo(make_engine());
+
+  std::vector<RtpCodecCapability> preferences =
+      caller->pc_factory()->GetRtpSenderCapabilities(MediaType::VIDEO).codecs;
+  const std::vector<RtpCodecCapability> receiver_codecs =
+      caller->pc_factory()->GetRtpReceiverCapabilities(MediaType::VIDEO).codecs;
+  preferences.insert(preferences.end(), receiver_codecs.begin(),
+                     receiver_codecs.end());
+  // H264 at level 3.1, RTX, H264 at level 5.2 and RTX.
+  ASSERT_EQ(preferences.size(), 4u);
+  const auto h264_and_rtx =
+      ElementsAre(Field(&Codec::name, StrCaseEq(kH264CodecName)),
+                  Field(&Codec::name, StrCaseEq(kRtxCodecName)));
+
+  EXPECT_THAT(
+      caller->pc()->GetTransceivers()[0]->SetCodecPreferences(preferences),
+      IsRtcOk());
+  std::unique_ptr<SessionDescriptionInterface> offer =
+      caller->CreateOfferAndSetAsLocal();
+  ASSERT_THAT(offer, NotNull());
+  EXPECT_THAT(GetFirstVideoContentDescription(offer->description())->codecs(),
+              h264_and_rtx);
+
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  EXPECT_THAT(
+      callee->pc()->GetTransceivers()[0]->SetCodecPreferences(preferences),
+      IsRtcOk());
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  ASSERT_THAT(answer, NotNull());
+  EXPECT_THAT(GetFirstVideoContentDescription(answer->description())->codecs(),
+              h264_and_rtx);
+}
+
 TEST_F(PeerConnectionMediaTestUnifiedPlan,
        SetCodecPreferencesRecvOnlyCodecOnSendOnlyTransceiver) {
   auto fake_engine = std::make_unique<FakeMediaEngine>();
@@ -2104,6 +2265,572 @@ TEST_F(PeerConnectionMediaTestUnifiedPlan, SetCodecPreferencesVideoNoRtx) {
   EXPECT_EQ(codecs[0].name, "bar");
   EXPECT_EQ(codecs[1].name, kRedCodecName);
 }
+
+// Returns the set of payload types used by all media sections of `description`.
+std::set<int> PayloadTypesIn(const SessionDescriptionInterface* description) {
+  std::set<int> payload_types;
+  for (const ContentInfo& content : description->description()->contents()) {
+    for (const Codec& codec : content.media_description()->codecs()) {
+      payload_types.insert(codec.id.value());
+    }
+  }
+  return payload_types;
+}
+
+// A peer that bundles many media sections and renegotiates repeatedly must
+// keep reusing the payload types it has already assigned. Allocating a new
+// payload type on every negotiation exhausts the 61 dynamic payload types,
+// after which createOffer fails with "All available dynamic PTs have been
+// assigned".
+TEST_F(PeerConnectionMediaTestUnifiedPlan,
+       RepeatedRenegotiationDoesNotExhaustPayloadTypes) {
+  constexpr int kSectionsPerMediaType = 7;
+  constexpr int kNegotiationRounds = 10;
+
+  auto make_engine = [] {
+    auto engine = std::make_unique<FakeMediaEngine>();
+    engine->SetAudioCodecs({CreateAudioCodec(111, kOpusCodecName, 48000, 2),
+                            CreateAudioCodec(103, "isac", 16000, 1),
+                            CreateAudioCodec(0, kPcmuCodecName, 8000, 1)});
+    engine->SetVideoCodecs(
+        {CreateVideoCodec(96, "vp8"), CreateVideoRtxCodec(97, 96),
+         CreateVideoCodec(98, "vp9"), CreateVideoRtxCodec(99, 98),
+         CreateVideoCodec(100, "av1"), CreateVideoRtxCodec(101, 100)});
+    return engine;
+  };
+
+  RTCConfiguration config;
+  config.bundle_policy = PeerConnectionInterface::kBundlePolicyMaxBundle;
+  auto caller = CreatePeerConnection(config, make_engine());
+  auto callee = CreatePeerConnection(config, make_engine());
+  ASSERT_THAT(caller, NotNull());
+  ASSERT_THAT(callee, NotNull());
+
+  for (int i = 0; i < kSectionsPerMediaType; ++i) {
+    caller->AddTransceiver(MediaType::AUDIO);
+    caller->AddTransceiver(MediaType::VIDEO);
+  }
+
+  std::set<int> payload_types_of_first_offer;
+  for (int round = 0; round < kNegotiationRounds; ++round) {
+    ASSERT_TRUE(caller->ExchangeOfferAnswerWith(callee.get()))
+        << "Negotiation round " << round << " failed";
+    std::set<int> payload_types =
+        PayloadTypesIn(caller->pc()->local_description());
+    if (round == 0) {
+      payload_types_of_first_offer = payload_types;
+      ASSERT_FALSE(payload_types_of_first_offer.empty());
+    } else {
+      EXPECT_EQ(payload_types, payload_types_of_first_offer)
+          << "Payload type assignment changed in negotiation round " << round;
+    }
+  }
+}
+
+TEST_F(PeerConnectionMediaTestUnifiedPlan,
+       RepeatedRenegotiationDoesNotExhaustPayloadTypesBalancedBundle) {
+  constexpr int kSectionsPerMediaType = 4;
+  constexpr int kNegotiationRounds = 5;
+
+  auto make_engine = [] {
+    auto engine = std::make_unique<FakeMediaEngine>();
+    engine->SetAudioCodecs({CreateAudioCodec(111, kOpusCodecName, 48000, 2),
+                            CreateAudioCodec(103, "isac", 16000, 1),
+                            CreateAudioCodec(0, kPcmuCodecName, 8000, 1)});
+    engine->SetVideoCodecs(
+        {CreateVideoCodec(96, "vp8"), CreateVideoRtxCodec(97, 96),
+         CreateVideoCodec(98, "vp9"), CreateVideoRtxCodec(99, 98),
+         CreateVideoCodec(100, "av1"), CreateVideoRtxCodec(101, 100)});
+    return engine;
+  };
+
+  RTCConfiguration config;
+  config.bundle_policy = PeerConnectionInterface::kBundlePolicyBalanced;
+  auto caller = CreatePeerConnection(config, make_engine());
+  auto callee = CreatePeerConnection(config, make_engine());
+  ASSERT_THAT(caller, NotNull());
+  ASSERT_THAT(callee, NotNull());
+
+  for (int i = 0; i < kSectionsPerMediaType; ++i) {
+    caller->AddTransceiver(MediaType::AUDIO);
+    caller->AddTransceiver(MediaType::VIDEO);
+  }
+
+  std::set<int> payload_types_of_first_offer;
+  for (int round = 0; round < kNegotiationRounds; ++round) {
+    ASSERT_TRUE(caller->ExchangeOfferAnswerWith(callee.get()))
+        << "Negotiation round " << round << " failed";
+    std::set<int> payload_types =
+        PayloadTypesIn(caller->pc()->local_description());
+    if (round == 0) {
+      payload_types_of_first_offer = payload_types;
+      ASSERT_FALSE(payload_types_of_first_offer.empty());
+    } else {
+      EXPECT_EQ(payload_types, payload_types_of_first_offer)
+          << "Payload type assignment changed in negotiation round " << round;
+    }
+  }
+}
+
+// The codecs of a peer that munges codecs of its own into its offer, as the
+// application in https://issues.webrtc.org/564178627 does. Two of them, VP8
+// and AV1 profile 1, are codecs that the local endpoint has as well; the rest
+// only take up payload types. The payload types that collide with the ones
+// that the payload type picker reserves for audio codecs are moved elsewhere
+// by the picker, so the offer ends up with 45 payload types either way, which
+// leaves 8 of the 61 dynamic payload types free.
+std::vector<Codec> MungedOfferCodecs() {
+  const std::vector<SdpVideoFormat> formats = test::HardwareVideoFormats();
+  std::vector<Codec> codecs = {CreateVideoCodec(96, formats.front()),
+                               CreateVideoCodec(97, formats.back())};
+  for (const auto& [first, last] : {std::pair{35, 63}, std::pair{98, 111}}) {
+    for (int pt = first; pt <= last; ++pt) {
+      codecs.push_back(CreateVideoCodec(pt, "munged" + std::to_string(pt)));
+    }
+  }
+  return codecs;
+}
+
+// Regression test for https://issues.webrtc.org/564178627. An endpoint with
+// hardware codecs supports 14 video formats, each with a retransmission codec
+// of its own, so its codec matrix needs more payload types than the offer of
+// the munging peer has left. The answer therefore only contains the codecs
+// that the application asked for if the codecs that it did not ask for are
+// left without a payload type.
+TEST_F(PeerConnectionMediaTestUnifiedPlan,
+       AnswerWithHardwareCodecMatrixUnderPayloadTypePressure) {
+  auto caller_engine = std::make_unique<FakeMediaEngine>();
+  caller_engine->SetVideoCodecs(MungedOfferCodecs());
+  auto callee_engine = std::make_unique<FakeMediaEngine>();
+  callee_engine->SetVideoCodecs(test::HardwareVideoCodecs());
+
+  auto caller = CreatePeerConnectionWithVideo(std::move(caller_engine));
+  auto callee = CreatePeerConnection(std::move(callee_engine));
+  ASSERT_THAT(caller, NotNull());
+  ASSERT_THAT(callee, NotNull());
+  ASSERT_TRUE(callee->SetRemoteDescription(caller->CreateOfferAndSetAsLocal()));
+
+  auto transceivers = callee->pc()->GetTransceivers();
+  ASSERT_EQ(transceivers.size(), 1u);
+  RtpCapabilities capabilities =
+      callee->pc_factory()->GetRtpReceiverCapabilities(MediaType::VIDEO);
+  std::erase_if(capabilities.codecs, [](const RtpCodecCapability& codec) {
+    return codec.name != "VP8" && codec.name != "AV1" &&
+           codec.name != kRtxCodecName;
+  });
+  ASSERT_TRUE(transceivers[0]->SetCodecPreferences(capabilities.codecs).ok());
+
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  ASSERT_THAT(answer, NotNull());
+  const std::vector<Codec>& codecs =
+      answer->description()->contents()[0].media_description()->codecs();
+  EXPECT_THAT(codecs, Contains(Field(&Codec::name, StrCaseEq("VP8"))));
+  EXPECT_THAT(codecs, Contains(Field(&Codec::name, StrCaseEq("AV1"))));
+}
+
+namespace {
+
+// Returns an H264 codec with packetization-mode=1 and `profile_level_id`.
+Codec CreateH264Codec(PayloadType payload_type,
+                      absl::string_view profile_level_id) {
+  Codec codec = CreateVideoCodec(payload_type, kH264CodecName);
+  codec.SetParam(kH264FmtpProfileLevelId, profile_level_id);
+  codec.SetParam(kH264FmtpPacketizationMode, "1");
+  return codec;
+}
+
+// Returns true if `codec` is the RTX codec of `associated_payload_type`.
+bool IsRtxCodecOf(const Codec& codec, PayloadType associated_payload_type) {
+  int apt;
+  return codec.GetResiliencyType() == Codec::ResiliencyType::kRtx &&
+         codec.GetParam(kCodecParamAssociatedPayloadType, &apt) &&
+         apt == associated_payload_type.value();
+}
+
+// Returns the payload types that the media sections of `description` use for
+// `codec`.
+std::vector<int> CodecPayloadTypes(
+    const SessionDescriptionInterface& description,
+    const Codec& codec) {
+  std::vector<int> payload_types;
+  for (const ContentInfo& content : description.description()->contents()) {
+    for (const Codec& c : content.media_description()->codecs()) {
+      if (c.Matches(codec)) {
+        payload_types.push_back(c.id.value());
+      }
+    }
+  }
+  return payload_types;
+}
+
+// Returns the payload types that the media sections of `description` use for
+// the RTX codec of `associated_payload_type`.
+std::vector<int> RtxPayloadTypes(const SessionDescriptionInterface& description,
+                                 PayloadType associated_payload_type) {
+  std::vector<int> payload_types;
+  for (const ContentInfo& content : description.description()->contents()) {
+    for (const Codec& c : content.media_description()->codecs()) {
+      if (IsRtxCodecOf(c, associated_payload_type)) {
+        payload_types.push_back(c.id.value());
+      }
+    }
+  }
+  return payload_types;
+}
+
+// Matches `count` payload types that are all the same.
+MATCHER_P(AreSamePayloadTypes, count, "") {
+  return arg.size() == static_cast<size_t>(count) &&
+         std::all_of(arg.begin(), arg.end(),
+                     [&](int payload_type) { return payload_type == arg[0]; });
+}
+
+// Leaves only `codec` and its RTX codec in the video sections of `answer`, and
+// sets codec parameter `name` of `codec` to `value`. This maps its payload type
+// to another variant of the offered codec, which SFUs that send all streams of
+// a codec with one payload type can do.
+void AnswerWithOtherCodecVariant(SessionDescriptionInterface& answer,
+                                 const Codec& codec,
+                                 absl::string_view name,
+                                 absl::string_view value) {
+  for (ContentInfo& content : answer.description()->contents()) {
+    if (content.media_description()->type() != MediaType::VIDEO) {
+      continue;
+    }
+    std::vector<Codec> codecs;
+    for (const Codec& c : content.media_description()->codecs()) {
+      if (c.Matches(codec)) {
+        codecs.push_back(c);
+        codecs.back().SetParam(name, value);
+      }
+    }
+    for (const Codec& c : content.media_description()->codecs()) {
+      if (!codecs.empty() && IsRtxCodecOf(c, codecs[0].id)) {
+        codecs.push_back(c);
+      }
+    }
+    content.media_description()->set_codecs(codecs);
+  }
+}
+
+class PeerConnectionMediaCodecVariantTest
+    : public PeerConnectionMediaTestUnifiedPlan,
+      public ::testing::WithParamInterface<
+          PeerConnectionInterface::BundlePolicy> {
+ protected:
+  // Negotiates a recvonly video section, preceded by a recvonly audio section
+  // if `audio_first`, between two endpoints that support `video_codecs`, with
+  // an answer that AnswerWithOtherCodecVariant() edits and that has no BUNDLE
+  // group unless `answer_with_bundle`. Then adds another recvonly video
+  // section and sets `reoffer` to the re-offer, which is also set as the local
+  // description. Records the payload types that the offer used for `codec` and
+  // its RTX codec.
+  void ReofferAfterAnswerWithOtherCodecVariant(
+      const std::vector<Codec>& video_codecs,
+      const Codec& codec,
+      absl::string_view name,
+      absl::string_view value,
+      std::unique_ptr<SessionDescriptionInterface>& reoffer,
+      bool answer_with_bundle = true,
+      bool audio_first = false) {
+    auto make_engine = [&] {
+      auto engine = std::make_unique<FakeMediaEngine>();
+      engine->SetAudioCodecs({CreateAudioCodec(111, kOpusCodecName, 48000, 2)});
+      engine->SetVideoCodecs(video_codecs);
+      return engine;
+    };
+    RTCConfiguration config;
+    config.bundle_policy = GetParam();
+    WrapperPtr caller = CreatePeerConnection(config, make_engine());
+    WrapperPtr callee = CreatePeerConnection(config, make_engine());
+    ASSERT_THAT(caller, NotNull());
+    ASSERT_THAT(callee, NotNull());
+    RtpTransceiverInit init;
+    init.direction = RtpTransceiverDirection::kRecvOnly;
+    if (audio_first) {
+      caller->AddTransceiver(MediaType::AUDIO, init);
+    }
+    caller->AddTransceiver(MediaType::VIDEO, init);
+    std::unique_ptr<SessionDescriptionInterface> offer =
+        caller->CreateOfferAndSetAsLocal();
+    ASSERT_THAT(offer, NotNull());
+    std::vector<int> payload_types = CodecPayloadTypes(*offer, codec);
+    ASSERT_THAT(payload_types, SizeIs(1));
+    offered_payload_type_ = payload_types[0];
+    std::vector<int> rtx_payload_types =
+        RtxPayloadTypes(*offer, offered_payload_type_);
+    ASSERT_THAT(rtx_payload_types, SizeIs(1));
+    offered_rtx_payload_type_ = rtx_payload_types[0];
+    ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+    std::unique_ptr<SessionDescriptionInterface> answer =
+        callee->CreateAnswer();
+    ASSERT_THAT(answer, NotNull());
+    AnswerWithOtherCodecVariant(*answer, codec, name, value);
+    if (!answer_with_bundle) {
+      answer->description()->RemoveGroupByName(GROUP_TYPE_BUNDLE);
+    }
+    ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+    caller->AddTransceiver(MediaType::VIDEO, init);
+    reoffer = caller->CreateOfferAndSetAsLocal();
+    ASSERT_THAT(reoffer, NotNull());
+  }
+
+  int offered_payload_type_ = 0;
+  int offered_rtx_payload_type_ = 0;
+};
+
+// Regression test for https://crbug.com/586047480. The answer maps the payload
+// type of H264 Baseline to H264 Constrained Baseline. A media section that a
+// re-offer adds must still use the payload types that the first media section
+// uses for H264 Baseline and its RTX codec. Otherwise it drops the packets of
+// an SFU that sends all streams of a codec with one payload type.
+TEST_P(PeerConnectionMediaCodecVariantTest,
+       ReofferKeepsPayloadTypeWhenAnswerUsesOtherCodecVariant) {
+  const Codec h264_baseline = CreateH264Codec(102, "42001f");
+  std::unique_ptr<SessionDescriptionInterface> reoffer;
+  ASSERT_NO_FATAL_FAILURE(ReofferAfterAnswerWithOtherCodecVariant(
+      {h264_baseline, CreateVideoRtxCodec(103, 102),
+       CreateH264Codec(108, "42e01f"), CreateVideoRtxCodec(109, 108)},
+      h264_baseline, kH264FmtpProfileLevelId, "42e01f", reoffer));
+  EXPECT_THAT(CodecPayloadTypes(*reoffer, h264_baseline),
+              ElementsAre(offered_payload_type_, offered_payload_type_));
+  EXPECT_THAT(
+      RtxPayloadTypes(*reoffer, offered_payload_type_),
+      ElementsAre(offered_rtx_payload_type_, offered_rtx_payload_type_));
+}
+
+// Same as above, with an answer that maps the payload type of AV1 profile 1 to
+// AV1 profile 0.
+TEST_P(PeerConnectionMediaCodecVariantTest,
+       ReofferKeepsPayloadTypeWhenAnswerUsesOtherAv1Profile) {
+  const Codec av1_profile1 =
+      CreateVideoCodec(47, SdpVideoFormat::AV1Profile1());
+  std::unique_ptr<SessionDescriptionInterface> reoffer;
+  ASSERT_NO_FATAL_FAILURE(ReofferAfterAnswerWithOtherCodecVariant(
+      {CreateVideoCodec(45, SdpVideoFormat::AV1Profile0()),
+       CreateVideoRtxCodec(46, 45), av1_profile1, CreateVideoRtxCodec(48, 47)},
+      av1_profile1, kAv1FmtpProfile, "0", reoffer));
+  EXPECT_THAT(CodecPayloadTypes(*reoffer, av1_profile1),
+              ElementsAre(offered_payload_type_, offered_payload_type_));
+  EXPECT_THAT(
+      RtxPayloadTypes(*reoffer, offered_payload_type_),
+      ElementsAre(offered_rtx_payload_type_, offered_rtx_payload_type_));
+}
+
+// Same as above, with an answer that does not bundle. The re-offer bundles the
+// media sections again, so they must not use different payload types either.
+TEST_P(PeerConnectionMediaCodecVariantTest,
+       ReofferKeepsPayloadTypeWhenAnswerHasNoBundle) {
+  if (GetParam() == PeerConnectionInterface::kBundlePolicyMaxBundle) {
+    GTEST_SKIP() << "With max-bundle, the offer already establishes the group.";
+  }
+  const Codec h264_baseline = CreateH264Codec(102, "42001f");
+  std::unique_ptr<SessionDescriptionInterface> reoffer;
+  ASSERT_NO_FATAL_FAILURE(ReofferAfterAnswerWithOtherCodecVariant(
+      {h264_baseline, CreateVideoRtxCodec(103, 102),
+       CreateH264Codec(108, "42e01f"), CreateVideoRtxCodec(109, 108)},
+      h264_baseline, kH264FmtpProfileLevelId, "42e01f", reoffer,
+      /*answer_with_bundle=*/false));
+  EXPECT_THAT(CodecPayloadTypes(*reoffer, h264_baseline),
+              ElementsAre(offered_payload_type_, offered_payload_type_));
+  EXPECT_THAT(
+      RtxPayloadTypes(*reoffer, offered_payload_type_),
+      ElementsAre(offered_rtx_payload_type_, offered_rtx_payload_type_));
+}
+
+// Same as above, with an audio media section first. Its recorder has no video
+// payload types.
+TEST_P(PeerConnectionMediaCodecVariantTest,
+       ReofferKeepsPayloadTypeWhenAnswerHasNoBundleAndAudioIsFirst) {
+  if (GetParam() == PeerConnectionInterface::kBundlePolicyMaxBundle) {
+    GTEST_SKIP() << "With max-bundle, the offer already establishes the group.";
+  }
+  const Codec h264_baseline = CreateH264Codec(102, "42001f");
+  std::unique_ptr<SessionDescriptionInterface> reoffer;
+  ASSERT_NO_FATAL_FAILURE(ReofferAfterAnswerWithOtherCodecVariant(
+      {h264_baseline, CreateVideoRtxCodec(103, 102),
+       CreateH264Codec(108, "42e01f"), CreateVideoRtxCodec(109, 108)},
+      h264_baseline, kH264FmtpProfileLevelId, "42e01f", reoffer,
+      /*answer_with_bundle=*/false, /*audio_first=*/true));
+  EXPECT_THAT(CodecPayloadTypes(*reoffer, h264_baseline),
+              ElementsAre(offered_payload_type_, offered_payload_type_));
+  EXPECT_THAT(
+      RtxPayloadTypes(*reoffer, offered_payload_type_),
+      ElementsAre(offered_rtx_payload_type_, offered_rtx_payload_type_));
+}
+
+// A media section that recycles the first media section uses the payload
+// types of the media sections that remain.
+TEST_P(PeerConnectionMediaCodecVariantTest,
+       ReofferKeepsPayloadTypeWhenFirstMediaSectionIsRecycled) {
+  const Codec h264_baseline = CreateH264Codec(102, "42001f");
+  auto make_engine = [&] {
+    auto engine = std::make_unique<FakeMediaEngine>();
+    engine->SetVideoCodecs({h264_baseline, CreateVideoRtxCodec(103, 102),
+                            CreateH264Codec(108, "42e01f"),
+                            CreateVideoRtxCodec(109, 108)});
+    return engine;
+  };
+  RTCConfiguration config;
+  config.bundle_policy = GetParam();
+  WrapperPtr caller = CreatePeerConnection(config, make_engine());
+  WrapperPtr callee = CreatePeerConnection(config, make_engine());
+  ASSERT_THAT(caller, NotNull());
+  ASSERT_THAT(callee, NotNull());
+  auto negotiate = [&] {
+    ASSERT_TRUE(
+        callee->SetRemoteDescription(caller->CreateOfferAndSetAsLocal()));
+    std::unique_ptr<SessionDescriptionInterface> answer =
+        callee->CreateAnswerAndSetAsLocal();
+    ASSERT_THAT(answer, NotNull());
+    AnswerWithOtherCodecVariant(*answer, h264_baseline, kH264FmtpProfileLevelId,
+                                "42e01f");
+    ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+  };
+  RtpTransceiverInit init;
+  init.direction = RtpTransceiverDirection::kRecvOnly;
+  caller->AddTransceiver(MediaType::VIDEO, init);
+  caller->AddTransceiver(MediaType::VIDEO, init);
+  ASSERT_NO_FATAL_FAILURE(negotiate());
+  std::vector<int> payload_types =
+      CodecPayloadTypes(*caller->pc()->local_description(), h264_baseline);
+  ASSERT_THAT(payload_types, AreSamePayloadTypes(2));
+  const int offered_payload_type = payload_types[0];
+  std::vector<int> rtx_payload_types =
+      RtxPayloadTypes(*caller->pc()->local_description(), offered_payload_type);
+  ASSERT_THAT(rtx_payload_types, AreSamePayloadTypes(2));
+  const int offered_rtx_payload_type = rtx_payload_types[0];
+  caller->pc()->GetTransceivers()[0]->StopInternal();
+  ASSERT_NO_FATAL_FAILURE(negotiate());
+
+  caller->AddTransceiver(MediaType::VIDEO, init);
+  std::unique_ptr<SessionDescriptionInterface> reoffer =
+      caller->CreateOfferAndSetAsLocal();
+  ASSERT_THAT(reoffer, NotNull());
+  const ContentInfos& contents = reoffer->description()->contents();
+  ASSERT_EQ(contents.size(), 2u);
+  ASSERT_NE(contents[0].mid(), "0");
+  ASSERT_FALSE(contents[0].rejected);
+  EXPECT_THAT(CodecPayloadTypes(*reoffer, h264_baseline),
+              ElementsAre(offered_payload_type, offered_payload_type));
+  EXPECT_THAT(RtxPayloadTypes(*reoffer, offered_payload_type),
+              ElementsAre(offered_rtx_payload_type, offered_rtx_payload_type));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PeerConnectionMediaTest,
+    PeerConnectionMediaCodecVariantTest,
+    Values(PeerConnectionInterface::kBundlePolicyBalanced,
+           PeerConnectionInterface::kBundlePolicyMaxBundle,
+           PeerConnectionInterface::kBundlePolicyMaxCompat));
+
+// A video media section that replaces a stopped one in the same re-offer uses
+// the payload types of the BUNDLE group, which an audio media section holds.
+TEST_F(PeerConnectionMediaTestUnifiedPlan,
+       ReofferKeepsPayloadTypeWhenVideoMediaSectionIsReplaced) {
+  const Codec h264_baseline = CreateH264Codec(102, "42001f");
+  auto make_engine = [&] {
+    auto engine = std::make_unique<FakeMediaEngine>();
+    engine->SetAudioCodecs({CreateAudioCodec(111, kOpusCodecName, 48000, 2)});
+    engine->SetVideoCodecs({h264_baseline, CreateVideoRtxCodec(103, 102),
+                            CreateH264Codec(108, "42e01f"),
+                            CreateVideoRtxCodec(109, 108)});
+    return engine;
+  };
+  RTCConfiguration config;
+  config.bundle_policy = PeerConnectionInterface::kBundlePolicyMaxBundle;
+  WrapperPtr caller = CreatePeerConnection(config, make_engine());
+  WrapperPtr callee = CreatePeerConnection(config, make_engine());
+  ASSERT_THAT(caller, NotNull());
+  ASSERT_THAT(callee, NotNull());
+  RtpTransceiverInit init;
+  init.direction = RtpTransceiverDirection::kRecvOnly;
+  caller->AddTransceiver(MediaType::AUDIO, init);
+  auto video = caller->AddTransceiver(MediaType::VIDEO, init);
+  std::unique_ptr<SessionDescriptionInterface> offer =
+      caller->CreateOfferAndSetAsLocal();
+  ASSERT_THAT(offer, NotNull());
+  std::vector<int> offered_payload_types =
+      CodecPayloadTypes(*offer, h264_baseline);
+  ASSERT_THAT(offered_payload_types, SizeIs(1));
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  std::unique_ptr<SessionDescriptionInterface> answer =
+      callee->CreateAnswerAndSetAsLocal();
+  ASSERT_THAT(answer, NotNull());
+  AnswerWithOtherCodecVariant(*answer, h264_baseline, kH264FmtpProfileLevelId,
+                              "42e01f");
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+
+  video->StopStandard();
+  caller->AddTransceiver(MediaType::VIDEO, init);
+  std::unique_ptr<SessionDescriptionInterface> reoffer =
+      caller->CreateOfferAndSetAsLocal();
+  ASSERT_THAT(reoffer, NotNull());
+  const ContentInfos& contents = reoffer->description()->contents();
+  ASSERT_THAT(contents, SizeIs(3));
+  ASSERT_TRUE(contents[1].rejected);
+  std::vector<int> payload_types;
+  for (const Codec& codec : contents[2].media_description()->codecs()) {
+    if (codec.Matches(h264_baseline)) {
+      payload_types.push_back(codec.id.value());
+    }
+  }
+  EXPECT_THAT(payload_types, ElementsAre(offered_payload_types[0]));
+}
+
+// A media section that was negotiated without bundle keeps its payload types
+// in a re-offer, even if they differ from those of the first media section.
+TEST_F(PeerConnectionMediaTestUnifiedPlan,
+       ReofferKeepsPayloadTypesOfUnbundledMediaSection) {
+  const Codec h264 = CreateH264Codec(102, "42001f");
+  auto make_engine = [&] {
+    auto engine = std::make_unique<FakeMediaEngine>();
+    engine->SetVideoCodecs({h264, CreateVideoRtxCodec(103, 102)});
+    return engine;
+  };
+  WrapperPtr caller = CreatePeerConnection(RTCConfiguration(), make_engine());
+  WrapperPtr callee = CreatePeerConnection(RTCConfiguration(), make_engine());
+  ASSERT_THAT(caller, NotNull());
+  ASSERT_THAT(callee, NotNull());
+  RtpTransceiverInit init;
+  init.direction = RtpTransceiverDirection::kRecvOnly;
+  callee->AddTransceiver(MediaType::VIDEO, init);
+  callee->AddTransceiver(MediaType::VIDEO, init);
+  std::unique_ptr<SessionDescriptionInterface> offer = callee->CreateOffer();
+  ASSERT_THAT(offer, NotNull());
+  offer->description()->RemoveGroupByName(GROUP_TYPE_BUNDLE);
+  std::vector<int> offered_payload_types = CodecPayloadTypes(*offer, h264);
+  ASSERT_THAT(offered_payload_types, AreSamePayloadTypes(2));
+  const PayloadType kPayloadType(offered_payload_types[0]);
+  const PayloadType kOtherPayloadType(120);
+  const PayloadType kOtherRtxPayloadType(121);
+  ASSERT_NE(kPayloadType, kOtherPayloadType);
+  MediaContentDescription* second =
+      offer->description()->contents()[1].media_description();
+  std::vector<Codec> codecs = second->codecs();
+  for (Codec& codec : codecs) {
+    if (codec.id == kPayloadType) {
+      codec.id = kOtherPayloadType;
+    } else if (IsRtxCodecOf(codec, kPayloadType)) {
+      codec.id = kOtherRtxPayloadType;
+      codec.SetParam(kCodecParamAssociatedPayloadType,
+                     kOtherPayloadType.value());
+    }
+  }
+  second->set_codecs(codecs);
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(offer)));
+  ASSERT_THAT(caller->CreateAnswerAndSetAsLocal(), NotNull());
+
+  std::unique_ptr<SessionDescriptionInterface> reoffer =
+      caller->CreateOfferAndSetAsLocal();
+  ASSERT_THAT(reoffer, NotNull());
+  EXPECT_THAT(CodecPayloadTypes(*reoffer, h264),
+              ElementsAre(kPayloadType.value(), kOtherPayloadType.value()));
+  EXPECT_THAT(RtxPayloadTypes(*reoffer, kOtherPayloadType),
+              ElementsAre(kOtherRtxPayloadType.value()));
+}
+
+}  // namespace
 
 INSTANTIATE_TEST_SUITE_P(PeerConnectionMediaTest,
                          PeerConnectionMediaTest,

@@ -63,6 +63,8 @@ class ConfigBase final : public TargetConfig {
   ResultCode AllowFileAccess(FileSemantics semantics,
                              const wchar_t* pattern) override;
   ResultCode AllowRegistryRead(const wchar_t* pattern) final;
+  // Implemented in font_file_policy.cc.
+  ResultCode AllowFontFileAccess() final;
   ResultCode AllowExtraDll(const wchar_t* path) override;
   ResultCode SetFakeGdiInit() override;
   void AddDllToUnload(const wchar_t* dll_name) override;
@@ -200,9 +202,11 @@ class PolicyBase final : public TargetPolicy {
   ResultCode MakeTokens(std::optional<base::win::AccessToken>& initial,
                         std::optional<base::win::AccessToken>& lockdown);
 
-  // Applies the sandbox to |target| and takes ownership. Internally a
-  // call to TargetProcess::Init() is issued.
-  ResultCode ApplyToTarget(std::unique_ptr<TargetProcess> target);
+  // Applies the sandbox to |target|. Internally a call to TargetProcess::Init()
+  // is issued. Ownership of |target| is only taken on success. On failure the
+  // caller keeps it, so that the last Windows error can be read before the
+  // target is destroyed, because terminating the process could overwrite it.
+  ResultCode ApplyToTarget(std::unique_ptr<TargetProcess>&& target);
 
   EvalResult EvalPolicy(IpcTag service, CountedParameterSetBase* params);
 

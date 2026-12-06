@@ -25,6 +25,7 @@
 #include "mozilla/PresShell.h"
 #include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_accessibility.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_full_screen_api.h"
 #include "mozilla/dom/BrowserBridgeChild.h"
 #include "mozilla/dom/BrowserParent.h"
@@ -38,6 +39,7 @@
 #include "mozilla/dom/HTMLInputElement.h"
 #include "mozilla/dom/HTMLSlotElement.h"
 #include "mozilla/dom/Navigation.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/Selection.h"
 #include "mozilla/dom/Text.h"
 #include "mozilla/dom/WindowGlobalChild.h"
@@ -71,7 +73,6 @@
 #include "nsNetUtil.h"
 #include "nsPIDOMWindow.h"
 #include "nsQueryObject.h"
-#include "nsRange.h"
 #include "nsTextControlFrame.h"
 #include "nsThreadUtils.h"
 #include "nsXULPopupManager.h"
@@ -185,7 +186,7 @@ bool nsFocusManager::sTestMode = false;
 uint64_t nsFocusManager::sFocusActionCounter = 0;
 
 static const char* kObservedPrefs[] = {"accessibility.browsewithcaret",
-                                       "focusmanager.testmode", nullptr};
+                                       "focusmanager.testmode"};
 
 nsFocusManager::nsFocusManager()
     : mActionIdForActiveBrowsingContextInContent(0),
@@ -402,6 +403,12 @@ nsFocusManager::GetFocusedContentBrowsingContext(
 }
 
 NS_IMETHODIMP
+nsFocusManager::GetReservedFocusActionIdCount(uint64_t* aCount) {
+  *aCount = sFocusActionCounter;
+  return NS_OK;
+}
+
+NS_IMETHODIMP
 nsFocusManager::GetActiveContentBrowsingContext(
     BrowsingContext** aBrowsingContext) {
   MOZ_DIAGNOSTIC_ASSERT(
@@ -456,7 +463,8 @@ nsresult nsFocusManager::SetFocusedWindowWithCallerType(
                                 ? existingActionId.value()
                                 : sInstance->GenerateFocusActionId();
   if (rootWindow) {
-    RaiseWindow(rootWindow, aCallerType, actionId);
+    LazyFocusActionId lazyActionId(actionId);
+    RaiseWindow(rootWindow, aCallerType, lazyActionId);
   }
 
   LOGFOCUS(("<<SetFocusedWindow end actionid: %" PRIu64 ">>", actionId));
@@ -546,7 +554,8 @@ nsFocusManager::MoveFocus(mozIDOMWindowProxy* aWindow, Element* aStartElement,
   NS_ENSURE_TRUE(window, NS_ERROR_FAILURE);
 
   // Flush to ensure that focusability of descendants is computed correctly.
-  if (RefPtr<Document> doc = window->GetExtantDoc()) {
+  RefPtr<Document> doc = window->GetExtantDoc();
+  if (doc) {
     doc->FlushPendingNotifications(FlushType::EnsurePresShellInitAndFrames);
   }
 
@@ -574,6 +583,12 @@ nsFocusManager::MoveFocus(mozIDOMWindowProxy* aWindow, Element* aStartElement,
   } else if (aType == MOVEFOCUS_ROOT || aType == MOVEFOCUS_CARET) {
     // no content was found, so clear the focus for these two types.
     ClearFocus(window);
+    if (aType == MOVEFOCUS_CARET && doc) {
+      // If moving the caret causes the focus to be cleared, don't start focus
+      // navigation from the location of the previously-focused content.
+      // Instead, use the new caret position.
+      doc->SetPreviouslyFocusedContent(nullptr);
+    }
   }
 
   LOGFOCUS(("<<MoveFocus end>>"));
@@ -923,7 +938,7 @@ static void UpdateFocusWithinState(Element* aElement,
                                    bool aGettingFocus) {
   Element* focusedElement = nullptr;
   Document* document = aElement->GetComposedDoc();
-  if (aElement && document) {
+  if (document) {
     if (nsPIDOMWindowOuter* window = document->GetWindow()) {
       focusedElement = window->GetFocusedElement();
     }
@@ -1644,10 +1659,10 @@ void nsFocusManager::ActivateOrDeactivate(nsPIDOMWindowOuter* aWindow,
   }
 
   if (aWindow->GetExtantDoc()) {
+    const RefPtr<nsGlobalWindowInner> win =
+        nsGlobalWindowInner::Cast(aWindow->GetCurrentInnerWindow());
     nsContentUtils::DispatchEventOnlyToChrome(
-        aWindow->GetExtantDoc(),
-        nsGlobalWindowInner::Cast(aWindow->GetCurrentInnerWindow()),
-        aActive ? u"activate"_ns : u"deactivate"_ns, CanBubble::eYes,
+        win, win, aActive ? u"activate"_ns : u"deactivate"_ns, CanBubble::eYes,
         Cancelable::eYes, nullptr);
   }
 }
@@ -2043,10 +2058,11 @@ Maybe<uint64_t> nsFocusManager::SetFocusInner(Element* aNewContent,
         if (XRE_IsParentProcess() || newRootBrowsingContext->IsInProcess()) {
           nsCOMPtr<nsPIDOMWindowOuter> outerWindow =
               newRootBrowsingContext->GetDOMWindow();
+          LazyFocusActionId lazyActionId(actionId);
           RaiseWindow(outerWindow,
                       aFlags & FLAG_NONSYSTEMCALLER ? CallerType::NonSystem
                                                     : CallerType::System,
-                      actionId);
+                      lazyActionId);
         } else {
           mozilla::dom::ContentChild* contentChild =
               mozilla::dom::ContentChild::GetSingleton();
@@ -3230,7 +3246,8 @@ void nsFocusManager::ScrollIntoView(PresShell* aPresShell, nsIContent* aContent,
 }
 
 void nsFocusManager::RaiseWindow(nsPIDOMWindowOuter* aWindow,
-                                 CallerType aCallerType, uint64_t aActionId) {
+                                 CallerType aCallerType,
+                                 LazyFocusActionId& aActionId) {
   // don't raise windows that are already raised or are in the process of
   // being lowered
 
@@ -3243,7 +3260,7 @@ void nsFocusManager::RaiseWindow(nsPIDOMWindowOuter* aWindow,
       if (!mFocusedWindow ||
           !IsSameOrAncestor(aWindow->GetBrowsingContext(),
                             mFocusedWindow->GetBrowsingContext())) {
-        MoveFocusToWindowAfterRaise(aWindow, aActionId);
+        MoveFocusToWindowAfterRaise(aWindow, aActionId.Get());
       }
       return;
     }
@@ -3281,7 +3298,7 @@ void nsFocusManager::RaiseWindow(nsPIDOMWindowOuter* aWindow,
       // in this process to make the focus event that is observable in this
       // process fire in the right order relative to mouseup when we are here
       // thanks to a mousedown.
-      WindowRaised(aWindow, aActionId);
+      WindowRaised(aWindow, aActionId.Get());
     }
   }
 
@@ -3404,7 +3421,7 @@ void nsFocusManager::MoveCaretToFocus(PresShell* aPresShell,
   }
 
   ErrorResult rv;
-  RefPtr<nsRange> newRange = doc->CreateRange(rv);
+  RefPtr<dom::Range> newRange = doc->CreateRange(rv);
   if (NS_WARN_IF(rv.Failed())) {
     rv.SuppressException();
     domSelection->RemoveAllRanges(IgnoreErrors());
@@ -3452,7 +3469,7 @@ nsresult nsFocusManager::SetCaretVisible(PresShell* aPresShell, bool aVisible,
   if (aContent) {
     NS_ASSERTION(aContent->GetComposedDoc() == aPresShell->GetDocument(),
                  "Wrong document?");
-    nsIFrame* focusFrame = aContent->GetPrimaryFrame();
+    nsIFrame* focusFrame = nsLayoutUtils::GetPrimaryOrAreaImageFrame(aContent);
     if (focusFrame) {
       frameSelection = focusFrame->GetFrameSelection();
     }
@@ -3495,7 +3512,7 @@ void nsFocusManager::GetSelectionLocation(Document* aDocument,
       &aPresShell->ConstFrameSelection()->NormalSelection();
   MOZ_ASSERT(domSelection);
 
-  const nsRange* domRange = domSelection->GetRangeAt(0);
+  const dom::Range* domRange = domSelection->GetRangeAt(0);
   if (!domRange || !domRange->IsPositioned()) {
     return;
   }
@@ -3626,8 +3643,11 @@ void nsFocusManager::GetSequentialFocusNavigationStartingPoint(
   if (selectionStart) {
     // If there is something focused, we only want to start from the selection
     // if it's a flat tree descendant of the focused content.
+    // However, we don't do this for popover invokers, since it would skip the
+    // popover for forward navigation.
     if (!aFocusedContent ||
-        selectionStart->IsInclusiveFlatTreeDescendantOf(aFocusedContent)) {
+        (selectionStart->IsInclusiveFlatTreeDescendantOf(aFocusedContent) &&
+         !GetAssociatedPopoverFromInvoker(aFocusedContent))) {
       NS_ADDREF(*aStartContent = selectionStart);
       return;
     }
@@ -3732,10 +3752,16 @@ nsresult nsFocusManager::DetermineElementToMoveFocus(
   nsCOMPtr<nsIContent> focusedContent = startContent;
   bool startingFromDescendantOfFocusedContent = false;
   if (startContent) {
+    // Deliberately not GetPrimaryOrAreaImageFrame: an <area> must use its own
+    // tabindex, not the image's.
     nsIFrame* frame = startContent->GetPrimaryFrame();
-    tabIndex = (frame && !startContent->IsHTMLElement(nsGkAtoms::area))
-                   ? frame->IsFocusable().mTabIndex
-                   : startContent->IsFocusableWithoutStyle().mTabIndex;
+    auto startFlags = IsFocusableFlags(0);
+    if (StaticPrefs::dom_forms_retain_focus_on_disabled_enabled()) {
+      startFlags |= IsFocusableFlags::IgnoreDisabled;
+    }
+    tabIndex =
+        frame ? frame->IsFocusable(startFlags).mTabIndex
+              : startContent->IsFocusableWithoutStyle(startFlags).mTabIndex;
 
     if (!aStartContent &&
         (aType == MOVEFOCUS_FORWARD || aType == MOVEFOCUS_BACKWARD)) {
@@ -4168,14 +4194,16 @@ void ScopedContentTraversal::Next() {
 
   // If start with the scope owner, get its first "child" in the scope.
   if (mCurrent == mOwner) {
-    if (IsHostOrSlot(mCurrent)) {
-      StyleChildrenIterator iter(mCurrent);
-      SetCurrent(GetNextNonPopover(iter));
+    // For popover invokers, start with the popover, then later go to
+    // its children or shadow root.
+    // https://github.com/whatwg/html/issues/12871
+    if (Element* popover = GetAssociatedPopoverFromInvoker(mCurrent)) {
+      SetCurrent(popover);
       return;
     }
-
-    SetCurrent(GetAssociatedPopoverFromInvoker(mCurrent));
-    MOZ_ASSERT(mCurrent);
+    MOZ_ASSERT(IsHostOrSlot(mCurrent));
+    StyleChildrenIterator iter(mCurrent);
+    SetCurrent(GetNextNonPopover(iter));
     return;
   }
 
@@ -4191,9 +4219,13 @@ void ScopedContentTraversal::Next() {
   nsIContent* current = mCurrent;
   while (true) {
     // Special case for popover, if current is an open popover and its invoker
-    // is mOwner, there is no next node can be traversed, END traversal.
+    // is mOwner, then continue to the invoker's children/shadow root.
+    // https://github.com/whatwg/html/issues/12871
     if (GetOpenPopoverInvoker(current) == mOwner) {
-      SetCurrent(nullptr);
+      // XXX: This needs special handling for the case where an
+      //      invoker is a descendant of its popover. See bug 2068180.
+      StyleChildrenIterator iter(mOwner);
+      SetCurrent(GetNextNonPopover(iter));
       return;
     }
 
@@ -4228,40 +4260,11 @@ static nsIContent* GetPreviousNonPopover(StyleChildrenIterator& aIter) {
   return nullptr;
 }
 
-void ScopedContentTraversal::Prev() {
-  MOZ_ASSERT(mCurrent);
-
-  nsIContent* parent;
-  nsIContent* last;
-  if (mCurrent == mOwner) {
-    // Get last child of mOwner
-    if (IsHostOrSlot(mCurrent)) {
-      StyleChildrenIterator ownerIter(mCurrent, false /* aStartAtBeginning */);
-      last = GetPreviousNonPopover(ownerIter);
-    } else {
-      last = GetAssociatedPopoverFromInvoker(mCurrent);
-      MOZ_ASSERT(last);
-    }
-
-    parent = last;
-  } else {
-    parent = GetOpenPopoverInvoker(mCurrent);
-    if (parent) {
-      MOZ_ASSERT(parent == mOwner);
-      // If current is an open popover, there is no previous node can be
-      // traversed.
-      last = nullptr;
-    } else {
-      // Create parent's iterator and move to mCurrent
-      parent = mCurrent->GetFlattenedTreeParent();
-      StyleChildrenIterator parentIter(parent);
-      parentIter.Seek(mCurrent);
-
-      // Get previous sibling which is not an open popover with invoker.
-      last = GetPreviousNonPopover(parentIter);
-    }
-  }
-
+// Get last descendant of aContent in flat tree order, not including
+// things in other scopes.
+static nsIContent* GetLastDescendantInSameScope(nsIContent& aContent) {
+  nsIContent* parent = nullptr;
+  nsIContent* last = &aContent;
   while (last) {
     parent = last;
     if (IsScopeOwner(parent)) {
@@ -4273,9 +4276,60 @@ void ScopedContentTraversal::Prev() {
     StyleChildrenIterator iter(parent, false /* aStartAtBeginning */);
     last = GetPreviousNonPopover(iter);
   }
+  MOZ_ASSERT(FindScopeOwner(parent) == FindScopeOwner(&aContent));
+  return parent;
+}
 
-  // If parent is mOwner and no previous sibling remains, END traversal
-  SetCurrent(parent == mOwner ? nullptr : parent);
+void ScopedContentTraversal::Prev() {
+  MOZ_ASSERT(mCurrent);
+
+  nsIContent* parent;
+  nsIContent* last;
+  if (mCurrent == mOwner) {
+    // Get last child of mOwner
+    StyleChildrenIterator ownerIter(mCurrent, false /* aStartAtBeginning */);
+    last = GetPreviousNonPopover(ownerIter);
+    parent = mOwner;
+  } else {
+    parent = GetOpenPopoverInvoker(mCurrent);
+    if (parent) {
+      MOZ_ASSERT(parent == mOwner);
+      // If current is an open popover, there is no previous node can be
+      // traversed.
+      SetCurrent(nullptr);
+      return;
+    } else {
+      // Create parent's iterator and move to mCurrent
+      parent = mCurrent->GetFlattenedTreeParent();
+      StyleChildrenIterator parentIter(parent);
+      parentIter.Seek(mCurrent);
+
+      // Get previous sibling which is not an open popover with invoker.
+      last = GetPreviousNonPopover(parentIter);
+    }
+  }
+
+  if (last) {
+    // Current content has a previous sibling, so go to the
+    // sibling's last descendant.
+    last = GetLastDescendantInSameScope(*last);
+  } else {
+    // Current content has no previous sibling, so go to its parent.
+    last = parent;
+  }
+
+  if (last == mOwner) {
+    // Finished visiting all of mOwner's shadow-including children.
+    // If mOwner is a popover invoker, we still have to go through
+    // its associated popover.
+    // https://github.com/whatwg/html/issues/12871
+    if (Element* popover = GetAssociatedPopoverFromInvoker(mOwner)) {
+      // XXX: This needs special handling for the case where an
+      //      invoker is a descendant of its popover. See bug 2068180.
+      last = GetLastDescendantInSameScope(*popover);
+    }
+  }
+  SetCurrent(last == mOwner ? nullptr : last);
 }
 
 static nsGenericHTMLElement* GetAssociatedPopoverFromInvoker(
@@ -4305,6 +4359,9 @@ static bool IsScopeOwner(const nsIContent* aContent) {
  * Returns scope owner of aContent.
  * A scope owner is either a shadow host, or slot, or a popover invoker.
  * See https://html.spec.whatwg.org/#associated-focus-navigation-owner.
+ * This differs slightly from the spec in that children of popover invokers
+ * are considered to be owned by the invoker. This makes the focus navigation
+ * handling simpler, and shouldn't change the order of focus navigation.
  */
 static nsIContent* FindScopeOwner(nsIContent* aContent) {
   nsIContent* currentContent = aContent;
@@ -4420,7 +4477,8 @@ nsIContent* nsFocusManager::GetNextTabbableContentInScope(
       if (IsScopeOwner(iterContent)) {
         tabIndex = ScopeOwnerTabIndexValue(iterContent);
       } else {
-        nsIFrame* frame = iterContent->GetPrimaryFrame();
+        nsIFrame* frame =
+            nsLayoutUtils::GetPrimaryOrAreaImageFrame(iterContent);
         if (!frame) {
           continue;
         }
@@ -4526,7 +4584,8 @@ nsIContent* nsFocusManager::GetNextTabbableContentInAncestorScopes(
     int32_t tabIndex = 0;
     if (IsScopeOwner(startContent)) {
       tabIndex = ScopeOwnerTabIndexValue(startContent);
-    } else if (nsIFrame* frame = startContent->GetPrimaryFrame()) {
+    } else if (nsIFrame* frame =
+                   nsLayoutUtils::GetPrimaryOrAreaImageFrame(startContent)) {
       tabIndex = frame->IsFocusable().mTabIndex;
     } else {
       tabIndex = startContent->IsFocusableWithoutStyle().mTabIndex;
@@ -4548,7 +4607,8 @@ nsIContent* nsFocusManager::GetNextTabbableContentInAncestorScopes(
   aStartContent = startContent;
   if (IsScopeOwner(startContent)) {
     *aCurrentTabIndex = ScopeOwnerTabIndexValue(startContent);
-  } else if (nsIFrame* frame = startContent->GetPrimaryFrame()) {
+  } else if (nsIFrame* frame =
+                 nsLayoutUtils::GetPrimaryOrAreaImageFrame(startContent)) {
     *aCurrentTabIndex = frame->IsFocusable().mTabIndex;
   } else {
     *aCurrentTabIndex = startContent->IsFocusableWithoutStyle().mTabIndex;
@@ -4599,6 +4659,20 @@ static Maybe<nsresult> MaybeDelegateToRemoteFrame(nsIContent* aContent,
   }
 
   return Nothing();
+}
+
+static nsIContent* GetNextContentInTopLevelScope(nsIContent* aStartContent,
+                                                 bool aForward) {
+  MOZ_ASSERT(aStartContent);
+  MOZ_ASSERT(!FindScopeOwner(aStartContent));
+
+  nsIContent* resultContent =
+      aForward ? aStartContent->GetNextNode() : aStartContent->GetPrevNode();
+  while (resultContent && FindScopeOwner(resultContent)) {
+    resultContent =
+        aForward ? resultContent->GetNextNode() : resultContent->GetPrevNode();
+  }
+  return resultContent;
 }
 
 nsresult nsFocusManager::GetNextTabbableContent(
@@ -4669,7 +4743,8 @@ nsresult nsFocusManager::GetNextTabbableContent(
   nsIContent* topLevelScopeStartContent = startContent;
   // Iterate tab index to find corresponding contents
   while (true) {
-    nsIFrame* frame = iterStartContent->GetPrimaryFrame();
+    nsIFrame* frame =
+        nsLayoutUtils::GetPrimaryOrAreaImageFrame(iterStartContent);
     // if there is no frame, look for another content node that has a frame
     while (!frame) {
       // if the root content doesn't have a frame, just return
@@ -4677,23 +4752,23 @@ nsresult nsFocusManager::GetNextTabbableContent(
         return NS_OK;
       }
 
-      // look for the next or previous content node in tree order
-      iterStartContent = aForward ? iterStartContent->GetNextNode()
-                                  : iterStartContent->GetPrevNode();
+      // look for the next or previous content node that is owned by document in
+      // tree order
+      iterStartContent =
+          GetNextContentInTopLevelScope(iterStartContent, aForward);
       if (!iterStartContent) {
         break;
       }
 
-      frame = iterStartContent->GetPrimaryFrame();
-      // Host without frame, enter its scope.
-      if (!frame && IsScopeOwner(iterStartContent)) {
+      // If it is a scope owner, enter its scope.
+      if (IsScopeOwner(iterStartContent)) {
         int32_t tabIndex = ScopeOwnerTabIndexValue(iterStartContent);
         if (tabIndex >= 0 &&
             (aIgnoreTabIndex || aCurrentTabIndex == tabIndex)) {
           nsIContent* contentToFocus = GetNextTabbableContentInScope(
               iterStartContent, iterStartContent, aOriginalStartContent,
               aForward, aForward ? 1 : 0, aIgnoreTabIndex,
-              aForDocumentNavigation, aNavigateByKey, true /* aSkipOwner */,
+              aForDocumentNavigation, aNavigateByKey, false /* aSkipOwner */,
               aReachedToEndForDocumentNavigation);
           if (contentToFocus) {
             if (auto rv = MaybeDelegateToRemoteFrame(contentToFocus,
@@ -4706,6 +4781,8 @@ nsresult nsFocusManager::GetNextTabbableContent(
           }
         }
       }
+
+      frame = nsLayoutUtils::GetPrimaryOrAreaImageFrame(iterStartContent);
       // we've already skipped over the initial focused content, so we
       // don't want to traverse frames.
       getNextFrame = false;
@@ -5672,21 +5749,20 @@ void nsFocusManager::InsertNewFocusActionId(uint64_t aActionId) {
   mPendingFocusedBrowsingContextActions.AppendElement(aActionId);
 }
 
+// Removes the content-initiated actions among the first aUntil elements of
+// aPendingActions, preserving the order of the remaining ones. This is done in
+// a single pass to avoid quadratic behavior when there are many pending
+// content-initiated actions.
 static void RemoveContentInitiatedActionsUntil(
     nsTArray<uint64_t>& aPendingActions,
     nsTArray<uint64_t>::index_type aUntil) {
-  nsTArray<uint64_t>::index_type i = 0;
-  while (i < aUntil) {
-    auto [actionProc, actionId] =
-        nsContentUtils::SplitProcessSpecificId(aPendingActions[i]);
-    (void)actionId;
-    if (actionProc) {
-      aPendingActions.RemoveElementAt(i);
-      --aUntil;
-      continue;
-    }
-    ++i;
-  }
+  MOZ_ASSERT(aUntil <= aPendingActions.Length());
+  uint64_t* begin = aPendingActions.Elements();
+  uint64_t* end = begin + aUntil;
+  uint64_t* newEnd = std::remove_if(begin, end, [](uint64_t aActionId) {
+    return std::get<0>(nsContentUtils::SplitProcessSpecificId(aActionId)) != 0;
+  });
+  aPendingActions.RemoveElementsAt(newEnd - begin, end - newEnd);
 }
 
 bool nsFocusManager::ProcessPendingActiveBrowsingContextActionId(
@@ -5905,8 +5981,14 @@ static IsFocusableFlags FocusManagerFlagsToIsFocusableFlags(uint32_t aFlags) {
 Element* nsFocusManager::GetTheFocusableArea(Element* aTarget,
                                              uint32_t aFlags) {
   MOZ_ASSERT(aTarget);
-  nsIFrame* frame = aTarget->GetPrimaryFrame();
-  if (!frame) {
+
+  // If focus target is an area element with one or more shapes that are
+  // focusable areas.
+  if (auto* area = HTMLAreaElement::FromNode(aTarget)) {
+    return IsAreaElementFocusable(*area) ? area : nullptr;
+  }
+
+  if (!aTarget->IsRendered()) {
     return nullptr;
   }
 
@@ -5917,12 +5999,6 @@ Element* nsFocusManager::GetTheFocusableArea(Element* aTarget,
     return aTarget;
   }
 
-  // If focus target is an area element with one or more shapes that are
-  // focusable areas.
-  if (auto* area = HTMLAreaElement::FromNode(aTarget)) {
-    return IsAreaElementFocusable(*area) ? area : nullptr;
-  }
-
   // For these 3 steps mentioned in the spec
   //   1. If focus target is an element with one or more scrollable regions that
   //   are focusable areas
@@ -5931,7 +6007,8 @@ Element* nsFocusManager::GetTheFocusableArea(Element* aTarget,
   //   navigable
   // nsIFrame::IsFocusable will effectively perform the checks for them.
   IsFocusableFlags flags = FocusManagerFlagsToIsFocusableFlags(aFlags);
-  if (frame->IsFocusable(flags)) {
+  nsIFrame* frame = aTarget->GetPrimaryFrame();
+  if (frame && frame->IsFocusable(flags)) {
     return aTarget;
   }
 
@@ -5961,13 +6038,13 @@ Element* nsFocusManager::GetTheFocusableArea(Element* aTarget,
 
 /* static */
 bool nsFocusManager::IsAreaElementFocusable(HTMLAreaElement& aArea) {
-  nsIFrame* frame = aArea.GetPrimaryFrame();
+  nsIFrame* frame = aArea.GetImageFrame();
   if (!frame) {
     return false;
   }
-  // HTML areas do not have their own frame, and the img frame we get from
-  // GetPrimaryFrame() is not relevant as to whether it is focusable or
-  // not, so we have to do all the relevant checks manually for them.
+  // HTML areas do not have their own frame, and the img frame is not relevant
+  // as to whether the area is focusable or not, so we have to do all the
+  // relevant checks manually for them.
   return frame->IsVisibleConsideringAncestors() &&
          aArea.IsFocusableWithoutStyle();
 }

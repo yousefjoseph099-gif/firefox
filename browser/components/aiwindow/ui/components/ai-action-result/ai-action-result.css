@@ -5,13 +5,17 @@
 :host {
   display: block;
   --ai-action-connector-background-color: color-mix(in srgb, var(--color-violet-20) 50%, transparent);
-  --ai-action-connector-width: var(--dimension-2);
+  --ai-action-connector-width: 2px;
   --ai-action-icon-fill-color: var(--color-violet-20);
   --ai-action-text-color: var(--color-violet-desaturated-50);
   --ai-action-loading-gradient-start: var(--color-violet-50);
   --ai-action-loading-gradient-mid: var(--color-violet-40);
   --ai-action-loading-gradient-accent: var(--color-pink-40);
   --ai-action-loading-gradient-highlight: var(--color-pink-30);
+
+  @media (forced-colors) {
+    --ai-action-text-color: var(--text-color);
+  }
 }
 
 .action-result-wrapper {
@@ -37,7 +41,6 @@
   align-self: flex-start;
   background: transparent;
   border: none;
-  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
   color: var(--ai-action-text-color);
   cursor: pointer;
   display: flex;
@@ -160,7 +163,7 @@
   }
 }
 
-@media (forced-colors: active) {
+@media (forced-colors) {
   :host([shimmering]) .action-result-label {
     background-image: none;
     background-clip: unset;
@@ -170,7 +173,6 @@
 }
 
 .action-result-expanded {
-  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
   color: var(--ai-action-text-color);
   display: flex;
   flex-direction: column;
@@ -184,12 +186,12 @@
      the next dot. Starts at the first dot (no line up to the removed icon). */
   &:not(:last-child)::after {
     background: var(--ai-action-connector-background-color);
-    bottom: calc(-1 * var(--space-small));
-    content: "";
     /* Center on the dot: 1px margin + half the 8px dot width. */
     inset-inline-start: calc(1px + var(--space-small) / 2 - var(--ai-action-connector-width) / 2);
+    inset-block: calc(var(--icon-size) + var(--space-xxsmall)) calc(-1 * var(--space-small));
+    content: "";
     position: absolute;
-    top: calc(var(--icon-size) + var(--space-xxsmall));
+    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
     width: var(--ai-action-connector-width);
   }
 }
@@ -215,11 +217,13 @@
   align-self: flex-start;
   --button-border-radius: var(--border-radius-circle);
   --button-font-weight: var(--font-weight);
-  --button-background-color: light-dark(var(--color-violet-0), var(--color-gray-80));
-  --button-background-color-active: light-dark(color-mix(in srgb, var(--color-violet-50) 25%, transparent), color-mix(in srgb, white 15%, transparent));
-  --button-background-color-disabled: var(--color-gray-20);
-  --button-background-color-hover: light-dark(color-mix(in srgb, var(--color-violet-50) 15%, transparent), color-mix(in srgb, white 10%, transparent));
-  --button-background-color-selected: light-dark(color-mix(in srgb, var(--color-violet-50) 25%, transparent), color-mix(in srgb, white 15%, transparent));
+  @media not (forced-colors) {
+    --button-background-color: light-dark(var(--color-violet-0), var(--color-gray-80));
+    --button-background-color-active: light-dark(color-mix(in srgb, var(--color-violet-50) 25%, transparent), color-mix(in srgb, white 15%, transparent));
+    --button-background-color-disabled: var(--color-gray-20);
+    --button-background-color-hover: light-dark(color-mix(in srgb, var(--color-violet-50) 15%, transparent), color-mix(in srgb, white 10%, transparent));
+    --button-background-color-selected: light-dark(color-mix(in srgb, var(--color-violet-50) 25%, transparent), color-mix(in srgb, white 15%, transparent));
+  }
   --button-font-size: var(--font-size-small);
   --button-padding: var(--space-small);
   --button-text-color: var(--smartwindow-brand-accent);
@@ -234,7 +238,6 @@
 
 .action-result-undo::part(button) {
   position: relative;
-  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
   box-shadow: var(--smartwindow-shadow, var(--box-shadow-level-2));
 }
 
@@ -261,7 +264,7 @@
   pointer-events: none;
 }
 
-@media (forced-colors: active) {
+@media (forced-colors) {
   :host {
     --ai-action-connector-background-color: CanvasText;
   }

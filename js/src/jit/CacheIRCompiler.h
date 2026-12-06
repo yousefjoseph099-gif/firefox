@@ -117,12 +117,7 @@ class BaselineFrameSlot {
   explicit BaselineFrameSlot(uint32_t slot) : slot_(slot) {}
   uint32_t slot() const { return slot_; }
 
-  bool operator==(const BaselineFrameSlot& other) const {
-    return slot_ == other.slot_;
-  }
-  bool operator!=(const BaselineFrameSlot& other) const {
-    return slot_ != other.slot_;
-  }
+  bool operator==(const BaselineFrameSlot& other) const = default;
 };
 
 // OperandLocation represents the location of an OperandId. The operand is
@@ -786,8 +781,14 @@ class MOZ_RAII CacheIRCompiler {
   // Returns the set of volatile float registers that are live. These
   // registers need to be saved when making non-GC calls with callWithABI.
   FloatRegisterSet liveVolatileFloatRegs() const {
-    return FloatRegisterSet::Intersect(liveFloatRegs_.set(),
-                                       FloatRegisterSet::Volatile());
+    FloatRegisterSet regs = FloatRegisterSet::Intersect(
+        liveFloatRegs_.set(), FloatRegisterSet::Volatile());
+    // If we have already spilled FloatReg0 via AutoScratchFloatRegister,
+    // we don't want/need to spill it again.
+    if (allocator.hasAutoScratchFloatRegisterSpill()) {
+      regs.takeAllocatable(FloatReg0);
+    }
+    return regs;
   }
 
   // Returns the set of volatile registers that are live. These registers need
@@ -1333,14 +1334,17 @@ class CacheIRStubInfo {
   ICStubEngine engine_;
   uint8_t stubDataOffset_;
   bool makesGCCalls_;
+  bool recordsProfilerCallSites_;
 
   CacheIRStubInfo(CacheKind kind, ICStubEngine engine, bool makesGCCalls,
-                  uint32_t stubDataOffset, uint32_t codeLength)
+                  uint32_t stubDataOffset, uint32_t codeLength,
+                  bool recordsProfilerCallSites)
       : codeLength_(codeLength),
         kind_(kind),
         engine_(engine),
         stubDataOffset_(stubDataOffset),
-        makesGCCalls_(makesGCCalls) {
+        makesGCCalls_(makesGCCalls),
+        recordsProfilerCallSites_(recordsProfilerCallSites) {
     MOZ_ASSERT(kind_ == kind, "Kind must fit in bitfield");
     MOZ_ASSERT(engine_ == engine, "Engine must fit in bitfield");
     MOZ_ASSERT(stubDataOffset_ == stubDataOffset,
@@ -1351,6 +1355,7 @@ class CacheIRStubInfo {
   CacheKind kind() const { return kind_; }
   ICStubEngine engine() const { return engine_; }
   bool makesGCCalls() const { return makesGCCalls_; }
+  bool recordsProfilerCallSites() const { return recordsProfilerCallSites_; }
 
   CacheIRStubInfo(const CacheIRStubInfo&) = delete;
   CacheIRStubInfo& operator=(const CacheIRStubInfo&) = delete;
@@ -1371,7 +1376,8 @@ class CacheIRStubInfo {
 
   static CacheIRStubInfo* New(CacheKind kind, ICStubEngine engine,
                               bool canMakeCalls, uint32_t stubDataOffset,
-                              const CacheIRWriter& writer);
+                              const CacheIRWriter& writer,
+                              bool recordsProfilerCallSites);
 
   template <class Stub, StubField::Type type>
   typename MapStubFieldToType<type>::WrappedType& getStubField(

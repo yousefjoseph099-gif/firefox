@@ -71,9 +71,12 @@ async function parseINI(path) {
 }
 
 add_setup(async function setup() {
-  Services.dirsvc
-    .QueryInterface(Ci.nsIDirectoryService)
-    .registerProvider(gDirectoryServiceProvider);
+  // The directory service might have cached the real home directory before
+  // the test started, which would take precedence over our provider.
+  if (Services.dirsvc.has("Home")) {
+    Services.dirsvc.undefine("Home");
+  }
+  Services.dirsvc.registerProvider(gDirectoryServiceProvider);
 
   sinon
     .stub(getSubprocessImplForTest(), "getEnvironment")
@@ -462,4 +465,172 @@ add_task(async function test_deletion() {
   ok(await IOUtils.exists(path), "The desktop file was created");
   await ShellService.deleteLinuxDesktopEntry("deletion");
   ok(!(await IOUtils.exists(path)), "The desktop file was deleted");
+});
+
+add_task(async function test_overrideApi() {
+  // Implicitly it's "default", and the other tests would've failed if not.
+  Services.prefs.setStringPref("browser.shell.desktop-entry-api", "filesystem");
+  equal(
+    ShellService.desktopEntryApi,
+    "filesystem",
+    "Setting the pref to 'filesystem' caused the filesystem to be used"
+  );
+
+  Services.prefs.setStringPref(
+    "browser.shell.desktop-entry-api",
+    "dynamiclauncher"
+  );
+  equal(
+    ShellService.desktopEntryApi,
+    "dynamiclauncher",
+    "Setting the pref to 'dynamiclauncher' caused the dynamic launcher to be used"
+  );
+
+  Services.prefs.setStringPref("browser.shell.desktop-entry-api", "disabled");
+  equal(
+    ShellService.desktopEntryApi,
+    null,
+    "Setting the pref to 'disabled' caused the API to be disabled"
+  );
+
+  Services.prefs.clearUserPref("browser.shell.desktop-entry-api");
+});
+
+add_task(async function test_dynamicLauncher() {
+  let sandbox = sinon.createSandbox();
+  let fakeWindow = {};
+
+  Services.prefs.setStringPref(
+    "browser.shell.desktop-entry-api",
+    "dynamiclauncher"
+  );
+
+  // This checks that the dynamiclauncher API is called correctly. Refer to
+  // test_dynamicLauncher for tests that the API does the right thing.
+  let installStub = sandbox.stub();
+  let uninstallStub = sandbox.stub();
+  sandbox.stub(ShellService, "shellService").value({
+    requestInstallDynamicLauncher: installStub,
+    requestUninstallDynamicLauncher: uninstallStub,
+    getArgv0: () => "unimportant",
+  });
+  await ShellService.createLinuxDesktopEntry(
+    "overrideapi",
+    "Override API",
+    ["abc"],
+    "icon",
+    { window: fakeWindow }
+  );
+  equal(
+    installStub.callCount,
+    1,
+    "requestInstallDynamicLauncher was called once"
+  );
+  equal(installStub.firstCall.args[0], "overrideapi", "Correct id was passed");
+  ok(
+    installStub.firstCall.args[1] instanceof Ci.nsIINIParserWriter,
+    "An INI file was passed"
+  );
+  equal(installStub.firstCall.args[2], fakeWindow, "Correct window was passed");
+
+  await ShellService.deleteLinuxDesktopEntry("overrideapi");
+  equal(
+    uninstallStub.callCount,
+    1,
+    "requestUninstallDynamicLauncher was called once"
+  );
+  equal(
+    uninstallStub.firstCall.args[0],
+    "overrideapi",
+    "Correct id was passed"
+  );
+
+  sandbox.restore();
+  Services.prefs.clearUserPref("browser.shell.desktop-entry-api");
+});
+
+add_task(async function test_failsIfApiDisabled() {
+  Services.prefs.setStringPref("browser.shell.desktop-entry-api", "disabled");
+
+  await Assert.rejects(
+    (async () =>
+      ShellService.createLinuxDesktopEntry(
+        "overrideapi",
+        "Override API",
+        ["abc"],
+        "icon"
+      ))(),
+    /.*when managing desktop entries is disabled.*/,
+    "createLinuxDesktopEntry fails without a backend"
+  );
+
+  await Assert.rejects(
+    (async () => ShellService.deleteLinuxDesktopEntry("overrideapi"))(),
+    /.*when managing desktop entries is disabled.*/,
+    "deleteLinuxDesktopEntry fails without a backend"
+  );
+
+  Services.prefs.clearUserPref("browser.shell.desktop-entry-api");
+});
+
+add_task(async function test_snapLauncher() {
+  Services.prefs.setStringPref("browser.shell.desktop-entry-api", "filesystem");
+  let sandbox = sinon.createSandbox();
+  sandbox.stub(ShellService, "_getSnapInstanceName").returns("firefox_beta");
+
+  await ShellService.createLinuxDesktopEntry(
+    "snaplauncher",
+    "Snap Test",
+    ["abc"],
+    ""
+  );
+  let path = PathUtils.join(
+    gTmpDir.path,
+    "home",
+    ".local",
+    "share",
+    "applications",
+    "snaplauncher.desktop"
+  );
+  let ini = await parseINI(path);
+  Assert.equal(
+    ini.getString("Desktop Entry", "Exec"),
+    `"snap" "run" "firefox_beta.${AppConstants.MOZ_APP_NAME}" "abc"`,
+    "The browser is started through snap run under Snap"
+  );
+
+  await IOUtils.remove(path);
+  sandbox.restore();
+  Services.prefs.clearUserPref("browser.shell.desktop-entry-api");
+});
+
+add_task(async function test_snapRealHome() {
+  Services.prefs.setStringPref("browser.shell.desktop-entry-api", "filesystem");
+  let sandbox = sinon.createSandbox();
+  sandbox.stub(ShellService, "_getSnapInstanceName").returns("firefox");
+
+  let realHome = PathUtils.join(gTmpDir.path, "realhome");
+  Services.env.set("SNAP_REAL_HOME", realHome);
+  Services.env.set("XDG_DATA_HOME", PathUtils.join(gTmpDir.path, "snapdata"));
+
+  let path = PathUtils.join(
+    realHome,
+    ".local",
+    "share",
+    "applications",
+    "snaphome.desktop"
+  );
+  await ShellService.createLinuxDesktopEntry("snaphome", "Snap Test", [], "");
+  ok(
+    await IOUtils.exists(path),
+    "The desktop file is written under SNAP_REAL_HOME"
+  );
+
+  await ShellService.deleteLinuxDesktopEntry("snaphome");
+  ok(!(await IOUtils.exists(path)), "The desktop file was deleted");
+
+  Services.env.set("SNAP_REAL_HOME", "");
+  Services.env.set("XDG_DATA_HOME", "");
+  sandbox.restore();
+  Services.prefs.clearUserPref("browser.shell.desktop-entry-api");
 });

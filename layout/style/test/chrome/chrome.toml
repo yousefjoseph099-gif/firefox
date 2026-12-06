@@ -33,9 +33,6 @@ tags = "fullscreen"
 ["test_display_mode_reflow.html"]
 support-files = ["display_mode_reflow.html"]
 tags = "fullscreen"
-skip-if = [
-  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # Bug 2034604
-]
 
 ["test_hover.html"]
 skip-if = [
@@ -53,3 +50,5 @@ support-files = [
   "import_useless1.css",
   "import_useless2.css",
 ]
+
+["test_stylesheet_service_null_uri.html"]

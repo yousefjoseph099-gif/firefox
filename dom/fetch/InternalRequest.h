@@ -6,7 +6,6 @@
 #define mozilla_dom_InternalRequest_h
 
 #include "mozilla/LoadTainting.h"
-#include "mozilla/UniquePtr.h"
 #include "mozilla/dom/HeadersBinding.h"
 #include "mozilla/dom/InternalHeaders.h"
 #include "mozilla/dom/InternalResponse.h"
@@ -31,7 +30,6 @@ namespace mozilla {
 
 namespace ipc {
 class PBackgroundChild;
-class PrincipalInfo;
 }  // namespace ipc
 
 namespace dom {
@@ -273,6 +271,12 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
 
   void SetKeepalive(const bool aKeepalive) { mKeepalive = aKeepalive; }
 
+  bool HasStreamBody() const { return mHasStreamBody; }
+
+  void SetHasStreamBody(bool aHasStreamBody) {
+    mHasStreamBody = aHasStreamBody;
+  }
+
   bool MozErrors() const { return mMozErrors; }
 
   void SetMozErrors() { mMozErrors = true; }
@@ -373,11 +377,8 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
   static RequestCredentials MapChannelToRequestCredentials(
       nsIChannel* aChannel);
 
-  // Takes ownership of the principal info.
-  void SetPrincipalInfo(UniquePtr<mozilla::ipc::PrincipalInfo> aPrincipalInfo);
-  const UniquePtr<mozilla::ipc::PrincipalInfo>& GetPrincipalInfo() const {
-    return mPrincipalInfo;
-  }
+  void SetPrincipal(nsIPrincipal* aPrincipal) { mPrincipal = aPrincipal; }
+  nsIPrincipal* GetPrincipal() const { return mPrincipal; }
 
   const nsCString& GetPreferredAlternativeDataType() const {
     return mPreferredAlternativeDataType;
@@ -399,12 +400,12 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
     return mEmbedderPolicy;
   }
 
-  void SetInterceptionTriggeringPrincipalInfo(
-      UniquePtr<mozilla::ipc::PrincipalInfo> aPrincipalInfo);
+  void SetInterceptionTriggeringPrincipal(nsIPrincipal* aPrincipal) {
+    mInterceptionTriggeringPrincipal = aPrincipal;
+  }
 
-  const UniquePtr<mozilla::ipc::PrincipalInfo>&
-  GetInterceptionTriggeringPrincipalInfo() const {
-    return mInterceptionTriggeringPrincipalInfo;
+  nsIPrincipal* GetInterceptionTriggeringPrincipal() const {
+    return mInterceptionTriggeringPrincipal;
   }
 
   nsContentPolicyType InterceptionContentPolicyType() const {
@@ -450,9 +451,11 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
   static RequestDestination MapContentPolicyTypeToRequestDestination(
       ExtContentPolicyType aContentPolicyType);
 
- private:
+  // True for content policy types that are only ever legitimately used for
+  // nsDocShell-initiated navigations, never for a fetch() call.
   static bool IsNavigationContentPolicy(nsContentPolicyType aContentPolicyType);
 
+ private:
   static bool IsWorkerContentPolicy(nsContentPolicyType aContentPolicyType);
 
   // It should only be called while there is a service-worker-internal-redirect.
@@ -511,6 +514,7 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
   nsString mIntegrity;
   bool mKeepalive = false;
   bool mMozErrors = false;
+  bool mHasStreamBody = false;
   nsCString mFragment;
   bool mSkipServiceWorker = false;
   bool mSkipWasmCaching = false;
@@ -524,7 +528,7 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
   nsILoadInfo::CrossOriginEmbedderPolicy mEmbedderPolicy =
       nsILoadInfo::EMBEDDER_POLICY_NULL;
 
-  UniquePtr<mozilla::ipc::PrincipalInfo> mPrincipalInfo;
+  nsCOMPtr<nsIPrincipal> mPrincipal;
 
   // Following members are specific for the FetchEvent.request or
   // NavigationPreload request which is extracted from the
@@ -533,8 +537,8 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
   // InternalRequest::GetRequestConstructorCopy() since these information should
   // not be propagated when copying the Request in ServiceWorker script.
 
-  // This is the trigging principalInfo of the InterceptedHttpChannel.
-  UniquePtr<mozilla::ipc::PrincipalInfo> mInterceptionTriggeringPrincipalInfo;
+  // This is the trigging principal of the InterceptedHttpChannel.
+  nsCOMPtr<nsIPrincipal> mInterceptionTriggeringPrincipal;
 
   // This is the contentPolicyType of the InterceptedHttpChannel.
   nsContentPolicyType mInterceptionContentPolicyType{

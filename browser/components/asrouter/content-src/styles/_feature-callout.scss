@@ -388,7 +388,7 @@
           border: 1px solid var(--fc-border);
           box-shadow: 0 2px 5px rgba(0, 0, 0, 15%);
           border-radius: var(--panel-border-radius, var(--border-radius-large));
-          padding: var(--callout-padding, var(--dimension-20));
+          padding: var(--callout-padding, 20px);
           width: 25em;
           gap: 16px;
           background: var(--fc-background);
@@ -511,7 +511,7 @@
             // 16px is the callout's default bottom padding. The CTAs are 24px
             // tall by default, and the steps are 8px tall. So we need to offset
             // the steps by half the difference in order to center them.
-            bottom: calc(var(--callout-padding, var(--dimension-20)) + (var(--cta-height, var(--button-min-height-small, 24px)) / 2) - 4px);
+            bottom: calc(var(--callout-padding, 20px) + (var(--cta-height, var(--button-min-height-small, 24px)) / 2) - 4px);
             padding-block: 0;
 
             .indicator {
@@ -781,6 +781,10 @@
           margin-block: 0;
           width: 100%;
           color: var(--fc-button-background);
+
+          @media (-moz-pref('browser.nova.enabled')) {
+            color: var(--fc-button-background-active);
+          }
         }
 
         .action-checklist-progress-bar-container {
@@ -1025,13 +1029,13 @@
 
   // end (center) arrow positioning
   &[arrow-position='inline-end'] .arrow-box {
-    top: var(--arrow-center-inset);
     // For inline arrow positions, these should not use logical direction
     // properties, since direction reversal is already handled at a higher
     // level. In RTL mode, an `inline-end` arrow position will actually be
     // reversed to an `inline-start` position. Using a logical property here
     // would mean effectively applying direction reversal twice, like a
     // double-negative.
+    top: var(--arrow-center-inset);
     right: var(--arrow-offset);
     --fc-arrow-clip-path: polygon(100% 0, 100% 100%, 98% 100%, 0 2%, 0 0);
     --fc-arrow-border-radius: 0 4px 0 0;

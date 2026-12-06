@@ -8,6 +8,7 @@
 #include "mozilla/Assertions.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/Maybe.h"
+#include "mozilla/Span.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -63,6 +64,7 @@ enum class StatementKind : uint8_t {
   Class,
 
   // Used only by BytecodeEmitter.
+  Destructuring,
   Spread,
   YieldStar,
 };
@@ -94,10 +96,7 @@ class Directives {
     strict_ = rhs.strict_;
     return *this;
   }
-  bool operator==(const Directives& rhs) const {
-    return strict_ == rhs.strict_;
-  }
-  bool operator!=(const Directives& rhs) const { return !(*this == rhs); }
+  bool operator==(const Directives& rhs) const = default;
 };
 
 // The kind of this-binding for the current scope. Note that arrow functions
@@ -157,6 +156,23 @@ class SharedContext {
   bool allowArguments_ : 1;
   bool inWith_ : 1;
   bool inClass_ : 1;
+
+  // The following flags are only used for the use counters added in bug
+  // 2100579, and can likely be removed along with that telemetry in bug
+  // 2100581.
+
+  // For arrow functions, whether the arrow is inside the body of a class
+  // defined within the nearest enclosing non-arrow function or script.
+  bool inNestedClassBody_ : 1;
+
+  // For arrow functions, whether the arrow is inside the heritage of a class
+  // defined within the nearest enclosing non-arrow function or script.
+  bool inNestedClassHeritage_ : 1;
+
+  // For eval and arrow functions, whether super() calls refer to a derived
+  // class constructor outside the compilation, through the body of a class
+  // nested in that constructor.
+  bool evalSuperCallInNestedClassBody_ : 1;
 
   // See `strict()` below.
   bool localStrict : 1;
@@ -250,6 +266,11 @@ class SharedContext {
   bool allowArguments() const { return allowArguments_; }
   bool inWith() const { return inWith_; }
   bool inClass() const { return inClass_; }
+  bool inNestedClassBody() const { return inNestedClassBody_; }
+  bool inNestedClassHeritage() const { return inNestedClassHeritage_; }
+  bool evalSuperCallInNestedClassBody() const {
+    return evalSuperCallInNestedClassBody_;
+  }
 
   bool hasExplicitUseStrict() const { return hasExplicitUseStrict_; }
   void setExplicitUseStrict() { hasExplicitUseStrict_ = true; }
@@ -310,6 +331,28 @@ inline EvalSharedContext* SharedContext::asEvalContext() {
 }
 
 enum class HasHeritage { No, Yes };
+
+enum class InlinedFieldValueKind : uint8_t {
+  Number,
+  True,
+  False,
+  Null,
+  Undefined,
+  EmptyArray,
+  EmptyObject,
+  StaticRead,
+};
+
+struct InlinedField {
+  TaggedParserAtomIndex name;
+  bool isPrivate;
+  InlinedFieldValueKind valueKind;
+  // Only meaningful when valueKind is Number.
+  double initialValue;
+  // Only meaningful when valueKind is StaticRead
+  TaggedParserAtomIndex staticMember;
+  bool staticMemberIsPrivate;
+};
 
 class SuspendableContext : public SharedContext {
  public:
@@ -380,6 +423,9 @@ class FunctionBox : public SuspendableContext {
   // This field is copied to ScriptStencil, and shouldn't be modified after the
   // copy.
   MemberInitializers memberInitializers_ = MemberInitializers::Invalid();
+
+  // See: MemberInitializers::hasInlinedFields
+  mozilla::Span<const InlinedField> inlinedFields_;
 
  public:
   // True if bytecode will be emitted for this function in the current
@@ -678,6 +724,13 @@ class FunctionBox : public SuspendableContext {
       copyUpdatedImmutableFlags();
       copyUpdatedMemberInitializers();
     }
+  }
+
+  mozilla::Span<const InlinedField> inlinedFields() const {
+    return inlinedFields_;
+  }
+  void setInlinedFields(mozilla::Span<const InlinedField> fields) {
+    inlinedFields_ = fields;
   }
 
   ScriptIndex index() const { return funcDataIndex_; }

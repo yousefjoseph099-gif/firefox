@@ -10,7 +10,7 @@ const { RemoteSettings } = ChromeUtils.importESModule(
   "resource://services-settings/remote-settings.sys.mjs"
 );
 const { SBRS_UPDATE_MINIMUM_DELAY } = ChromeUtils.importESModule(
-  "resource://gre/modules/UrlClassifierRemoteSettingsService.sys.mjs"
+  "moz-src:///toolkit/components/url-classifier/UrlClassifierRemoteSettingsService.sys.mjs"
 );
 
 const COLLECTION_NAME = "tracking-protection-lists";
@@ -281,7 +281,10 @@ add_test(function test_update() {
 
   // Download some updates, and don't continue until the downloads are done.
   function updateSuccess(aEvent) {
-    Assert.equal(SBRS_UPDATE_MINIMUM_DELAY, aEvent);
+    Assert.equal(
+      "content-fingerprinting-track-digest256:" + SBRS_UPDATE_MINIMUM_DELAY,
+      aEvent
+    );
     info("All data processed");
     run_next_test();
   }

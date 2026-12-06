@@ -139,7 +139,7 @@ Http3TransportLayer::InputStreamTunnel::AsyncWait(
 
   RefPtr<InputStreamTunnel> self(this);
   if (NS_FAILED(mCondition)) {
-    (void)NS_DispatchToCurrentThread(NS_NewRunnableFunction(
+    (void)DispatchToCurrent(NS_NewRunnableFunction(
         "InputStreamTunnel::CallOnSocketReady",
         [self{std::move(self)}]() { self->OnSocketReady(self->mCondition); }));
   } else if (callback) {
@@ -284,7 +284,7 @@ Http3TransportLayer::OutputStreamTunnel::AsyncWait(
 
   RefPtr<OutputStreamTunnel> self(this);
   if (NS_FAILED(mCondition)) {
-    (void)NS_DispatchToCurrentThread(NS_NewRunnableFunction(
+    (void)DispatchToCurrent(NS_NewRunnableFunction(
         "OutputStreamTunnel::CallOnSocketReady",
         [self{std::move(self)}]() { self->OnSocketReady(self->mCondition); }));
   } else if (callback) {
@@ -484,7 +484,7 @@ FWD_H3ST(SetRecvBufferSize, uint32_t);
 FWD_H3ST_PTR(GetResetIPFamilyPreference, bool);
 
 nsresult Http3TransportLayer::IsAlive(bool* aAlive) {
-  *aAlive = true;
+  *aAlive = NS_SUCCEEDED(mCondition) && mStream && !mStream->Closed();
   return NS_OK;
 }
 
@@ -774,6 +774,7 @@ already_AddRefed<nsHttpConnection> Http3StreamTunnel::CreateHttpConnection(
     bool aIsExtendedCONNECT) {
   mTransport = new Http3TransportLayer(this);
   RefPtr<nsHttpConnection> conn = new nsHttpConnection();
+  conn->SetTunnelOverHttp3();
 
   conn->SetTransactionCaps(mTransaction->Caps());
   nsresult rv =

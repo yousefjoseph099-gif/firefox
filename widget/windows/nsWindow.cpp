@@ -89,7 +89,9 @@
 #include "imgIContainer.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/AutoRestore.h"
+#include "mozilla/ClearOnShutdown.h"
 #include "mozilla/Components.h"
+#include "mozilla/DynamicallyLinkedFunctionPtr.h"
 #include "mozilla/Likely.h"
 #include "mozilla/Logging.h"
 #include "mozilla/MathAlgorithms.h"
@@ -134,6 +136,7 @@
 #include "nsFont.h"
 #include "nsFontMetrics.h"
 #include "nsHashKeys.h"
+#include "nsIAppStartup.h"
 #include "nsIClipboard.h"
 #include "nsIFile.h"
 #include "nsIFontEnumerator.h"
@@ -143,6 +146,7 @@
 #include "nsIScreenManager.h"
 #include "nsISupportsPrimitives.h"
 #include "nsITheme.h"
+#include "nsIThreadShutdown.h"
 #include "nsIWidgetListener.h"
 #include "nsLayoutUtils.h"
 #include "nsLookAndFeel.h"
@@ -207,7 +211,7 @@
 #include "InputData.h"
 #include "mozilla/TaskController.h"
 #include "mozilla/gfx/DeviceManagerDx.h"
-#include "mozilla/layers/APZInputBridge.h"
+#include "mozilla/layers/APZBridge.h"
 #include "mozilla/layers/IAPZCTreeManager.h"
 #include "mozilla/layers/InputAPZContext.h"
 #include "mozilla/layers/KnowsCompositor.h"
@@ -244,6 +248,7 @@ nsWindow* nsWindow::sCurrentWindow = nullptr;
 bool nsWindow::sJustGotDeactivate = false;
 bool nsWindow::sJustGotActivate = false;
 bool nsWindow::sIsInMouseCapture = false;
+TimeStamp nsWindow::sLastAppDeactivationTime;
 
 // Urgent-message reentrancy depth for the static `WindowProc` callback.
 //
@@ -324,6 +329,9 @@ InjectTouchInputPtr nsWindow::sInjectTouchFuncPtr;
 bool nsWindow::sIsNativePointLocked = false;
 bool nsWindow::sIsUsingRawInputForMouseMove = false;
 nsWindow* nsWindow::sNativePointLockedWindow = nullptr;
+
+uint32_t nsWindow::sDesktopIdRequestsInFlight = 0;
+bool nsWindow::sDesktopIdHangForTesting = false;
 
 static SystemTimeConverter<DWORD>& TimeConverter() {
   static SystemTimeConverter<DWORD> timeConverterSingleton;
@@ -883,8 +891,8 @@ void nsWindow::SendAnAPZEvent(InputData& aEvent) {
     // Give the swipe tracker a first pass at the event. If a new pan gesture
     // has been started since the beginning of the swipe, the swipe tracker
     // will know to ignore the event.
-    nsEventStatus status =
-        mSwipeTracker->ProcessEvent(aEvent.AsPanGestureInput());
+    nsEventStatus status = mSwipeTracker->ProcessEvent(
+        aEvent.AsPanGestureInput(), SwipeInputSource::Touchpad);
     if (status == nsEventStatus_eConsumeNoDefault) {
       return;
     }
@@ -892,7 +900,7 @@ void nsWindow::SendAnAPZEvent(InputData& aEvent) {
 
   APZEventResult result;
   if (mAPZC) {
-    result = mAPZC->InputBridge()->ReceiveInputEvent(aEvent);
+    result = mAPZC->Bridge()->ReceiveInputEvent(aEvent);
   }
   if (result.GetStatus() == nsEventStatus_eConsumeNoDefault) {
     return;
@@ -904,12 +912,11 @@ void nsWindow::SendAnAPZEvent(InputData& aEvent) {
   if (aEvent.mInputType == PANGESTURE_INPUT) {
     PanGestureInput& panInput = aEvent.AsPanGestureInput();
     WidgetWheelEvent event = panInput.ToWidgetEvent(this);
-    if (!mAPZC) {
-      if (MayStartSwipeForNonAPZ(panInput)) {
+    if (mAPZC) {
+      event = MayStartSwipe(panInput, result);
+      if (!panInput.ShouldDispatchToContentAfterAPZ()) {
         return;
       }
-    } else {
-      event = MayStartSwipeForAPZ(panInput, result);
     }
 
     ProcessUntransformedAPZEvent(&event, result);
@@ -934,7 +941,7 @@ void nsWindow::RecreateDirectManipulationIfNeeded() {
     return;
   }
 
-  mDmOwner = MakeUnique<DirectManipulationOwner>(this);
+  mDmOwner = std::make_unique<DirectManipulationOwner>(this);
 
   LayoutDeviceIntRect bounds = mBounds;
   mDmOwner->Init(bounds);
@@ -1257,14 +1264,6 @@ nsresult nsWindow::Create(nsIWidget* aParent, const LayoutDeviceIntRect& aRect,
   mDefaultIMC.Init(this);
   IMEHandler::InitInputContext(this, mInputContext);
 
-  static bool a11yPrimed = false;
-  if (!a11yPrimed && mWindowType == WindowType::TopLevel) {
-    a11yPrimed = true;
-    if (Preferences::GetInt("accessibility.force_disabled", 0) == -1) {
-      ::PostMessage(mWnd, MOZ_WM_STARTA11Y, 0, 0);
-    }
-  }
-
   RecreateDirectManipulationIfNeeded();
 
   return NS_OK;
@@ -1305,6 +1304,16 @@ void nsWindow::Destroy() {
    * cleanup. It also would like to have the HWND intact, so we nullptr it here.
    */
   DestroyLayerManager();
+
+  // Destroying the window doesn't release the GDI objects the Windows App SDK
+  // allocates for a title bar extended into the client area, so undo that
+  // first. Skipped for windows still open once shutdown is confirmed: the
+  // process exit frees them, and resetting it then makes the process exit with
+  // STATUS_INVALID_PARAMETER.
+  if (mCustomNonClient &&
+      !AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdownConfirmed)) {
+    WindowsUIUtils::SetIsTitlebarCollapsed(mWnd, false);
+  }
 
   // The DestroyWindow function destroys the specified window. The function
   // sends WM_DESTROY and WM_NCDESTROY messages to the window to deactivate it
@@ -1423,7 +1432,7 @@ static DWORD WindowStylesRemovedForBorderStyle(BorderStyle aStyle) {
 }
 
 // Return nsWindow styles
-DWORD nsWindow::WindowStyle() {
+DWORD nsWindow::WindowStyle() const {
   DWORD style;
   switch (mWindowType) {
     case WindowType::Dialog:
@@ -1566,6 +1575,12 @@ static int32_t RoundDown(double aDouble) {
                      : static_cast<int32_t>(ceil(aDouble));
 }
 
+// This reports Windows' logical DPI (96 times the display scale the user
+// selected), whereas the nsIWidget default reports the display's physical DPI.
+// As a result, AppUnitsPerPhysicalInch matches AppUnitsPerCSSInch here but not
+// on other platforms.
+// FIXME: It's unclear whether this divergence is intentional. If it isn't,
+// this override should be removed in favour of the default implementation.
 float nsWindow::GetDPI() { return GetDefaultScaleInternal() * 96.0f; }
 
 double nsWindow::GetDefaultScaleInternal() {
@@ -1659,17 +1674,6 @@ void nsWindow::Show(bool aState) {
       ::NotifyWinEvent(EVENT_OBJECT_FOCUS, mWnd, OBJID_CLIENT, CHILDID_SELF);
     }
 #endif  // defined(ACCESSIBILITY)
-
-    // A window that took over the pre-XUL skeleton UI was born in its size mode
-    // rather than transitioning into it, so
-    // TaskbarConcealer::OnWindowMaximized() was never called and Windows may
-    // misdetect the maximized window as fullscreen. BrowserGlue applies the
-    // custom titlebar before showing the window, so mCustomNonClient is already
-    // accurate here.
-    if (mCustomNonClient &&
-        mFrameState->GetSizeMode() == nsSizeMode_Maximized) {
-      TaskbarConcealer::OnWindowMaximized(this, /* aForce = */ true);
-    }
   }
 
   MOZ_ASSERT_IF(mWindowType == WindowType::Popup,
@@ -1838,6 +1842,16 @@ void nsWindow::Show(bool aState) {
                            SWP_NOACTIVATE);
       }
     }
+  }
+
+  if (aState && mWnd) {
+    // Windows may misdetect a maximized window with a custom non-client area as
+    // fullscreen, which stops an auto-hiding taskbar from appearing. It makes
+    // that determination when the window is shown, so the not-fullscreen state
+    // has to be re-asserted here: marking it any earlier (when the size mode
+    // was set, while the window was still hidden) happens too soon to take
+    // effect. See bug 1957069 and bug 2064534.
+    TaskbarConcealer::OnWindowShown(this);
   }
 
   if (!wasVisible && aState) {
@@ -2269,28 +2283,72 @@ void nsWindow::GetWorkspaceID(nsAString& workspaceID) {
 }
 
 void nsWindow::AsyncUpdateWorkspaceID() {
+  AssertIsOnMainThread();
+  static StaticRefPtr<nsIThread> sThread;
+
+  if (mDesktopIdUpdatePending ||
+      AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdownConfirmed)) {
+    return;
+  }
+
+  if (!sThread) {
+    nsCOMPtr<nsIThread> newThread;
+    if (NS_FAILED(
+            NS_NewNamedThread("WinWorkspaceID", getter_AddRefs(newThread)))) {
+      return;
+    }
+    sThread = newThread.forget();
+    RunOnShutdown(
+        [] {
+          nsCOMPtr<nsIThread> thread = sThread.forget();
+          if (!sDesktopIdRequestsInFlight) {
+            thread->Shutdown();
+            return;
+          }
+
+          // GetWindowDesktopId can block forever (bug 2080829), so don't wait
+          // for it.
+          nsCOMPtr<nsIThreadShutdown> shutdown;
+          if (NS_SUCCEEDED(thread->BeginShutdown(getter_AddRefs(shutdown)))) {
+            (void)shutdown->StopWaitingAndLeakThread();
+          }
+        },
+        ShutdownPhase::XPCOMShutdownThreads);
+  }
+
   nsWeakPtr weakSelf = do_GetWeakReference(this);
   // Wrap weak reference in nsMainThreadPtrHandle to resist attempts to
   // Release() the weak reference off-main-thread (it's not thread safe)
   // in case of failed task dispatch.
   nsMainThreadPtrHandle<nsIWeakReference> weakSelfHandle(
       new nsMainThreadPtrHolder("AsyncUpdateWorkspaceID", weakSelf.forget()));
-  NS_DispatchBackgroundTask(NS_NewRunnableFunction(
+  nsresult rv = sThread->Dispatch(NS_NewRunnableFunction(
       "BackgroundUpdateWorkspaceID",
-      [hwnd = mWnd, weakSelfHandle = std::move(weakSelfHandle)]() mutable {
+      [hwnd = mWnd, hangForTesting = sDesktopIdHangForTesting,
+       weakSelfHandle = std::move(weakSelfHandle)]() mutable {
+        if (hangForTesting) {
+          ::Sleep(INFINITE);
+        }
         auto id = DoGetWorkspaceID(hwnd);
         NS_DispatchToMainThread(NS_NewRunnableFunction(
             "MainUpdateWorkspaceID",
             [id = std::move(id),
              weakSelfHandle = std::move(weakSelfHandle)]() mutable {
               AssertIsOnMainThread();
+              --sDesktopIdRequestsInFlight;
               nsCOMPtr<nsIWidget> widgetSelf = do_QueryReferent(weakSelfHandle);
               auto* self = static_cast<nsWindow*>(widgetSelf.get());
               if (self) {
                 self->mDesktopId = id;
+                self->mDesktopIdUpdatePending = false;
               }
             }));
       }));
+  if (NS_FAILED(rv)) {
+    return;
+  }
+  ++sDesktopIdRequestsInFlight;
+  mDesktopIdUpdatePending = true;
 }
 
 void nsWindow::MoveToWorkspace(const nsAString& workspaceID) {
@@ -2364,34 +2422,23 @@ void nsWindow::ConstrainPosition(DesktopIntPoint& aPoint) {
     screenRect = screen->GetRectDisplayPix();
   }
 
-  // Check for the case where the window was Aero Snapped to the right. (The
-  // window will extend off the right and bottom of the screen in this case by a
-  // small but DPI-dependent value.)
+  // A window's *visible* edges are what get aligned with the work area -- by
+  // the shell when it snaps a window, and by users dragging a window against a
+  // screen edge -- so the window rect itself extends off the left, right and
+  // bottom of the work area by the width of the sizing border that Windows
+  // draws outside those edges. Allow for that overhang, so that we don't nudge
+  // such a window (or one we are restoring into such a position) out of place.
   //
   // We do not check WINDOWPLACEMENT for a position mismatch. That would catch
-  // whether the window is _currently_ Aero Snapped to the right, but we may be
-  // restoring the window. (We can't guarantee a restore into a snapped state:
-  // there is no known API to do so. Fortunately, the shell seems to detect this
-  // case anyway, and treats the window as snapped.)
-  //
-  // Note that this _is_ a heuristic. False positives are possible; but they
-  // seem unlikely (it would require manually positioning a window to extend
-  // just barely offscreen to the lower right), and anyway are probably
-  // harmless: the effect will simply be that we leave the window exactly where
-  // the user put it, instead of nudging it slightly.
-  if (aPoint.y == 0) {
-    auto const xMax = aPoint.x + logWidth;
-    auto const yMax = aPoint.y + logHeight;
-    auto const deltaX = xMax - screenRect.XMost();
-    auto const deltaY = yMax - screenRect.YMost();
-    if (deltaX == deltaY) {
-      if (8 <= deltaX && deltaX <= 16) {
-        // If so, don't try to fix the position; Windows will (probably) deal
-        // with it.
-        return;
-      }
-    }
-  }
+  // whether the window is _currently_ snapped, but we may be restoring the
+  // window. (We can't guarantee a restore into a snapped state: there is no
+  // known API to do so. Fortunately, the shell seems to detect this case
+  // anyway, and treats the window as snapped.)
+  const LayoutDeviceIntMargin overhang = ResizeBorderOverhang();
+  screenRect.Inflate(DesktopIntMargin(NSToIntRound(overhang.top / dpiScale),
+                                      NSToIntRound(overhang.right / dpiScale),
+                                      NSToIntRound(overhang.bottom / dpiScale),
+                                      NSToIntRound(overhang.left / dpiScale)));
 
   aPoint = ConstrainPositionToBounds(aPoint, {logWidth, logHeight}, screenRect);
 }
@@ -2442,6 +2489,26 @@ void nsWindow::SetFocus(Raise aRaise, mozilla::dom::CallerType aCallerType) {
   HWND toplevelWnd = WinUtils::GetTopLevelHWND(mWnd);
   if (aRaise == Raise::Yes && ::IsIconic(toplevelWnd)) {
     ::ShowWindow(toplevelWnd, SW_RESTORE);
+  }
+  // The file picker disables our root window while a native modal dialog is
+  // up, and ::SetFocus cannot activate a disabled window. Activate the dialog
+  // instead. Raise the widget immediately behind it. nsWindow::Show does a
+  // similar two-step process for popups but, where we need the popup in the
+  // foreground, it uses another SetWindowPos call to place it right behind the
+  // current widget z-position.
+  // NB: toplevelWnd may be a popup.  rootWnd never is.
+  HWND const rootWnd = ::GetAncestor(mWnd, GA_ROOT);
+  if (aRaise == Raise::Yes && !::IsWindowEnabled(rootWnd)) {
+    HWND const popup = ::GetWindow(rootWnd, GW_ENABLEDPOPUP);
+    if (popup && ::IsWindowVisible(popup)) {
+      if (::SetForegroundWindow(popup)) {
+        ::SetWindowPos(rootWnd, popup, 0, 0, 0, 0,
+                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      }
+    } else {
+      ::SetForegroundWindow(rootWnd);
+    }
+    return;
   }
   ::SetFocus(mWnd);
 }
@@ -2724,6 +2791,39 @@ LayoutDeviceIntMargin nsWindow::NormalWindowNonClientOffset() const {
  * For maximized, fullscreen, and minimized windows special processing takes
  * place.
  */
+bool nsWindow::HasCaption() const {
+  return bool(mBorderStyle & (BorderStyle::All | BorderStyle::Title |
+                              BorderStyle::Menu | BorderStyle::Default));
+}
+
+nsWindow::ResizeMargins nsWindow::DefaultResizeMargins(UINT aDpi) const {
+  const int32_t padding =
+      HasCaption() ? WinUtils::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, aDpi)
+                   : 0;
+  return {WinUtils::GetSystemMetricsForDpi(SM_CXFRAME, aDpi) + padding,
+          WinUtils::GetSystemMetricsForDpi(SM_CYFRAME, aDpi) + padding};
+}
+
+// The window rect overhangs the work area by this much, so any check for a
+// window extending beyond its screen has to tolerate this overhang, or it
+// will drag the window out of position.
+LayoutDeviceIntMargin nsWindow::ResizeBorderOverhang() const {
+  // Only a sizing border is drawn outside the window's visible edges, so a
+  // window without one doesn't overhang at all.
+  if (!(WindowStyle() & WS_THICKFRAME)) {
+    return {};
+  }
+
+  // We use LogToPhysFactor instead of GetDPI nsWindow::GetDPI(), because that
+  // infers the monitor from the window's bounds.  WM_DPICHANGED may be sent
+  // before the window's bounds have been updated, but the DPI will be the
+  // right one.
+  const UINT dpi = UINT(NSToIntRound(WinUtils::LogToPhysFactor(mWnd) * 96.0));
+  const auto margins = DefaultResizeMargins(dpi);
+  return LayoutDeviceIntMargin(0, margins.mHorizontal, margins.mVertical,
+                               margins.mHorizontal);
+}
+
 bool nsWindow::UpdateNonClientMargins(bool aReflowWindow) {
   if (!mCustomNonClient) {
     return false;
@@ -2734,40 +2834,18 @@ bool nsWindow::UpdateNonClientMargins(bool aReflowWindow) {
     return false;
   }
 
-  const bool hasCaption =
-      bool(mBorderStyle & (BorderStyle::All | BorderStyle::Title |
-                           BorderStyle::Menu | BorderStyle::Default));
+  const bool hasCaption = HasCaption();
 
   float dpi = GetDPI();
 
   auto& metrics = mCustomNonClientMetrics;
 
-  // mHorResizeMargin is the size of the default NC areas on the
-  // left and right sides of our window.  It is calculated as
-  // the sum of:
-  //      SM_CXFRAME        - The thickness of the sizing border
-  //      SM_CXPADDEDBORDER - The amount of border padding
-  //                          for captioned windows
-  //
-  // If the window does not have a caption, mHorResizeMargin will be equal to
-  // `WinUtils::GetSystemMetricsForDpi(SM_CXFRAME, dpi)`
-  metrics.mHorResizeMargin =
-      WinUtils::GetSystemMetricsForDpi(SM_CXFRAME, dpi) +
-      (hasCaption ? WinUtils::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
-                  : 0);
-
-  // mVertResizeMargin is the size of the default NC area at the
-  // bottom of the window. It is calculated as the sum of:
-  //      SM_CYFRAME        - The thickness of the sizing border
-  //      SM_CXPADDEDBORDER - The amount of border padding
-  //                          for captioned windows.
-  //
-  // If the window does not have a caption, mVertResizeMargin will be equal to
-  // `WinUtils::GetSystemMetricsForDpi(SM_CYFRAME, dpi)`
-  metrics.mVertResizeMargin =
-      WinUtils::GetSystemMetricsForDpi(SM_CYFRAME, dpi) +
-      (hasCaption ? WinUtils::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
-                  : 0);
+  // mHorResizeMargin is the size of the default NC areas on the left and right
+  // sides of our window, and mVertResizeMargin the size of the one at the
+  // bottom.
+  const auto resizeMargins = DefaultResizeMargins(UINT(dpi));
+  metrics.mHorResizeMargin = resizeMargins.mHorizontal;
+  metrics.mVertResizeMargin = resizeMargins.mVertical;
 
   // mCaptionHeight is the default size of the caption. You need to include
   // mVertResizeMargin if you want the whole size of the default NC area at the
@@ -2837,6 +2915,15 @@ void nsWindow::SetCustomTitlebar(bool aCustomTitlebar) {
   }
   if (ShouldAssociateWithWinAppSDK()) {
     WindowsUIUtils::SetIsTitlebarCollapsed(mWnd, mCustomNonClient);
+  }
+
+  if (mCustomNonClient && mIsVisible &&
+      mFrameState->GetSizeMode() == nsSizeMode_Maximized) {
+    // Acquiring a custom non-client area is what makes Windows liable to
+    // misdetect this maximized window as fullscreen, so re-assert the
+    // not-fullscreen state if that happens after the window is already up. See
+    // bug 1957069 and bug 2064534.
+    TaskbarConcealer::OnWindowMaximized(this, /* aForce = */ true);
   }
 }
 
@@ -3335,6 +3422,12 @@ void nsWindow::TryDwmResizeHack() {
 
   // ---------------------------------------------------------------------------
 
+  // No renderer yet (e.g. sizemode=fullscreen before first paint): skip without
+  // using up the one-shot flag.
+  if (!mWindowRenderer) {
+    return;
+  }
+
   // Regardless of preferences or heuristics, only apply the hack if this is the
   // first time we've entered fullscreen across the entire Firefox session.
   // (Subsequent transitions to fullscreen, even with different windows, don't
@@ -3468,6 +3561,9 @@ void nsWindow::OnFullscreenChanged(nsSizeMode aOldSizeMode, bool aFullScreen) {
       mFrameState->GetSizeMode() == nsSizeMode_Minimized ||
       aOldSizeMode == nsSizeMode_Minimized;
   if (!toOrFromMinimized) {
+    if (aFullScreen) {
+      TaskbarConcealer::OnFullscreenWillBeEntered(this);
+    }
     InfallibleMakeFullScreen(aFullScreen);
   }
 
@@ -4072,7 +4168,7 @@ void nsWindow::DispatchPendingEvents() {
 
 void nsWindow::DispatchCustomEvent(const nsString& eventName) {
   if (Document* doc = GetDocument()) {
-    if (nsPIDOMWindowOuter* win = doc->GetWindow()) {
+    if (const nsCOMPtr<nsPIDOMWindowOuter> win = doc->GetWindow()) {
       win->DispatchCustomEvent(eventName, ChromeOnlyDispatch::eYes);
     }
   }
@@ -4120,7 +4216,13 @@ bool nsWindow::DispatchMouseEvent(EventMessage aEventMessage, WPARAM wParam,
                                   int16_t aButton, uint16_t aInputSource,
                                   WinPointerInfo* aPointerInfo,
                                   IsNonclient aIsNonclient,
-                                  Maybe<LayoutDeviceIntPoint> aMovement) {
+                                  Maybe<LayoutDeviceIntPoint> aMovement,
+                                  const WidgetMouseEventCommand& aCommand) {
+  // Dispatch pending X1/X2 event if any before dealing with this one.
+  DispatchPendingMouseUpEvent({});
+  if (mInDtor || mOnDestroyCalled) {
+    return false;
+  }
   ContextMenuPreventer contextMenuPreventer(this);
   bool result = false;
 
@@ -4202,6 +4304,7 @@ bool nsWindow::DispatchMouseEvent(EventMessage aEventMessage, WPARAM wParam,
     mouseEvent.emplace(true, aEventMessage, this, WidgetMouseEvent::eReal,
                        aIsContextMenuKey ? WidgetMouseEvent::eContextMenuKey
                                          : WidgetMouseEvent::eNormal);
+    mouseEvent->mCommand = aCommand;
   }
   WidgetMouseEvent& mouseOrPointerEvent =
       pointerEvent.isSome() ? pointerEvent.ref() : mouseEvent.ref();
@@ -4273,6 +4376,12 @@ bool nsWindow::DispatchMouseEvent(EventMessage aEventMessage, WPARAM wParam,
       break;
     case MouseButton::eSecondary:
       eventButton = VK_RBUTTON;
+      break;
+    case MouseButton::eX1:
+      eventButton = VK_XBUTTON1;
+      break;
+    case MouseButton::eX2:
+      eventButton = VK_XBUTTON2;
       break;
     default:
       eventButton = 0;
@@ -4499,6 +4608,21 @@ bool nsWindow::IsAsyncResponseEvent(UINT aMsg, LRESULT& aResult) {
   return false;
 }
 
+bool nsWindow::DispatchPendingMouseUpEvent(
+    const WidgetMouseEventCommand& aCommand) {
+  Maybe<PendingMouseUpEventData> data = mPendingMouseUpEvent.take();
+  if (!data) {
+    return false;
+  }
+  DispatchMouseEvent(
+      eMouseUp, data->mWParam, data->mLParam, false, data->mButton,
+      data->mInputSource,
+      mPointerEvents.GetCachedPointerInfo(WM_XBUTTONUP, data->mWParam),
+      IsNonclient::No, mozilla::Nothing(), aCommand);
+  DispatchPendingEvents();
+  return true;
+}
+
 void nsWindow::IPCWindowProcHandler(UINT& msg, WPARAM& wParam, LPARAM& lParam) {
   MOZ_ASSERT_IF(
       msg != WM_GETOBJECT,
@@ -4674,7 +4798,9 @@ LRESULT CALLBACK nsWindow::WindowProcInternal(HWND hWnd, UINT msg,
   // Hold the window for the life of this method, in case it gets
   // destroyed during processing, unless we're in the dtor already.
   nsCOMPtr<nsIWidget> kungFuDeathGrip;
-  if (!targetWindow->mInDtor) kungFuDeathGrip = targetWindow;
+  if (!targetWindow->mInDtor) {
+    kungFuDeathGrip = targetWindow;
+  }
 
   targetWindow->IPCWindowProcHandler(msg, wParam, lParam);
 
@@ -4689,7 +4815,8 @@ LRESULT CALLBACK nsWindow::WindowProcInternal(HWND hWnd, UINT msg,
 
   // Call ProcessMessage
   LRESULT retValue;
-  if (targetWindow->ProcessMessage(msg, wParam, lParam, &retValue)) {
+  if (MOZ_KnownLive(targetWindow)
+          ->ProcessMessage(msg, wParam, lParam, &retValue)) {
     return retValue;
   }
 
@@ -4781,30 +4908,17 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
     // Otherwise Windows thinks the window can just be killed at will.
     case WM_QUERYENDSESSION: {
       // Ask around if it's ok to quit.
-      nsCOMPtr<nsIObserverService> obsServ =
-          mozilla::services::GetObserverService();
-      nsCOMPtr<nsISupportsPRBool> cancelQuitWrapper =
-          do_CreateInstance(NS_SUPPORTS_PRBOOL_CONTRACTID);
-      cancelQuitWrapper->SetData(false);
-
       const char16_t* quitType = GetQuitType();
-      obsServ->NotifyObservers(cancelQuitWrapper, "quit-application-requested",
-                               quitType);
+      nsDependentString quitReason(quitType ? quitType : u"");
 
-      bool shouldCancelQuit;
-      cancelQuitWrapper->GetData(&shouldCancelQuit);
-      *aRetValue = !shouldCancelQuit;
+      bool mayQuit = true;
+      if (nsCOMPtr<nsIAppStartup> appStartup =
+              mozilla::components::AppStartup::Service()) {
+        appStartup->CanQuit(quitReason, &mayQuit);
+      }
+      *aRetValue = mayQuit;
       result = true;
     } break;
-
-    case MOZ_WM_STARTA11Y:
-#if defined(ACCESSIBILITY)
-      (void)GetAccessible();
-      result = true;
-#else
-      result = false;
-#endif
-      break;
 
     case WM_ENDSESSION: {
       // For WM_ENDSESSION, wParam indicates whether we need to shutdown
@@ -5459,19 +5573,60 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
     case WM_XBUTTONDOWN:
     case WM_XBUTTONUP:
     case WM_NCXBUTTONDOWN:
-    case WM_NCXBUTTONUP:
+    case WM_NCXBUTTONUP: {
       *aRetValue = TRUE;
+      int16_t button = 0;
+      bool prefValue = false;
       switch (GET_XBUTTON_WPARAM(wParam)) {
         case XBUTTON1:
-          result = !Preferences::GetBool("mousebutton.4th.enabled", true);
+          prefValue = Preferences::GetBool("mousebutton.4th.enabled", true);
+          button = MouseButton::eX1;
           break;
         case XBUTTON2:
-          result = !Preferences::GetBool("mousebutton.5th.enabled", true);
+          prefValue = Preferences::GetBool("mousebutton.5th.enabled", true);
+          button = MouseButton::eX2;
           break;
         default:
           break;
       }
+      if (!prefValue) {
+        result = true;
+        break;
+      }
+      if (StaticPrefs::dom_event_mouse_xbuttons_enabled()) {
+        if (msg == WM_XBUTTONUP) {
+          DispatchPendingMouseUpEvent({});
+          if (mInDtor || mOnDestroyCalled) {
+            break;
+          }
+          // We need to determine the default action of the X1/X2 button
+          // press without actually doing it, since the content may call
+          // preventDefault(). So we store the information about the button
+          // press, then on receiving WM_APPCOMMAND, we set the default
+          // action and fire the event.
+          mPendingMouseUpEvent = Some(PendingMouseUpEventData{
+              button, MOUSE_INPUT_SOURCE(), wParam, lParam});
+          // However, we may never receive WM_APPCOMMAND if there is no action
+          // for the button. So we also post MOZ_WM_AFTER_XBUTTONUP to flush
+          // the pending event if it's still there.
+          ::PostMessage(mWnd, MOZ_WM_AFTER_XBUTTONUP, 0, 0);
+        } else if (msg == WM_XBUTTONDOWN) {
+          DispatchMouseEvent(eMouseDown, wParam, lParam, false, button,
+                             MOUSE_INPUT_SOURCE(),
+                             mPointerEvents.GetCachedPointerInfo(msg, wParam),
+                             IsNonclient::No, mozilla::Nothing(), nullptr);
+          DispatchPendingEvents();
+        }
+      }
       break;
+    }
+
+    case MOZ_WM_AFTER_XBUTTONUP: {
+      // If the button press didn't have a default action,
+      // we fire the event now.
+      DispatchPendingMouseUpEvent({});
+      break;
+    }
 
     case WM_SIZING: {
       if (mAspectRatio > 0) {
@@ -5694,6 +5849,9 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
     } break;
 
     case WM_ACTIVATEAPP: {
+      if (!wParam) {
+        sLastAppDeactivationTime = TimeStamp::Now();
+      }
       // Bug 1851991: Sometimes this can be called before gfxPlatform::Init
       // when a window is created very early. In that case we just forego
       // setting this and accept the GPU process might briefly run at a lower
@@ -5900,67 +6058,90 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
     } break;
 
     case WM_CLEAR: {
-      WidgetContentCommandEvent command(true, eContentCommandDelete, this);
-      DispatchWindowEvent(command);
-      result = true;
+      if (const RefPtr<TextEventDispatcher> dispatcher =
+              GetTextEventDispatcher()) {
+        (void)dispatcher->DispatchContentCommandEvent(eContentCommandDelete);
+        result = true;
+      }
     } break;
 
     case WM_CUT: {
-      WidgetContentCommandEvent command(true, eContentCommandCut, this);
-      DispatchWindowEvent(command);
-      result = true;
+      if (const RefPtr<TextEventDispatcher> dispatcher =
+              GetTextEventDispatcher()) {
+        (void)dispatcher->DispatchContentCommandEvent(eContentCommandCut);
+        result = true;
+      }
     } break;
 
     case WM_COPY: {
-      WidgetContentCommandEvent command(true, eContentCommandCopy, this);
-      DispatchWindowEvent(command);
-      result = true;
+      if (const RefPtr<TextEventDispatcher> dispatcher =
+              GetTextEventDispatcher()) {
+        (void)dispatcher->DispatchContentCommandEvent(eContentCommandCopy);
+        result = true;
+      }
     } break;
 
     case WM_PASTE: {
-      WidgetContentCommandEvent command(true, eContentCommandPaste, this);
-      DispatchWindowEvent(command);
-      result = true;
+      if (const RefPtr<TextEventDispatcher> dispatcher =
+              GetTextEventDispatcher()) {
+        (void)dispatcher->DispatchContentCommandEvent(eContentCommandPaste);
+        result = true;
+      }
     } break;
 
     case EM_UNDO: {
-      WidgetContentCommandEvent command(true, eContentCommandUndo, this);
-      DispatchWindowEvent(command);
-      *aRetValue = (LRESULT)(command.mSucceeded && command.mIsEnabled);
-      result = true;
+      if (const RefPtr<TextEventDispatcher> dispatcher =
+              GetTextEventDispatcher()) {
+        const Result<bool, nsresult> ret =
+            dispatcher->DispatchContentCommandEvent(eContentCommandUndo);
+        *aRetValue = (LRESULT)(ret.isOk() && ret.inspect());
+        result = true;
+      }
     } break;
 
     case EM_REDO: {
-      WidgetContentCommandEvent command(true, eContentCommandRedo, this);
-      DispatchWindowEvent(command);
-      *aRetValue = (LRESULT)(command.mSucceeded && command.mIsEnabled);
-      result = true;
+      if (const RefPtr<TextEventDispatcher> dispatcher =
+              GetTextEventDispatcher()) {
+        const Result<bool, nsresult> ret =
+            dispatcher->DispatchContentCommandEvent(eContentCommandRedo);
+        *aRetValue = (LRESULT)(ret.isOk() && ret.inspect());
+        result = true;
+      }
     } break;
 
     case EM_CANPASTE: {
       // Support EM_CANPASTE message only when wParam isn't specified or
       // is plain text format.
       if (wParam == 0 || wParam == CF_TEXT || wParam == CF_UNICODETEXT) {
-        WidgetContentCommandEvent command(true, eContentCommandPaste, this,
-                                          true);
-        DispatchWindowEvent(command);
-        *aRetValue = (LRESULT)(command.mSucceeded && command.mIsEnabled);
-        result = true;
+        if (const RefPtr<TextEventDispatcher> dispatcher =
+                GetTextEventDispatcher()) {
+          const Result<bool, nsresult> ret =
+              dispatcher->DispatchContentCommandEvent(eContentCommandPaste,
+                                                      OnlyEnabledCheck::Yes);
+          *aRetValue = (LRESULT)(ret.isOk() && ret.inspect());
+          result = true;
+        }
       }
     } break;
 
     case EM_CANUNDO: {
-      WidgetContentCommandEvent command(true, eContentCommandUndo, this, true);
-      DispatchWindowEvent(command);
-      *aRetValue = (LRESULT)(command.mSucceeded && command.mIsEnabled);
-      result = true;
+      if (const RefPtr<TextEventDispatcher> dispatcher =
+              GetTextEventDispatcher()) {
+        const auto ret = dispatcher->DispatchContentCommandEvent(
+            eContentCommandUndo, OnlyEnabledCheck::Yes);
+        *aRetValue = (LRESULT)(ret.isOk() && ret.inspect());
+        result = true;
+      }
     } break;
 
     case EM_CANREDO: {
-      WidgetContentCommandEvent command(true, eContentCommandRedo, this, true);
-      DispatchWindowEvent(command);
-      *aRetValue = (LRESULT)(command.mSucceeded && command.mIsEnabled);
-      result = true;
+      if (const RefPtr<TextEventDispatcher> dispatcher =
+              GetTextEventDispatcher()) {
+        const auto ret = dispatcher->DispatchContentCommandEvent(
+            eContentCommandRedo, OnlyEnabledCheck::Yes);
+        *aRetValue = (LRESULT)(ret.isOk() && ret.inspect());
+        result = true;
+      }
     } break;
 
     case MOZ_WM_SKEWFIX: {
@@ -6350,12 +6531,23 @@ nsresult nsWindow::SynthesizeNativeMouseScrollEvent(
     double aDeltaY, double aDeltaZ, nsIWidget::NativeModifiers aModifierFlags,
     uint32_t aAdditionalFlags, nsISynthesizedEventCallback* aCallback) {
   AutoSynthesizedEventCallbackNotifier notifier(aCallback);
+  int32_t delta;
+  switch (aNativeMessage) {
+    case WM_MOUSEWHEEL:
+    case WM_VSCROLL:
+      delta = static_cast<int32_t>(aDeltaY);
+      break;
+    case WM_MOUSEHWHEEL:
+      // WM_MOUSEHWHEEL deltas are positive when scrolling to the right, the
+      // opposite of the convention used by this function.
+      delta = -static_cast<int32_t>(aDeltaX);
+      break;
+    default:
+      delta = static_cast<int32_t>(aDeltaX);
+      break;
+  }
   return MouseScrollHandler::SynthesizeNativeMouseScrollEvent(
-      this, aPoint, aNativeMessage,
-      (aNativeMessage == WM_MOUSEWHEEL || aNativeMessage == WM_VSCROLL)
-          ? static_cast<int32_t>(aDeltaY)
-          : static_cast<int32_t>(aDeltaX),
-      aModifierFlags, aAdditionalFlags);
+      this, aPoint, aNativeMessage, delta, aModifierFlags, aAdditionalFlags);
 }
 
 nsresult nsWindow::SynthesizeNativeTouchpadPan(
@@ -6433,8 +6625,10 @@ void nsWindow::OnWindowPosChanged(WINDOWPOS* wp) {
     }
   }
 
-  // Recompute tiled state.
-  SetIsTiled(mWnd && ::IsWindowArranged(mWnd));
+  // Recompute tiled state. IsWindowArranged is missing before Windows 10 1903.
+  static const StaticDynamicallyLinkedFunctionPtr<decltype(&::IsWindowArranged)>
+      pIsWindowArranged(L"user32.dll", "IsWindowArranged");
+  SetIsTiled(mWnd && pIsWindowArranged && pIsWindowArranged(mWnd));
 
   // Notify visibility change when window is activated.
   if (!(wp->flags & SWP_NOACTIVATE) && NeedsToTrackWindowOcclusionState()) {
@@ -7061,12 +7255,16 @@ void nsWindow::OnDPIChanged(int32_t x, int32_t y, int32_t width,
       if (screen) {
         int32_t availLeft, availTop, availWidth, availHeight;
         screen->GetAvailRect(&availLeft, &availTop, &availWidth, &availHeight);
+        // Windows' suggested rect preserves the window's overhang past the work
+        // area. Allow for that, so that we only reposition or shrink
+        // windows which really don't fit on the destination screen.
+        const LayoutDeviceIntMargin overhang = ResizeBorderOverhang();
         if (mResizeState != MOVING) {
-          x = std::max(x, availLeft);
-          y = std::max(y, availTop);
+          x = std::max(x, availLeft - overhang.left);
+          y = std::max(y, availTop - overhang.top);
         }
-        width = std::min(width, availWidth);
-        height = std::min(height, availHeight);
+        width = std::min(width, availWidth + overhang.LeftRight());
+        height = std::min(height, availHeight + overhang.TopBottom());
       }
     }
 
@@ -8527,7 +8725,7 @@ nsresult nsWindow::SynthesizeNativeTouchPoint(
     }
 
     if (!mSynthesizedTouchInput) {
-      mSynthesizedTouchInput = MakeUnique<MultiTouchInput>();
+      mSynthesizedTouchInput = std::make_unique<MultiTouchInput>();
     }
 
     WidgetEventTime time = CurrentMessageWidgetEventTime();
@@ -8555,8 +8753,8 @@ nsresult nsWindow::SynthesizeNativeTouchPoint(
     }
 
     if (!entry) {
-      entry.Insert(MakeUnique<PointerInfo>(aPointerId, aPoint,
-                                           PointerInfo::PointerType::TOUCH));
+      entry.Insert(std::make_unique<PointerInfo>(
+          aPointerId, aPoint, PointerInfo::PointerType::TOUCH));
     } else {
       if (entry.Data()->mType != PointerInfo::PointerType::TOUCH) {
         return NS_ERROR_UNEXPECTED;
@@ -8643,8 +8841,8 @@ nsresult nsWindow::SynthesizeNativePenInput(
     }
 
     if (!entry) {
-      entry.Insert(MakeUnique<PointerInfo>(aPointerId, aPoint,
-                                           PointerInfo::PointerType::PEN));
+      entry.Insert(std::make_unique<PointerInfo>(
+          aPointerId, aPoint, PointerInfo::PointerType::PEN));
     } else {
       if (entry.Data()->mType != PointerInfo::PointerType::PEN) {
         return NS_ERROR_UNEXPECTED;

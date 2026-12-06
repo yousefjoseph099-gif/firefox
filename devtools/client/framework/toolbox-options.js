@@ -348,7 +348,7 @@ class OptionsPanel extends EventEmitter {
 
     // Populating the default tools lists
     const toggleableTools = gDevTools.getDefaultTools().filter(tool => {
-      return tool.visibilityswitch && !tool.hiddenInOptions;
+      return tool.visibilityswitch;
     });
 
     const fragment = this.panelDoc.createDocumentFragment();
@@ -531,6 +531,9 @@ class OptionsPanel extends EventEmitter {
     for (const prefCheckbox of prefCheckboxes) {
       if (GetPref(prefCheckbox.getAttribute("data-pref"))) {
         prefCheckbox.setAttribute("checked", true);
+      }
+      if (Services.prefs.prefIsLocked(prefCheckbox.getAttribute("data-pref"))) {
+        prefCheckbox.disabled = true;
       }
       prefCheckbox.addEventListener("change", e => {
         const checkbox = e.target;
@@ -736,6 +739,19 @@ class OptionsPanel extends EventEmitter {
       const autoThemeInputRadio = themeBox.querySelector("[value=auto]");
       autoThemeInputRadio.checked = true;
     }
+  }
+
+  /**
+   * Scroll to a Local Mode mapping and highlight it.
+   *
+   * @param {string} prefPrefix The mapping's pref prefix, e.g. "devtools.local-mode.mappings.0."
+   */
+  highlightLocalModeMapping(prefPrefix) {
+    const mappingItem = this.panelDoc
+      .querySelector(`[data-pref-prefix="${prefPrefix}"]`)
+      .closest("li");
+    mappingItem.scrollIntoView({ block: "center" });
+    mappingItem.classList.add("options-panel-highlight");
   }
 
   #setupLocalMode() {

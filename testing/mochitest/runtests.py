@@ -52,9 +52,10 @@ from manifestparser.filters import (
     subsuite,
     tags,
 )
-from manifestparser.util import normsep
+from manifestparser.util import normsep, split_manifest_list
 from mozgeckoprofiler import (
     symbolicate_profile_json,
+    symbolicate_profiles,
     view_gecko_profile,
 )
 from mozserve import DoHServer, Http2Server, Http3Server, MozHttp2Server
@@ -79,12 +80,15 @@ from mochitest_options import (
     get_default_valgrind_suppression_files,
 )
 from mozlog import commandline, get_proxy_logger
+from mozprocess.termination import handle_termination
 from mozprofile import Profile
 from mozprofile.cli import KeyValueParseError, parse_key_value, parse_preferences
 from mozprofile.permissions import ServerLocations
 from mozrunner.utils import get_stack_fixer_function, test_environment
 from mozscreenshot import dump_screen
+from moztest.assertions import AssertionFailureParser
 from moztest.tsan import TSANErrorParser
+from moztest.ubsan import UBSanErrorParser
 
 HAVE_PSUTIL = False
 try:
@@ -359,6 +363,7 @@ class MessageLogger:
         """Transform a failure message so it doesn't fail the job."""
         if message.get("action") == "test_status" and "expected" in message:
             message["expected"] = message.get("status")
+            message["will_retry"] = True
         elif message.get("action") == "log":
             if message.get("message", "").startswith("TEST-UNEXPECTED"):
                 message["message"] = message["message"].replace(
@@ -409,7 +414,10 @@ class MessageLogger:
 
 def _port_in_use(port):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # On Windows, SO_REUSEADDR lets bind() succeed on a port another
+        # process is listening on.
+        if not mozinfo.isWin:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("127.0.0.1", port))
             return False
@@ -575,8 +583,9 @@ class MochitestServer:
             self._httpdPath = SCRIPT_DIR
         self._httpdPath = os.path.abspath(self._httpdPath)
 
-        self._trainHop = "browser.newtabpage.trainhopAddon.version=any" in options.get(
-            "extraPrefs", []
+        self._trainHop = (
+            "browser.newtabpage.trainhopAddonDeployment.version=any"
+            in options.get("extraPrefs", [])
         )
 
         MochitestServer.instance_count += 1
@@ -618,7 +627,9 @@ class MochitestServer:
         # care about races in xpcshell. So disable TSan for the server.
         env["TSAN_OPTIONS"] = "report_bugs=0"
 
-        # Don't use socket process for the xpcshell server.
+        # Trainhop runs this xpcshell against a Beta/Release libxul that can
+        # still launch the socket process.
+        # TODO: remove once Release no longer has the socket process (bug 2077172).
         env["MOZ_DISABLE_SOCKET_PROCESS"] = "1"
 
         if mozinfo.isWin:
@@ -913,10 +924,10 @@ def checkAndConfigureV4l2loopback(device):
     class v4l2_control(ctypes.Structure):
         _fields_ = [("id", ctypes.c_uint32), ("value", ctypes.c_int32)]
 
-    # These are private v4l2 control IDs, see:
-    # https://github.com/umlaeute/v4l2loopback/blob/fd822cf0faaccdf5f548cddd9a5a3dcebb6d584d/v4l2loopback.c#L131
-    KEEP_FORMAT = 0x8000000
-    SUSTAIN_FRAMERATE = 0x8000001
+    # These are v4l2loopback control IDs, see:
+    # https://github.com/v4l2loopback/v4l2loopback/blob/v0.15.4/v4l2loopback.c#L260-L262
+    KEEP_FORMAT = 0x0098F900
+    SUSTAIN_FRAMERATE = 0x0098F901
     VIDIOC_S_CTRL = 0xC008561C
 
     control = v4l2_control()
@@ -960,7 +971,7 @@ def findTestMediaDevices(log):
         log.error("Couldn't find a v4l2loopback video device")
         return None
 
-    # Feed it a frame of output so it has something to display
+    # Repeat a single frame for the duration of the tests.
     gst01 = which("gst-launch-0.1")
     gst010 = which("gst-launch-0.10")
     gst10 = which("gst-launch-1.0")
@@ -976,6 +987,8 @@ def findTestMediaDevices(log):
         "videotestsrc",
         "pattern=green",
         "num-buffers=1",
+        "!",
+        "imagefreeze",
         "!",
         "v4l2sink",
         f"device={device}",
@@ -1028,12 +1041,22 @@ class MochitestDesktop:
     DEFAULT_TIMEOUT = 60.0
     mediaDevices = None
     mozinfo_variables_shown = False
+    # Whether api.js enters chaos mode once the harness has started, rather
+    # than Firefox at startup through MOZ_CHAOSMODE. Remote harnesses don't run
+    # start_desktop.js, which has api.js start the tests.
+    deferChaosMode = True
 
     patternFiles = {}
 
     # XXX use automation.py for test name to avoid breaking legacy
     # TODO: replace this with 'runtests.py' or 'mochitest' or the like
     test_name = "automation.py"
+
+    # The test currently running, and whether it has already reported a result.
+    # Tracked apart from each other so crash and leak attribution get a test
+    # path, not a status marker.
+    lastTestSeen = None
+    lastTestFinished = False
 
     def __init__(self, flavor, logger_options, staged_addons=None, quiet=False):
         update_mozinfo()
@@ -1042,6 +1065,7 @@ class MochitestDesktop:
         self.server = None
         self.wsserver = None
         self.websocketProcessBridge = None
+        self.parakeetModelServer = None
         self.sslTunnel = None
         self.manifest = None
         self.tests_by_manifest = defaultdict(list)
@@ -1086,13 +1110,14 @@ class MochitestDesktop:
         self.browserProcessId = None
 
         self.haveDumpedScreen = False
+        self.appPid = None
         # Create variables to count the number of passes, fails, todos.
         self.countpass = 0
         self.countfail = 0
         self.counttodo = 0
         self.countretry = 0
         self.failedTests = set()
-        self.tests_started = 0
+        self.tests_started = set()
 
         self.expectedError = {}
         self.result = {}
@@ -1388,6 +1413,17 @@ class MochitestDesktop:
         JS needs (eg; ICE server for webrtc testing)
         """
 
+        port = int(options.websocket_process_bridge_port)
+        if _port_in_use(port):
+            new_port = self.findFreePort(socket.SOCK_STREAM)
+            self.log.info(
+                f"websocket/process bridge port {port} already in use, "
+                f"falling back to port {new_port}"
+            )
+            port = new_port
+            options.websocket_process_bridge_port = str(port)
+        self.profile.set_preferences({"mochitest.websocketProcessBridgePort": port})
+
         command = [
             sys.executable,
             os.path.join("websocketprocessbridge", "websocketprocessbridge.py"),
@@ -1409,7 +1445,7 @@ class MochitestDesktop:
                 return
 
             try:
-                sock = socket.create_connection(("127.0.0.1", 8191))
+                sock = socket.create_connection(("127.0.0.1", port))
                 sock.close()
                 break
             except Exception:
@@ -1434,6 +1470,60 @@ class MochitestDesktop:
                 break
         return is_webrtc_tag_present and options.subsuite in ["media"]
 
+    def startParakeetModelServer(self, options):
+        """Start the local model-hub server for the speech-recognition
+        (parakeet) tests. It serves the GGUF models fetched into MOZ_FETCHES_DIR
+        (and the audio/transcript from the source tree) so the tests never hit
+        the network; the test points browser.ml.modelHubRootUrl at it.
+        """
+        port = 8766
+        env = dict(os.environ)
+        env["PARAKEET_MODEL_SERVER_PORT"] = str(port)
+        command = [sys.executable, "serve_model.py"]
+        self.parakeetModelServer = subprocess.Popen(command, cwd=SCRIPT_DIR, env=env)
+        self.log.info(
+            f"runtests.py | parakeet model server pid: {self.parakeetModelServer.pid}"
+        )
+
+        # Ensure the server is up, wait for at most ten seconds. A plain TCP
+        # connect isn't enough: if a server from a previous, ungracefully
+        # terminated run is still wedged on this port, connect() succeeds
+        # against that stale process and every test in this run silently
+        # talks to it instead. Check for the marker header so we know we're
+        # actually talking to the server we just spawned.
+        for i in range(1, 100):
+            if self.parakeetModelServer.poll() is not None:
+                self.log.error("runtests.py | parakeet model server failed to launch.")
+                return
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/", timeout=1) as resp:
+                    if resp.headers.get("X-Parakeet-Model-Server") == "1":
+                        break
+                self.log.error(
+                    f"runtests.py | port {port} is already in use by a "
+                    "process that isn't the parakeet model server; kill it "
+                    "and re-run."
+                )
+                return
+            except Exception:
+                time.sleep(0.1)
+        else:
+            self.log.error(
+                "runtests.py | Timed out while waiting for parakeet model "
+                "server startup."
+            )
+
+    def needsParakeetModelServer(self, options):
+        """
+        Returns whether the active tests include the parakeet speech-recognition
+        tests, which need the local model hub.
+        """
+        tests = self.getActiveTests(options)
+        for test in tests:
+            if "parakeet-asr" in test.get("tags", "") and "disabled" not in test:
+                return True
+        return False
+
     def startHttp3Server(self, options):
         """
         Start a Http3 test server.
@@ -1444,7 +1534,7 @@ class MochitestDesktop:
         serverOptions = {}
         serverOptions["http3ServerPath"] = http3ServerPath
         serverOptions["profilePath"] = options.profilePath
-        serverOptions["isMochitest"] = True
+        serverOptions["mochitestHttpPort"] = options.httpPort
         serverOptions["isWin"] = mozinfo.isWin
         serverOptions["proxyPort"] = options.http3ServerPort
         env = test_environment(xrePath=options.xrePath, log=self.log)
@@ -1484,6 +1574,7 @@ class MochitestDesktop:
         serverOptions["nodeBin"] = self.findNodeBin()
         serverOptions["isWin"] = mozinfo.isWin
         serverOptions["port"] = options.http2ServerPort
+        serverOptions["dstServerPort"] = options.httpPort
         env = test_environment(xrePath=options.xrePath, log=self.log)
         self.http2Server = Http2Server(serverOptions, env, self.log)
         self.http2Server.start()
@@ -1576,6 +1667,10 @@ class MochitestDesktop:
         if self.needsWebsocketProcessBridge(options):
             self.startWebsocketProcessBridge(options)
 
+        # Only the speech-recognition tests need the local model hub.
+        if self.needsParakeetModelServer(options):
+            self.startParakeetModelServer(options)
+
         # start SSL pipe
         self.sslTunnel = SSLTunnel(options, logger=self.log)
         self.sslTunnel.buildConfig(self.locations, public=public)
@@ -1641,6 +1736,13 @@ class MochitestDesktop:
                 self.log.info("Stopping websocket/process bridge")
             except Exception:
                 self.log.critical("Exception stopping websocket/process bridge")
+        if self.parakeetModelServer is not None:
+            try:
+                self.parakeetModelServer.kill()
+                self.parakeetModelServer.wait()
+                self.log.info("Stopping parakeet model server")
+            except Exception:
+                self.log.critical("Exception stopping parakeet model server")
         if self.http3Server is not None:
             try:
                 self.http3Server.stop()
@@ -1698,9 +1800,11 @@ class MochitestDesktop:
             )
 
             if options.testingModulesDir is not None:
-                manifestFile.write(
-                    f"resource testing-common file:///{options.testingModulesDir}\n"
-                )
+                modulesDir = options.testingModulesDir
+                if not modulesDir.startswith("/"):
+                    modulesDir = "/" + modulesDir
+                manifestFile.write(f"resource testing-common file://{modulesDir}\n")
+
         if options.store_chrome_manifest:
             shutil.copyfile(manifest, options.store_chrome_manifest)
         return manifest
@@ -2318,7 +2422,10 @@ toolbar#nav-bar {
         certutil = os.path.join(options.utilityPath, "certutil" + bin_suffix)
         pk12util = os.path.join(options.utilityPath, "pk12util" + bin_suffix)
         toolsEnv = env
-        if "browser.newtabpage.trainhopAddon.version=any" in options.extraPrefs:
+        if (
+            "browser.newtabpage.trainhopAddonDeployment.version=any"
+            in options.extraPrefs
+        ):
             toolsEnv["LD_LIBRARY_PATH"] = os.path.join(os.path.dirname(here), "bin")
         if mozinfo.info["asan"]:
             # Disable leak checking when running these tools
@@ -2333,16 +2440,6 @@ toolbar#nav-bar {
         else:
             # desktop seems to use the old
             certdbPath = options.profilePath
-
-        # certutil.exe depends on some DLLs in the app directory
-        # When running tests against an MSIX-installed Firefox, these DLLs
-        # cannot be used out of the install directory, they must be copied
-        # elsewhere first.
-        if "WindowsApps" in options.app:
-            install_dir = os.path.dirname(options.app)
-            for f in os.listdir(install_dir):
-                if f.endswith(".dll"):
-                    shutil.copy(os.path.join(install_dir, f), options.utilityPath)
 
         status = call(
             [certutil, "-N", "-d", certdbPath, "-f", pwfilePath], env=toolsEnv
@@ -2619,11 +2716,14 @@ toolbar#nav-bar {
         elif options.flavor in ("a11y", "chrome"):
             test_timeout = 45
 
-        if "MOZ_CHAOSMODE=0xfb" in options.environment and test_timeout:
+        chaos_mode_features = getattr(options, "chaosModeFeatures", None)
+        if chaos_mode_features and test_timeout:
             test_timeout *= 2
             self.log.info(
-                f"Increasing default timeout to {test_timeout} seconds (MOZ_CHAOSMODE)"
+                f"Increasing default timeout to {test_timeout} seconds (chaos mode)"
             )
+        if chaos_mode_features and self.deferChaosMode:
+            prefs["mochitest.chaosModeFeatures"] = chaos_mode_features
 
         if test_timeout:
             prefs["testing.browserTestHarness.timeout"] = test_timeout
@@ -2716,7 +2816,10 @@ toolbar#nav-bar {
 
         if hasattr(self, "virtualAudioNodeIdList"):
             for id in self.virtualAudioNodeIdList:
-                subprocess.check_output(["pw-cli", "destroy", str(id)])
+                try:
+                    subprocess.check_output(["pw-cli", "destroy", str(id)])
+                except (OSError, subprocess.CalledProcessError):
+                    self.log.error(f"Could not destroy pipewire node with id {id}")
             self.virtualAudioNodeIdList = []
 
     def dumpScreen(self, utilityPath):
@@ -2731,7 +2834,21 @@ toolbar#nav-bar {
             )
             return
         self.haveDumpedScreen = True
-        dump_screen(utilityPath, self.log)
+        # The browser can quit before the macOS capture lands; keep it on screen.
+        pid = self.appPid if mozinfo.isMac else None
+        if pid:
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except OSError:
+                pid = None
+        try:
+            dump_screen(utilityPath, self.log)
+        finally:
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except OSError:
+                    pass
 
     def killAndGetStack(self, processPID, utilityPath, debuggerInfo, dump_screen=False):
         """
@@ -2927,7 +3044,7 @@ toolbar#nav-bar {
             # Enable Marionette and allow system access to execute the mochitest
             # init script in the chrome scope of the application
             args.append("-marionette")
-            args.append("-remote-allow-system-access")
+            env["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] = "1"
 
             # TODO: mozrunner should use -foreground at least for mac
             # https://bugzilla.mozilla.org/show_bug.cgi?id=916512
@@ -2957,6 +3074,10 @@ toolbar#nav-bar {
             else:
                 tsanErrors = None
 
+            assertionFailures = AssertionFailureParser(self.log)
+            ubsanErrors = UBSanErrorParser(self.log)
+            asanErrors = mozleak.ASanErrorParser(self.log)
+
             # create an instance to process the output
             outputHandler = self.OutputHandler(
                 harness=self,
@@ -2967,11 +3088,19 @@ toolbar#nav-bar {
                 shutdownLeaks=shutdownLeaks,
                 lsanLeaks=lsanLeaks,
                 tsanErrors=tsanErrors,
+                assertionFailures=assertionFailures,
+                ubsanErrors=ubsanErrors,
+                asanErrors=asanErrors,
+                crashAsPass=crashAsPass,
                 bisectChunk=bisectChunk,
                 restartAfterFailure=restartAfterFailure,
             )
 
+            timed_out = False
+
             def timeoutHandler():
+                nonlocal timed_out
+                timed_out = True
                 browserProcessId = outputHandler.browserProcessId
                 self.handleTimeout(
                     timeout,
@@ -2994,6 +3123,7 @@ toolbar#nav-bar {
 
             # create mozrunner instance and start the system under test process
             self.lastTestSeen = self.test_name
+            self.lastTestFinished = False
             self.lastManifest = currentManifest
             startTime = datetime.now()
 
@@ -3032,6 +3162,7 @@ toolbar#nav-bar {
                     outputTimeout=timeout,
                 )
                 proc = runner.process_handler
+                self.appPid = proc.pid
                 self.log.info(f"runtests.py | Application pid: {proc.pid}")
 
                 gecko_id = f"GECKO({proc.pid})"
@@ -3085,12 +3216,14 @@ toolbar#nav-bar {
             # see https://bugzilla.mozilla.org/show_bug.cgi?id=913970
             self.log.info("runtests.py | Waiting for browser...")
             status = proc.wait()
+            self.appPid = None
             if status is None:
                 self.log.warning(
                     "runtests.py | Failed to get app exit code - running/crashed?"
                 )
                 # must report an integer to process_exit()
                 status = 0
+            exit_code = status
             self.log.process_exit("Main app process", status)
             runner.process_handler = None
 
@@ -3124,7 +3257,7 @@ toolbar#nav-bar {
                 # no need to keep return code 137, 245, etc.
                 status = 1
                 self.message_logger.dump_buffered()
-                msg = f"application terminated with exit code {status}"
+                msg = f"application terminated with exit code {exit_code}"
                 # self.message_logger.is_test_running indicates we need to send a test_end
                 if crashAsPass and self.message_logger.is_test_running:
                     # this works for browser-chrome, mochitest-plain has status=0
@@ -3151,9 +3284,7 @@ toolbar#nav-bar {
                     # this requires a custom message vs log.error/log.warning/etc.
                     self.message_logger.process_message(message)
             else:
-                self.lastTestSeen = (
-                    currentManifest or "Main app process exited normally"
-                )
+                self.log.info("runtests.py | Main app process exited normally")
 
             self.log.info(
                 f"runtests.py | Application ran for: {str(datetime.now() - startTime)}"
@@ -3176,6 +3307,7 @@ toolbar#nav-bar {
                 symbolsPath,
                 test=self.lastTestSeen,
                 quiet=quiet,
+                group=currentManifest,
             )
 
             expected = None
@@ -3185,9 +3317,17 @@ toolbar#nav-bar {
                     # this works for browser-chrome, mochitest-plain has status=0
                     expected = "CRASH"
                 status = 0
-            elif crash_count or zombieProcesses:
+            elif crash_count or zombieProcesses or status:
                 if self.message_logger.is_test_running:
                     expected = "PASS"
+                elif status and not crash_count and not timed_out:
+                    # No minidump reported the abnormal exit, e.g. a sanitizer
+                    # abort in a build without a crash reporter. A harness
+                    # timeout has already reported the test it killed.
+                    self.log.error(
+                        f"TEST-UNEXPECTED-FAIL | {self.lastTestSeen} | "
+                        f"application terminated with exit code {exit_code}"
+                    )
                 status = 1
 
             if expected:
@@ -3201,7 +3341,7 @@ toolbar#nav-bar {
                     "source": "mochitest",
                     "time": int(time.time() * 1000),
                     "test": self.lastTestSeen,
-                    "message": f"application terminated with exit code {status}",
+                    "message": f"application terminated with exit code {exit_code}",
                 }
 
                 # for looping scenarios (like --restartAfterFailure), document the test
@@ -3439,23 +3579,32 @@ toolbar#nav-bar {
                 norm_paths.append(p)
         return norm_paths
 
+    def notStartedTests(self, tests):
+        """Returns the tests that didn't start, or [] if none of the tests started."""
+        remaining = [t for t in tests if t not in self.tests_started]
+        return remaining if len(remaining) < len(tests) else []
+
     def runMochitests(self, options, testsToRun, manifestToFilter=None):
         "This is a base method for calling other methods in this class for --bisect-chunk."
         # Making an instance of bisect class for --bisect-chunk option.
         bisect = bisection.Bisect(self)
         finished = False
         status = 0
+        result = 0
         bisection_log = 0
 
         # Retry-on-failure relies on counters populated by the desktop
         # OutputHandler pipeline, which remote harness subclasses bypass.
+        # Verification looks for intermittent failures, which a retry hides.
         retry = (
             type(self) is MochitestDesktop
             and os.environ.get("MOZ_AUTOMATION") is not None
+            and not (options.verify or options.verify_fission)
         )
         if retry:
             self.message_logger.retry_mode = True
             self.failedTests = set()
+            allTests = list(testsToRun)
 
         while not finished:
             if options.bisectChunk:
@@ -3470,13 +3619,16 @@ toolbar#nav-bar {
                     )
                     bisection_log = 1
 
-            self.tests_started = 0
+            self.tests_started = set()
             if options.restartBetweenTests:
-                result = self.doTests(options, testsToRun[:1], manifestToFilter)
+                res = self.doTests(options, testsToRun[:1], manifestToFilter)
             else:
-                result = self.doTests(options, testsToRun, manifestToFilter)
-            if result == TBPL_RETRY:  # terminate task
-                return result
+                res = self.doTests(options, testsToRun, manifestToFilter)
+            if res == TBPL_RETRY:  # terminate task
+                return res
+            if res == -1:  # interrupted
+                return res
+            result = result or res
 
             if options.bisectChunk:
                 status = bisect.post_test(options, self.expectedError, self.result)
@@ -3497,10 +3649,10 @@ toolbar#nav-bar {
                 testsToRun = testsToRun[1:]
                 if not testsToRun:
                     status = -1
-            elif retry and 0 < self.tests_started < len(testsToRun):
+            elif retry and (remaining := self.notStartedTests(testsToRun)):
                 # A test timed out and the browser exited. Continue
                 # with the tests that didn't get to start.
-                testsToRun = testsToRun[self.tests_started :]
+                testsToRun = remaining
             else:
                 status = -1
 
@@ -3527,7 +3679,15 @@ toolbar#nav-bar {
                             return testRes
                         res = res or testRes
                 else:
-                    res = self.doTests(options, self.failedTests, manifestToFilter)
+                    res = 0
+                    retryTests = [t for t in allTests if t in self.failedTests]
+                    while retryTests:
+                        self.tests_started = set()
+                        testRes = self.doTests(options, retryTests, manifestToFilter)
+                        if testRes == TBPL_RETRY:
+                            return testRes
+                        res = res or testRes
+                        retryTests = self.notStartedTests(retryTests)
                 self.log.group_end(name="retry")
                 if res == TBPL_RETRY:
                     return res
@@ -3555,6 +3715,17 @@ toolbar#nav-bar {
                 httpsTests.append(test)
         return {"http": httpTests, "https": httpsTests}
 
+    def getVerifiedTestPath(self, options):
+        """Returns the source path of the test to verify. test-verify tasks
+        verify one test per harness run, but a local run can verify several,
+        e.g. a whole directory, and its verification steps then run them
+        together: this returns None then."""
+        if isinstance(options.manifestFile, TestManifest):
+            paths = [t.get("srcdir_relpath") for t in options.manifestFile.tests]
+        else:
+            paths = options.test_paths or []
+        return paths[0] if len(paths) == 1 else None
+
     def verifyTests(self, options):
         """
         Support --verify mode: Run test(s) many times in a variety of
@@ -3566,6 +3737,10 @@ toolbar#nav-bar {
         VERIFY_REPEAT = 10
         # Number of times to repeat test(s) when running test in
         VERIFY_REPEAT_SINGLE_BROWSER = 5
+
+        # Every chaos mode feature except TimerScheduling (bug 1390884).
+        CHAOS_MODE_FEATURES = 0xFB
+        chaos_env = [] if self.deferChaosMode else ["MOZ_CHAOSMODE=0xfb"]
 
         def step1():
             options.repeat = VERIFY_REPEAT
@@ -3594,10 +3769,13 @@ toolbar#nav-bar {
             options.repeat = VERIFY_REPEAT
             options.keep_open = False
             options.runUntilFailure = True
-            options.environment.append("MOZ_CHAOSMODE=0xfb")
+            options.environment.extend(chaos_env)
+            options.chaosModeFeatures = CHAOS_MODE_FEATURES
             options.profilePath = None
             result = self.runTests(options)
-            options.environment.remove("MOZ_CHAOSMODE=0xfb")
+            for var in chaos_env:
+                options.environment.remove(var)
+            options.chaosModeFeatures = None
             result = result or (-2 if self.countfail > 0 else 0)
             self.message_logger.finish()
             return result
@@ -3606,7 +3784,8 @@ toolbar#nav-bar {
             options.repeat = 0
             options.keep_open = False
             options.runUntilFailure = False
-            options.environment.append("MOZ_CHAOSMODE=0xfb")
+            options.environment.extend(chaos_env)
+            options.chaosModeFeatures = CHAOS_MODE_FEATURES
             for i in range(VERIFY_REPEAT_SINGLE_BROWSER):
                 options.profilePath = None
                 result = self.runTests(options)
@@ -3614,7 +3793,9 @@ toolbar#nav-bar {
                 self.message_logger.finish()
                 if result != 0:
                     break
-            options.environment.remove("MOZ_CHAOSMODE=0xfb")
+            for var in chaos_env:
+                options.environment.remove(var)
+            options.chaosModeFeatures = None
             return result
 
         def fission_step(fission_pref):
@@ -3636,49 +3817,68 @@ toolbar#nav-bar {
 
         if options.verify_fission:
             steps = [
-                ("1. Run each test without fission.", fission_step1),
-                ("2. Run each test with fission.", fission_step2),
+                ("no fission", "1. Run each test without fission.", fission_step1),
+                ("fission", "2. Run each test with fission.", fission_step2),
             ]
         else:
             steps = [
-                (f"1. Run each test {VERIFY_REPEAT} times in one browser.", step1),
                 (
+                    "repeat",
+                    f"1. Run each test {VERIFY_REPEAT} times in one browser.",
+                    step1,
+                ),
+                (
+                    "standalone",
                     f"2. Run each test {VERIFY_REPEAT_SINGLE_BROWSER} times in a new browser each time.",
                     step2,
                 ),
                 (
+                    "repeat",
                     f"3. Run each test {VERIFY_REPEAT} times in one browser, in chaos mode.",
                     step3,
                 ),
                 (
+                    "standalone",
                     f"4. Run each test {VERIFY_REPEAT_SINGLE_BROWSER} times in a new browser each time, in chaos mode.",
                     step4,
                 ),
             ]
 
         stepResults = {}
-        for descr, step in steps:
+        for _, descr, _ in steps:
             stepResults[descr] = "not run / incomplete"
 
         startTime = datetime.now()
         maxTime = timedelta(seconds=options.verify_max_time)
+        testPath = self.getVerifiedTestPath(options)
+        testGroup = f"{testPath} --verify" if testPath else None
+        if testGroup:
+            self.log.group_start(name=testGroup)
         finalResult = "PASSED"
-        for descr, step in steps:
+        in_chaos_group = False
+        for name, descr, step in steps:
             if (datetime.now() - startTime) > maxTime:
                 self.log.info("::: Test verification is taking too long: Giving up!")
                 self.log.info(
                     "::: So far, all checks passed, but not all checks were run."
                 )
                 break
+            if step in (step3, step4) and not in_chaos_group:
+                self.log.group_start(name="chaos")
+                in_chaos_group = True
+            self.log.group_start(name=name)
             self.log.info(":::")
             self.log.info(f'::: Running test verification step "{descr}"...')
             self.log.info(":::")
             result = step()
+            self.log.group_end(name=name)
             if result != 0:
                 stepResults[descr] = "FAIL"
                 finalResult = "FAILED!"
                 break
             stepResults[descr] = "Pass"
+        if in_chaos_group:
+            self.log.group_end(name="chaos")
 
         self.logPreamble([])
 
@@ -3694,6 +3894,8 @@ toolbar#nav-bar {
         self.log.info(":::")
         self.log.info(f"::: Test verification {finalResult}")
         self.log.info(":::")
+        if testGroup:
+            self.log.group_end(name=testGroup)
 
         return 0
 
@@ -3711,12 +3913,8 @@ toolbar#nav-bar {
             "http3": options.useHttp3Server,
             "http2": options.useHttp2Server,
             "inc_origin_init": os.environ.get("MOZ_ENABLE_INC_ORIGIN_INIT") == "1",
-            "nova": self.extraPrefs.get("browser.nova.enabled", True),
+            "repeat": options.repeat > 0 and not options.verify,
             "sessionHistoryInParent": True,
-            "socketprocess_e10s": self.extraPrefs.get("network.process.enabled", False),
-            "socketprocess_networking": self.extraPrefs.get(
-                "network.http.network_access_on_socket_process.enabled", False
-            ),
             "standalone": options.restartBetweenTests,
             "swgl": self.extraPrefs.get("gfx.webrender.software", False),
             "verify": options.verify,
@@ -3738,6 +3936,7 @@ toolbar#nav-bar {
             "is_emulator": mozinfo.info.get("is_emulator", False),
             "coverage": mozinfo.info.get("coverage", False),
             "nogpu": mozinfo.info.get("nogpu", False),
+            "isolated_process": options.isolated_process,
         })
 
         if not self.mozinfo_variables_shown:
@@ -3805,7 +4004,7 @@ toolbar#nav-bar {
             prefs = list(self.prefs_by_manifest[m])[0]
             self.extraPrefs = origPrefs.copy()
             if prefs:
-                prefs = [p.strip() for p in prefs.strip().split("\n")]
+                prefs = split_manifest_list(prefs)
                 self.log.info(
                     "The following extra prefs will be set:\n  {}".format(
                         "\n  ".join(prefs)
@@ -3816,7 +4015,7 @@ toolbar#nav-bar {
             envVars = list(self.env_vars_by_manifest[m])[0]
             self.extraEnv = {}
             if envVars:
-                self.extraEnv = envVars.strip().split()
+                self.extraEnv = split_manifest_list(envVars)
                 env_list = "\n  ".join(self.extraEnv)
                 self.log.info(
                     f"The following extra environment variables will be set:\n  {env_list}"
@@ -3877,6 +4076,9 @@ toolbar#nav-bar {
                 with out_path.open("w", encoding="utf-8") as f:
                     f.write(json.dumps(data))
 
+        if "MOZ_AUTOMATION" in os.environ:
+            symbolicate_profiles(symbol_dir=options.symbolsPath)
+
         self.handleShutdownProfile(options)
 
         if not result:
@@ -3896,17 +4098,22 @@ toolbar#nav-bar {
 
             profiler_logger = get_proxy_logger("profiler")
             profiler_logger.info("Shutdown performance profiling was enabled")
-            profiler_logger.info(f"Profile saved locally to: {profile_path}")
 
             if options.profilerSaveOnly or options.profiler:
                 # Only do the extra work of symbolicating and viewing the profile if
                 # officially requested through a command line flag. The MOZ_PROFILER_*
                 # flags can be set by a user.
-                symbolicate_profile_json(profile_path, options.symbolsPath)
+                # Symbolication gzips the profile, which moves it, so report and
+                # open the path it returns.
+                profile_path = symbolicate_profile_json(
+                    profile_path, options.symbolsPath
+                )
+                profiler_logger.info(f"Profile saved locally to: {profile_path}")
                 view_gecko_profile_from_mochitest(
                     profile_path, options, profiler_logger
                 )
             else:
+                profiler_logger.info(f"Profile saved locally to: {profile_path}")
                 profiler_logger.info(
                     "The profiler was enabled outside of the mochitests. "
                     "Use --profiler instead of MOZ_PROFILER_SHUTDOWN to "
@@ -4049,7 +4256,7 @@ toolbar#nav-bar {
                 # See bug 479518 and bug 1414063.
                 timeout = 370.0
 
-            if "MOZ_CHAOSMODE=0xfb" in options.environment and timeout:
+            if getattr(options, "chaosModeFeatures", None) and timeout:
                 timeout *= 2
 
             # Detect shutdown leaks for m-bc runs
@@ -4108,11 +4315,6 @@ toolbar#nav-bar {
                 self.log.info(
                     "runtests.py | Running with cross-origin iframes: {}".format(
                         mozinfo.info.get("xorigin", False)
-                    )
-                )
-                self.log.info(
-                    "runtests.py | Running with socketprocess_e10s: {}".format(
-                        mozinfo.info.get("socketprocess_e10s", False)
                     )
                 )
                 self.log.info(f"runtests.py | Running {scheme} tests: start.\n")
@@ -4253,8 +4455,7 @@ toolbar#nav-bar {
             profiler_logger.info("Wait 10s for Firefox to write the profile to disk.")
             time.sleep(10)
 
-            # Symbolicate the profile generated above using signals. The profile
-            # file will be named something like:
+            # The profile file will be named something like:
             #  `$MOZ_UPLOAD_DIR/profile_${tid}_${pid}.json
             # where `tid` is /currently/ always 0 (we can only write our profile
             # from the main thread). This may change if we end up writing from
@@ -4262,16 +4463,6 @@ toolbar#nav-bar {
             # `platform.cpp` for more details on how we name signal-generated
             # profiles.
             # Sanity check that we actually have a MOZ_UPLOAD_DIR
-            if "MOZ_UPLOAD_DIR" in os.environ:
-                profiler_logger.info(
-                    f"Symbolicating profile in {os.environ['MOZ_UPLOAD_DIR']}"
-                )
-                profile_path = "{}/profile_0_{}.json".format(
-                    os.environ["MOZ_UPLOAD_DIR"], browser_pid
-                )
-                profiler_logger.info(f"Looking inside symbols dir: {symbolsPath})")
-                profiler_logger.info(f"Symbolicating profile: {profile_path}")
-                symbolicate_profile_json(profile_path, symbolsPath)
         else:
             profiler_logger.info(
                 "Not sending a signal to start the profiler - not on MacOS or Linux. See Bug 1823370."
@@ -4352,6 +4543,10 @@ toolbar#nav-bar {
             shutdownLeaks=None,
             lsanLeaks=None,
             tsanErrors=None,
+            assertionFailures=None,
+            ubsanErrors=None,
+            asanErrors=None,
+            crashAsPass=False,
             bisectChunk=None,
             restartAfterFailure=None,
         ):
@@ -4367,6 +4562,10 @@ toolbar#nav-bar {
             self.shutdownLeaks = shutdownLeaks
             self.lsanLeaks = lsanLeaks
             self.tsanErrors = tsanErrors
+            self.assertionFailures = assertionFailures
+            self.ubsanErrors = ubsanErrors
+            self.asanErrors = asanErrors
+            self.crashAsPass = crashAsPass
             self.bisectChunk = bisectChunk
             self.restartAfterFailure = restartAfterFailure
             self.browserProcessId = None
@@ -4403,6 +4602,9 @@ toolbar#nav-bar {
                 self.trackShutdownLeaks,
                 self.trackLSANLeaks,
                 self.trackTSanErrors,
+                self.trackAssertionFailures,
+                self.trackASanErrors,
+                self.trackUBSanErrors,
                 self.count_structured,
             ]
             if self.bisectChunk or self.restartAfterFailure:
@@ -4447,6 +4649,15 @@ toolbar#nav-bar {
             if self.tsanErrors:
                 self.tsanErrors.flush()
 
+            if self.assertionFailures:
+                self.assertionFailures.flush()
+
+            if self.ubsanErrors:
+                self.ubsanErrors.flush()
+
+            if self.asanErrors:
+                self.asanErrors.flush()
+
         # output message handlers:
         # these take a message and return a message
 
@@ -4478,7 +4689,7 @@ toolbar#nav-bar {
 
         def count_structured(self, message):
             if message["action"] == "test_start":
-                self.harness.tests_started += 1
+                self.harness.tests_started.add(message["test"])
                 self.current_test = message["test"]
             elif message["action"] == "test_status":
                 if "expected" in message:
@@ -4503,6 +4714,7 @@ toolbar#nav-bar {
                 ):
                     message["message"] = "Test had failures, will retry"
                     message["expected"] = message.get("status", "PASS")
+                    message["will_retry"] = True
             return message
 
         def fix_stack(self, message):
@@ -4517,8 +4729,10 @@ toolbar#nav-bar {
             """record last test on harness"""
             if message["action"] == "test_start":
                 self.harness.lastTestSeen = message["test"]
+                self.harness.lastTestFinished = False
             elif message["action"] == "test_end":
-                self.harness.lastTestSeen = "{} (finished)".format(message["test"])
+                self.harness.lastTestSeen = message["test"]
+                self.harness.lastTestFinished = True
             return message
 
         def dumpScreenOnTimeout(self, message):
@@ -4549,11 +4763,23 @@ toolbar#nav-bar {
                     if message["action"] == "log"
                     else message["data"]
                 )
-                if "(finished)" in self.harness.lastTestSeen:
+                if self.harness.lastTestFinished:
                     self.lsanLeaks.log(line, self.harness.lastManifest)
                 else:
                     self.lsanLeaks.log(line, self.harness.lastTestSeen)
             return message
+
+        def currentScopeAndTest(self):
+            """The manifest or test a sanitizer report belongs to, and the
+            test that was running when it was printed."""
+            if self.harness.lastTestFinished:
+                scope = self.harness.lastManifest
+            else:
+                scope = self.harness.lastTestSeen
+            test = self.harness.lastTestSeen
+            if test.endswith(" (finished)"):
+                test = test[: -len(" (finished)")]
+            return scope, test
 
         def trackTSanErrors(self, message):
             if self.tsanErrors and message["action"] in ("log", "process_output"):
@@ -4563,11 +4789,39 @@ toolbar#nav-bar {
                     else message["data"]
                 )
                 pid = message.get("process")
-                if "(finished)" in self.harness.lastTestSeen:
-                    scope = self.harness.lastManifest
-                else:
-                    scope = self.harness.lastTestSeen
+                scope, _ = self.currentScopeAndTest()
                 self.tsanErrors.log(line, pid=pid, scope=scope)
+            return message
+
+        def trackAssertionFailures(self, message):
+            if self.assertionFailures and message["action"] == "process_output":
+                _, test = self.currentScopeAndTest()
+                self.assertionFailures.log(
+                    message["data"], pid=message.get("process"), test=test
+                )
+            return message
+
+        def trackUBSanErrors(self, message):
+            if self.ubsanErrors and message["action"] == "process_output":
+                scope, test = self.currentScopeAndTest()
+                self.ubsanErrors.log(
+                    message["data"],
+                    pid=message.get("process"),
+                    scope=scope,
+                    test=test,
+                )
+            return message
+
+        def trackASanErrors(self, message):
+            if self.asanErrors and message["action"] == "process_output":
+                scope, test = self.currentScopeAndTest()
+                self.asanErrors.log(
+                    message["data"],
+                    pid=message.get("process"),
+                    scope=scope,
+                    test=test,
+                    quiet=self.crashAsPass,
+                )
             return message
 
         def trackShutdownLeaks(self, message):
@@ -4615,6 +4869,18 @@ def view_gecko_profile_from_mochitest(profile_path, options, profiler_logger):
 def run_test_harness(parser, options):
     parser.validate(options)
 
+    # certutil.exe depends on some DLLs in the app directory
+    # When running tests against an MSIX-installed Firefox, these DLLs
+    # cannot be used out of the install directory, they must be copied
+    # elsewhere first. This is done once here rather than before every
+    # certutil call because overwriting the copies intermittently fails
+    # when the previous copies are still locked.
+    if "WindowsApps" in options.app:
+        install_dir = os.path.dirname(options.app)
+        for f in os.listdir(install_dir):
+            if f.endswith(".dll"):
+                shutil.copy(os.path.join(install_dir, f), options.utilityPath)
+
     logger_options = {
         key: value
         for key, value in vars(options).items()
@@ -4634,13 +4900,25 @@ def run_test_harness(parser, options):
     if options.restartAfterFailure:
         options.runUntilFailure = True
 
-    if options.verify or options.verify_fission:
-        result = runner.verifyTests(options)
-    else:
-        result = runner.runTests(options)
-
-    runner.archiveMozLogs()
-    runner.message_logger.finish()
+    # Shortly before a task exceeds its maxRunTime, run-task sends SIGTERM to
+    # the task's processes, so that they can shut down before the worker kills
+    # them.
+    result = 1
+    try:
+        with handle_termination(
+            runner.log,
+            "Received SIGTERM, aborting the test run (the task is probably "
+            "about to exceed its maxRunTime)",
+        ):
+            if options.verify or options.verify_fission:
+                result = runner.verifyTests(options)
+            else:
+                result = runner.runTests(options)
+    finally:
+        # The task's other processes get SIGTERM too, so the harness's own
+        # cleanup may fail: end the suite whatever happens.
+        runner.archiveMozLogs()
+        runner.message_logger.finish()
     return result
 
 

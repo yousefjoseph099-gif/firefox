@@ -152,6 +152,7 @@
 #include "mozilla/dom/PopupBlocker.h"
 #include "mozilla/dom/PrimitiveConversions.h"
 #include "mozilla/dom/Promise.h"
+#include "mozilla/dom/PushManager.h"
 #include "mozilla/dom/RootedDictionary.h"
 #include "mozilla/dom/ScriptLoader.h"
 #include "mozilla/dom/ScriptSettings.h"
@@ -174,7 +175,6 @@
 #include "mozilla/dom/TrustedTypeUtils.h"
 #include "mozilla/dom/TrustedTypesConstants.h"
 #include "mozilla/dom/VRDisplay.h"
-#include "mozilla/dom/VRDisplayEvent.h"
 #include "mozilla/dom/VRDisplayEventBinding.h"
 #include "mozilla/dom/VREventObserver.h"
 #include "mozilla/dom/VisualViewport.h"
@@ -264,6 +264,7 @@
 #include "nsIPermissionManager.h"
 #include "nsIPrefBranch.h"
 #include "nsIPrincipal.h"
+#include "nsIPrintSettings.h"
 #include "nsIPrompt.h"
 #include "nsIRunnable.h"
 #include "nsIScreen.h"
@@ -274,7 +275,6 @@
 #include "nsISerialEventTarget.h"
 #include "nsISimpleEnumerator.h"
 #include "nsISizeOfEventTarget.h"
-#include "nsISlowScriptDebug.h"
 #include "nsISupportsPrimitives.h"
 #include "nsISupportsUtils.h"
 #include "nsIThread.h"
@@ -308,6 +308,8 @@
 #include "nsTLiteralString.h"
 #include "nsTObserverArray.h"
 #include "nsTStringRepr.h"
+#include "nsThread.h"
+#include "nsThreadManager.h"
 #include "nsThreadUtils.h"
 #include "nsWeakReference.h"
 #include "nsWindowMemoryReporter.h"
@@ -320,10 +322,6 @@
 #include "prtypes.h"
 #include "xpcprivate.h"
 #include "xpcpublic.h"
-
-#ifdef NS_PRINTING
-#  include "nsIPrintSettings.h"
-#endif
 
 #ifdef MOZ_WEBSPEECH
 #  include "mozilla/dom/SpeechSynthesis.h"
@@ -436,10 +434,12 @@ class nsGlobalWindowObserver final : public nsIObserver,
   explicit nsGlobalWindowObserver(nsGlobalWindowInner* aWindow)
       : mWindow(aWindow) {}
   NS_DECL_ISUPPORTS
-  NS_IMETHOD Observe(nsISupports* aSubject, const char* aTopic,
-                     const char16_t* aData) override {
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHOD
+  Observe(nsISupports* aSubject, const char* aTopic,
+          const char16_t* aData) override {
     if (!mWindow) return NS_OK;
-    return mWindow->Observe(aSubject, aTopic, aData);
+    const RefPtr<nsGlobalWindowInner> win = mWindow;
+    return win->Observe(aSubject, aTopic, aData);
   }
   void Forget() { mWindow = nullptr; }
   NS_IMETHOD GetInterface(const nsIID& aIID, void** aResult) override {
@@ -724,7 +724,7 @@ void nsGlobalWindowInner::RemoveIdleCallback(
                                   Timeout::Reason::eIdleCallbackTimeout);
   }
 
-  aRequest->removeFrom(mIdleRequestCallbacks);
+  aRequest->RemoveFromList();
 }
 
 void nsGlobalWindowInner::RunIdleRequest(IdleRequest* aRequest,
@@ -832,6 +832,7 @@ uint32_t nsGlobalWindowInner::RequestIdleCallback(
     request->SetTimeoutHandle(timeoutHandle);
   }
 
+  request->SetContainer(mIdleRequestCallbacksByHandle);
   mIdleRequestCallbacks.insertBack(request);
 
   if (!IsSuspended()) {
@@ -842,11 +843,8 @@ uint32_t nsGlobalWindowInner::RequestIdleCallback(
 }
 
 void nsGlobalWindowInner::CancelIdleCallback(uint32_t aHandle) {
-  for (IdleRequest* r : mIdleRequestCallbacks) {
-    if (r->Handle() == aHandle) {
-      RemoveIdleCallback(r);
-      break;
-    }
+  if (IdleRequest* request = mIdleRequestCallbacksByHandle->Get(aHandle)) {
+    RemoveIdleCallback(request);
   }
 }
 
@@ -929,6 +927,7 @@ nsGlobalWindowInner::nsGlobalWindowInner(nsGlobalWindowOuter* aOuterWindow,
 #endif
       mFocusMethod(0),
       mIdleRequestCallbackCounter(1),
+      mIdleRequestCallbacksByHandle(new mozilla::dom::IdleRequestMap()),
       mIdleRequestExecutor(nullptr),
       mObservingRefresh(false),
       mIteratingDocumentFlushedResolvers(false),
@@ -945,7 +944,7 @@ nsGlobalWindowInner::nsGlobalWindowInner(nsGlobalWindowOuter* aOuterWindow,
   // add this inner window to the outer window list of inners.
   PR_INSERT_AFTER(this, aOuterWindow);
 
-  mTimeoutManager = MakeUnique<dom::TimeoutManager>(
+  mTimeoutManager = std::make_unique<dom::TimeoutManager>(
       *this, StaticPrefs::dom_timeout_max_idle_defer_ms(),
       static_cast<nsISerialEventTarget*>(nsPIDOMWindowInner::From(this)
                                              ->GetBrowsingContextGroup()
@@ -1153,6 +1152,10 @@ void nsGlobalWindowInner::FreeInnerObjects() {
   }
   StartDying();
 
+  if (JSObject* global = GetWrapperPreserveColor()) {
+    js::SetRealmIsDyingHint(global);
+  }
+
   ClearHasPointerRawUpdateEventListeners();
 
   if (mDoc && mDoc->GetWindowContext()) {
@@ -1310,6 +1313,7 @@ void nsGlobalWindowInner::FreeInnerObjects() {
   mConsole = nullptr;
   mCookieStore = nullptr;
   mDocumentPiP = nullptr;
+  mPushManager = nullptr;
   mCloseWatcherManager = nullptr;
 
   mPaintWorklet = nullptr;
@@ -1437,8 +1441,6 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INTERNAL(nsGlobalWindowInner)
 
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mWebTaskScheduler)
 
-  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mWebTaskSchedulingState)
-
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mTrustedTypePolicyFactory)
 
 #ifdef MOZ_WEBSPEECH
@@ -1508,6 +1510,7 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INTERNAL(nsGlobalWindowInner)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mConsole)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mCookieStore)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mDocumentPiP)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mPushManager)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mPaintWorklet)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mExternal)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mIntlUtils)
@@ -1549,8 +1552,6 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(nsGlobalWindowInner)
     tmp->mWebTaskScheduler->Disconnect();
     NS_IMPL_CYCLE_COLLECTION_UNLINK(mWebTaskScheduler)
   }
-
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mWebTaskSchedulingState)
 
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mTrustedTypePolicyFactory)
 
@@ -1749,6 +1750,14 @@ void nsGlobalWindowInner::ReportToConsole(
                                   aMessageName.get(), aParams, aLocation);
 }
 
+void nsGlobalWindowInner::ReportToConsole(
+    uint32_t aErrorFlags, const nsCString& aCategory, FluentResourceFile aFile,
+    const nsCString& aL10nId, const nsTArray<intl::FluentArg>& aArgs,
+    const mozilla::SourceLocation& aLocation) {
+  nsContentUtils::ReportToConsole(aErrorFlags, aCategory, mDoc, aFile, aL10nId,
+                                  aArgs, aLocation);
+}
+
 nsresult nsGlobalWindowInner::EnsureScriptEnvironment() {
   // NOTE: We can't use FORWARD_TO_OUTER here because we don't want to fail if
   // we're called on an inactive inner window.
@@ -1868,7 +1877,7 @@ void nsGlobalWindowInner::InitDocumentDependentState(JSContext* aCx) {
   if (mWebTaskScheduler) {
     mWebTaskScheduler->Disconnect();
     mWebTaskScheduler = nullptr;
-    mWebTaskSchedulingState = nullptr;
+    SetWebTaskSchedulingState(nullptr);
   }
 
   // This must be called after nullifying the internal objects because here we
@@ -2165,6 +2174,11 @@ void nsGlobalWindowInner::GetEventTargetParent(EventChainPreVisitor& aVisitor) {
           mIsHandlingResizeEvent = true;
         }
       }
+      aVisitor.mWantsPostHandleEvent = true;
+      break;
+    case eUnload:
+    case eLoad:
+      aVisitor.mWantsPostHandleEvent = true;
       break;
     case eMouseDown:
       if (aVisitor.mEvent->IsTrusted()) {
@@ -2174,15 +2188,7 @@ void nsGlobalWindowInner::GetEventTargetParent(EventChainPreVisitor& aVisitor) {
     case eMouseUp:
     case eDragEnd:
       if (aVisitor.mEvent->IsTrusted()) {
-        sMouseDown = false;
-        if (sDragServiceDisabled) {
-          nsCOMPtr<nsIDragService> ds =
-              do_GetService("@mozilla.org/widget/dragservice;1");
-          if (ds) {
-            sDragServiceDisabled = false;
-            ds->Unsuppress();
-          }
-        }
+        MouseButtonReleased();
       }
       break;
     default:
@@ -2190,6 +2196,22 @@ void nsGlobalWindowInner::GetEventTargetParent(EventChainPreVisitor& aVisitor) {
   }
 
   aVisitor.SetParentTarget(GetParentTarget(), true);
+}
+
+/* static */
+void nsGlobalWindowInner::MouseButtonReleased() {
+  if (!sMouseDown) {
+    return;
+  }
+  sMouseDown = false;
+  if (sDragServiceDisabled) {
+    nsCOMPtr<nsIDragService> ds =
+        do_GetService("@mozilla.org/widget/dragservice;1");
+    if (ds) {
+      sDragServiceDisabled = false;
+      ds->Unsuppress();
+    }
+  }
 }
 
 // Editor library types for about:blank compat workaround
@@ -2484,16 +2506,6 @@ nsresult nsGlobalWindowInner::PostHandleEvent(EventChainPostVisitor& aVisitor) {
 
     if (mVREventObserver) {
       mVREventObserver->NotifyAfterLoad();
-    }
-
-    uint32_t autoActivateVRDisplayID = 0;
-    nsGlobalWindowOuter* outer = GetOuterWindowInternal();
-    if (outer) {
-      autoActivateVRDisplayID = outer->GetAutoActivateVRDisplayID();
-    }
-    if (autoActivateVRDisplayID) {
-      DispatchVRDisplayActivate(autoActivateVRDisplayID,
-                                VRDisplayEventReason::Navigation);
     }
   }
 
@@ -3516,6 +3528,21 @@ bool nsGlobalWindowInner::DoResolve(
     return ResolveComponentsShim(aCx, aObj, aDesc);
   }
 
+  // Bug 2072122: Trusted Types readiness experiment only, to be removed.
+  // React DOM looks up this global when it loads. A lookup that reaches us
+  // means the page does not define it; we never resolve it.
+  if (StaticPrefs::dom_security_trusted_types_readiness_telemetry_enabled() &&
+      aId == XPCJSRuntime::Get()->GetStringID(
+                 XPCJSContext::IDX_REACT_DEVTOOLS_GLOBAL_HOOK) &&
+      !xpc::IsXrayWrapper(aObj)) {
+    if (Document* doc = GetExtantDoc();
+        doc && !doc->IsDetectingTrustedTypesLibrary()) {
+      doc->SetTrustedTypesReadinessSignal(
+          TrustedTypesReadinessSignal::LookedUpReactDevToolsHook);
+    }
+    return true;
+  }
+
   // We also support a "window.controllers" thing; apparently some
   // sites use it for browser-sniffing.  See bug 1010577.
 #ifdef USE_CONTROLLERS_SHIM
@@ -3572,6 +3599,13 @@ bool nsGlobalWindowInner::MayResolve(jsid aId) {
                  XPCJSContext::IDX_CONTROLLERS_CLASS)) {
     // We only resolve .controllers/.Controllers in release builds and on
     // non-chrome windows, but let's not worry about any of that stuff.
+    return true;
+  }
+
+  // Bug 2072122: Trusted Types readiness experiment only, to be removed.
+  if (StaticPrefs::dom_security_trusted_types_readiness_telemetry_enabled() &&
+      aId == XPCJSRuntime::Get()->GetStringID(
+                 XPCJSContext::IDX_REACT_DEVTOOLS_GLOBAL_HOOK)) {
     return true;
   }
 
@@ -3909,8 +3943,13 @@ already_AddRefed<BrowsingContext> nsGlobalWindowInner::GetChildWindow(
 }
 
 void nsGlobalWindowInner::RefreshRealmPrincipal() {
-  JS::SetRealmPrincipals(js::GetNonCCWObjectRealm(GetWrapperPreserveColor()),
-                         nsJSPrincipals::get(mDoc->NodePrincipal()));
+  JS::Realm* realm = js::GetNonCCWObjectRealm(GetWrapperPreserveColor());
+  nsJSPrincipals* existing = nsJSPrincipals::get(JS::GetRealmPrincipals(realm));
+  nsJSPrincipals* jsPrincipals = nsJSPrincipals::get(mDoc->NodePrincipal());
+  if (existing != jsPrincipals) {
+    HoldOldPrincipal(existing);
+  }
+  JS::SetRealmPrincipals(realm, jsPrincipals);
 }
 
 void nsGlobalWindowInner::RefreshReduceTimerPrecisionCallerType() {
@@ -4024,10 +4063,10 @@ void nsGlobalWindowInner::Prompt(const nsAString& aMessage,
 }
 
 void nsGlobalWindowInner::Focus(CallerType aCallerType, ErrorResult& aError) {
-  FORWARD_TO_OUTER_OR_THROW(FocusOuter,
-                            (aCallerType, /* aFromOtherProcess */ false,
-                             nsFocusManager::GenerateFocusActionId()),
-                            aError, );
+  LazyFocusActionId actionId;
+  FORWARD_TO_OUTER_OR_THROW(
+      FocusOuter, (aCallerType, /* aFromOtherProcess */ false, actionId),
+      aError, );
 }
 
 nsresult nsGlobalWindowInner::Focus(CallerType aCallerType) {
@@ -4377,11 +4416,6 @@ WebTaskScheduler* nsGlobalWindowInner::Scheduler() {
   }
   MOZ_ASSERT(mWebTaskScheduler);
   return mWebTaskScheduler;
-}
-
-inline void nsGlobalWindowInner::SetWebTaskSchedulingState(
-    WebTaskSchedulingState* aState) {
-  mWebTaskSchedulingState = aState;
 }
 
 bool nsGlobalWindowInner::Find(const nsAString& aString, bool aCaseSensitive,
@@ -5213,7 +5247,7 @@ void nsGlobalWindowInner::FireOfflineStatusEventIfChanged() {
   } else {
     name.AssignLiteral("online");
   }
-  nsContentUtils::DispatchTrustedEvent(mDoc, this, name, CanBubble::eNo,
+  nsContentUtils::DispatchTrustedEvent(this, this, name, CanBubble::eNo,
                                        Cancelable::eNo);
 }
 
@@ -5250,7 +5284,7 @@ nsGlobalWindowInner::ShowSlowScriptDialog(JSContext* aCx,
   // minified scripts which is more common in Web content that is loaded in the
   // content process.
   uint32_t* linenop = XRE_IsParentProcess() ? &lineno : nullptr;
-  bool hasFrame = JS::DescribeScriptedCaller(&filename, aCx, linenop);
+  JS::DescribeScriptedCaller(&filename, aCx, linenop);
 
   // Record the slow script event if we haven't done so already for this inner
   // window (which represents a particular page to the user).
@@ -5274,21 +5308,6 @@ nsGlobalWindowInner::ShowSlowScriptDialog(JSContext* aCx,
       return KillSlowScript;
     }
 
-    if (action == ProcessHangMonitor::StartDebugger) {
-      // Spin a nested event loop so that the debugger in the parent can fetch
-      // any information it needs. Once the debugger has started, return to the
-      // script.
-      RefPtr<nsGlobalWindowOuter> outer = GetOuterWindowInternal();
-      outer->EnterModalState();
-      SpinEventLoopUntil("nsGlobalWindowInner::ShowSlowScriptDialog"_ns, [&]() {
-        return monitor->IsDebuggerStartupComplete() ||
-               AppShutdown::IsShutdownImpending();
-      });
-      outer->LeaveModalState();
-      return (AppShutdown::IsShutdownImpending()) ? KillSlowScript
-                                                  : ContinueSlowScript;
-    }
-
     return ContinueSlowScriptAndKeepNotifying;
   }
 
@@ -5302,40 +5321,24 @@ nsGlobalWindowInner::ShowSlowScriptDialog(JSContext* aCx,
   nsCOMPtr<nsIPrompt> prompt = do_GetInterface(ds);
   NS_ENSURE_TRUE(prompt, KillSlowScript);
 
-  // Prioritize the SlowScriptDebug interface over JSD1.
-  nsCOMPtr<nsISlowScriptDebugCallback> debugCallback;
-
-  if (hasFrame) {
-    const char* debugCID = "@mozilla.org/dom/slow-script-debug;1";
-    nsCOMPtr<nsISlowScriptDebug> debugService = do_GetService(debugCID, &rv);
-    if (NS_SUCCEEDED(rv)) {
-      debugService->GetActivationHandler(getter_AddRefs(debugCallback));
-    }
-  }
-
   bool failed = false;
-  auto getString = [&](const char* name, PropertiesFile propFile =
-                                             PropertiesFile::DOM_PROPERTIES) {
+  auto getFluentString = [&](const nsACString& aL10nId,
+                             const nsTArray<intl::FluentArg>& aArgs = {}) {
     nsAutoString result;
-    nsresult rv = nsContentUtils::GetLocalizedString(propFile, name, result);
-
-    // GetStringFromName can return NS_OK and still give nullptr string
+    nsresult rv = nsContentUtils::FormatFluentString(
+        FluentResourceFile::DOM_DIALOGS, aL10nId, aArgs, result);
     failed = failed || NS_FAILED(rv) || result.IsEmpty();
     return result;
   };
 
   bool isAddonScript = !aAddonId.IsEmpty();
-  bool showDebugButton = debugCallback && !isAddonScript;
 
   // Get localizable strings
 
-  nsAutoString title, checkboxMsg, debugButton, msg;
+  nsAutoString title, checkboxMsg, msg;
   if (isAddonScript) {
-    title = getString("KillAddonScriptTitle");
-    checkboxMsg = getString("KillAddonScriptGlobalMessage");
-
-    auto appName =
-        getString("brandShortName", PropertiesFile::BRAND_PROPERTIES);
+    title = getFluentString("dom-slow-addon-script-dialog-title"_ns);
+    checkboxMsg = getFluentString("dom-slow-addon-script-dialog-checkbox"_ns);
 
     nsCOMPtr<nsIAddonPolicyService> aps =
         do_GetService("@mozilla.org/addons/policy-service;1");
@@ -5344,25 +5347,17 @@ nsGlobalWindowInner::ShowSlowScriptDialog(JSContext* aCx,
       addonName = aAddonId;
     }
 
-    rv = nsContentUtils::FormatLocalizedString(
-        msg, PropertiesFile::DOM_PROPERTIES, "KillAddonScriptMessage",
-        addonName, appName);
-
-    failed = failed || NS_FAILED(rv);
+    AutoTArray<intl::FluentArg, 1> args = {{"extensionName"_ns, addonName}};
+    msg = getFluentString("dom-slow-addon-script-dialog-message"_ns, args);
   } else {
-    title = getString("KillScriptTitle");
-    checkboxMsg = getString("DontAskAgain");
-
-    if (showDebugButton) {
-      debugButton = getString("DebugScriptButton");
-      msg = getString("KillScriptWithDebugMessage");
-    } else {
-      msg = getString("KillScriptMessage");
-    }
+    title = getFluentString("dom-slow-script-dialog-title"_ns);
+    checkboxMsg = getFluentString("dom-slow-script-dialog-dont-ask-again"_ns);
+    msg = getFluentString("dom-slow-script-dialog-message"_ns);
   }
 
-  auto stopButton = getString("StopScriptButton");
-  auto waitButton = getString("WaitForScriptButton");
+  auto stopButton = getFluentString("dom-slow-script-dialog-stop-button"_ns);
+  auto waitButton =
+      getFluentString("dom-slow-script-dialog-continue-button"_ns);
 
   if (failed) {
     NS_ERROR("Failed to get localized strings.");
@@ -5395,28 +5390,26 @@ nsGlobalWindowInner::ShowSlowScriptDialog(JSContext* aCx,
         ++cutLength;
       }
 
-      // Insert U+2026 HORIZONTAL ELLIPSIS
-      filenameUTF16.ReplaceLiteral(cutStart, cutLength, u"\x2026");
+      nsAutoString ellipsis;
+      intl::LocaleService::GetInstance()->GetEllipsis(ellipsis);
+      filenameUTF16.Replace(cutStart, cutLength, ellipsis);
     }
-    rv = nsContentUtils::FormatLocalizedString(
-        scriptLocation, PropertiesFile::DOM_PROPERTIES, "KillScriptLocation",
-        filenameUTF16);
+    filenameUTF16.Append(':');
+    filenameUTF16.AppendInt(lineno);
+    AutoTArray<intl::FluentArg, 1> args = {{"location"_ns, filenameUTF16}};
+    rv = nsContentUtils::FormatFluentString(
+        FluentResourceFile::DOM_DIALOGS, "dom-slow-script-dialog-location"_ns,
+        args, scriptLocation);
 
     if (NS_SUCCEEDED(rv)) {
       msg.AppendLiteral("\n\n");
       msg.Append(scriptLocation);
-      msg.Append(':');
-      msg.AppendInt(lineno);
     }
   }
 
   uint32_t buttonFlags = nsIPrompt::BUTTON_POS_1_DEFAULT +
                          (nsIPrompt::BUTTON_TITLE_IS_STRING *
                           (nsIPrompt::BUTTON_POS_0 + nsIPrompt::BUTTON_POS_1));
-
-  // Add a third button if necessary.
-  if (showDebugButton)
-    buttonFlags += nsIPrompt::BUTTON_TITLE_IS_STRING * nsIPrompt::BUTTON_POS_2;
 
   bool checkboxValue = false;
   int32_t buttonPressed = 0;  // In case the user exits dialog by clicking X.
@@ -5425,22 +5418,15 @@ nsGlobalWindowInner::ShowSlowScriptDialog(JSContext* aCx,
     AutoDisableJSInterruptCallback disabler(aCx);
 
     // Open the dialog.
-    rv = prompt->ConfirmEx(
-        title.get(), msg.get(), buttonFlags, waitButton.get(), stopButton.get(),
-        debugButton.get(), checkboxMsg.get(), &checkboxValue, &buttonPressed);
+    rv = prompt->ConfirmEx(title.get(), msg.get(), buttonFlags,
+                           waitButton.get(), stopButton.get(), nullptr,
+                           checkboxMsg.get(), &checkboxValue, &buttonPressed);
   }
 
   if (buttonPressed == 0) {
     if (checkboxValue && !isAddonScript && NS_SUCCEEDED(rv))
       return AlwaysContinueSlowScript;
     return ContinueSlowScript;
-  }
-
-  if (buttonPressed == 2) {
-    MOZ_RELEASE_ASSERT(debugCallback);
-
-    rv = debugCallback->HandleSlowScriptDebug(this);
-    return NS_SUCCEEDED(rv) ? ContinueSlowScript : KillSlowScript;
   }
 
   JS_ClearPendingException(aCx);
@@ -6265,8 +6251,8 @@ nsresult nsGlobalWindowInner::FireDelayedDOMEvents(bool aIncludeSubWindows) {
     }
 
     for (const nsCOMPtr<nsIDocShellTreeItem>& childShell : children) {
-      if (nsCOMPtr<nsPIDOMWindowOuter> pWin = childShell->GetWindow()) {
-        auto* win = nsGlobalWindowOuter::Cast(pWin);
+      if (const RefPtr<nsGlobalWindowOuter> win =
+              nsGlobalWindowOuter::Cast(childShell->GetWindow())) {
         win->FireDelayedDOMEvents(true);
       }
     }
@@ -7050,7 +7036,7 @@ void nsGlobalWindowInner::GetGamepads(nsTArray<RefPtr<Gamepad>>& aGamepads) {
   // mGamepads.Count() may not be sufficient, but it's not harmful.
   aGamepads.SetCapacity(mGamepads.Count());
   for (const auto& entry : mGamepads) {
-    Gamepad* gamepad = entry.GetWeak();
+    Gamepad* gamepad = entry.GetRawPtr();
     aGamepads.EnsureLengthAtLeast(gamepad->Index() + 1);
     aGamepads[gamepad->Index()] = gamepad;
   }
@@ -7089,7 +7075,7 @@ void nsGlobalWindowInner::SyncGamepadState() {
   if (mHasSeenGamepadInput) {
     RefPtr<GamepadManager> gamepadManager(GamepadManager::GetService());
     for (const auto& entry : mGamepads) {
-      gamepadManager->SyncGamepadState(entry.GetKey(), this, entry.GetWeak());
+      gamepadManager->SyncGamepadState(entry.GetKey(), this, entry.GetRawPtr());
     }
   }
 }
@@ -7119,154 +7105,6 @@ void nsGlobalWindowInner::NotifyPresentationGenerationChanged(
   for (const auto& display : mVRDisplays) {
     if (display->DisplayId() == aDisplayID) {
       display->OnPresentationGenerationChanged();
-    }
-  }
-}
-
-void nsGlobalWindowInner::DispatchVRDisplayActivate(
-    uint32_t aDisplayID, mozilla::dom::VRDisplayEventReason aReason) {
-  // Ensure that our list of displays is up to date
-  VRDisplay::UpdateVRDisplays(mVRDisplays, this);
-
-  // Search for the display identified with aDisplayID and fire the
-  // event if found.
-  for (const auto& display : mVRDisplays) {
-    if (display->DisplayId() == aDisplayID) {
-      if (aReason != VRDisplayEventReason::Navigation &&
-          display->IsAnyPresenting(gfx::kVRGroupContent)) {
-        // We only want to trigger this event if nobody is presenting to the
-        // display already or when a page is loaded by navigating away
-        // from a page with an active VR Presentation.
-        continue;
-      }
-
-      VRDisplayEventInit init;
-      init.mBubbles = false;
-      init.mCancelable = false;
-      init.mDisplay = display;
-      init.mReason.Construct(aReason);
-
-      RefPtr<VRDisplayEvent> event =
-          VRDisplayEvent::Constructor(this, u"vrdisplayactivate"_ns, init);
-      // vrdisplayactivate is a trusted event, allowing VRDisplay.requestPresent
-      // to be used in response to link traversal, user request (chrome UX), and
-      // HMD mounting detection sensors.
-      event->SetTrusted(true);
-      // VRDisplay.requestPresent normally requires a user gesture; however, an
-      // exception is made to allow it to be called in response to
-      // vrdisplayactivate during VR link traversal.
-      display->StartHandlingVRNavigationEvent();
-      DispatchEvent(*event);
-      display->StopHandlingVRNavigationEvent();
-      // Once we dispatch the event, we must not access any members as an event
-      // listener can do anything, including closing windows.
-      return;
-    }
-  }
-}
-
-void nsGlobalWindowInner::DispatchVRDisplayDeactivate(
-    uint32_t aDisplayID, mozilla::dom::VRDisplayEventReason aReason) {
-  // Ensure that our list of displays is up to date
-  VRDisplay::UpdateVRDisplays(mVRDisplays, this);
-
-  // Search for the display identified with aDisplayID and fire the
-  // event if found.
-  for (const auto& display : mVRDisplays) {
-    if (display->DisplayId() == aDisplayID && display->IsPresenting()) {
-      // We only want to trigger this event to content that is presenting to
-      // the display already.
-
-      VRDisplayEventInit init;
-      init.mBubbles = false;
-      init.mCancelable = false;
-      init.mDisplay = display;
-      init.mReason.Construct(aReason);
-
-      RefPtr<VRDisplayEvent> event =
-          VRDisplayEvent::Constructor(this, u"vrdisplaydeactivate"_ns, init);
-      event->SetTrusted(true);
-      DispatchEvent(*event);
-      // Once we dispatch the event, we must not access any members as an event
-      // listener can do anything, including closing windows.
-      return;
-    }
-  }
-}
-
-void nsGlobalWindowInner::DispatchVRDisplayConnect(uint32_t aDisplayID) {
-  // Ensure that our list of displays is up to date
-  VRDisplay::UpdateVRDisplays(mVRDisplays, this);
-
-  // Search for the display identified with aDisplayID and fire the
-  // event if found.
-  for (const auto& display : mVRDisplays) {
-    if (display->DisplayId() == aDisplayID) {
-      // Fire event even if not presenting to the display.
-      VRDisplayEventInit init;
-      init.mBubbles = false;
-      init.mCancelable = false;
-      init.mDisplay = display;
-      // VRDisplayEvent.reason is not set for vrdisplayconnect
-
-      RefPtr<VRDisplayEvent> event =
-          VRDisplayEvent::Constructor(this, u"vrdisplayconnect"_ns, init);
-      event->SetTrusted(true);
-      DispatchEvent(*event);
-      // Once we dispatch the event, we must not access any members as an event
-      // listener can do anything, including closing windows.
-      return;
-    }
-  }
-}
-
-void nsGlobalWindowInner::DispatchVRDisplayDisconnect(uint32_t aDisplayID) {
-  // Ensure that our list of displays is up to date
-  VRDisplay::UpdateVRDisplays(mVRDisplays, this);
-
-  // Search for the display identified with aDisplayID and fire the
-  // event if found.
-  for (const auto& display : mVRDisplays) {
-    if (display->DisplayId() == aDisplayID) {
-      // Fire event even if not presenting to the display.
-      VRDisplayEventInit init;
-      init.mBubbles = false;
-      init.mCancelable = false;
-      init.mDisplay = display;
-      // VRDisplayEvent.reason is not set for vrdisplaydisconnect
-
-      RefPtr<VRDisplayEvent> event =
-          VRDisplayEvent::Constructor(this, u"vrdisplaydisconnect"_ns, init);
-      event->SetTrusted(true);
-      DispatchEvent(*event);
-      // Once we dispatch the event, we must not access any members as an event
-      // listener can do anything, including closing windows.
-      return;
-    }
-  }
-}
-
-void nsGlobalWindowInner::DispatchVRDisplayPresentChange(uint32_t aDisplayID) {
-  // Ensure that our list of displays is up to date
-  VRDisplay::UpdateVRDisplays(mVRDisplays, this);
-
-  // Search for the display identified with aDisplayID and fire the
-  // event if found.
-  for (const auto& display : mVRDisplays) {
-    if (display->DisplayId() == aDisplayID) {
-      // Fire event even if not presenting to the display.
-      VRDisplayEventInit init;
-      init.mBubbles = false;
-      init.mCancelable = false;
-      init.mDisplay = display;
-      // VRDisplayEvent.reason is not set for vrdisplaypresentchange
-      RefPtr<VRDisplayEvent> event =
-          VRDisplayEvent::Constructor(this, u"vrdisplaypresentchange"_ns, init);
-      event->SetTrusted(true);
-      DispatchEvent(*event);
-      // Once we dispatch the event, we must not access any members as an event
-      // listener can do anything, including closing windows.
-      return;
     }
   }
 }
@@ -7397,8 +7235,8 @@ already_AddRefed<Promise> nsGlobalWindowInner::PromiseDocumentFlushed(
     return nullptr;
   }
 
-  auto flushResolver =
-      MakeUnique<PromiseDocumentFlushedResolver>(resultPromise, aCallback);
+  auto flushResolver = std::make_unique<PromiseDocumentFlushedResolver>(
+      resultPromise, aCallback);
 
   if (!presShell->NeedStyleFlush() && !presShell->NeedLayoutFlush()) {
     flushResolver->Call();
@@ -7625,6 +7463,14 @@ DocumentPictureInPicture* nsGlobalWindowInner::DocumentPictureInPicture() {
   }
 
   return mDocumentPiP;
+}
+
+mozilla::dom::PushManager* nsGlobalWindowInner::GetPushManager(
+    JSContext* aCx, ErrorResult& aRv) {
+  if (!mPushManager) {
+    mPushManager = PushManager::Create(aCx, this, aRv);
+  }
+  return mPushManager;
 }
 
 bool nsGlobalWindowInner::IsSecureContext() const {
@@ -7963,6 +7809,25 @@ void nsGlobalWindowInner::NoteMediaSourceURL(const nsACString& aURL) {
 void nsGlobalWindowInner::UnnoteMediaSourceURL(const nsACString& aURL) {
   DebugOnly<bool> found = mMediaSourceURLs.RemoveElementSorted(aURL);
   MOZ_ASSERT(found, "MediaSourceURL should have been noted");
+}
+
+void nsGlobalWindowInner::HoldOldPrincipal(nsIPrincipal* aPrincipal) {
+  mOldPrincipals.AppendElement(aPrincipal);
+  Dispatch(NewRunnableMethod(
+      "nsGlobalWindowInner::ClearOldPrincipalsIfNotNestedEventLoop", this,
+      &nsGlobalWindowInner::ClearOldPrincipalsIfNotNestedEventLoop));
+}
+
+void nsGlobalWindowInner::ClearOldPrincipalsIfNotNestedEventLoop() {
+  MOZ_ASSERT(NS_IsMainThread());
+  nsThread* mainThread = nsThreadManager::get().GetCurrentThread();
+  if (mainThread && mainThread->RecursionDepth() > 1) {
+    // Not OK to clear old principals from a nested event loop. In order
+    // to avoid spamming the nested event loop with runnables, just give
+    // up and leave the old principals around.
+    return;
+  }
+  mOldPrincipals.Clear();
 }
 
 void nsPIDOMWindowInner::MaybeSetHasPointerRawUpdateEventListeners() {

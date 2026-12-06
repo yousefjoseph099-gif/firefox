@@ -86,7 +86,6 @@ include("/ipc/chromium/chromium-config.mozbuild")
 
 LOCAL_INCLUDES += [
     "/dom/ipc",  # for ContentChild.h
-    "/gfx/cairo/cairo/src",
 ]
 
 FINAL_LIBRARY = "xul"
@@ -107,3 +106,8 @@ if CONFIG["INTEL_ARCHITECTURE"]:
         LOCAL_INCLUDES += ["/third_party/xsimd/include"]
         SOURCES += ["nsRectIntersectGenericSSE42.cpp"]
         SOURCES["nsRectIntersectGenericSSE42.cpp"].flags += CONFIG["SSE4_2_FLAGS"]
+
+SOURCE_HEADERS += [
+    "nsRectIntersectGenericImpl.h",
+    "nsThebesFontEnumerator.h",
+]

@@ -32,7 +32,9 @@ class _GeolocationUtils {
    * Fetches the client's geolocation from Merino. Merino gets the geolocation
    * by looking up the client's IP address in its MaxMind database. We cache
    * responses for a brief period of time so that fetches during a urlbar
-   * session don't ping Merino over and over.
+   * session don't ping Merino over and over. Concurrent calls share one
+   * request, because `MerinoClient` aborts a pending fetch when a new one
+   * starts.
    *
    * @returns {Promise<object>}
    *   An object with the following properties (see Merino source for latest):
@@ -57,6 +59,45 @@ class _GeolocationUtils {
    *       Accuracy radius in km.
    */
   async geolocation() {
+    return (await this.#request()).geolocation;
+  }
+
+  /**
+   * Like `geolocation()`, and also says how the Merino request ended.
+   *
+   * @returns {Promise<{geolocation: ?object, status: ?string, httpStatus: ?number}>}
+   *   `geolocation` is what `geolocation()` returns. `status` and `httpStatus`
+   *   are MerinoClient's `lastFetchStatus` and `lastFetchHttpStatus` for the
+   *   request, or null if this call sent none: the response came from the cache
+   *   or this call shared a request that an earlier call sent.
+   */
+  async geolocationWithStatus() {
+    let sendsRequest = !this.#pendingGeolocation;
+    let result = await this.#request();
+    return sendsRequest
+      ? result
+      : { ...result, status: null, httpStatus: null };
+  }
+
+  /**
+   * @returns {Promise<{geolocation: ?object, status: ?string, httpStatus: ?number}>}
+   *   The pending request, or a new one if there's none.
+   */
+  #request() {
+    if (!this.#pendingGeolocation) {
+      this.#pendingGeolocation = this.#fetchGeolocation().finally(() => {
+        this.#pendingGeolocation = null;
+      });
+    }
+    return this.#pendingGeolocation;
+  }
+
+  /**
+   * Fetches the geolocation from Merino.
+   *
+   * @returns {Promise<{geolocation: ?object, status: ?string, httpStatus: ?number}>}
+   */
+  async #fetchGeolocation() {
     if (!this.#merino) {
       this.#merino = new lazy.MerinoClient("GeolocationUtils", {
         cachePeriodMs: GEOLOCATION_CACHE_PERIOD_MS,
@@ -72,7 +113,11 @@ class _GeolocationUtils {
 
     lazy.logger.debug("Got geolocation from Merino", results);
 
-    return results?.[0]?.custom_details?.geolocation || null;
+    return {
+      geolocation: results?.[0]?.custom_details?.geolocation || null,
+      status: this.#merino.lastFetchStatus,
+      httpStatus: this.#merino.lastFetchHttpStatus,
+    };
   }
 
   /**
@@ -279,6 +324,9 @@ class _GeolocationUtils {
 
   // `MerinoClient`
   #merino;
+
+  // Pending `geolocation()` promise shared by concurrent callers.
+  #pendingGeolocation = null;
 }
 
 function toRadians(deg) {

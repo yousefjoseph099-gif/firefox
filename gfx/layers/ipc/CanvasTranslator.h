@@ -162,11 +162,14 @@ class CanvasTranslator final : public gfx::InlineTranslator,
    * @param aTextureOwnerId texture owner ID for this DrawTarget
    * @param aSize the size of the DrawTarget
    * @param aFormat the surface format for the DrawTarget
+   * @param aPreferAcceleration prefer acceleration for this DrawTarget even
+   *        when it is below the usual minimum size
    * @returns the new DrawTarget
    */
   already_AddRefed<gfx::DrawTarget> CreateDrawTarget(
       gfx::ReferencePtr aRefPtr, RemoteTextureOwnerId aTextureOwnerId,
-      const gfx::IntSize& aSize, gfx::SurfaceFormat aFormat);
+      const gfx::IntSize& aSize, gfx::SurfaceFormat aFormat,
+      bool aPreferAcceleration);
 
   already_AddRefed<gfx::DrawTarget> CreateDrawTarget(
       gfx::ReferencePtr aRefPtr, const gfx::IntSize& aSize,
@@ -253,7 +256,7 @@ class CanvasTranslator final : public gfx::InlineTranslator,
       uint64_t aKey) final;
 
   already_AddRefed<gfx::SourceSurface> LookupSourceSurfaceFromSurfaceDescriptor(
-      const SurfaceDescriptor& aDesc) final;
+      gfx::DrawTarget* aDT, const SurfaceDescriptor& aDesc) final;
 
   /**
    * Gets the cached DataSourceSurface, if it exists, associated with a
@@ -292,14 +295,12 @@ class CanvasTranslator final : public gfx::InlineTranslator,
 
   void GetDataSurface(uint32_t aId, uint64_t aSurfaceRef);
 
-  /**
-   * Wait for a canvas to produce the designated surface. If necessary,
-   * this may flush out canvas commands to ensure the surface is created.
-   * This should only be called from within the canvas task queue thread
-   * so that it can force event processing to occur if necessary.
-   */
-  already_AddRefed<gfx::SourceSurface> WaitForSurface(
-      uintptr_t aId, Maybe<layers::SurfaceDescriptor>* aDesc = nullptr);
+  // Resolve an export on the canvas render thread, replaying pending events
+  // up to the current checkpoint if needed. If requested, also try to export
+  // a shared surface descriptor for the resolved surface.
+  already_AddRefed<gfx::SourceSurface> TryResolveExportedSurface(
+      uintptr_t aExportId,
+      Maybe<layers::SurfaceDescriptor>* aOutSharedSurfaceDesc = nullptr);
 
   static void Shutdown();
 
@@ -323,6 +324,10 @@ class CanvasTranslator final : public gfx::InlineTranslator,
  private:
   ~CanvasTranslator();
 
+  void TryExportSharedSurfaceDescriptor(
+      ExportSurface& aSurface,
+      Maybe<layers::SurfaceDescriptor>& aOutSharedSurfaceDesc);
+
   class CanvasTranslatorEvent {
    public:
     enum class Tag {
@@ -341,44 +346,45 @@ class CanvasTranslator final : public gfx::InlineTranslator,
    public:
     explicit CanvasTranslatorEvent(const Tag aTag)
         : mTag(aTag), mBufferHandle(ipc::ReadOnlySharedMemoryHandle()) {
-      MOZ_ASSERT(mTag == Tag::TranslateRecording ||
-                 mTag == Tag::ClearCachedResources ||
-                 mTag == Tag::DropFreeBuffersWhenDormant);
+      MOZ_RELEASE_ASSERT(mTag == Tag::TranslateRecording ||
+                         mTag == Tag::ClearCachedResources ||
+                         mTag == Tag::DropFreeBuffersWhenDormant);
     }
     CanvasTranslatorEvent(const Tag aTag,
                           ipc::ReadOnlySharedMemoryHandle&& aBufferHandle)
         : mTag(aTag), mBufferHandle(std::move(aBufferHandle)) {
-      MOZ_ASSERT(mTag == Tag::AddBuffer);
+      MOZ_RELEASE_ASSERT(mTag == Tag::AddBuffer);
     }
     CanvasTranslatorEvent(const Tag aTag,
                           ipc::MutableSharedMemoryHandle&& aBufferHandle,
                           uint32_t aId = 0)
         : mTag(aTag), mBufferHandle(std::move(aBufferHandle)), mId(aId) {
-      MOZ_ASSERT(mTag == Tag::SetDataSurfaceBuffer);
+      MOZ_RELEASE_ASSERT(mTag == Tag::SetDataSurfaceBuffer);
     }
 
     static UniquePtr<CanvasTranslatorEvent> TranslateRecording() {
-      return MakeUnique<CanvasTranslatorEvent>(Tag::TranslateRecording);
+      return std::make_unique<CanvasTranslatorEvent>(Tag::TranslateRecording);
     }
 
     static UniquePtr<CanvasTranslatorEvent> AddBuffer(
         ipc::ReadOnlySharedMemoryHandle&& aBufferHandle) {
-      return MakeUnique<CanvasTranslatorEvent>(Tag::AddBuffer,
-                                               std::move(aBufferHandle));
+      return std::make_unique<CanvasTranslatorEvent>(Tag::AddBuffer,
+                                                     std::move(aBufferHandle));
     }
 
     static UniquePtr<CanvasTranslatorEvent> SetDataSurfaceBuffer(
         uint32_t aId, ipc::MutableSharedMemoryHandle&& aBufferHandle) {
-      return MakeUnique<CanvasTranslatorEvent>(Tag::SetDataSurfaceBuffer,
-                                               std::move(aBufferHandle), aId);
+      return std::make_unique<CanvasTranslatorEvent>(
+          Tag::SetDataSurfaceBuffer, std::move(aBufferHandle), aId);
     }
 
     static UniquePtr<CanvasTranslatorEvent> ClearCachedResources() {
-      return MakeUnique<CanvasTranslatorEvent>(Tag::ClearCachedResources);
+      return std::make_unique<CanvasTranslatorEvent>(Tag::ClearCachedResources);
     }
 
     static UniquePtr<CanvasTranslatorEvent> DropFreeBuffersWhenDormant() {
-      return MakeUnique<CanvasTranslatorEvent>(Tag::DropFreeBuffersWhenDormant);
+      return std::make_unique<CanvasTranslatorEvent>(
+          Tag::DropFreeBuffersWhenDormant);
     }
 
     ipc::ReadOnlySharedMemoryHandle TakeBufferHandle() {
@@ -474,6 +480,14 @@ class CanvasTranslator final : public gfx::InlineTranslator,
       TextureHost* aTextureHost,
       const SurfaceDescriptorRemoteDecoder& aSurfaceDescriptor);
 
+#ifdef MOZ_WIDGET_GTK
+  // Imports a DMABuf video frame into the canvas GL context and converts it
+  // on the GPU, returning a directly samplable surface (no CPU download).
+  // Falls back to nullptr when GL import is unavailable.
+  already_AddRefed<gfx::SourceSurface> GetZeroCopySurfaceFromDMABuf(
+      gfx::DrawTarget* aDT, TextureHost* aTextureHost);
+#endif
+
   bool UsePendingCanvasTranslatorEvents();
   void PostCanvasTranslatorEvents(const MutexAutoLock& aProofOfLock);
   void HandleCanvasTranslatorEvents();
@@ -505,14 +519,21 @@ class CanvasTranslator final : public gfx::InlineTranslator,
   uint64_t mAwaitSyncId = 0;
   // The last sync-id that was actually encountered.
   uint64_t mLastSyncId = 0;
-  // A table of external canvas snapshots associated with a given sync-id.
+  // Keep the captured resources alive until the resolve event consumes them.
+  // The descriptor is used to import the shared surface into Canvas 2D.
   struct ExternalSnapshot {
     std::shared_ptr<gl::SharedSurface> mSharedSurface;
     WeakPtr<WebGLContext> mWebgl;
     Maybe<layers::SurfaceDescriptor> mDescriptor;
     RefPtr<gfx::SourceSurface> mData;
   };
-  // Surface decriptors, if available, associated with a given sync-id.
+  ExternalSnapshot CaptureExternalWebGLSnapshot(uint32_t aManagerId,
+                                                ActorId aCanvasId);
+  already_AddRefed<gfx::SourceSurface> ImportSharedSnapshot(
+      const ExternalSnapshot& aSnapshot, const gfx::IntSize& aSize,
+      gfx::SurfaceFormat aFormat, gfx::DrawTarget* aDT);
+
+  // Captured snapshots awaiting replay, keyed by sync ID.
   std::unordered_map<uint64_t, ExternalSnapshot> mExternalSnapshots;
 
   // Signal that translation should pause because it is still awaiting a sync-id
@@ -551,7 +572,7 @@ class CanvasTranslator final : public gfx::InlineTranslator,
   // Sometimes during device reset our reference DrawTarget can be null, so we
   // hold the BackendType separately.
   gfx::BackendType mBackendType = gfx::BackendType::NONE;
-  base::ProcessId mOtherPid = base::kInvalidProcessId;
+  GeckoChildID mOtherChildID = kInvalidGeckoChildID;
   struct TextureInfo {
     gfx::ReferencePtr mRefPtr;
     UniquePtr<TextureData> mTextureData;

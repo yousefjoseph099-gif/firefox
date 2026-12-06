@@ -29,6 +29,8 @@ namespace webrtc {
 class VideoBitrateAllocation;
 struct FecProtectionParams;
 
+// Methods are called on the network queue, which is the network thread and
+// also runs the pacer.
 class RtpVideoSenderInterface : public EncodedImageCallback,
                                 public FecControllerOverride {
  public:
@@ -42,8 +44,6 @@ class RtpVideoSenderInterface : public EncodedImageCallback,
 
   virtual void DeliverRtcp(std::span<const uint8_t> packet) = 0;
 
-  virtual void OnBitrateAllocationUpdated(
-      const VideoBitrateAllocation& bitrate) = 0;
   virtual void OnVideoLayersAllocationUpdated(
       const VideoLayersAllocation& allocation) = 0;
   virtual void OnBitrateUpdated(BitrateAllocationUpdate update,
@@ -57,6 +57,9 @@ class RtpVideoSenderInterface : public EncodedImageCallback,
   virtual std::vector<RtpSequenceNumberMap::Info> GetSentRtpPacketInfos(
       uint32_t ssrc,
       std::span<const uint16_t> sequence_numbers) const = 0;
+
+  // Returns one RTP timestamp offset per stream, ordered by RtpConfig::ssrcs.
+  virtual std::vector<uint32_t> GetRtpTimestampOffsets() const = 0;
 
   // Implements FecControllerOverride.
   void SetFecAllowed(bool fec_allowed) override = 0;

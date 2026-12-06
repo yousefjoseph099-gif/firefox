@@ -94,24 +94,28 @@ async function getMessageValidators(skipValidation) {
   );
 
   const messageValidators = {
+    action_only: await getValidator(
+      "./content-src/templates/OnboardingMessage/ActionOnlyMessage.schema.json",
+      { common: true }
+    ),
     bookmarks_bar_button: await getValidator(
       "./content-src/templates/OnboardingMessage/BookmarksBarButton.schema.json",
       { common: true }
     ),
-    cfr_doorhanger: await getValidator(
-      "./content-src/templates/CFR/templates/ExtensionDoorhanger.schema.json",
-      { common: true }
-    ),
-    cfr_urlbar_chiclet: await getValidator(
-      "./content-src/templates/CFR/templates/CFRUrlbarChiclet.schema.json",
-      { common: true }
-    ),
     infobar: await getValidator(
-      "./content-src/templates/CFR/templates/InfoBar.schema.json",
+      "./content-src/templates/InfoBar/InfoBar.schema.json",
       { common: true }
     ),
     pb_newtab: await getValidator(
       "./content-src/templates/PBNewtab/NewtabPromoMessage.schema.json",
+      { common: true }
+    ),
+    sidebar_chatbot_promo: await getValidator(
+      "./content-src/templates/OnboardingMessage/SidebarChatBotPromo.schema.json",
+      { common: true }
+    ),
+    smart_window_newtab_promo: await getValidator(
+      "./content-src/templates/OnboardingMessage/SmartWindowNewtabPromo.schema.json",
       { common: true }
     ),
     spotlight: await getValidator(
@@ -130,6 +134,10 @@ async function getMessageValidators(skipValidation) {
       "./content-src/templates/OnboardingMessage/UpdateAction.schema.json",
       { common: true }
     ),
+    urlbar_action: await getValidator(
+      "./content-src/templates/OnboardingMessage/UrlbarAction.schema.json",
+      { common: true }
+    ),
     feature_callout: await getValidator(
       // For now, Feature Callout and Spotlight share a common schema
       "./content-src/templates/OnboardingMessage/Spotlight.schema.json",
@@ -144,8 +152,6 @@ async function getMessageValidators(skipValidation) {
       { common: true }
     ),
   };
-
-  messageValidators.milestone_message = messageValidators.cfr_doorhanger;
 
   return { experimentValidator, messageValidators };
 }
@@ -254,7 +260,8 @@ async function main() {
 
   const recipes = records.filter(
     record =>
-      record.application === "firefox-desktop" &&
+      (record.application === "firefox-desktop" ||
+        record.appId === "firefox-desktop") &&
       record.featureIds.some(id =>
         MESSAGING_EXPERIMENTS_DEFAULT_FEATURES.includes(id)
       ) &&
@@ -301,7 +308,6 @@ async function main() {
       }
       for (const feature of features) {
         if (
-          feature.enabled &&
           MESSAGING_EXPERIMENTS_DEFAULT_FEATURES.includes(feature.featureId) &&
           feature.value &&
           typeof feature.value === "object" &&

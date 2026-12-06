@@ -150,11 +150,11 @@ pub struct MetricMetadata {
 impl MetricMetadata {
     /// Construct a metric identifier from a triple of (category, name, option
     /// (label)) string references, and make copies of each.
-    pub fn from_triple(t: (&str, &str, Option<&str>)) -> MetricMetadata {
+    pub fn from_triple(t: (&str, &str, Option<String>)) -> MetricMetadata {
         MetricMetadata {
             category: t.0.to_owned(),
             name: t.1.to_owned(),
-            label: t.2.map(str::to_string),
+            label: t.2,
         }
     }
 
@@ -344,9 +344,7 @@ macro_rules! metadata_from_static_map {
                 .ok_or(crate::private::LookupError::FOGMetricMapWasUninit)?;
         let metric: &$metric_type = static_map
             .get(&$metric_id)
-            .and_then(|thunk: &&once_cell::sync::Lazy<$metric_type>| {
-                once_cell::sync::Lazy::get(*thunk)
-            })
+            .and_then(|cell| cell.peek())
             .ok_or(crate::private::LookupError::FOGMetricMapLookupFailed)?;
         Ok((metric.get_metadata(), None))
     }};

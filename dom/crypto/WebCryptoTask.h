@@ -121,6 +121,24 @@ class WebCryptoTask : public CancelableRunnable {
       JSContext* aCx, const ObjectOrString& aAlgorithm, CryptoKey& aKey,
       const Nullable<uint32_t>& aLength);
 
+  static already_AddRefed<WebCryptoTask> CreateEncapsulateBitsTask(
+      JSContext* aCx, const ObjectOrString& aAlgorithm,
+      CryptoKey& aEncapsulationKey);
+  static already_AddRefed<WebCryptoTask> CreateEncapsulateKeyTask(
+      nsIGlobalObject* aGlobal, JSContext* aCx,
+      const ObjectOrString& aAlgorithm, CryptoKey& aEncapsulationKey,
+      const ObjectOrString& aSharedKeyAlgorithm, bool aExtractable,
+      const Sequence<nsString>& aKeyUsages);
+  static already_AddRefed<WebCryptoTask> CreateDecapsulateBitsTask(
+      JSContext* aCx, const ObjectOrString& aAlgorithm,
+      CryptoKey& aDecapsulationKey, const CryptoOperationData& aCiphertext);
+  static already_AddRefed<WebCryptoTask> CreateDecapsulateKeyTask(
+      nsIGlobalObject* aGlobal, JSContext* aCx,
+      const ObjectOrString& aAlgorithm, CryptoKey& aDecapsulationKey,
+      const CryptoOperationData& aCiphertext,
+      const ObjectOrString& aSharedKeyAlgorithm, bool aExtractable,
+      const Sequence<nsString>& aKeyUsages);
+
   static already_AddRefed<WebCryptoTask> CreateWrapKeyTask(
       JSContext* aCx, const nsAString& aFormat, CryptoKey& aKey,
       CryptoKey& aWrappingKey, const ObjectOrString& aWrapAlgorithm);
@@ -170,23 +188,41 @@ class WebCryptoTask : public CancelableRunnable {
 class GenerateAsymmetricKeyTask : public WebCryptoTask {
  public:
   GenerateAsymmetricKeyTask(nsIGlobalObject* aGlobal, JSContext* aCx,
+                            const nsString& aAlgName,
                             const ObjectOrString& aAlgorithm, bool aExtractable,
                             const Sequence<nsString>& aKeyUsages);
 
  protected:
+  // For WebRTC, which has no normalized algorithm name to pass; see
+  // dom/media/webrtc/RTCCertificate.cpp.
+  GenerateAsymmetricKeyTask(nsIGlobalObject* aGlobal, JSContext* aCx,
+                            const ObjectOrString& aAlgorithm, bool aExtractable,
+                            const Sequence<nsString>& aKeyUsages);
+
   UniquePLArenaPool mArena;
   UniquePtr<CryptoKeyPair> mKeyPair;
   nsString mAlgName;
   CK_MECHANISM_TYPE mMechanism;
   PK11RSAGenParams mRsaParams;
   SECKEYDHParams mDhParams;
+  CK_ML_KEM_PARAMETER_SET_TYPE mMLKEMParameterSet;
   nsString mNamedCurve;
+
+  // Generates the key pair. `aSensitive` generates a private key that can't be
+  // exported (needed e.g. for RTCCertificate in FIPS mode).
+  // Note 1: If you mark this key pair sensitive, structured cloning will fail
+  // Note 2: This is independent of the WebCrypto extractable flag.
+  nsresult GenerateKeyPair(bool aSensitive);
 
   virtual nsresult DoCrypto() override;
   virtual void Resolve() override;
   virtual void Cleanup() override;
 
  private:
+  void Init(nsIGlobalObject* aGlobal, JSContext* aCx, const nsString& aAlgName,
+            const ObjectOrString& aAlgorithm, bool aExtractable,
+            const Sequence<nsString>& aKeyUsages);
+
   UniqueSECKEYPublicKey mPublicKey;
   UniqueSECKEYPrivateKey mPrivateKey;
 };

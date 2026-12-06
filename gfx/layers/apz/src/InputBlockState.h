@@ -5,6 +5,8 @@
 #ifndef mozilla_layers_InputBlockState_h
 #define mozilla_layers_InputBlockState_h
 
+#include <functional>
+
 #include "InputData.h"  // for MultiTouchInput
 #include "Units.h"
 #include "apz/src/OverscrollHandoffState.h"
@@ -25,6 +27,7 @@ namespace layers {
 class AsyncPanZoomController;
 class OverscrollHandoffChain;
 class CancelableBlockState;
+class BrowserGesturableBlockState;
 class TouchBlockState;
 class WheelBlockState;
 class DragBlockState;
@@ -33,6 +36,9 @@ class PinchGestureBlockState;
 class KeyboardBlockState;
 class InputQueueIterator;
 enum class BrowserGestureResponse : bool;
+
+using TouchSwipableDirectionsCallback =
+    std::function<void(uint64_t aInputBlockId, SideBits aSwipableDirections)>;
 
 /**
  * A base class that stores state common to various input blocks.
@@ -57,6 +63,9 @@ class InputBlockState : public RefCounted<InputBlockState> {
   virtual ~InputBlockState() = default;
 
   virtual CancelableBlockState* AsCancelableBlock() { return nullptr; }
+  virtual BrowserGesturableBlockState* AsBrowserGesturableBlock() {
+    return nullptr;
+  }
   virtual TouchBlockState* AsTouchBlock() { return nullptr; }
   virtual const TouchBlockState* AsTouchBlock() const { return nullptr; }
   virtual WheelBlockState* AsWheelBlock() { return nullptr; }
@@ -209,6 +218,36 @@ class CancelableBlockState : public InputBlockState {
   bool mHasStateBeenReset;
 };
 
+// This class is for a gesture that may be used for browser's gesture such as
+// swipe. Before consuming this type of gesture, APZ needs to wait for the
+// response from the browser whether the gesture has been used for browser's
+// gesture.
+class BrowserGesturableBlockState : public CancelableBlockState {
+ public:
+  BrowserGesturableBlockState* AsBrowserGesturableBlock() override {
+    return this;
+  }
+
+  void SetNeedsToWaitForBrowserGestureResponse(
+      bool aWaitForBrowserGestureResponse);
+
+  bool IsWaitingForBrowserGestureResponse() const;
+
+  void SetBrowserGestureResponse(const BrowserGestureResponse aResponse);
+
+  bool ShouldDropEvents() const override;
+
+ protected:
+  // This is an intermediate class.
+  BrowserGesturableBlockState(const RefPtr<AsyncPanZoomController>& aTargetApzc,
+                              TargetConfirmationFlags aFlags);
+  // The waiting state
+  bool mWaitingForBrowserGestureResponse;
+  // Whether the browser is consuming this block as a gesture and so APZ should
+  // drop its events.
+  bool mStartedBrowserGesture;
+};
+
 /**
  * A single block of wheel events.
  */
@@ -270,9 +309,15 @@ class WheelBlockState : public CancelableBlockState {
   /**
    * Called to check and possibly end the transaction due to a timeout.
    *
+   * NOTE: This is marked as MOZ_CAN_RUN_SCRIPT_BOUNDARY because this may
+   * dispatch a chrome only event for some automated tests. However, it's
+   * enabled only with a pref and the content cannot listen to the event.
+   * Therefore, this may run script, but shouldn't cause any problems except
+   * when the specific tests does something tricky.
+   *
    * @return True if the transaction ended, false otherwise.
    */
-  bool MaybeTimeout(const TimeStamp& aTimeStamp);
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY bool MaybeTimeout(const TimeStamp& aTimeStamp);
 
   /**
    * Update the wheel transaction state for a new event.
@@ -330,7 +375,7 @@ class DragBlockState : public CancelableBlockState {
 /**
  * A single block of pan gesture events.
  */
-class PanGestureBlockState : public CancelableBlockState {
+class PanGestureBlockState : public BrowserGesturableBlockState {
  public:
   PanGestureBlockState(const RefPtr<AsyncPanZoomController>& aTargetApzc,
                        TargetConfirmationFlags aFlags,
@@ -347,8 +392,6 @@ class PanGestureBlockState : public CancelableBlockState {
 
   PanGestureBlockState* AsPanGestureBlock() override { return this; }
 
-  bool ShouldDropEvents() const override;
-
   bool TimeoutContentResponse() override;
 
   /**
@@ -359,17 +402,11 @@ class PanGestureBlockState : public CancelableBlockState {
   bool WasInterrupted() const { return mInterrupted; }
 
   void SetNeedsToWaitForContentResponse(bool aWaitForContentResponse);
-  void SetNeedsToWaitForBrowserGestureResponse(
-      bool aWaitForBrowserGestureResponse);
-  void SetBrowserGestureResponse(BrowserGestureResponse aResponse);
 
   ScrollDirections GetAllowedScrollDirections() const {
     return mAllowedScrollDirections;
   }
 
-  bool IsWaitingForBrowserGestureResponse() const {
-    return mWaitingForBrowserGestureResponse;
-  }
   bool IsWaitingForContentResponse() const {
     return mWaitingForContentResponse;
   }
@@ -386,13 +423,6 @@ class PanGestureBlockState : public CancelableBlockState {
  private:
   bool mInterrupted;
   bool mWaitingForContentResponse;
-  // A pan gesture may be used for browser's swipe gestures so APZ needs to wait
-  // for the response from the browser whether the gesture has been used for
-  // swipe or not. This `mWaitingForBrowserGestureResponse` flag represents the
-  // waiting state. And below `mStartedBrowserGesture` represents the response
-  // from the browser.
-  bool mWaitingForBrowserGestureResponse;
-  bool mStartedBrowserGesture;
   ScrollDirections mAllowedScrollDirections;
 };
 
@@ -447,7 +477,7 @@ class PinchGestureBlockState : public CancelableBlockState {
  * be populated with some latency. The mAllowedTouchBehaviorSet and
  * mAllowedTouchBehaviors variables track this information.
  */
-class TouchBlockState : public CancelableBlockState {
+class TouchBlockState : public BrowserGesturableBlockState {
  public:
   explicit TouchBlockState(const RefPtr<AsyncPanZoomController>& aTargetApzc,
                            TargetConfirmationFlags aFlags,
@@ -543,6 +573,10 @@ class TouchBlockState : public CancelableBlockState {
     mLongTapWasProcessed = true;
     mIsWaitingLongTapResult = false;
   }
+  void SetLongTapTimedOut() {
+    MOZ_ASSERT(!mForLongTap);
+    mLongTapTimedOut = true;
+  }
 
   void SetWaitingLongTapResult(bool aResult) {
     MOZ_ASSERT(!mForLongTap);
@@ -568,7 +602,12 @@ class TouchBlockState : public CancelableBlockState {
    */
   uint32_t GetActiveTouchCount() const;
 
-  void DispatchEvent(const InputData& aEvent) const override;
+  /**
+   * Update the active touch count with the given input. This needs to be
+   * called for every input in this block, whether it is dispatched or dropped.
+   */
+  void UpdateTouchCounter(const MultiTouchInput& aInput) const;
+
   bool MustStayActive() override;
   const char* Type() override;
   TimeDuration GetTimeSinceBlockStart() const;
@@ -595,6 +634,39 @@ class TouchBlockState : public CancelableBlockState {
   bool NeedsContentResponseAfterLongTap(const MultiTouchInput& aEvent,
                                         InSlop aWasInSlop) const;
 
+  SideBits GetSwipableDirections(const AsyncPanZoomController* aTarget) const;
+
+  /**
+   * Whether content has decided on this block, so the widget can decide on
+   * touch swipe-to-navigate. This is IsReadyForHandling() except that it
+   * doesn't wait for the browser gesture response, which the widget sends
+   * after this decision. The long-tap result is also needed, because the
+   * context menu opened by the long-tap prevents the block.
+   */
+  bool IsReadyForTouchSwipeDecision() const;
+
+  /**
+   * Called on the first touchmove that may trigger a swipe. The widget waits
+   * for the swipable directions of this block, and |aCallback| is invoked
+   * once they become available. This is done at most once per block.
+   */
+  void RequestTouchSwipableDirections(
+      const TouchSwipableDirectionsCallback& aCallback) {
+    MOZ_ASSERT(!mForLongTap);
+    MOZ_ASSERT(!mTouchSwipableDirectionsRequested);
+    mTouchSwipableDirectionsRequested = true;
+    mTouchSwipableDirectionsCallback = aCallback;
+  }
+  bool HasRequestedTouchSwipableDirections() const {
+    return mTouchSwipableDirectionsRequested;
+  }
+
+  /**
+   * Invokes the callback set by RequestTouchSwipableDirections() if
+   * IsReadyForTouchSwipeDecision() is true.
+   */
+  void MaybeNotifyTouchSwipableDirections();
+
  private:
   nsTArray<TouchBehaviorFlags> mAllowedTouchBehaviors;
   bool mAllowedTouchBehaviorSet;
@@ -607,6 +679,9 @@ class TouchBlockState : public CancelableBlockState {
   // on the first touch block after the long tap was processed.
   bool mForLongTap;
   bool mLongTapWasProcessed;
+  // Set on the first touch block if the content response for the long tap
+  // timed out.
+  bool mLongTapTimedOut;
 
   // A flag representing a state while we are waiting for a content response for
   // the long tap.
@@ -618,6 +693,10 @@ class TouchBlockState : public CancelableBlockState {
   // content response for a touch move event. It will be set just before
   // triggering a long-press event.
   bool mNeedsWaitTouchMove;
+  bool mTouchSwipableDirectionsRequested;
+  // Non-null while the widget is waiting for the swipable directions of this
+  // block.
+  TouchSwipableDirectionsCallback mTouchSwipableDirectionsCallback;
   apz::SingleTapState mSingleTapState;
   ScreenIntPoint mSlopOrigin;
   // A reference to the InputQueue's touch counter

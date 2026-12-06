@@ -26,6 +26,7 @@ import org.mozilla.fenix.R
 import org.mozilla.fenix.components.AppStore
 import org.mozilla.fenix.components.Components
 import org.mozilla.fenix.components.Core
+import org.mozilla.fenix.components.appstate.AppAction
 import org.mozilla.fenix.components.appstate.AppAction.ContentRecommendationsAction
 import org.mozilla.fenix.ext.getPreferenceKey
 import org.mozilla.fenix.helpers.FenixGleanTestRule
@@ -78,6 +79,17 @@ internal class HomeSettingsFragmentTest {
         activateFragment()
 
         assertTrue(getSponsoredStoriesPreference().isVisible)
+    }
+
+    @Test
+    fun `GIVEN the homepage search bar is enabled WHEN accessing settings THEN the Jump back in, Bookmarks and Recently visited settings are visible`() {
+        every { appSettings.enableHomepageSearchBar } returns true
+
+        activateFragment()
+
+        assertTrue(getSwitchPreference(R.string.pref_key_recent_tabs).isVisible)
+        assertTrue(getSwitchPreference(R.string.pref_key_customization_bookmarks).isVisible)
+        assertTrue(getSwitchPreference(R.string.pref_key_history_metadata_feature).isVisible)
     }
 
     @Test
@@ -137,6 +149,45 @@ internal class HomeSettingsFragmentTest {
     }
 
     @Test
+    fun `GIVEN frecent top sites are hidden WHEN accessing settings THEN the frequently visited sites setting is unchecked`() {
+        every { appSettings.showTopFrecentSites } returns false
+
+        activateFragment()
+
+        assertFalse(getFrecentSitesPreference().isChecked)
+    }
+
+    @Test
+    fun `GIVEN frecent top sites are shown WHEN accessing settings THEN the frequently visited sites setting is checked`() {
+        every { appSettings.showTopFrecentSites } returns true
+
+        activateFragment()
+
+        assertTrue(getFrecentSitesPreference().isChecked)
+    }
+
+    @Test
+    fun `WHEN toggling the frequently visited sites setting THEN customize home preference_toggled is recorded with the frecent_sites key`() {
+        every { appSettings.showTopFrecentSites } returns true
+
+        activateFragment()
+
+        val result = getFrecentSitesPreference().callChangeListener(false)
+
+        assertTrue(result)
+        val events = CustomizeHome.preferenceToggled.testGetValue()!!
+        assertEquals(1, events.size)
+        assertEquals("frecent_sites", events.single().extra?.get("preference_key"))
+        assertEquals("false", events.single().extra?.get("enabled"))
+        verify {
+            appPrefsEditor.putBoolean(
+                homeSettingsFragment.getString(R.string.pref_key_show_top_frecent_sites),
+                false,
+            )
+        }
+    }
+
+    @Test
     fun `WHEN toggling the weather setting THEN customize home preference_toggled is recorded with the weather key`() {
         every { appSettings.enableHomepageWeatherWidget } returns true
 
@@ -155,6 +206,56 @@ internal class HomeSettingsFragmentTest {
                 true,
             )
         }
+    }
+
+    @Test
+    fun `GIVEN the Wrexham widget was shown WHEN accessing settings THEN the Wrexham widget setting is visible and checked`() {
+        every { appSettings.showHomepageWrexhamWidget } returns true
+
+        activateFragment()
+
+        assertTrue(getWrexhamWidgetPreference().isVisible)
+        assertTrue(getWrexhamWidgetPreference().isChecked)
+    }
+
+    @Test
+    fun `WHEN toggling the Wrexham widget setting THEN customize home preference_toggled is recorded with the wrexham_widget key and the widget visibility is dispatched`() {
+        activateFragment()
+
+        assertTrue(getWrexhamWidgetPreference().isVisible)
+        assertFalse(getWrexhamWidgetPreference().isChecked)
+
+        getWrexhamWidgetPreference().performClick()
+
+        assertTrue(getWrexhamWidgetPreference().isVisible)
+        assertTrue(getWrexhamWidgetPreference().isChecked)
+        val events = CustomizeHome.preferenceToggled.testGetValue()!!
+        assertEquals(1, events.size)
+        assertEquals("wrexham_widget", events.single().extra?.get("preference_key"))
+        assertEquals("true", events.single().extra?.get("enabled"))
+        verify {
+            appPrefsEditor.putBoolean(
+                homeSettingsFragment.getString(R.string.pref_key_show_homepage_wrexham_widget),
+                true,
+            )
+        }
+        verify { appStore.dispatch(AppAction.SportsWidgetAction.VisibilityChanged(isVisible = true)) }
+
+        getWrexhamWidgetPreference().performClick()
+
+        assertTrue(getWrexhamWidgetPreference().isVisible)
+        assertFalse(getWrexhamWidgetPreference().isChecked)
+        val eventsAfterSecondToggle = CustomizeHome.preferenceToggled.testGetValue()!!
+        assertEquals(2, eventsAfterSecondToggle.size)
+        assertEquals("wrexham_widget", eventsAfterSecondToggle.last().extra?.get("preference_key"))
+        assertEquals("false", eventsAfterSecondToggle.last().extra?.get("enabled"))
+        verify {
+            appPrefsEditor.putBoolean(
+                homeSettingsFragment.getString(R.string.pref_key_show_homepage_wrexham_widget),
+                false,
+            )
+        }
+        verify { appStore.dispatch(AppAction.SportsWidgetAction.VisibilityChanged(isVisible = false)) }
     }
 
     private fun activateFragment() {
@@ -186,11 +287,24 @@ internal class HomeSettingsFragmentTest {
             homeSettingsFragment.getPreferenceKey(R.string.pref_key_pocket_sponsored_stories)
         )!!
 
+    private fun getFrecentSitesPreference(): CheckBoxPreference =
+        homeSettingsFragment.findPreference(
+            homeSettingsFragment.getPreferenceKey(R.string.pref_key_show_top_frecent_sites)
+        )!!
+
+    private fun getSwitchPreference(keyId: Int): SwitchPreferenceCompat =
+        homeSettingsFragment.findPreference(homeSettingsFragment.getPreferenceKey(keyId))!!
+
     private fun getPrivacyReportPreference(): SwitchPreferenceCompat =
         homeSettingsFragment.findPreference(homeSettingsFragment.getPreferenceKey(R.string.pref_key_privacy_report))!!
 
     private fun getWeatherPreference(): SwitchPreferenceCompat =
         homeSettingsFragment.findPreference(
             homeSettingsFragment.getPreferenceKey(R.string.pref_key_show_homepage_weather_widget)
+        )!!
+
+    private fun getWrexhamWidgetPreference(): SwitchPreferenceCompat =
+        homeSettingsFragment.findPreference(
+            homeSettingsFragment.getPreferenceKey(R.string.pref_key_show_homepage_wrexham_widget)
         )!!
 }

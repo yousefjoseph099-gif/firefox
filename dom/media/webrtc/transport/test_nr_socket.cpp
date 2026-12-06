@@ -90,6 +90,7 @@ nrappkit copyright:
 #include "test_nr_socket.h"
 
 #include <cstdint>
+#include <memory>
 
 #include "mozilla/RefPtr.h"
 
@@ -240,7 +241,8 @@ int TestNrSocket::create(nr_transport_addr* addr) {
 
   r_log(LOG_GENERIC, LOG_DEBUG, "TestNrSocket %p create %s", this,
         addr->as_string);
-  return NrSocketBase::CreateSocket(addr, &internal_socket_, nullptr);
+  return NrSocketBase::CreateSocket(addr, &internal_socket_,
+                                    nat_->proxy_config_);
 }
 
 int TestNrSocket::getaddr(nr_transport_addr* addrp) {
@@ -522,7 +524,7 @@ int TestNrSocket::connect(const nr_transport_addr* addr) {
     // If we are simulating STUN redirects for |addr|, we need to pretend that
     // the TCP connection worked, since |addr| probably does not actually point
     // at something that exists.
-    connect_fake_stun_address_.reset(new nr_transport_addr);
+    connect_fake_stun_address_ = std::make_unique<nr_transport_addr>();
     nr_transport_addr_copy(connect_fake_stun_address_.get(), addr);
 
     // We dispatch this, otherwise nICEr can trip over its shoelaces
@@ -959,6 +961,15 @@ TestNrSocket::PortMapping::PortMapping(
   nr_transport_addr_copy(&remote_address_, &remote_address);
 }
 
+TestNrSocket::PortMapping::~PortMapping() {
+  // The external socket can outlive this mapping, e.g. an NrTcpSocket kept
+  // alive by a pending OnClose, and the callbacks armed on it point at the
+  // TestNrSocket, which may be gone by the time they would fire.
+  external_socket_->cancel(NR_ASYNC_WAIT_READ);
+  external_socket_->cancel(NR_ASYNC_WAIT_WRITE);
+  external_socket_->close();
+}
+
 int TestNrSocket::PortMapping::send_from_queue() {
   MOZ_RELEASE_ASSERT(remote_address_.protocol != IPPROTO_TCP);
   int r = 0;
@@ -1076,7 +1087,7 @@ bool TestNrSocket::maybe_send_fake_response(const void* msg, size_t len,
     r_log(LOG_GENERIC, LOG_DEBUG,
           "TestNrSocket attempting to add alternate server %s", address.get());
     nr_transport_addr addr;
-    if (NS_WARN_IF(nr_str_port_to_transport_addr(address.Data(), port,
+    if (NS_WARN_IF(nr_str_port_to_transport_addr(address.Data(), nullptr, port,
                                                  IPPROTO_UDP, &addr))) {
       continue;
     }
@@ -1107,13 +1118,13 @@ bool TestNrSocket::maybe_send_fake_response(const void* msg, size_t len,
     }
     switch (to->ip_version) {
       case NR_IPV4:
-        if (nr_str_port_to_transport_addr("198.51.100.1", port, to->protocol,
-                                          &response_from)) {
+        if (nr_str_port_to_transport_addr("198.51.100.1", nullptr, port,
+                                          to->protocol, &response_from)) {
           MOZ_CRASH();
         }
         break;
       case NR_IPV6:
-        if (nr_str_port_to_transport_addr("::ffff:198.51.100.1", port,
+        if (nr_str_port_to_transport_addr("::ffff:198.51.100.1", nullptr, port,
                                           to->protocol, &response_from)) {
           MOZ_CRASH();
         }

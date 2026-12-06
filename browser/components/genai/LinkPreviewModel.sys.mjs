@@ -8,10 +8,6 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 // On average, each token represents about 4 characters. A factor of 3.5 is used
 // instead of 4 to account for edge cases.
 const CHARACTERS_PER_TOKEN = 3.5;
-// On average, one token corresponds to approximately 4 characters, meaning 0.25
-// times the character count would suffice under normal conditions. To ensure
-// robustness and handle edge cases, we use a more conservative factor of 0.69.
-const CONTEXT_SIZE_MULTIPLIER = 0.69;
 const DEFAULT_INPUT_SENTENCES = 6;
 const MIN_SENTENCE_LENGTH = 14;
 const MIN_WORD_COUNT = 5;
@@ -36,6 +32,108 @@ ChromeUtils.defineESModuleGetters(lazy, {
   BlockListManager: "chrome://global/content/ml/Utils.sys.mjs",
   RemoteSettingsManager: "chrome://global/content/ml/Utils.sys.mjs",
 });
+
+// Smoke-test constants and helpers for runSmokeTest below. The prompt,
+// samplers, and pinned expected output are held together with the
+// SmolLM2-360M-Instruct Q8 checkpoint at
+// HuggingFaceTB/SmolLM2-360M-Instruct-GGUF@main. When a llama.cpp roll
+// or a model update legitimately changes the greedy output, re-pin
+// SMOKE_EXPECTED_TEXT and SMOKE_EXPECTED_HASH here in one place.
+//
+// A single pin has held across the aarch64 and x86_64 CI workers so
+// far; if a future CPU/architecture combination flips a token argmax
+// on precision differences, we will need to bucket the pin by platform.
+
+const SMOKE_MODEL_ID = "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF";
+const SMOKE_MODEL_REVISION = "main";
+
+export const SMOKE_PROMPT = [
+  { role: "system", content: "You are a friendly storyteller." },
+  { role: "user", content: "Once upon a time there was a small mouse who" },
+];
+
+export const SMOKE_SAMPLERS = [{ type: "top-k", topK: 1 }, { type: "dist" }];
+
+export const SMOKE_N_PREDICT = 32;
+
+export const SMOKE_EXPECTED_TEXT =
+  "who lived in a cozy little house with his family. One day, a big, loud, and wonderful mouse named Max came to visit. He was so big";
+
+export const SMOKE_EXPECTED_HASH =
+  "07c098aaf1387c9ab07fbb77e466243bf0498f9d22dcc16672c6cfd9f07f4fe3";
+
+const SMOKE_LAST_BUILD_ID_PREF = "browser.ml.linkPreview.smokeTest.lastBuildID";
+
+export async function sha256Hex(str) {
+  const bytes = new TextEncoder().encode(str);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map(b => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Run a fixed prompt through the already-warm Link Preview engine with
+ * greedy sampling, hash the output, and record
+ * genai.linkpreview.smoke_test. Fires at most once per Firefox build ID
+ * per install: the hash tells us whether a llama.cpp roll or a model
+ * update changed SmolLM2's output on real user hardware. The hash lets
+ * downstream analysis bucket users whose output drifted the same way
+ * without storing the raw text.
+ *
+ * The caller must await so this completes before the caller tears the
+ * engine down.
+ *
+ * @param {object} params
+ * @param {object} params.engine - MLEngine instance from createEngine().
+ * @param {string} params.buildID - Services.appinfo.appBuildID at call time.
+ */
+export async function runSmokeTest({ engine, buildID }) {
+  // Only run against the native llama.cpp backend paired with the pinned
+  // SmolLM2 checkpoint: the pinned hash was captured there, and
+  // browser.ml.linkPreview.config can override the engine to use a
+  // different model.
+  const opts = engine?.pipelineOptions;
+  if (
+    opts?.backend !== "llama.cpp" ||
+    opts.modelId !== SMOKE_MODEL_ID ||
+    opts.modelRevision !== SMOKE_MODEL_REVISION
+  ) {
+    return;
+  }
+  const lastBuildID = Services.prefs.getStringPref(
+    SMOKE_LAST_BUILD_ID_PREF,
+    ""
+  );
+  if (lastBuildID === buildID) {
+    return;
+  }
+  try {
+    let text = "";
+    for await (const chunk of engine.runWithGenerator(
+      {
+        prompt: SMOKE_PROMPT,
+        samplers: SMOKE_SAMPLERS,
+        nPredict: SMOKE_N_PREDICT,
+      },
+      { purpose: `${FEATURE_ID}:smoke-test` }
+    )) {
+      text += chunk.text || "";
+    }
+    const outputHash = await sha256Hex(text);
+    Glean.genaiLinkpreview.smokeTest.record({
+      flow_id: engine.telemetry?.flowId,
+      output_hash: outputHash,
+      matches_pinned: outputHash === SMOKE_EXPECTED_HASH,
+      model_id: opts.modelId,
+      model_revision: opts.modelRevision,
+    });
+    Services.prefs.setStringPref(SMOKE_LAST_BUILD_ID_PREF, buildID);
+  } catch (_) {
+    // Inference failures are already captured by
+    // firefox.ai.runtime.engine_run via the engine plumbing.
+  }
+}
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
   "config",
@@ -404,13 +502,6 @@ export const LinkPreviewModel = {
     const nPredict = Math.ceil(processedInput.length / CHARACTERS_PER_TOKEN);
     const systemPrompt =
       lazy.prompt ?? remoteRequestOptions?.systemPrompt ?? DEFAULT_INPUT_PROMPT;
-    // Estimate an upper bound for the required number of tokens. This estimate
-    // must be large enough to include prompt tokens, input tokens, and
-    // generated tokens.
-    const numContext =
-      Math.ceil(
-        (processedInput.length + systemPrompt.length) * CONTEXT_SIZE_MULTIPLIER
-      ) + nPredict;
 
     let engine;
     try {
@@ -423,11 +514,7 @@ export const LinkPreviewModel = {
           modelHubRootUrl: "https://model-hub.mozilla.org",
           modelId: "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF",
           modelRevision: "main",
-          numContext,
           taskName: "llama-text-generation",
-          timeoutMS: -1,
-          useMlock: false,
-          useMmap: false,
           ...JSON.parse(lazy.config),
         },
         data => {
@@ -443,6 +530,7 @@ export const LinkPreviewModel = {
 
       const postProcessor = await SentencePostProcessor.initialize();
       const blockedTokens = this.getBlockTokenList();
+      let abandonedGeneration = false;
       for await (const val of engine.runWithGenerator({
         nPredict,
         stopTokens: lazy.stopTokens,
@@ -467,8 +555,19 @@ export const LinkPreviewModel = {
         }
 
         if (abort) {
+          abandonedGeneration = true;
           break;
         }
+      }
+
+      // Breaking out of the loop leaves the engine's run in flight, and the
+      // backend rejects a second generation while one is still active. Only
+      // reuse the warm engine when the generation ended on its own.
+      if (!abandonedGeneration) {
+        await runSmokeTest({
+          engine,
+          buildID: Services.appinfo.appBuildID,
+        });
       }
     } catch (error) {
       onError?.(error);

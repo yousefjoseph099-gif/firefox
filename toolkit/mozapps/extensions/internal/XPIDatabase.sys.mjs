@@ -158,7 +158,8 @@ const PROP_JSON_FIELDS = [
   "rootURI",
 ];
 
-const SIGNED_TYPES = new Set(["extension", "locale", "theme"]);
+// Keep in sync with ALL_XPI_TYPES in XPIProvider.sys.mjs.
+const SIGNED_TYPES = new Set(["extension", "locale", "theme", "dictionary"]);
 
 // Time to wait before async save of XPI JSON database, in milliseconds
 const ASYNC_SAVE_DELAY_MS = 20;
@@ -334,14 +335,6 @@ export class AddonInternal {
     );
   }
 
-  get isBuiltinColorwayTheme() {
-    return (
-      this.type === "theme" &&
-      this.location.isBuiltin &&
-      this.id.endsWith("-colorway@mozilla.org")
-    );
-  }
-
   /**
    * Validate a list of origins are contained in the installOrigins array (defined in manifest.json).
    *
@@ -450,7 +443,7 @@ export class AddonInternal {
   get isCorrectlySigned() {
     switch (this.location.name) {
       case KEY_APP_SYSTEM_PROFILE:
-        // Add-ons installed via Normandy must be signed by the system
+        // System add-ons in the profile must be signed by the system
         // key or the "Mozilla Extensions" key.
         return [
           lazy.AddonManager.SIGNEDSTATE_SYSTEM,
@@ -1600,7 +1593,6 @@ function defineAddonWrapperProperty(name, getter) {
   "signedState",
   "signedTypes",
   "isCorrectlySigned",
-  "isBuiltinColorwayTheme",
 ].forEach(function (aProp) {
   defineAddonWrapperProperty(aProp, function () {
     let addon = addonFor(this);

@@ -12,22 +12,28 @@ import android.util.Log.INFO
 import androidx.annotation.OpenForTesting
 import androidx.annotation.VisibleForTesting
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.os.UserManagerCompat
 import androidx.emoji2.text.DefaultEmojiCompatConfig
 import androidx.emoji2.text.EmojiCompat
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.work.Configuration.Builder
 import androidx.work.Configuration.Provider
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import mozilla.components.ExperimentalAndroidComponentsApi
 import mozilla.components.browser.state.action.SearchAction
+import mozilla.components.browser.state.store.BrowserStore
+import mozilla.components.concept.engine.preferences.Branch
 import mozilla.components.support.AppServicesInitializer
 import mozilla.components.support.AppServicesInitializer.Config as AppServiceConfig
 import mozilla.components.support.base.facts.register
 import mozilla.components.support.base.log.Log
+import mozilla.components.support.base.log.logger.Logger
 import mozilla.components.support.base.log.sink.AndroidLogSink
 import mozilla.components.support.ktx.android.content.isMainProcess
 import mozilla.components.support.locale.LocaleManager
@@ -43,14 +49,37 @@ import org.mozilla.focus.session.VisibilityLifeCycleCallback
 import org.mozilla.focus.telemetry.FactsProcessor
 import org.mozilla.focus.telemetry.ProfilerMarkerFactProcessor
 import org.mozilla.focus.utils.AppConstants
+import org.mozilla.focus.utils.Settings
 
 /** Focus application class. */
 open class FocusApplication : Application(), Provider {
 
-    protected val applicationScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    /**
+     * A [CoroutineScope] tied to the application's lifecycle.
+     *
+     * This scope is used for launching long-running or global asynchronous tasks that should survive the destruction of
+     * individual activities. It uses [Dispatchers.Main] as the default dispatcher and a [SupervisorJob] to ensure that
+     * a failure in one child coroutine does not cancel others.
+     *
+     * Note: Tasks should be scoped to the container which holds their UI. If necessary, applicationScope can be used
+     * for top-level background work that must remain active for the whole duration of the application.
+     */
+    private val applicationScope: CoroutineScope =
+        CoroutineScope(
+            SupervisorJob() +
+                Dispatchers.Main +
+                CoroutineExceptionHandler { _, throwable ->
+                    Log.log(
+                        priority = Log.Priority.ERROR,
+                        tag = "ApplicationScope",
+                        message = "Unhandled error: ${throwable.message}",
+                        throwable = throwable,
+                    )
+                }
+        )
     protected val ioDispatcher = Dispatchers.IO
 
-    open val components: Components by lazy { Components(this) }
+    open val components: Components by lazy { Components(this, applicationScope = applicationScope) }
 
     var visibilityLifeCycleCallback: VisibilityLifeCycleCallback? = null
         private set
@@ -62,6 +91,10 @@ open class FocusApplication : Application(), Provider {
         super.onCreate()
 
         Log.addSink(AndroidLogSink("Focus"))
+
+        // Read buildMetadata once at startup, so that it is in memory before anything can crash.
+        components.buildMetadata
+
         components.crashReporter.install(this)
 
         if (isMainProcess()) {
@@ -97,6 +130,8 @@ open class FocusApplication : Application(), Provider {
 
             ProcessLifecycleOwner.get().lifecycle.addObserver(lockObserver)
 
+            enableBrowserPdfToolbar()
+
             applicationScope.launch {
                 // Initialize EmojiCompat manually.
                 initializeEmojiCompat()
@@ -116,12 +151,10 @@ open class FocusApplication : Application(), Provider {
     }
 
     override fun onConfigurationChanged(config: android.content.res.Configuration) {
-        applicationContext.resources.configuration.uiMode = config.uiMode
-
         if (isMainProcess()) {
             super.onConfigurationChanged(config)
             // Update locale on main process
-            LocaleManager.updateResources(this)
+            LocaleManager.onAttachBaseContext(this)
         } else {
             super.onConfigurationChanged(config)
         }
@@ -130,7 +163,7 @@ open class FocusApplication : Application(), Provider {
     override fun attachBaseContext(base: Context) {
         // Sets the locale information. Other threads do not have locale aware needs
         if (base.isMainProcess()) {
-            val localeAwareContext = LocaleManager.updateResources(base)
+            val localeAwareContext = LocaleManager.onAttachBaseContext(base)
             super.attachBaseContext(localeAwareContext)
         } else {
             super.attachBaseContext(base)
@@ -169,6 +202,8 @@ open class FocusApplication : Application(), Provider {
      * @param dispatcher The [CoroutineDispatcher] on which the initialization will occur. Defaults to [ioDispatcher].
      */
     private suspend fun initializeEmojiCompat(dispatcher: CoroutineDispatcher = ioDispatcher) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) return
+
         withContext(dispatcher) {
             // If the device has no compatible provider (e.g. no Play Services), config will be null.
             val config = DefaultEmojiCompatConfig.create(applicationContext) ?: return@withContext
@@ -238,8 +273,30 @@ open class FocusApplication : Application(), Provider {
     }
 
     private fun initializeRemoteSettingsSupport() {
-        GlobalRemoteSettingsDependencyProvider.initialize(components.remoteSettingsService)
+        GlobalRemoteSettingsDependencyProvider.initialize(
+            remoteSettingsService = components.remoteSettingsService,
+            onRemoteCollectionsUpdated = ::setupRefreshingSearchEngines,
+        )
         components.remoteSettingsSyncScheduler.registerForSync()
+    }
+
+    @VisibleForTesting
+    internal fun setupRefreshingSearchEngines(
+        updatedCollections: List<String>,
+        settings: Settings = components.settings,
+        browserStore: BrowserStore = components.store,
+    ) {
+        val searchRelatedCollections = buildList {
+            add("search-config-v2")
+            add("search-config-overrides-v2")
+            add("search-config-icons")
+            if (settings.useSearchConfigV3) {
+                add("search-config-v3")
+            }
+        }
+        if (searchRelatedCollections.any { it in updatedCollections }) {
+            browserStore.dispatch(SearchAction.SearchConfigurationAvailabilityChanged(true))
+        }
     }
 
     private fun setTheme(context: Context) {
@@ -319,6 +376,31 @@ open class FocusApplication : Application(), Provider {
         )
     }
 
+    /**
+     * Focus has no native PDF controls right now, so it keeps the browser PDF toolbar for downloading PDFs. Bug 2092688
+     * tracks the long-term solution in Focus.
+     */
+    @OptIn(ExperimentalAndroidComponentsApi::class)
+    private fun enableBrowserPdfToolbar() {
+        // When pdfjs.enableAndroidEditing is true, the PDF viewer expects that the app will provide PDF controls.
+        // When it is false, the PDF viewer provides the controls on screen.
+        components.engine.setBrowserPref(
+            pref = "pdfjs.enableAndroidEditing",
+            value = false,
+            branch = Branch.DEFAULT,
+            onSuccess = {},
+            onError = { Logger.warn("Could not enable the browser PDF toolbar.", it) },
+        )
+    }
+
     override val workManagerConfiguration
-        get() = Builder().setMinimumLoggingLevel(INFO).build()
+        get() =
+            Builder()
+                .setMinimumLoggingLevel(INFO)
+                .setInitializationExceptionHandler { throwable ->
+                    if (UserManagerCompat.isUserUnlocked(this)) {
+                        throw throwable
+                    }
+                }
+                .build()
 }

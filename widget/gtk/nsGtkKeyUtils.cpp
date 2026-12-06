@@ -63,6 +63,7 @@ KeymapWrapper::RepeatState KeymapWrapper::sRepeatState =
 
 #ifdef MOZ_WAYLAND
 uint32_t KeymapWrapper::sLastRepeatableSerial = 0;
+guint KeymapWrapper::sLockedOnlyModifiers = 0;
 #endif
 
 static const char* GetStatusName(nsEventStatus aStatus) {
@@ -745,6 +746,7 @@ void KeymapWrapper::HandleKeymap(uint32_t format, int fd, uint32_t size) {
   if (!xkb_context) {
     MOZ_LOG(gKeyLog, LogLevel::Info,
             ("KeymapWrapper::HandleKeymap(): failed to get xkb_context!"));
+    munmap(mapString, size);
     close(fd);
     return;
   }
@@ -907,6 +909,19 @@ GdkFilterReturn KeymapWrapper::FilterEvents(GdkXEvent* aXEvent,
 #endif
 
 #ifdef MOZ_WAYLAND
+/* static */
+void KeymapWrapper::SetWaylandModifierState(uint32_t aDepressed,
+                                            uint32_t aLatched,
+                                            uint32_t aLocked) {
+  // The low 8 bits are the XKB real modifiers (Shift, Lock, Control,
+  // Mod1-Mod5), which use the same bit positions as GdkModifierType.
+  sLockedOnlyModifiers = aLocked & ~(aDepressed | aLatched) & 0xFF;
+  MOZ_LOG(gKeyLog, LogLevel::Info,
+          ("KeymapWrapper::SetWaylandModifierState(aDepressed=0x%X, "
+           "aLatched=0x%X, aLocked=0x%X), sLockedOnlyModifiers=0x%X",
+           aDepressed, aLatched, aLocked, sLockedOnlyModifiers));
+}
+
 // static
 void KeymapWrapper::KeyboardHandlerForWayland(uint32_t aSerial,
                                               uint32_t aHardwareKeycode,
@@ -1103,8 +1118,27 @@ uint32_t KeymapWrapper::ComputeKeyModifiers(guint aGdkModifierState) {
       keymapWrapper->AreModifiersActive(META, aGdkModifierState)) {
     keyModifiers |= MODIFIER_META;
   }
-  if (keymapWrapper->AreModifiersActive(LEVEL3, aGdkModifierState) ||
-      keymapWrapper->AreModifiersActive(LEVEL5, aGdkModifierState)) {
+  // AltGraph means a key held down, so leave out Level3/Level5 bits that are
+  // only locked.
+  //
+  // A real modifier can be shared: `scrolllock:mod3` puts Scroll Lock on Mod3,
+  // where LevelFive also lives. A locked Scroll Lock then looks like Level5 in
+  // the merged GDK state and every event would carry AltGraph, which e.g.
+  // makes <input type=range> ignore all mouse presses. A locked modifier is a
+  // lock state, like Caps Lock not reporting Shift.
+  //
+  // sLockedOnlyModifiers is the latest wl_keyboard.modifiers state, which can
+  // be newer than the GDK event being handled. When a lock and a key press on
+  // the same modifier change within one batch of Wayland messages, that one
+  // event can get the wrong AltGraph: a Level5 key released right after a
+  // click while Mod3 is locked loses AltGraph, and a click right before
+  // Scroll Lock is turned off keeps it.
+  guint altGraphState = aGdkModifierState;
+#ifdef MOZ_WAYLAND
+  altGraphState &= ~sLockedOnlyModifiers;
+#endif
+  if (keymapWrapper->AreModifiersActive(LEVEL3, altGraphState) ||
+      keymapWrapper->AreModifiersActive(LEVEL5, altGraphState)) {
     keyModifiers |= MODIFIER_ALTGRAPH;
   }
   if (keymapWrapper->AreModifiersActive(CAPS_LOCK, aGdkModifierState)) {
@@ -1715,36 +1749,80 @@ void KeymapWrapper::HandleKeyPressEvent(nsWindow* aWindow,
       aWindow->DispatchCommandEvent(nsGkAtoms::Home);
       return;
     case GDK_Copy:
-    case GDK_F16:  // F16, F20, F18, F14 are old keysyms for Copy Cut Paste Undo
-      aWindow->DispatchContentCommandEvent(eContentCommandCopy);
-      MOZ_LOG(gKeyLog, LogLevel::Info,
-              ("  HandleKeyPressEvent(), dispatched \"Copy\" content command "
-               "event"));
+    case GDK_F16: {  // F16, F20, F18, F14 are old keysyms for Copy Cut Paste
+                     // Undo
+      const Result<bool, nsresult> result =
+          aWindow->DispatchContentCommandEvent(eContentCommandCopy);
+      if (result.isOk()) {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Info,
+                    "  HandleKeyPressEvent(), dispatched \"Copy\" content "
+                    "command event");
+      } else {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Error,
+                    "  HandleKeyPressEvent(), FAILED to dispatch \"Copy\" "
+                    "content command event");
+      }
       return;
+    }
     case GDK_Cut:
-    case GDK_F20:
-      aWindow->DispatchContentCommandEvent(eContentCommandCut);
-      MOZ_LOG(gKeyLog, LogLevel::Info,
-              ("  HandleKeyPressEvent(), dispatched \"Cut\" content command "
-               "event"));
+    case GDK_F20: {
+      const Result<bool, nsresult> result =
+          aWindow->DispatchContentCommandEvent(eContentCommandCut);
+      if (result.isOk()) {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Info,
+                    "  HandleKeyPressEvent(), dispatched \"Cut\" content "
+                    "command event");
+      } else {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Error,
+                    "  HandleKeyPressEvent(), FAILED to dispatch \"Cut\" "
+                    "content command event");
+      }
       return;
+    }
     case GDK_Paste:
-    case GDK_F18:
-      aWindow->DispatchContentCommandEvent(eContentCommandPaste);
-      MOZ_LOG(gKeyLog, LogLevel::Info,
-              ("  HandleKeyPressEvent(), dispatched \"Paste\" content command "
-               "event"));
+    case GDK_F18: {
+      const Result<bool, nsresult> result =
+          aWindow->DispatchContentCommandEvent(eContentCommandPaste);
+      if (result.isOk()) {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Info,
+                    "  HandleKeyPressEvent(), dispatched \"Paste\" content "
+                    "command event");
+      } else {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Error,
+                    "  HandleKeyPressEvent(), FAILED to dispatch \"Paste\" "
+                    "content command event");
+      }
       return;
-    case GDK_Redo:
-      aWindow->DispatchContentCommandEvent(eContentCommandRedo);
+    }
+    case GDK_Redo: {
+      const Result<bool, nsresult> result =
+          aWindow->DispatchContentCommandEvent(eContentCommandRedo);
+      if (result.isOk()) {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Info,
+                    "  HandleKeyPressEvent(), dispatched \"Redo\" content "
+                    "command event");
+      } else {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Error,
+                    "  HandleKeyPressEvent(), FAILED to dispatch \"Redo\" "
+                    "content command event");
+      }
       return;
+    }
     case GDK_Undo:
-    case GDK_F14:
-      aWindow->DispatchContentCommandEvent(eContentCommandUndo);
-      MOZ_LOG(gKeyLog, LogLevel::Info,
-              ("  HandleKeyPressEvent(), dispatched \"Undo\" content command "
-               "event"));
+    case GDK_F14: {
+      const Result<bool, nsresult> result =
+          aWindow->DispatchContentCommandEvent(eContentCommandUndo);
+      if (result.isOk()) {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Info,
+                    "  HandleKeyPressEvent(), dispatched \"Undo\" content "
+                    "command event");
+      } else {
+        MOZ_LOG_FMT(gKeyLog, LogLevel::Error,
+                    "  HandleKeyPressEvent(), FAILED to dispatch \"Undo\" "
+                    "content command event");
+      }
       return;
+    }
     default:
       break;
   }
@@ -1944,8 +2022,11 @@ void KeymapWrapper::InitKeyEvent(
   aKeyEvent.mCodeNameIndex = ComputeDOMCodeNameIndex(aGdkKeyEvent);
   MOZ_ASSERT(aKeyEvent.mCodeNameIndex != CODE_NAME_INDEX_USE_STRING);
   aKeyEvent.mKeyNameIndex =
-      aIsProcessedByIME ? KEY_NAME_INDEX_Process
-                        : keymapWrapper->ComputeDOMKeyNameIndex(aGdkKeyEvent);
+      aIsProcessedByIME
+          ? KEY_NAME_INDEX_Process
+          : (!aCommitCharReceivedByIMContext.IsVoid()
+                 ? KEY_NAME_INDEX_USE_STRING
+                 : KeymapWrapper::ComputeDOMKeyNameIndex(aGdkKeyEvent));
   if (aKeyEvent.mKeyNameIndex == KEY_NAME_INDEX_USE_STRING) {
     if (aCommitCharReceivedByIMContext.IsVoid()) {
       uint32_t charCode = GetCharCodeOrUnmodifiedCharCodeFor(aGdkKeyEvent);

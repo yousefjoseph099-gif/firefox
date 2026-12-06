@@ -292,9 +292,12 @@ bool JSXrayTraits::getOwnPropertyFromWrapperIfSafe(
   RootedObject wrapperGlobal(cx, JS::CurrentGlobalOrNull(cx));
   {
     JSAutoRealm ar(cx, target);
-    JS_MarkCrossZoneId(cx, id);
-    if (!getOwnPropertyFromTargetIfSafe(cx, target, wrapper, wrapperGlobal, id,
-                                        outDesc)) {
+    RootedId wrappedId(cx, id);
+    if (!JS_WrapId(cx, &wrappedId)) {
+      return false;
+    }
+    if (!getOwnPropertyFromTargetIfSafe(cx, target, wrapper, wrapperGlobal,
+                                        wrappedId, outDesc)) {
       return false;
     }
   }
@@ -327,8 +330,11 @@ bool JSXrayTraits::getOwnPropertyFromTargetIfSafe(
   // Disallow accessor properties.
   if (desc->isAccessorDescriptor()) {
     JSAutoRealm ar(cx, wrapperGlobal);
-    JS_MarkCrossZoneId(cx, id);
-    return ReportWrapperDenial(cx, id, WrapperDenialForXray,
+    RootedId wrappedId(cx, id);
+    if (!JS_WrapId(cx, &wrappedId)) {
+      return false;
+    }
+    return ReportWrapperDenial(cx, wrappedId, WrapperDenialForXray,
                                "property has accessor");
   }
 
@@ -340,8 +346,11 @@ bool JSXrayTraits::getOwnPropertyFromTargetIfSafe(
     // Disallow non-subsumed objects.
     if (!AccessCheck::subsumes(target, propObj)) {
       JSAutoRealm ar(cx, wrapperGlobal);
-      JS_MarkCrossZoneId(cx, id);
-      return ReportWrapperDenial(cx, id, WrapperDenialForXray,
+      RootedId wrappedId(cx, id);
+      if (!JS_WrapId(cx, &wrappedId)) {
+        return false;
+      }
+      return ReportWrapperDenial(cx, wrappedId, WrapperDenialForXray,
                                  "value not same-origin with target");
     }
 
@@ -349,16 +358,22 @@ bool JSXrayTraits::getOwnPropertyFromTargetIfSafe(
     XrayType xrayType = GetXrayType(propObj);
     if (xrayType == NotXray || xrayType == XrayForOpaqueObject) {
       JSAutoRealm ar(cx, wrapperGlobal);
-      JS_MarkCrossZoneId(cx, id);
-      return ReportWrapperDenial(cx, id, WrapperDenialForXray,
+      RootedId wrappedId(cx, id);
+      if (!JS_WrapId(cx, &wrappedId)) {
+        return false;
+      }
+      return ReportWrapperDenial(cx, wrappedId, WrapperDenialForXray,
                                  "value not Xrayable");
     }
 
     // Disallow callables.
     if (JS::IsCallable(propObj)) {
       JSAutoRealm ar(cx, wrapperGlobal);
-      JS_MarkCrossZoneId(cx, id);
-      return ReportWrapperDenial(cx, id, WrapperDenialForXray,
+      RootedId wrappedId(cx, id);
+      if (!JS_WrapId(cx, &wrappedId)) {
+        return false;
+      }
+      return ReportWrapperDenial(cx, wrappedId, WrapperDenialForXray,
                                  "value is callable");
     }
   }
@@ -366,16 +381,19 @@ bool JSXrayTraits::getOwnPropertyFromTargetIfSafe(
   // Disallow any property that shadows something on its (Xrayed)
   // prototype chain.
   JSAutoRealm ar2(cx, wrapperGlobal);
-  JS_MarkCrossZoneId(cx, id);
+  RootedId wrappedId(cx, id);
+  if (!JS_WrapId(cx, &wrappedId)) {
+    return false;
+  }
   RootedObject proto(cx);
   bool foundOnProto = false;
   if (!JS_GetPrototype(cx, wrapper, &proto) ||
-      (proto && !JS_HasPropertyById(cx, proto, id, &foundOnProto))) {
+      (proto && !JS_HasPropertyById(cx, proto, wrappedId, &foundOnProto))) {
     return false;
   }
   if (foundOnProto) {
     return ReportWrapperDenial(
-        cx, id, WrapperDenialForXray,
+        cx, wrappedId, WrapperDenialForXray,
         "value shadows a property on the standard prototype");
   }
 
@@ -549,8 +567,12 @@ bool JSXrayTraits::resolveOwnProperty(
           Rooted<Maybe<PropertyDescriptor>> innerDesc(cx);
           {
             JSAutoRealm ar(cx, target);
-            JS_MarkCrossZoneId(cx, id);
-            if (!JS_GetOwnPropertyDescriptorById(cx, target, id, &innerDesc)) {
+            RootedId wrappedId(cx, id);
+            if (!JS_WrapId(cx, &wrappedId)) {
+              return false;
+            }
+            if (!JS_GetOwnPropertyDescriptorById(cx, target, wrappedId,
+                                                 &innerDesc)) {
               return false;
             }
           }
@@ -587,11 +609,14 @@ bool JSXrayTraits::resolveOwnProperty(
         if (!JS_GetFunctionId(cx, fun, &fname)) {
           return false;
         }
+        RootedValue fnameValue(cx, JS_GetEmptyStringValue(cx));
         if (fname) {
-          JS_MarkCrossZoneIdValue(cx, StringValue(fname));
+          fnameValue.setString(fname);
+          if (!JS_WrapValue(cx, &fnameValue)) {
+            return false;
+          }
         }
-        desc.set(Some(PropertyDescriptor::Data(
-            fname ? StringValue(fname) : JS_GetEmptyStringValue(cx), {})));
+        desc.set(Some(PropertyDescriptor::Data(fnameValue, {})));
       } else {
         // Look for various static properties/methods and the
         // 'prototype' property.
@@ -779,14 +804,17 @@ bool JSXrayTraits::delete_(JSContext* cx, HandleObject wrapper, HandleId id,
     RootedObject wrapperGlobal(cx, JS::CurrentGlobalOrNull(cx));
     RootedObject target(cx, getTargetObject(wrapper));
     JSAutoRealm ar(cx, target);
-    JS_MarkCrossZoneId(cx, id);
+    RootedId wrappedId(cx, id);
+    if (!JS_WrapId(cx, &wrappedId)) {
+      return false;
+    }
     Rooted<Maybe<PropertyDescriptor>> desc(cx);
-    if (!getOwnPropertyFromTargetIfSafe(cx, target, wrapper, wrapperGlobal, id,
-                                        &desc)) {
+    if (!getOwnPropertyFromTargetIfSafe(cx, target, wrapper, wrapperGlobal,
+                                        wrappedId, &desc)) {
       return false;
     }
     if (desc.isSome()) {
-      return JS_DeletePropertyById(cx, target, id, result);
+      return JS_DeletePropertyById(cx, target, wrappedId, result);
     }
   }
   return result.succeed();
@@ -850,9 +878,12 @@ bool JSXrayTraits::defineProperty(
 
     Rooted<PropertyDescriptor> wrappedDesc(cx, desc);
     JSAutoRealm ar(cx, target);
-    JS_MarkCrossZoneId(cx, id);
+    RootedId wrappedId(cx, id);
+    if (!JS_WrapId(cx, &wrappedId)) {
+      return false;
+    }
     if (!JS_WrapPropertyDescriptor(cx, &wrappedDesc) ||
-        !JS_DefinePropertyById(cx, target, id, wrappedDesc, result)) {
+        !JS_DefinePropertyById(cx, target, wrappedId, wrappedDesc, result)) {
       return false;
     }
     *defined = true;
@@ -870,8 +901,11 @@ bool JSXrayTraits::defineProperty(
       IsArrayIndex(GetArrayIndexFromId(id))) {
     RootedObject target(cx, getTargetObject(wrapper));
     JSAutoRealm ar(cx, target);
-    JS_MarkCrossZoneId(cx, id);
-    if (!JS_DefinePropertyById(cx, target, id, desc, result)) {
+    RootedId wrappedId(cx, id);
+    if (!JS_WrapId(cx, &wrappedId)) {
+      return false;
+    }
+    if (!JS_DefinePropertyById(cx, target, wrappedId, desc, result)) {
       return false;
     }
     *defined = true;
@@ -962,7 +996,9 @@ bool JSXrayTraits::enumerateNames(JSContext* cx, HandleObject wrapper,
         }
       }
       for (size_t i = 0; i < props.length(); ++i) {
-        JS_MarkCrossZoneId(cx, props[i]);
+        if (!JS_WrapId(cx, props[i])) {
+          return false;
+        }
       }
       return true;
     }
@@ -1352,6 +1388,13 @@ JSObject* XrayTraits::attachExpandoObject(JSContext* cx, HandleObject target,
                                           nsIPrincipal* origin) {
   // Make sure the compartments are sane.
   MOZ_ASSERT(js::IsObjectInContextCompartment(target, cx));
+  // The DOM interface instanceof fast path relies on expandos living in the
+  // target's realm.
+  MOZ_ASSERT(JS::GetCurrentRealmOrNull(cx) == js::GetNonCCWObjectRealm(target));
+  if (IsInterfaceObject(target) ||
+      target == JS::GetRealmFunctionPrototype(cx)) {
+    RealmPrivate::Get(target)->hasInterfaceChainExpando = true;
+  }
   if (exclusiveWrapper) {
     MOZ_ASSERT(!js::IsObjectInContextCompartment(exclusiveWrapper, cx));
     MOZ_ASSERT(JS_IsGlobalObject(exclusiveWrapperGlobal));
@@ -1551,8 +1594,11 @@ bool XrayTraits::resolveOwnProperty(
   // in the target compartment.
   if (expando) {
     JSAutoRealm ar(cx, expando);
-    JS_MarkCrossZoneId(cx, id);
-    if (!JS_GetOwnPropertyDescriptorById(cx, expando, id, desc)) {
+    RootedId wrappedId(cx, id);
+    if (!JS_WrapId(cx, &wrappedId)) {
+      return false;
+    }
+    if (!JS_GetOwnPropertyDescriptorById(cx, expando, wrappedId, desc)) {
       return false;
     }
   }
@@ -1962,7 +2008,10 @@ bool XrayWrapper<Base, Traits>::defineProperty(JSContext* cx,
   // We're placing an expando. The expando objects live in the target
   // compartment, so we need to enter it.
   JSAutoRealm ar(cx, target);
-  JS_MarkCrossZoneId(cx, id);
+  RootedId wrappedId(cx, id);
+  if (!JS_WrapId(cx, &wrappedId)) {
+    return false;
+  }
 
   // Wrap the property descriptor for the target compartment.
   Rooted<PropertyDescriptor> wrappedDesc(cx, desc);
@@ -1975,7 +2024,8 @@ bool XrayWrapper<Base, Traits>::defineProperty(JSContext* cx,
     return false;
   }
 
-  return JS_DefinePropertyById(cx, expandoObject, id, wrappedDesc, result);
+  return JS_DefinePropertyById(cx, expandoObject, wrappedId, wrappedDesc,
+                               result);
 }
 
 template <typename Base, typename Traits>
@@ -2002,13 +2052,16 @@ bool XrayWrapper<Base, Traits>::delete_(JSContext* cx, HandleObject wrapper,
 
   if (expando) {
     JSAutoRealm ar(cx, expando);
-    JS_MarkCrossZoneId(cx, id);
+    RootedId wrappedId(cx, id);
+    if (!JS_WrapId(cx, &wrappedId)) {
+      return false;
+    }
     bool hasProp;
-    if (!JS_HasPropertyById(cx, expando, id, &hasProp)) {
+    if (!JS_HasPropertyById(cx, expando, wrappedId, &hasProp)) {
       return false;
     }
     if (hasProp) {
-      return JS_DeletePropertyById(cx, expando, id, result);
+      return JS_DeletePropertyById(cx, expando, wrappedId, result);
     }
   }
 
@@ -2118,6 +2171,78 @@ const char* XrayWrapper<Base, Traits>::className(JSContext* cx,
   return Traits::className(cx, wrapper, Base::singleton);
 }
 
+// Answers `v instanceof wrapper` for the permissive Xray of a DOM interface
+// object and a DOM Xray |v|, without going through the Xray machinery.
+// Returns false if the fast path doesn't apply.
+//
+// Because Xrays only expose the native prototype chain, as long as no expando
+// has been created in the target's realm on a DOM interface object or on the
+// Function.prototype at the end of its chain (which is the only way an Xray to
+// one can see @@hasInstance, including on its ancestors) and no Xray's
+// prototype has been set, the answer comes down to whether the DOM object
+// implements the interface, as in InterfaceIsInstance. Walking the prototype
+// chain is not required.
+//
+// Unlike InterfaceIsInstance this only applies when the DOM object is in the
+// same realm as the interface object. Otherwise the prototype objects differ
+// and the answer is false even if the object implements the interface.
+static bool TryDOMInterfaceXrayInstanceOf(JSObject* wrapper, const JS::Value& v,
+                                          bool* bp) {
+  JSObject* target = DOMXrayTraits::getTargetObject(wrapper);
+  if (!IsInterfaceObject(target)) {
+    return false;
+  }
+
+  RealmPrivate* realmPrivate = RealmPrivate::Get(target);
+  if (realmPrivate->hasInterfaceChainExpando ||
+      realmPrivate->hasXrayPrototypeOverride) {
+    return false;
+  }
+
+  const DOMInterfaceInfo* interfaceInfo = InterfaceInfoFromObject(target);
+  if (interfaceInfo->mPrototypeID == prototypes::id::_ID_Count) {
+    return false;
+  }
+
+  if (!v.isObject()) {
+    *bp = false;
+    return true;
+  }
+
+  JSObject* obj = &v.toObject();
+  if (!js::IsProxy(obj) ||
+      js::GetProxyHandler(obj) != &PermissiveXrayDOM::singleton) {
+    return false;
+  }
+
+  JSObject* instance =
+      js::UncheckedUnwrap(obj, /* stopAtWindowProxy = */ false);
+  if (js::GetNonCCWObjectRealm(instance) != js::GetNonCCWObjectRealm(target)) {
+    return false;
+  }
+
+  const DOMJSClass* domClass = GetDOMClass(instance);
+  if (!domClass) {
+    return false;
+  }
+
+  *bp = domClass->mInterfaceChain[interfaceInfo->mDepth] ==
+        interfaceInfo->mPrototypeID;
+  return true;
+}
+
+template <typename Base, typename Traits>
+bool XrayWrapper<Base, Traits>::instanceOf(JSContext* cx,
+                                           JS::HandleObject wrapper,
+                                           JS::HandleValue v, bool* bp) const {
+  if constexpr (std::is_same_v<Traits, DOMXrayTraits>) {
+    if (this == &singleton && TryDOMInterfaceXrayInstanceOf(wrapper, v, bp)) {
+      return true;
+    }
+  }
+  return Base::instanceOf(cx, wrapper, v, bp);
+}
+
 template <typename Base, typename Traits>
 bool XrayWrapper<Base, Traits>::getPrototype(
     JSContext* cx, JS::HandleObject wrapper,
@@ -2198,6 +2323,7 @@ bool XrayWrapper<Base, Traits>::setPrototype(JSContext* cx,
     return false;
   }
   JS_SetReservedSlot(expando, JSSLOT_EXPANDO_PROTOTYPE, v);
+  RealmPrivate::Get(target)->hasXrayPrototypeOverride = true;
   return result.succeed();
 }
 
@@ -2250,7 +2376,9 @@ bool XrayWrapper<Base, Traits>::getPropertyKeys(
     }
   }
   for (size_t i = 0; i < props.length(); ++i) {
-    JS_MarkCrossZoneId(cx, props[i]);
+    if (!JS_WrapId(cx, props[i])) {
+      return false;
+    }
   }
 
   return Traits::singleton.enumerateNames(cx, wrapper, flags, props);

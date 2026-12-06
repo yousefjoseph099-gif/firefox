@@ -13,11 +13,11 @@ use crate::invalidation::element::invalidator::{Invalidation, InvalidationProces
 use crate::invalidation::element::state_and_attributes;
 use crate::stylist::CascadeData;
 use dom::DocumentState;
+use selectors::OpaqueElement;
 use selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, QuirksMode,
     SelectorCaches, VisitedHandlingMode,
 };
-use selectors::OpaqueElement;
 
 /// A struct holding the members necessary to invalidate document state
 /// selectors.
@@ -150,7 +150,7 @@ where
         state_and_attributes::invalidated_self(element);
     }
 
-    fn invalidated_sibling(&mut self, sibling: E, of: E) {
-        state_and_attributes::invalidated_sibling(sibling, of);
+    fn invalidated_sibling_subtree(&mut self, sibling: E, of: E, invalidated_sibling: bool) {
+        state_and_attributes::invalidated_sibling_subtree(sibling, of, invalidated_sibling);
     }
 }

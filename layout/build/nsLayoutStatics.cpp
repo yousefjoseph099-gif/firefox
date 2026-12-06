@@ -50,6 +50,7 @@
 #include "nsImageFrame.h"
 #include "nsMathMLAtoms.h"
 #include "nsMathMLOperators.h"
+#include "nsPresArena.h"
 #include "nsRegion.h"
 #include "nsRepeatService.h"
 #include "nsTextControlFrame.h"
@@ -72,7 +73,6 @@
 #include "RestoreTabContentObserver.h"
 #include "ThirdPartyUtil.h"
 #include "TouchManager.h"
-#include "WebAudioUtils.h"
 #include "gfxUserFontSet.h"
 #include "mozilla/ClearSiteData.h"
 #include "mozilla/EditorController.h"
@@ -216,6 +216,7 @@ nsresult nsLayoutStatics::Initialize() {
 
   nsHtml5Module::InitializeStatics();
   nsLayoutUtils::Initialize();
+  InitPresArenas();
   PointerEventHandler::InitializeStatics();
   TouchManager::InitializeStatics();
 
@@ -335,7 +336,6 @@ void nsLayoutStatics::Shutdown() {
   nsGlobalWindowOuter::ShutDown();
 
   CubebUtils::ShutdownLibrary();
-  WebAudioUtils::Shutdown();
 #ifdef XP_WIN
   if (XRE_IsParentProcess()) {
     widget::DestroyAudioSession();
@@ -357,6 +357,7 @@ void nsLayoutStatics::Shutdown() {
   HTMLInputElement::DestroyUploadLastDir();
 
   nsLayoutUtils::Shutdown();
+  ShutdownPresArenas();
 
   nsHyphenationManager::Shutdown();
   nsDOMMutationObserver::Shutdown();

@@ -15,6 +15,7 @@
 #include "nsITlsHandshakeListener.h"
 #include "nsNSSCertificate.h"
 #include "nsNSSComponent.h"
+#include "nsNetCID.h"
 #include "secerr.h"
 #include "ssl.h"
 #include "sslt.h"
@@ -414,6 +415,9 @@ CommonSocketControl::SetHandshakeCallbackListener(
 
 NS_IMETHODIMP
 CommonSocketControl::DisableEarlyData(void) { return NS_ERROR_NOT_IMPLEMENTED; }
+
+NS_IMETHODIMP
+CommonSocketControl::NoteHandshakeTimeout() { return NS_OK; }
 
 NS_IMETHODIMP
 CommonSocketControl::GetPeerId(nsACString& aResult) {

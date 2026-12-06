@@ -1,6 +1,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+import os
 import platform
 
 import filters
@@ -16,6 +17,13 @@ ADDITIONAL_METRICS = [
 ]
 
 
+def test_platform_from_label(task_label):
+    """The test platform a task runs on, e.g. windows11-64-24h2-hw-ref-shippable."""
+    if not task_label.startswith("test-"):
+        return ""
+    return task_label[len("test-") :].split("/")[0]
+
+
 class BasePythonSupport:
     def __init__(self, **kwargs):
         self.power_test = None
@@ -23,6 +31,8 @@ class BasePythonSupport:
         self.raw_result = []
         self.bt_result = []
         self.platform = platform.system()
+        self.task_label = os.environ.get("RAPTOR_TASK_LABEL", "")
+        self.test_platform = test_platform_from_label(self.task_label)
 
     def save_data(self, raw_result, bt_result):
         """
@@ -65,6 +75,16 @@ class BasePythonSupport:
         The `test` arg is the test itself with all of its current settings.
         It can be modified as needed to add additional information to the
         test that will run.
+        """
+        pass
+
+    def modify_env(self, env, test):
+        """Used to modify the environment of the Browsertime process.
+
+        The `env` arg holds the environment variables browsertime will run
+        with. It can be changed directly.
+
+        The `test` arg is the test itself with all of its current settings.
         """
         pass
 
@@ -371,7 +391,7 @@ class BasePythonSupport:
 
         This method can be called in a test script during summarize_test to
         add any additional metrics that were produced by the test to the suite.
-        By default, this method will attempt to gather all posible additional
+        By default, this method will attempt to gather all possible additional
         metrics. Use the `exclude` argument to exclude metrics.
 
         :param dict test: The test to gather measurements from.
@@ -435,7 +455,7 @@ class BasePythonSupport:
 
         If a test fails, and gets detected in the support scripts, this
         method can be used to return False and fail the test run. If the
-        test is successfull, True should be returned (which is the default).
+        test is successful, True should be returned (which is the default).
         """
         return True
 

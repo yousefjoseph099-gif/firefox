@@ -3,8 +3,8 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { html, ifDefined } from "./vendor/lit.all.mjs";
-import { MozLitElement } from "./lit-utils.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+import { MozLitElement, hasModifierKey } from "./lit-utils.mjs";
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://global/content/elements/moz-fieldset.mjs";
 
 const NAVIGATION_FORWARD = "forward";
@@ -52,12 +52,7 @@ export class SelectControlBaseElement extends MozLitElement {
     description: { type: String, fluent: true },
     supportPage: { type: String, attribute: "support-page" },
     label: { type: String, fluent: true },
-    // It looks like some interaction between fluent and mapped: true doesn't
-    // work well in this context of nested components and doesn't trigger a
-    // rerender when fluent sets the property. Therefore we don't use "mapped: true".
-    // This means that a specified aria-label attribute won't be removed. This is fine
-    // because this component has a "generic" role, where aria-label doesn't apply.
-    ariaLabel: { type: String, fluent: true, attribute: "aria-label" },
+    ariaLabel: { type: String, fluent: true, mapped: true },
     name: { type: String },
     value: { type: String },
     headingLevel: { type: Number },
@@ -68,6 +63,10 @@ export class SelectControlBaseElement extends MozLitElement {
     fieldset: "moz-fieldset",
   };
 
+  /**
+   * Selected value for the group. Changing the value updates the checked
+   * state of the child items and vice versa.
+   */
   set value(newValue) {
     this.#value = newValue;
     this.#internals.setFormValue(newValue);
@@ -85,10 +84,12 @@ export class SelectControlBaseElement extends MozLitElement {
     return this.#value;
   }
 
+  /** @internal */
   get hasValue() {
     return this.value === 0 || this.value === false || !!this.value;
   }
 
+  /** @internal */
   set focusedIndex(newIndex) {
     if (this.#focusedIndex !== newIndex) {
       this.#focusedIndex = newIndex;
@@ -96,10 +97,12 @@ export class SelectControlBaseElement extends MozLitElement {
     }
   }
 
+  /** @internal */
   get checkedIndex() {
     return this.#checkedIndex;
   }
 
+  /** @internal */
   set checkedIndex(newIndex) {
     if (this.#checkedIndex !== newIndex) {
       this.#checkedIndex = newIndex;
@@ -112,6 +115,7 @@ export class SelectControlBaseElement extends MozLitElement {
     this.#focusedIndex = undefined;
   }
 
+  /** @internal */
   get focusableIndex() {
     let activeEl = this.getRootNode().activeElement;
     let childElFocused =
@@ -140,6 +144,7 @@ export class SelectControlBaseElement extends MozLitElement {
 
   // Query for child elements the first time they are needed + ensure they
   // have been upgraded so we can access properties.
+  /** @internal */
   get childElements() {
     if (!this.#childElements) {
       this.#childElements = (
@@ -163,9 +168,71 @@ export class SelectControlBaseElement extends MozLitElement {
 
   constructor() {
     super();
+
+    /**
+     * Selection behavior of the group.
+     *
+     * @type {"radio" | "listbox"}
+     */
     this.type = "radio";
+
+    /**
+     * Whether the group and its items are disabled.
+     *
+     * @type {boolean}
+     */
     this.disabled = false;
+
+    /**
+     * Description for the group of items.
+     *
+     * @type {string | undefined}
+     */
+    this.description = undefined;
+
+    /**
+     * Name of the SUMO support page to link to.
+     *
+     * @type {string | undefined}
+     */
+    this.supportPage = undefined;
+
+    /**
+     * Label for the group of items.
+     *
+     * @type {string | undefined}
+     */
+    this.label = undefined;
+
+    /**
+     * Accessible name for the group when no visible label is provided.
+     *
+     * @type {string | undefined}
+     */
+    this.ariaLabel = undefined;
+
+    /**
+     * Name of the control. Propagates to the child items.
+     *
+     * @type {string | undefined}
+     */
+    this.name = undefined;
+
+    /**
+     * Heading level used to render the label.
+     *
+     * @type {number | undefined}
+     */
+    this.headingLevel = undefined;
+
+    /**
+     * Layout orientation of the group, "horizontal" or "vertical". Propagates
+     * to the child items.
+     *
+     * @type {string}
+     */
     this.orientation = "horizontal";
+
     this.#internals = this.attachInternals();
     this.addEventListener("blur", e => this.handleBlur(e), true);
     this.addEventListener("keydown", e => this.handleKeydown(e));
@@ -220,6 +287,9 @@ export class SelectControlBaseElement extends MozLitElement {
       // Ignore events from nested controls.
       return;
     }
+    if (hasModifierKey(event)) {
+      return;
+    }
     let directions = this.getNavigationDirections();
     switch (event.key) {
       case "Down":
@@ -248,13 +318,6 @@ export class SelectControlBaseElement extends MozLitElement {
     return NAVIGATION_DIRECTIONS.LTR;
   }
 
-  get isDocumentRTL() {
-    if (typeof Services !== "undefined") {
-      return Services.locale.isAppLocaleRTL;
-    }
-    return document.dir === "rtl";
-  }
-
   navigate(direction) {
     let currentIndex = this.focusableIndex;
     let children = this.childElements;
@@ -272,7 +335,6 @@ export class SelectControlBaseElement extends MozLitElement {
       if (nextItem && !nextItem.isDisabled) {
         nextItem.focus();
         if (isRadio) {
-          this.value = nextItem.value;
           nextItem.click();
         }
         return;
@@ -281,6 +343,7 @@ export class SelectControlBaseElement extends MozLitElement {
   }
 
   willUpdate(changedProperties) {
+    super.willUpdate(changedProperties);
     if (changedProperties.has("name")) {
       this.handleSetName();
     }
@@ -307,6 +370,17 @@ export class SelectControlBaseElement extends MozLitElement {
     return this.type == "radio" ? "radio" : "option";
   }
 
+  getGroupRole() {
+    switch (this.getChildRole()) {
+      case "radio":
+        return "radiogroup";
+      case "option":
+        return "listbox";
+      default:
+        return undefined;
+    }
+  }
+
   updateChildRoles() {
     let childRole = this.getChildRole();
     this.childElements.forEach(item => {
@@ -327,7 +401,22 @@ export class SelectControlBaseElement extends MozLitElement {
     this.syncStateToChildElements();
   }
 
+  /**
+   * Renders the slot that projects the picker items into the container.
+   *
+   * @returns {import("lit-html").TemplateResult}
+   */
+  itemsSlotTemplate() {
+    return html`<slot
+      @slotchange=${this.handleSlotChange}
+      @change=${this.handleChange}
+    ></slot>`;
+  }
+
   render() {
+    const groupRole = this.getGroupRole();
+    const isListbox = groupRole === "listbox";
+
     return html`
       <moz-fieldset
         part="fieldset"
@@ -335,18 +424,17 @@ export class SelectControlBaseElement extends MozLitElement {
         support-page=${ifDefined(this.supportPage)}
         ?disabled=${this.disabled}
         label=${ifDefined(this.label)}
-        aria-label=${ifDefined(this.ariaLabel)}
+        .ariaLabel=${this.ariaLabel}
         headinglevel=${this.headingLevel}
         exportparts="inputs, support-link"
-        aria-orientation=${ifDefined(this.orientation)}
+        .ariaOrientation=${this.orientation}
+        .role=${isListbox ? undefined : groupRole}
+        .inputsRole=${isListbox ? groupRole : undefined}
       >
         ${!this.supportPage
           ? html`<slot slot="support-link" name="support-link"></slot>`
           : ""}
-        <slot
-          @slotchange=${this.handleSlotChange}
-          @change=${this.handleChange}
-        ></slot>
+        ${this.itemsSlotTemplate()}
       </moz-fieldset>
     `;
   }
@@ -377,18 +465,77 @@ export const SelectControlItemMixin = superClass =>
       position: { type: Number, state: true },
     };
 
+    /** @internal */
     get controller() {
       return this.#controller;
     }
 
+    /** @internal */
     get isDisabled() {
       return this.disabled || this.parentDisabled;
     }
 
     constructor() {
       super();
-      this.checked = false;
+
+      /**
+       * Name of the item, set by the parent select control.
+       *
+       * @type {string | undefined}
+       */
+      this.name = undefined;
+
+      /**
+       * Value of the item.
+       *
+       * @type {string | undefined}
+       */
+      this.value = undefined;
+
+      /**
+       * Whether the parent select control is disabled.
+       *
+       * @type {boolean}
+       */
       this.parentDisabled = false;
+
+      /**
+       * Whether the item is selected.
+       *
+       * @type {boolean}
+       */
+      this.checked = false;
+
+      /**
+       * Layout orientation of the parent select control, "horizontal" or
+       * "vertical".
+       *
+       * @type {string | undefined}
+       */
+      this.orientation = undefined;
+
+      /**
+       * Tabindex of the item. Only one item in the group is focusable at a
+       * time.
+       *
+       * @type {number | undefined}
+       */
+      this.itemTabIndex = undefined;
+
+      /**
+       * ARIA role of the item, set by the parent select control.
+       *
+       * @type {string | undefined}
+       */
+      this.role = undefined;
+
+      /**
+       * Index of the item within the parent select control.
+       *
+       * @type {number | undefined}
+       */
+      this.position = undefined;
+
       this.addEventListener("focus", () => {
         if (!this.isDisabled) {
           this.controller.focusedIndex = this.position;

@@ -28,6 +28,7 @@ import org.mozilla.gecko.util.XPCOMEventTarget;
 
 /* package */ final class ServiceAllocator {
   private static final String LOGTAG = "ServiceAllocator";
+  private static final boolean DEBUG = false;
   private static final int MAX_NUM_ISOLATED_CONTENT_SERVICES =
       GeckoChildProcessServices.MAX_NUM_ISOLATED_CONTENT_SERVICES;
 
@@ -58,6 +59,8 @@ import org.mozilla.gecko.util.XPCOMEventTarget;
   }
 
   public static final class BindException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
     public BindException(@NonNull final String msg) {
       super(msg);
     }
@@ -119,6 +122,13 @@ import org.mozilla.gecko.util.XPCOMEventTarget;
       }
     }
 
+    private class IsolatedGmpBindDelegate extends DefaultBindDelegate {
+      @Override
+      public String getServiceName() {
+        return ServiceUtils.buildIsolatedGmpSvcName();
+      }
+    }
+
     @RequiresApi(Build.VERSION_CODES.Q)
     private class IsolatedBindDelegate implements BindServiceDelegate {
       @Override
@@ -164,6 +174,11 @@ import org.mozilla.gecko.util.XPCOMEventTarget;
     }
 
     private BindServiceDelegate getBindServiceDelegate() {
+      if (mType == GeckoProcessType.GMPLUGIN
+          && GeckoProcessManager.getInstance().isIsolatedGmpEnabled()) {
+        return this.new IsolatedGmpBindDelegate();
+      }
+
       if (!isContent()) {
         // Non-content services just use default binding
         return this.new DefaultBindDelegate();
@@ -375,30 +390,32 @@ import org.mozilla.gecko.util.XPCOMEventTarget;
         }
       }
 
-      final String svcName = mBindDelegate.getServiceName();
-      String pid;
-      try {
-        pid = String.valueOf(getPid());
-      } catch (final Exception e) {
-        pid = "not connected";
-      }
+      if (DEBUG) {
+        final String svcName = mBindDelegate.getServiceName();
+        String pid;
+        try {
+          pid = String.valueOf(getPid());
+        } catch (final Exception e) {
+          pid = "not connected";
+        }
 
-      final StringBuilder builder = new StringBuilder(svcName);
-      builder
-          .append(" updateBindings: ")
-          .append(mCurrentPriority)
-          .append(" priority, ")
-          .append(mRelativeImportance)
-          .append(" importance, ")
-          .append(pid)
-          .append(" pid, ")
-          .append(numBindSuccesses)
-          .append(" successful binds, ")
-          .append(numBindFailures)
-          .append(" failed binds, ")
-          .append(numUnbindSuccesses)
-          .append(" successful unbinds");
-      Log.d(LOGTAG, builder.toString());
+        final StringBuilder builder = new StringBuilder(svcName);
+        builder
+            .append(" updateBindings: ")
+            .append(mCurrentPriority)
+            .append(" priority, ")
+            .append(mRelativeImportance)
+            .append(" importance, ")
+            .append(pid)
+            .append(" pid, ")
+            .append(numBindSuccesses)
+            .append(" successful binds, ")
+            .append(numBindFailures)
+            .append(" failed binds, ")
+            .append(numUnbindSuccesses)
+            .append(" successful unbinds");
+        Log.d(LOGTAG, builder.toString());
+      }
 
       return numBindFailures == 0;
     }

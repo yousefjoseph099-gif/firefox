@@ -196,9 +196,13 @@ tls13_DecodeEchConfigContents(const sslReadBuffer *rawConfig,
     }
     contents.kemId = tmpn;
 
-    /* HpkePublicKey public_key */
+    /* HpkePublicKey public_key<1..2^16-1> */
     rv = sslRead_ReadVariable(&configReader, 2, &tmpBuf);
     if (rv != SECSuccess) {
+        goto loser;
+    }
+    if (tmpBuf.len == 0) {
+        PORT_SetError(SSL_ERROR_RX_MALFORMED_ECH_CONFIG);
         goto loser;
     }
     rv = SECITEM_MakeItem(NULL, &contents.publicKey, (PRUint8 *)tmpBuf.buf, tmpBuf.len);
@@ -438,7 +442,7 @@ SSLExp_EncodeEchConfigId(PRUint8 configId, const char *publicName, unsigned int 
     unsigned int savedOffset;
     unsigned int len;
     sslBuffer b = SSL_BUFFER_EMPTY;
-    PRUint8 tmpBuf[66]; // Large enough for an EC public key, currently only X25519.
+    PRUint8 tmpBuf[133]; // Large enough for an EC public key, currently up to P521.
     unsigned int tmpLen;
 
     if (!publicName || !hpkeSuites || hpkeSuiteCount == 0 ||
@@ -752,7 +756,8 @@ SSLExp_SetClientEchConfigs(PRFileDesc *fd,
 }
 
 /* Set up ECH. This generates an ephemeral sender
- * keypair and the HPKE context */
+ * keypair and the HPKE context. Caller must hold the SSL3
+ * handshake lock, which protects |ss->ssl3.hs|. */
 SECStatus
 tls13_ClientSetupEch(sslSocket *ss, sslClientHelloType type)
 {
@@ -761,6 +766,8 @@ tls13_ClientSetupEch(sslSocket *ss, sslClientHelloType type)
     SECKEYPublicKey *pkR = NULL;
     SECItem hpkeInfo = { siBuffer, NULL, 0 };
     sslEchConfig *cfg = NULL;
+
+    PORT_Assert(ss->opt.noLocks || ssl_HaveSSL3HandshakeLock(ss));
 
     if (PR_CLIST_IS_EMPTY(&ss->echConfigs) ||
         !ssl_ShouldSendSNIExtension(ss, ss->url) ||
@@ -1012,8 +1019,8 @@ tls13_ServerMakeChOuterAAD(sslSocket *ss, const PRUint8 *outerCh, unsigned int o
 {
     SECStatus rv;
     sslBuffer aad = SSL_BUFFER_EMPTY;
-    const unsigned int echPayloadLen = ss->xtnData.ech->innerCh.len;               /* Length of incoming payload */
-    const unsigned int echPayloadOffset = ss->xtnData.ech->payloadStart - outerCh; /* Offset from start of CHO */
+    const unsigned int echPayloadLen = ss->xtnData.ech->innerCh.len;                 /* Length of incoming payload */
+    const unsigned int echPayloadOffset = ss->xtnData.msg.echPayloadStart - outerCh; /* Offset from start of CHO */
 
     PORT_Assert(outerChLen > echPayloadLen);
     PORT_Assert(echPayloadOffset + echPayloadLen <= outerChLen);
@@ -1217,7 +1224,7 @@ tls13_ChInnerAppendExtension(sslSocket *ss, PRUint16 extensionType,
     }
     /* As this function is called twice, we only want to update our state the second time. */
     if (compressing) {
-        ss->xtnData.echAdvertised[ss->xtnData.echNumAdvertised++] = extensionType;
+        ssl3_RecordEchExtensionAdvertised(&ss->xtnData, extensionType);
         SSL_TRC(50, ("Appending extension=%d to the Client Hello Inner. Compressed?=%d", extensionType, willCompress));
     }
     return SECSuccess;
@@ -1266,7 +1273,7 @@ tls13_ChInnerAdditionalExtensionWriters(sslSocket *ss, const PRUint16 *called,
         if (rv != SECSuccess) {
             return SECFailure;
         }
-        ss->xtnData.echAdvertised[ss->xtnData.echNumAdvertised++] = hook->type;
+        ssl3_RecordEchExtensionAdvertised(&ss->xtnData, hook->type);
     }
     return SECSuccess;
 }
@@ -1430,7 +1437,7 @@ tls13_ConstructInnerExtensionsFromOuter(sslSocket *ss, sslBuffer *chOuterXtnsBuf
                 }
                 /* Only update state on second invocation of this function */
                 if (finalPass) {
-                    ss->xtnData.echAdvertised[ss->xtnData.echNumAdvertised++] = extensionType;
+                    ssl3_RecordEchExtensionAdvertised(&ss->xtnData, extensionType);
                 }
                 break;
             case ssl_tls13_supported_versions_xtn:
@@ -1464,7 +1471,7 @@ tls13_ConstructInnerExtensionsFromOuter(sslSocket *ss, sslBuffer *chOuterXtnsBuf
                 }
                 /* Only update state on second invocation of this function */
                 if (finalPass) {
-                    ss->xtnData.echAdvertised[ss->xtnData.echNumAdvertised++] = extensionType;
+                    ssl3_RecordEchExtensionAdvertised(&ss->xtnData, extensionType);
                 }
                 break;
             case ssl_tls13_pre_shared_key_xtn:
@@ -1501,7 +1508,7 @@ tls13_ConstructInnerExtensionsFromOuter(sslSocket *ss, sslBuffer *chOuterXtnsBuf
                 }
                 /* Only update state on second invocation of this function */
                 if (finalPass) {
-                    ss->xtnData.echAdvertised[ss->xtnData.echNumAdvertised++] = extensionType;
+                    ssl3_RecordEchExtensionAdvertised(&ss->xtnData, extensionType);
                 }
                 break;
             default: {
@@ -1815,7 +1822,7 @@ tls13_ConstructClientHelloWithEch(sslSocket *ss, const sslSessionID *sid, PRBool
     if (rv != SECSuccess) {
         goto loser;
     }
-    ss->xtnData.echAdvertised[ss->xtnData.echNumAdvertised++] = ssl_tls13_encrypted_client_hello_xtn;
+    ssl3_RecordEchExtensionAdvertised(&ss->xtnData, ssl_tls13_encrypted_client_hello_xtn);
     rv = ssl3_EmplaceExtension(ss, chOuterXtnsBuf, ssl_tls13_encrypted_client_hello_xtn,
                                echXtn.buf, echXtn.len, PR_TRUE);
     if (rv != SECSuccess) {
@@ -1945,9 +1952,9 @@ tls13_ComputeEchHelloRetryTranscript(sslSocket *ss, const PRUint8 *sh, unsigned 
          * asserts cannot be relied on for correctness in compiled code,
          * but may help the reader understand the requirements.
          */
-        PORT_Assert(ss->xtnData.ech->hrrConfirmation > sh);
-        PORT_Assert(ss->xtnData.ech->hrrConfirmation < sh + shLen);
-        absEchOffset = ss->xtnData.ech->hrrConfirmation - sh;
+        PORT_Assert(ss->xtnData.msg.echHrrConfirmation > sh);
+        PORT_Assert(ss->xtnData.msg.echHrrConfirmation < sh + shLen);
+        absEchOffset = ss->xtnData.msg.echHrrConfirmation - sh;
     }
     PR_ASSERT(tls13_Debug_CheckXtnBegins(sh + absEchOffset - 4, ssl_tls13_encrypted_client_hello_xtn));
     /* The HRR up to the ECH Xtn signal */
@@ -2154,6 +2161,9 @@ tls13_MaybeGreaseEch(sslSocket *ss, const sslBuffer *preamble, sslBuffer *buf)
     /* 1B aead determinant (don't send), 1B config_id, 32B enc, payload */
     PR_ASSERT(!ss->sec.isServer);
     const int kNonPayloadLen = 34;
+
+    /* |ss->ssl3.hs.greaseEchBuf| is protected by the SSL3 handshake lock. */
+    PORT_Assert(ss->opt.noLocks || ssl_HaveSSL3HandshakeLock(ss));
 
     if (!ss->opt.enableTls13GreaseEch || ss->ssl3.hs.echHpkeCtx) {
         return SECSuccess;
@@ -2417,7 +2427,7 @@ tls13_MaybeHandleEchSignal(sslSocket *ss, const PRUint8 *sh, PRUint32 shLen, PRB
 
     if (isHrr) {
         if (ss->xtnData.ech) {
-            signal = ss->xtnData.ech->hrrConfirmation;
+            signal = ss->xtnData.msg.echHrrConfirmation;
         } else {
             SSL_TRC(50, ("%d: TLS13[%d]: client did not receive ECH Xtn from Server HRR",
                          SSL_GETPID(), ss->fd));
@@ -2691,6 +2701,7 @@ tls13_MaybeAcceptEch(sslSocket *ss, const SECItem *sidBytes, const PRUint8 *chOu
     TLSExtension *hrrXtn;
     PRBool previouslyOfferedEch;
 
+    PORT_Assert(ss->opt.noLocks || ssl_HaveSSL3HandshakeLock(ss));
     PORT_Assert(!ss->ssl3.hs.echAccepted);
 
     if (!ss->xtnData.ech || ss->xtnData.ech->receivedInnerXtn || IS_DTLS(ss)) {

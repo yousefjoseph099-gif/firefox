@@ -6,6 +6,7 @@
 
 #include <cinttypes>
 
+#include "mozilla/Assertions.h"
 #include "mozilla/gfx/gfxVars.h"
 #include "nsPrintfCString.h"
 
@@ -87,7 +88,7 @@ GpuProcessTextureId GpuProcessTextureId::GetNext() {
 
 /* static */
 CompositeProcessFencesHolderId CompositeProcessFencesHolderId::GetNext() {
-  if (!XRE_IsGPUProcess()) {
+  if (!XRE_IsGPUProcess() && !XRE_IsParentProcess()) {
     MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     return CompositeProcessFencesHolderId{};
   }
@@ -104,7 +105,12 @@ GpuProcessAndroidImageReaderId GpuProcessAndroidImageReaderId::GetNext() {
   }
 
   static std::atomic<uint64_t> sCounter = 0;
-  return GpuProcessAndroidImageReaderId{++sCounter};
+  const uint64_t id = ++sCounter;
+  // Reserve the high bit for remote readers even in release builds. Exhaustion
+  // must fail rather than let a local ID collide with the remote namespace.
+  MOZ_RELEASE_ASSERT((id & kRemoteIdBit) == 0,
+                     "Local AndroidImageReader ID range exhausted");
+  return GpuProcessAndroidImageReaderId{id};
 }
 
 /* static */

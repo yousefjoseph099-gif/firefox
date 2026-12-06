@@ -18,10 +18,14 @@ ChromeUtils.defineESModuleGetters(this, {
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
   sinon: "resource://testing-common/Sinon.sys.mjs",
   Screenshots: "resource://newtab/lib/Screenshots.sys.mjs",
-  Sampling: "resource://gre/modules/components-utils/Sampling.sys.mjs",
+  Sampling: "moz-src:///toolkit/components/utils/Sampling.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
-  TOP_SITES_DEFAULT_ROWS: "resource:///modules/topsites/constants.mjs",
-  TOP_SITES_MAX_SITES_PER_ROW: "resource:///modules/topsites/constants.mjs",
+  SponsoredTopSitesScoreProvider:
+    "resource://newtab/lib/SponsoredTopSitesScoreProvider/SponsoredTopSitesScoreProvider.mjs",
+  TOP_SITES_DEFAULT_ROWS:
+    "moz-src:///browser/components/topsites/constants.mjs",
+  TOP_SITES_MAX_SITES_PER_ROW:
+    "moz-src:///browser/components/topsites/constants.mjs",
   TopSitesFeed: "resource://newtab/lib/TopSitesFeed.sys.mjs",
 });
 
@@ -53,6 +57,107 @@ const CONTILE_CACHE_VALID_FOR_SECONDS_PREF =
 // in seconds.
 const CONTILE_CACHE_LAST_FETCH_PREF = "browser.topsites.contile.lastFetch";
 
+const UNIFIED_ADS_OHTTP_ENABLED =
+  "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled";
+
+const contileTiles = [
+  {
+    name: "Brand1",
+    url: "https://www.brand1.com",
+    click_url: "https://brand1-click.com",
+    image_url: "https://brand1-image.jpg",
+    impression_url: "https://brand1-impression.com",
+    report_url: "https://brand1-report.com",
+    image_size: 200,
+  },
+  {
+    name: "Brand2",
+    url: "https://www.brand2.com",
+    click_url: "https://brand2-click.com",
+    image_url: "https://brand2-image.jpg",
+    impression_url: "https://brand2-impression.com",
+    report_url: "https://brand2-report.com",
+    image_size: 200,
+  },
+  {
+    name: "Brand3",
+    url: "https://www.brand3.com",
+    click_url: "https://brand3-click.com",
+    image_url: "https://brand3-image.jpg",
+    impression_url: "https://brand3-impression.com",
+    report_url: "https://brand2-report.com",
+    image_size: 200,
+  },
+];
+
+const marsResponseTiles = {
+  newtab_tile_foo: [
+    {
+      block_key: "foo",
+      name: "foo",
+      url: "https://foo.com",
+      callbacks: {
+        click: "https://click-foo.com",
+        impression: "https://impression-foo.com",
+        report: "https://report-foo.com",
+      },
+      image_url: "https://image-foo.com",
+    },
+  ],
+  newtab_tile_bar: [
+    {
+      block_key: "bar",
+      name: "bar",
+      url: "https://bar.com",
+      callbacks: {
+        click: "https://click-bar.com",
+        impression: "https://impression-bar.com",
+        report: "https://report-bar.com",
+      },
+      image_url: "https://image-bar.com",
+    },
+  ],
+  newtab_tile_1: [
+    {
+      block_key: contileTiles[0].name,
+      name: contileTiles[0].name,
+      url: contileTiles[0].url,
+      callbacks: {
+        click: contileTiles[0].click_url,
+        impression: contileTiles[0].impression_url,
+        report: contileTiles[0].report_url,
+      },
+      image_url: contileTiles[0].image_url,
+    },
+  ],
+  newtab_tile_2: [
+    {
+      block_key: contileTiles[1].name,
+      name: contileTiles[1].name,
+      url: contileTiles[1].url,
+      callbacks: {
+        click: contileTiles[1].click_url,
+        impression: contileTiles[1].impression_url,
+        report: contileTiles[1].report_url,
+      },
+      image_url: contileTiles[1].image_url,
+    },
+  ],
+  newtab_tile_3: [
+    {
+      block_key: contileTiles[2].name,
+      name: contileTiles[2].name,
+      url: contileTiles[2].url,
+      callbacks: {
+        click: contileTiles[2].click_url,
+        impression: contileTiles[2].impression_url,
+        report: contileTiles[2].report_url,
+      },
+      image_url: contileTiles[2].image_url,
+    },
+  ],
+};
+
 function FakeTippyTopProvider() {}
 FakeTippyTopProvider.prototype = {
   async init() {
@@ -83,6 +188,10 @@ function getTopSitesFeedForTest(sandbox) {
       Prefs: {
         values: {
           topSitesRows: 2,
+          "unifiedAds.blockedAds": "",
+          "discoverystream.placements.tiles":
+            "newtab_tile_1, newtab_tile_foo, newtab_tile_bar, newtab_tile_2, newtab_tile_3",
+          "discoverystream.placements.tiles.counts": "1,1,1,1,1",
         },
       },
       TopSites: { rows: Array(12).fill("site") },
@@ -122,7 +231,10 @@ add_setup(async () => {
   sandbox.spy(Screenshots, "maybeCacheScreenshot");
   sandbox.stub(Screenshots, "_shouldGetScreenshots").returns(true);
 
+  Services.prefs.setBoolPref(UNIFIED_ADS_OHTTP_ENABLED, false);
+
   registerCleanupFunction(() => {
+    Services.prefs.clearUserPref(UNIFIED_ADS_OHTTP_ENABLED);
     sandbox.restore();
   });
 });
@@ -350,6 +462,183 @@ add_task(async function test_getLinksWithDefaults_remote_false_skips_ranking() {
   sandbox.restore();
 });
 
+add_task(async function test_ranker_receives_refresh_reasons() {
+  let sandbox = sinon.createSandbox();
+  let feed = getTopSitesFeedForTest(sandbox);
+  feed._startedUp = true;
+  feed._tippyTopProvider.initialized = true;
+  feed.store.state.Prefs.values[PREF_SYSTEM_SHORTCUTS_PERSONALIZATION] = true;
+  sandbox.stub(feed._contile, "periodicUpdate");
+  sandbox.stub(feed, "updateFrecencyBoostedSpocs").resolves();
+  let rank = sandbox
+    .stub(feed.ranker, "rankTopSites")
+    .callsFake(async sites => sites);
+
+  try {
+    for (let reason of [
+      actionTypes.SYSTEM_TICK,
+      actionTypes.DISCOVERY_STREAM_DEV_SYSTEM_TICK,
+      actionTypes.DISCOVERY_STREAM_DEV_EXPIRE_CACHE,
+    ]) {
+      rank.resetHistory();
+      feed.onAction({ type: reason });
+      await feed._latestRefreshPromise;
+
+      Assert.ok(rank.calledOnce, `${reason} refresh reaches the ranker`);
+      Assert.equal(
+        rank.firstCall.args[2].reason,
+        reason,
+        "the original action type reaches the rerank gate"
+      );
+    }
+  } finally {
+    sandbox.restore();
+  }
+});
+
+add_task(async function test_sponsored_refresh_reason_reaches_ranker() {
+  let sandbox = sinon.createSandbox();
+  let feed = getTopSitesFeedForTest(sandbox);
+  feed._startedUp = true;
+  feed._tippyTopProvider.initialized = true;
+  feed.store.state.Prefs.values[PREF_SYSTEM_SHORTCUTS_PERSONALIZATION] = true;
+  sandbox.stub(feed._contile, "_fetchSites").resolves(true);
+  sandbox.stub(feed, "allocatePositions").resolves();
+  let rank = sandbox
+    .stub(feed.ranker, "rankTopSites")
+    .callsFake(async sites => sites);
+  let remotePref = "browser.topsites.useRemoteSetting";
+  let hadRemotePref = Services.prefs.prefHasUserValue(remotePref);
+  let originalRemotePref = Services.prefs.getBoolPref(remotePref);
+  let originalDefaults = [...DEFAULT_TOP_SITES];
+
+  try {
+    for (let useRemoteSettings of [false, true]) {
+      Services.prefs.setBoolPref(remotePref, useRemoteSettings);
+      rank.resetHistory();
+      await feed._contile.refresh();
+      await feed._latestRefreshPromise;
+
+      Assert.ok(
+        rank.calledOnce,
+        `sponsored refresh reaches the ranker with remote settings ${useRemoteSettings}`
+      );
+      Assert.equal(
+        rank.firstCall.args[2].reason,
+        "SPONSORED_TILES_UPDATED",
+        "the sponsored reason survives default-site loading"
+      );
+    }
+  } finally {
+    if (hadRemotePref) {
+      Services.prefs.setBoolPref(remotePref, originalRemotePref);
+    } else {
+      Services.prefs.clearUserPref(remotePref);
+    }
+    DEFAULT_TOP_SITES.splice(0, DEFAULT_TOP_SITES.length, ...originalDefaults);
+    sandbox.restore();
+  }
+});
+
+add_task(async function test_ranker_visible_slots_exclude_pins_and_sponsored() {
+  let sandbox = sinon.createSandbox();
+  let feed = getTopSitesFeedForTest(sandbox);
+  feed.store.state.Prefs.values[PREF_SYSTEM_SHORTCUTS_PERSONALIZATION] = true;
+  let rank = sandbox
+    .stub(feed.ranker, "rankTopSites")
+    .callsFake(async sites => sites);
+  let pins = [];
+  let sponsored = [];
+  sandbox.stub(feed.pinnedCache, "request").callsFake(async () => pins);
+  sandbox.stub(feed, "_mergeSponsoredLinks").callsFake(() => sponsored);
+  sandbox.stub(feed, "_maybeCapSponsoredLinks");
+  let slots = 2 * TOP_SITES_MAX_SITES_PER_ROW;
+  let pin = { url: "https://pinned.example.com", favicon: FAKE_FAVICON };
+  let sparsePins = Array(slots + 2).fill(null);
+  sparsePins[0] = pin;
+  sparsePins[slots - 1] = { ...pin, url: "https://last-visible.example.com" };
+  sparsePins[slots] = { ...pin, url: "https://offscreen.example.com" };
+
+  try {
+    for (let testCase of [
+      { pins: [], expected: slots, description: "no pins" },
+      { pins: sparsePins, expected: slots - 2, description: "sparse pins" },
+      {
+        pins: Array.from({ length: slots }, (_, i) => ({
+          ...pin,
+          url: `https://pinned${i}.example.com`,
+        })),
+        expected: 0,
+        description: "all slots pinned",
+      },
+    ]) {
+      pins = testCase.pins;
+      for (let sponsoredCount of [0, 2]) {
+        sponsored = Array.from({ length: sponsoredCount }, (_, i) => ({
+          url: `https://sponsor${i}.example.com`,
+          sponsored_position: i + 1,
+        }));
+        rank.resetHistory();
+        await feed.getLinksWithDefaults();
+
+        Assert.ok(rank.calledOnce, "ranking is requested");
+        Assert.equal(
+          rank.firstCall.args[2].numItems,
+          Math.max(0, testCase.expected - sponsoredCount),
+          `${testCase.description}, ${sponsoredCount} sponsored tiles: visible pins and sponsored tiles reduce the frozen prefix`
+        );
+      }
+    }
+  } finally {
+    sandbox.restore();
+  }
+});
+
+add_task(async function test_ranker_visible_slots_count_sponsored_positions() {
+  let sandbox = sinon.createSandbox();
+  let feed = getTopSitesFeedForTest(sandbox);
+  feed.store.state.Prefs.values[PREF_SYSTEM_SHORTCUTS_PERSONALIZATION] = true;
+  let rank = sandbox
+    .stub(feed.ranker, "rankTopSites")
+    .callsFake(async sites => sites);
+  let sponsored = [];
+  sandbox.stub(feed.pinnedCache, "request").resolves([]);
+  sandbox.stub(feed, "_mergeSponsoredLinks").callsFake(() => sponsored);
+  sandbox.stub(feed, "_maybeCapSponsoredLinks");
+  let slots = 2 * TOP_SITES_MAX_SITES_PER_ROW;
+  let tile = position => ({
+    url: `https://sponsor-${position}-${Math.random()}.example.com`,
+    sponsored_position: position,
+  });
+
+  try {
+    for (let testCase of [
+      {
+        sponsored: [tile(1), tile(1), tile(3)],
+        expected: slots - 2,
+        description: "tiles sharing a position take one slot",
+      },
+      {
+        sponsored: [tile(2), tile(slots + 1)],
+        expected: slots - 1,
+        description: "tiles past the last slot take none",
+      },
+    ]) {
+      sponsored = testCase.sponsored;
+      rank.resetHistory();
+      await feed.getLinksWithDefaults();
+
+      Assert.equal(
+        rank.firstCall.args[2].numItems,
+        testCase.expected,
+        testCase.description
+      );
+    }
+  } finally {
+    sandbox.restore();
+  }
+});
+
 add_task(async function test_refresh_discards_stale_results() {
   let sandbox = sinon.createSandbox();
   let feed = getTopSitesFeedForTest(sandbox);
@@ -390,6 +679,250 @@ add_task(async function test_refresh_discards_stale_results() {
 
   Assert.equal(feed.store.dispatch.callCount, 1, "stale refresh was dropped");
 
+  sandbox.restore();
+});
+
+add_task(async function test_refresh_keeps_broadcast_when_superseded() {
+  let sandbox = sinon.createSandbox();
+  let feed = getTopSitesFeedForTest(sandbox);
+  feed._startedUp = true;
+  feed._tippyTopProvider.initialized = true;
+
+  let resolveFirst;
+  let firstPromise = new Promise(resolve => {
+    resolveFirst = resolve;
+  });
+
+  sandbox
+    .stub(feed, "getLinksWithDefaults")
+    .onFirstCall()
+    .returns(firstPromise)
+    .onSecondCall()
+    .resolves([{ url: "https://second.example" }]);
+
+  let firstRefresh = feed.refresh({ broadcast: true });
+  let secondRefresh = feed.refresh({ broadcast: false });
+
+  await secondRefresh;
+  resolveFirst([{ url: "https://first.example" }]);
+  await firstRefresh;
+
+  Assert.equal(
+    feed.store.dispatch.callCount,
+    1,
+    "only the newest refresh dispatched"
+  );
+  Assert.ok(
+    feed.store.dispatch.calledWithExactly(
+      actionCreators.BroadcastToContent({
+        type: actionTypes.TOP_SITES_UPDATED,
+        data: { links: [{ url: "https://second.example" }] },
+      })
+    ),
+    "the superseding refresh broadcasts for the one it discarded"
+  );
+
+  feed.getLinksWithDefaults.onThirdCall().resolves([]);
+  await feed.refresh({ broadcast: false });
+
+  Assert.ok(
+    feed.store.dispatch.calledWithExactly(
+      actionCreators.AlsoToPreloaded({
+        type: actionTypes.TOP_SITES_UPDATED,
+        data: { links: [] },
+      })
+    ),
+    "a later refresh no longer broadcasts"
+  );
+
+  sandbox.restore();
+});
+
+add_task(async function test_refresh_discards_results_after_uninit() {
+  let sandbox = sinon.createSandbox();
+  sandbox.stub(NimbusFeatures.newtab, "onUpdate");
+  let feed = getTopSitesFeedForTest(sandbox);
+  sandbox.stub(feed, "_readDefaults");
+  sandbox.stub(feed._contile, "refresh");
+  feed.init();
+  feed._startedUp = true;
+  feed._tippyTopProvider.initialized = true;
+
+  let resolveLinks;
+  let linksPromise = new Promise(resolve => {
+    resolveLinks = resolve;
+  });
+  sandbox.stub(feed, "getLinksWithDefaults").returns(linksPromise);
+
+  let refreshPromise = feed.refresh({ broadcast: true });
+
+  feed.uninit();
+  resolveLinks([{ url: "https://stale.example" }]);
+  await refreshPromise;
+
+  Assert.ok(
+    feed.store.dispatch.notCalled,
+    "a refresh that was in flight during uninit() does not dispatch"
+  );
+
+  feed.getLinksWithDefaults.resetHistory();
+  await feed.refresh({ broadcast: true });
+
+  Assert.ok(
+    feed.getLinksWithDefaults.notCalled,
+    "a refresh started after uninit() does no work"
+  );
+  Assert.ok(feed.store.dispatch.notCalled, "and does not dispatch");
+
+  sandbox.restore();
+});
+
+/**
+ * Stubs getLinksWithDefaults so each call proposes snapshot `{ id: name }`
+ * right away and resolves with that call's links only when the test says so.
+ *
+ * @param {object} sandbox
+ * @param {object} feed
+ * @param {string[]} names One per expected refresh, in call order.
+ * @returns {object} name -> function resolving that refresh's links.
+ */
+function stubDeferredRankedLinks(sandbox, feed, names) {
+  const finish = {};
+  const stub = sandbox.stub(feed, "getLinksWithDefaults");
+  names.forEach((name, i) => {
+    const { promise, resolve } = Promise.withResolvers();
+    finish[name] = () => resolve([{ url: `https://${name}.example` }]);
+    stub
+      .onCall(i)
+      .callsFake((isStartup, refreshId, reason, onRankedSnapshot) => {
+        onRankedSnapshot({ id: name });
+        return promise;
+      });
+  });
+  return finish;
+}
+
+add_task(async function test_refresh_commits_only_newest_snapshot() {
+  let sandbox = sinon.createSandbox();
+  let feed = getTopSitesFeedForTest(sandbox);
+  feed._startedUp = true;
+  feed._tippyTopProvider.initialized = true;
+  sandbox.stub(feed.ranker, "commitSnapshot").resolves();
+  const finish = stubDeferredRankedLinks(sandbox, feed, ["a", "b"]);
+
+  let refreshA = feed.refresh({ broadcast: false });
+  let refreshB = feed.refresh({ broadcast: false });
+
+  finish.b();
+  await refreshB;
+  finish.a();
+  await refreshA;
+
+  Assert.equal(feed.store.dispatch.callCount, 1, "only one refresh dispatched");
+  Assert.deepEqual(
+    feed.store.dispatch.firstCall.args[0].data.links,
+    [{ url: "https://b.example" }],
+    "the newest refresh dispatched its links"
+  );
+  Assert.ok(
+    feed.ranker.commitSnapshot.calledOnceWithExactly({ id: "b" }),
+    "only the newest refresh's snapshot is committed"
+  );
+
+  sandbox.restore();
+});
+
+add_task(
+  async function test_refresh_superseded_first_finisher_does_not_commit() {
+    let sandbox = sinon.createSandbox();
+    let feed = getTopSitesFeedForTest(sandbox);
+    feed._startedUp = true;
+    feed._tippyTopProvider.initialized = true;
+    sandbox.stub(feed.ranker, "commitSnapshot").resolves();
+    const finish = stubDeferredRankedLinks(sandbox, feed, ["a", "b"]);
+
+    let refreshA = feed.refresh({ broadcast: false });
+    let refreshB = feed.refresh({ broadcast: false });
+
+    finish.a();
+    await refreshA;
+
+    Assert.ok(
+      feed.store.dispatch.notCalled,
+      "a refresh superseded before it finished does not dispatch"
+    );
+    Assert.ok(
+      feed.ranker.commitSnapshot.notCalled,
+      "and does not commit its snapshot"
+    );
+
+    finish.b();
+    await refreshB;
+
+    Assert.equal(
+      feed.store.dispatch.callCount,
+      1,
+      "the newest refresh dispatched"
+    );
+    Assert.ok(
+      feed.ranker.commitSnapshot.calledOnceWithExactly({ id: "b" }),
+      "the newest refresh's snapshot is committed"
+    );
+
+    sandbox.restore();
+  }
+);
+
+add_task(async function test_refresh_does_not_commit_after_uninit() {
+  let sandbox = sinon.createSandbox();
+  sandbox.stub(NimbusFeatures.newtab, "onUpdate");
+  let feed = getTopSitesFeedForTest(sandbox);
+  sandbox.stub(feed, "_readDefaults");
+  sandbox.stub(feed._contile, "refresh");
+  feed.init();
+  feed._startedUp = true;
+  feed._tippyTopProvider.initialized = true;
+  sandbox.stub(feed.ranker, "commitSnapshot").resolves();
+  const finish = stubDeferredRankedLinks(sandbox, feed, ["stale"]);
+
+  let refreshPromise = feed.refresh({ broadcast: true });
+
+  feed.uninit();
+  finish.stale();
+  await refreshPromise;
+
+  Assert.ok(
+    feed.store.dispatch.notCalled,
+    "the pending refresh does not dispatch"
+  );
+  Assert.ok(
+    feed.ranker.commitSnapshot.notCalled,
+    "a snapshot proposed before uninit() is not committed"
+  );
+
+  sandbox.restore();
+});
+
+add_task(async function test_refresh_passes_isStartup_as_boolean() {
+  let sandbox = sinon.createSandbox();
+  sandbox.stub(NimbusFeatures.newtab, "onUpdate");
+  let feed = getTopSitesFeedForTest(sandbox);
+  sandbox.stub(feed, "_readDefaults");
+  sandbox.stub(feed._contile, "refresh");
+  feed.init();
+  feed._startedUp = true;
+  feed._tippyTopProvider.initialized = true;
+  sandbox.stub(feed, "getLinksWithDefaults").resolves([]);
+
+  await feed.refresh({ broadcast: true, isStartup: false });
+
+  Assert.strictEqual(
+    feed.getLinksWithDefaults.firstCall.args[0],
+    false,
+    "getLinksWithDefaults gets the isStartup boolean, not an object that is always truthy"
+  );
+
+  feed.uninit();
   sandbox.restore();
 });
 
@@ -1038,54 +1571,6 @@ add_task(async function test_getLinksWithDefaults_calls__fetchScreenshot() {
   sandbox.restore();
 });
 
-add_task(async function test_getLinksWithDefaults_with_DiscoveryStream() {
-  let sandbox = sinon.createSandbox();
-  info(
-    "getLinksWithDefaults should add a sponsored topsite from discoverystream to all the valid indices"
-  );
-
-  let makeStreamData = index => ({
-    layout: [
-      {
-        components: [
-          {
-            placement: {
-              name: "sponsored-topsites",
-            },
-            spocs: {
-              positions: [{ index }],
-            },
-          },
-        ],
-      },
-    ],
-    spocs: {
-      data: {
-        "sponsored-topsites": {
-          items: [{ title: "test spoc", url: "https://test-spoc.com" }],
-        },
-      },
-    },
-  });
-
-  let feed = getTopSitesFeedForTest(sandbox);
-  feed.refreshDefaults();
-
-  for (let i = 0; i < FAKE_LINKS.length; i++) {
-    feed.store.state.DiscoveryStream = makeStreamData(i);
-    const result = await feed.getLinksWithDefaults();
-    const link = result[i];
-
-    Assert.equal(link.type, "SPOC");
-    Assert.equal(link.title, "test spoc");
-    Assert.equal(link.sponsored_position, i + 1);
-    Assert.equal(link.hostname, "test-spoc");
-    Assert.equal(link.url, "https://test-spoc.com");
-  }
-
-  sandbox.restore();
-});
-
 add_task(async function test_init() {
   let sandbox = sinon.createSandbox();
 
@@ -1102,6 +1587,7 @@ add_task(async function test_init() {
     feed.refresh.calledWithExactly({
       broadcast: true,
       isStartup: true,
+      reason: undefined,
     })
   );
 
@@ -1280,6 +1766,131 @@ add_task(async function test_refresh_handles_indexedDB_errors() {
   sandbox.restore();
 });
 
+add_task(async function test_adEligiblePositions() {
+  let sandbox = sinon.createSandbox();
+  let feed = getTopSitesFeedForTest(sandbox);
+
+  let nimbusVariables = { topSitesContileEnabled: true };
+  sandbox
+    .stub(NimbusFeatures.pocketNewtab, "getVariable")
+    .callsFake(name => nimbusVariables[name]);
+  sandbox
+    .stub(NimbusFeatures.newtab, "getVariable")
+    .callsFake(name => nimbusVariables[name]);
+
+  info("No position is ad-eligible while sponsored top sites are off");
+  Assert.deepEqual(feed._adEligiblePositions(), []);
+
+  feed.store.state.Prefs.values[SHOW_SPONSORED_PREF] = true;
+
+  info("No position is ad-eligible while Contile is disabled");
+  nimbusVariables.topSitesContileEnabled = false;
+  Assert.deepEqual(feed._adEligiblePositions(), []);
+  nimbusVariables.topSitesContileEnabled = true;
+
+  info("Contile fills the first two positions by default");
+  Assert.deepEqual(feed._adEligiblePositions(), [1, 2]);
+
+  info("The Nimbus variable is 0-based and replaces the default");
+  nimbusVariables.contileTopsitesPositions = "0,2,3";
+  Assert.deepEqual(feed._adEligiblePositions(), [1, 3, 4]);
+
+  info("Positions past the display maximum can never be filled");
+  nimbusVariables.topSitesMaxSponsored = 2;
+  Assert.deepEqual(feed._adEligiblePositions(), [1, 3]);
+
+  info("SOV allocations replace the Contile positions once SOV is ready");
+  sandbox
+    .stub(feed._contile, "sov")
+    .get(() => ({ name: "SOV-20230518215316" }));
+  feed.store.state.TopSites.sov = {
+    ready: true,
+    positions: [
+      { position: 1, assignedPartner: "amp" },
+      { position: 2, assignedPartner: "amp" },
+      { position: 3, assignedPartner: "frec-boost" },
+    ],
+  };
+  Assert.deepEqual(feed._adEligiblePositions(), [1, 2]);
+
+  info("Contile positions are used until SOV is ready");
+  feed.store.state.TopSites.sov.ready = false;
+  Assert.deepEqual(feed._adEligiblePositions(), [1, 3]);
+
+  sandbox.restore();
+});
+
+add_task(
+  async function test_getLinksWithDefaults_flags_ad_eligible_positions() {
+    info(
+      "getLinksWithDefaults should flag whichever tile lands in an " +
+        "ad-eligible position"
+    );
+
+    let sandbox = sinon.createSandbox();
+    let feed = getTopSitesFeedForTest(sandbox);
+    sandbox.stub(feed, "_adEligiblePositions").returns([1, 3]);
+    // getLinksWithDefaults writes to the link objects it is handed, so keep
+    // the shared FAKE_LINKS clean for the tasks that deep-compare against it.
+    gGetTopSitesStub.resolves(FAKE_LINKS.map(link => ({ ...link })));
+
+    let result = await feed.getLinksWithDefaults();
+
+    Assert.ok(
+      result[0].is_ad_eligible_position,
+      "1-based position 1 should be flagged"
+    );
+    Assert.ok(
+      result[2].is_ad_eligible_position,
+      "1-based position 3 should be flagged"
+    );
+    Assert.equal(
+      result[1].is_ad_eligible_position,
+      undefined,
+      "A position no ad may fill should not be flagged"
+    );
+
+    gGetTopSitesStub.resolves(FAKE_LINKS);
+    sandbox.restore();
+  }
+);
+
+add_task(
+  async function test_getLinksWithDefaults_clears_stale_ad_eligible_flag() {
+    info(
+      "getLinksWithDefaults should clear the flag from a tile that moved out " +
+        "of an ad-eligible position"
+    );
+
+    let sandbox = sinon.createSandbox();
+    let feed = getTopSitesFeedForTest(sandbox);
+    // Default tiles are the reused ones: getLinksWithDefaults puts the
+    // DEFAULT_TOP_SITES entry itself into the row, not a copy, so a flag
+    // written onto one outlives the refresh.
+    feed.refreshDefaults("https://default.com");
+    gGetTopSitesStub.resolves([]);
+    sandbox.stub(feed, "_adEligiblePositions").returns([1]);
+
+    let result = await feed.getLinksWithDefaults();
+    Assert.ok(
+      result[0].is_ad_eligible_position,
+      "Should be flagged while sitting in position 1"
+    );
+
+    feed._adEligiblePositions.returns([2]);
+    result = await feed.getLinksWithDefaults();
+    Assert.equal(
+      result[0].is_ad_eligible_position,
+      undefined,
+      "Should not still be flagged once position 1 is not eligible"
+    );
+
+    gGetTopSitesStub.resolves(FAKE_LINKS);
+    feed.refreshDefaults(null);
+    sandbox.restore();
+  }
+);
+
 add_task(async function test_allocatePositions() {
   let sandbox = sinon.createSandbox();
 
@@ -1300,7 +1911,7 @@ add_task(async function test_allocatePositions() {
             percentage: 100,
           },
           {
-            partner: "moz-sales",
+            partner: "frec-boost",
             percentage: 0,
           },
         ],
@@ -1313,7 +1924,7 @@ add_task(async function test_allocatePositions() {
             percentage: 80,
           },
           {
-            partner: "moz-sales",
+            partner: "frec-boost",
             percentage: 20,
           },
         ],
@@ -1338,7 +1949,7 @@ add_task(async function test_allocatePositions() {
           ready: true,
           positions: [
             { position: 1, assignedPartner: "amp" },
-            { position: 2, assignedPartner: "moz-sales" },
+            { position: 2, assignedPartner: "frec-boost" },
           ],
         },
       })
@@ -1453,7 +2064,12 @@ add_task(async function test_onAction_part_1() {
   feed.onAction({ type: actionTypes.SYSTEM_TICK });
 
   Assert.ok(feed.refresh.calledOnce, "feed.refresh called once");
-  Assert.ok(feed.refresh.calledWithExactly({ broadcast: false }));
+  Assert.ok(
+    feed.refresh.calledWithExactly({
+      broadcast: false,
+      reason: actionTypes.SYSTEM_TICK,
+    })
+  );
 
   info(
     "TopSitesFeed.onAction should call with correct parameters on TOP_SITES_PIN"
@@ -1666,8 +2282,8 @@ add_task(async function test_onAction_part_3() {
   );
 
   info(
-    "TopSitesFeed.onAction should refresh from Contile on " +
-      "SHOW_SPONSORED_PREF if Contile is enabled"
+    "TopSitesFeed.onAction should refresh from MARS on " +
+      "SHOW_SPONSORED_PREF if Sponsored Tiles are enabled"
   );
   sandbox.spy(feed._contile, "refresh");
   let prefChangeAction = {
@@ -1683,8 +2299,8 @@ add_task(async function test_onAction_part_3() {
   );
 
   info(
-    "TopSitesFeed.onAction should not refresh from Contile on " +
-      "SHOW_SPONSORED_PREF if Contile is disabled"
+    "TopSitesFeed.onAction should not refresh from MARS on " +
+      "SHOW_SPONSORED_PREF if Sponsored Tiles are disabled"
   );
   NimbusFeatures.newtab.getVariable.returns(false);
   feed._contile.refresh.resetHistory();
@@ -1718,6 +2334,64 @@ add_task(async function test_onAction_part_3() {
   Assert.ok(
     !Services.prefs.prefHasUserValue(CONTILE_CACHE_VALID_FOR_SECONDS_PREF)
   );
+
+  sandbox.restore();
+});
+
+add_task(async function test_sponsored_scoring_follows_prefs() {
+  let sandbox = sinon.createSandbox();
+  sandbox.stub(NimbusFeatures.newtab, "onUpdate");
+  let feed = getTopSitesFeedForTest(sandbox);
+  sandbox.stub(feed, "_readDefaults");
+  sandbox.stub(feed, "refresh");
+  sandbox.stub(feed._contile, "refresh");
+  sandbox.stub(feed._contile, "_resetContileCache");
+  sandbox.stub(NimbusFeatures.newtab, "getVariable").returns(false);
+  sandbox.stub(SponsoredTopSitesScoreProvider, "init");
+  sandbox.stub(SponsoredTopSitesScoreProvider, "uninit");
+  sandbox.stub(SponsoredTopSitesScoreProvider, "clearData").resolves();
+  const { values } = feed.store.state.Prefs;
+  values[SHOWN_ON_NEWTAB_PREF] = true;
+  values[SHOW_SPONSORED_PREF] = true;
+
+  // The store updates the pref values before feeds see PREF_CHANGED.
+  function assertAfterPrefChange(name, value, running) {
+    sandbox.resetHistory();
+    values[name] = value;
+    feed.onAction({ type: actionTypes.PREF_CHANGED, data: { name, value } });
+    Assert.equal(
+      SponsoredTopSitesScoreProvider.init.called,
+      running,
+      `Setting ${name} to ${value} ${running ? "starts" : "does not start"} the scoring`
+    );
+    Assert.equal(
+      SponsoredTopSitesScoreProvider.clearData.called &&
+        SponsoredTopSitesScoreProvider.uninit.called,
+      !running,
+      `Setting ${name} to ${value} ${running ? "keeps" : "clears"} the scoring data`
+    );
+  }
+
+  feed.init();
+  Assert.ok(
+    SponsoredTopSitesScoreProvider.init.calledOnce,
+    "The scoring starts with shortcuts and sponsored shortcuts on"
+  );
+  feed.uninit();
+
+  assertAfterPrefChange(SHOW_SPONSORED_PREF, false, false);
+  assertAfterPrefChange(SHOW_SPONSORED_PREF, true, true);
+  assertAfterPrefChange(SHOWN_ON_NEWTAB_PREF, false, false);
+  assertAfterPrefChange(SHOWN_ON_NEWTAB_PREF, true, true);
+
+  sandbox.resetHistory();
+  values[SHOW_SPONSORED_PREF] = false;
+  feed.init();
+  Assert.ok(
+    SponsoredTopSitesScoreProvider.init.notCalled,
+    "The scoring does not start with sponsored shortcuts off"
+  );
+  feed.uninit();
 
   sandbox.restore();
 });
@@ -2888,32 +3562,15 @@ add_task(async function test_ContileIntegration() {
   };
 
   {
-    info("TopSitesFeed._fetchSites should fetch sites from Contile");
+    info("TopSitesFeed._fetchSites should fetch sites from MARS");
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
     fetchStub.resolves({
       ok: true,
       status: 200,
-      headers: new Map([
-        ["cache-control", "private, max-age=859, stale-if-error=10463"],
-      ]),
       json: () =>
         Promise.resolve({
-          tiles: [
-            {
-              url: "https://www.test.com",
-              image_url: "images/test-com.png",
-              click_url: "https://www.test-click.com",
-              impression_url: "https://www.test-impression.com",
-              name: "test",
-            },
-            {
-              url: "https://www.test1.com",
-              image_url: "images/test1-com.png",
-              click_url: "https://www.test1-click.com",
-              impression_url: "https://www.test1-impression.com",
-              name: "test1",
-            },
-          ],
+          newtab_tile_1: marsResponseTiles.newtab_tile_1,
+          newtab_tile_2: marsResponseTiles.newtab_tile_2,
         }),
     });
 
@@ -2947,81 +3604,7 @@ add_task(async function test_ContileIntegration() {
 
   {
     info(
-      "TopSitesFeed._fetchSites should fetch SOV (Share-of-Voice) " +
-        "settings from Contile"
-    );
-    let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
-
-    let sov = {
-      name: "SOV-20230518215316",
-      allocations: [
-        {
-          position: 1,
-          allocation: [
-            {
-              partner: "foo",
-              percentage: 100,
-            },
-            {
-              partner: "bar",
-              percentage: 0,
-            },
-          ],
-        },
-        {
-          position: 2,
-          allocation: [
-            {
-              partner: "foo",
-              percentage: 80,
-            },
-            {
-              partner: "bar",
-              percentage: 20,
-            },
-          ],
-        },
-      ],
-    };
-    fetchStub.resolves({
-      ok: true,
-      status: 200,
-      headers: new Map([
-        ["cache-control", "private, max-age=859, stale-if-error=10463"],
-      ]),
-      json: () =>
-        Promise.resolve({
-          sov: btoa(JSON.stringify(sov)),
-          tiles: [
-            {
-              url: "https://www.test.com",
-              image_url: "images/test-com.png",
-              click_url: "https://www.test-click.com",
-              impression_url: "https://www.test-impression.com",
-              name: "test",
-            },
-            {
-              url: "https://www.test1.com",
-              image_url: "images/test1-com.png",
-              click_url: "https://www.test1-click.com",
-              impression_url: "https://www.test1-impression.com",
-              name: "test1",
-            },
-          ],
-        }),
-    });
-
-    let fetched = await feed._contile._fetchSites();
-
-    Assert.ok(fetched);
-    Assert.deepEqual(feed._contile.sov, sov);
-    Assert.equal(feed._contile.sites.length, 2);
-    sandbox.restore();
-  }
-
-  {
-    info(
-      "TopSitesFeed._fetchSites should not fetch from Contile if " +
+      "TopSitesFeed._fetchSites should not fetch from MARS if " +
         "it's not enabled"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
@@ -3038,7 +3621,7 @@ add_task(async function test_ContileIntegration() {
 
   {
     info(
-      "TopSitesFeed._fetchSites should still return two tiles when Contile " +
+      "TopSitesFeed._fetchSites should still return two tiles when MARS " +
         "provides more than 2 tiles and filtering results in more than 2 tiles"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
@@ -3050,48 +3633,13 @@ add_task(async function test_ContileIntegration() {
     fetchStub.resolves({
       ok: true,
       status: 200,
-      headers: new Map([
-        ["cache-control", "private, max-age=859, stale-if-error=10463"],
-      ]),
       json: () =>
         Promise.resolve({
-          tiles: [
-            {
-              url: "https://www.test.com",
-              image_url: "images/test-com.png",
-              click_url: "https://www.test-click.com",
-              impression_url: "https://www.test-impression.com",
-              name: "test",
-            },
-            {
-              url: "https://foo.com",
-              image_url: "images/foo-com.png",
-              click_url: "https://www.foo-click.com",
-              impression_url: "https://www.foo-impression.com",
-              name: "foo",
-            },
-            {
-              url: "https://bar.com",
-              image_url: "images/bar-com.png",
-              click_url: "https://www.bar-click.com",
-              impression_url: "https://www.bar-impression.com",
-              name: "bar",
-            },
-            {
-              url: "https://test1.com",
-              image_url: "images/test1-com.png",
-              click_url: "https://www.test1-click.com",
-              impression_url: "https://www.test1-impression.com",
-              name: "test1",
-            },
-            {
-              url: "https://test2.com",
-              image_url: "images/test2-com.png",
-              click_url: "https://www.test2-click.com",
-              impression_url: "https://www.test2-impression.com",
-              name: "test2",
-            },
-          ],
+          newtab_tile_1: marsResponseTiles.newtab_tile_1,
+          newtab_tile_foo: marsResponseTiles.newtab_tile_foo,
+          newtab_tile_bar: marsResponseTiles.newtab_tile_bar,
+          newtab_tile_2: marsResponseTiles.newtab_tile_2,
+          newtab_tile_3: marsResponseTiles.newtab_tile_3,
         }),
     });
 
@@ -3100,9 +3648,9 @@ add_task(async function test_ContileIntegration() {
     Assert.ok(fetched);
     // Both "foo" and "bar" should be filtered
     Assert.equal(feed._contile.sites.length, 3);
-    Assert.equal(feed._contile.sites[0].url, "https://www.test.com");
-    Assert.equal(feed._contile.sites[1].url, "https://test1.com");
-    Assert.equal(feed._contile.sites[2].url, "https://test2.com");
+    Assert.equal(feed._contile.sites[0].url, contileTiles[0].url);
+    Assert.equal(feed._contile.sites[1].url, contileTiles[1].url);
+    Assert.equal(feed._contile.sites[2].url, contileTiles[2].url);
     sandbox.restore();
   }
 
@@ -3120,34 +3668,11 @@ add_task(async function test_ContileIntegration() {
     fetchStub.resolves({
       ok: true,
       status: 200,
-      headers: new Map([
-        ["cache-control", "private, max-age=859, stale-if-error=10463"],
-      ]),
       json: () =>
         Promise.resolve({
-          tiles: [
-            {
-              url: "https://www.test.com",
-              image_url: "images/test-com.png",
-              click_url: "https://www.test-click.com",
-              impression_url: "https://www.test-impression.com",
-              name: "test",
-            },
-            {
-              url: "https://foo.com",
-              image_url: "images/foo-com.png",
-              click_url: "https://www.foo-click.com",
-              impression_url: "https://www.foo-impression.com",
-              name: "foo",
-            },
-            {
-              url: "https://test1.com",
-              image_url: "images/test1-com.png",
-              click_url: "https://www.test1-click.com",
-              impression_url: "https://www.test1-impression.com",
-              name: "test1",
-            },
-          ],
+          newtab_tile_1: marsResponseTiles.newtab_tile_1,
+          newtab_tile_foo: marsResponseTiles.newtab_tile_foo,
+          newtab_tile_2: marsResponseTiles.newtab_tile_2,
         }),
     });
 
@@ -3155,8 +3680,8 @@ add_task(async function test_ContileIntegration() {
 
     Assert.ok(fetched);
     Assert.equal(feed._contile.sites.length, 2);
-    Assert.equal(feed._contile.sites[0].url, "https://www.test.com");
-    Assert.equal(feed._contile.sites[1].url, "https://test1.com");
+    Assert.equal(feed._contile.sites[0].url, contileTiles[0].url);
+    Assert.equal(feed._contile.sites[1].url, contileTiles[1].url);
     sandbox.restore();
   }
 
@@ -3169,34 +3694,11 @@ add_task(async function test_ContileIntegration() {
     fetchStub.resolves({
       ok: true,
       status: 200,
-      headers: new Map([
-        ["cache-control", "private, max-age=859, stale-if-error=10463"],
-      ]),
       json: () =>
         Promise.resolve({
-          tiles: [
-            {
-              url: "https://www.test.com",
-              image_url: "images/test-com.png",
-              click_url: "https://www.test-click.com",
-              impression_url: "https://www.test-impression.com",
-              name: "test",
-            },
-            {
-              url: "https://foo.com",
-              image_url: "images/foo-com.png",
-              click_url: "https://www.foo-click.com",
-              impression_url: "https://www.foo-impression.com",
-              name: "foo",
-            },
-            {
-              url: "https://bar.com",
-              image_url: "images/bar-com.png",
-              click_url: "https://www.bar-click.com",
-              impression_url: "https://www.bar-impression.com",
-              name: "bar",
-            },
-          ],
+          newtab_tile_1: marsResponseTiles.newtab_tile_1,
+          newtab_tile_foo: marsResponseTiles.newtab_tile_foo,
+          newtab_tile_bar: marsResponseTiles.newtab_tile_bar,
         }),
     });
 
@@ -3205,13 +3707,13 @@ add_task(async function test_ContileIntegration() {
     Assert.ok(fetched);
     // Both "foo" and "bar" should be filtered
     Assert.equal(feed._contile.sites.length, 1);
-    Assert.equal(feed._contile.sites[0].url, "https://www.test.com");
+    Assert.equal(feed._contile.sites[0].url, contileTiles[0].url);
     sandbox.restore();
   }
 
   {
     info(
-      "TopSitesFeed._fetchSites should return false when Contile returns " +
+      "TopSitesFeed._fetchSites should return false when MARS returns " +
         "with error status and no values are stored in cache prefs"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
@@ -3233,7 +3735,7 @@ add_task(async function test_ContileIntegration() {
 
   {
     info(
-      "TopSitesFeed._fetchSites should return false when Contile " +
+      "TopSitesFeed._fetchSites should return false when MARS " +
         "returns with error status and cached tiles are expried"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
@@ -3262,7 +3764,7 @@ add_task(async function test_ContileIntegration() {
   {
     info(
       "TopSitesFeed._fetchSites should handle invalid payload " +
-        "properly from Contile"
+        "properly from MARS"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
 
@@ -3270,10 +3772,7 @@ add_task(async function test_ContileIntegration() {
     fetchStub.resolves({
       ok: true,
       status: 200,
-      json: () =>
-        Promise.resolve({
-          unknown: [],
-        }),
+      json: () => Promise.reject(new Error("Bad Payload")),
     });
 
     let fetched = await feed._contile._fetchSites();
@@ -3286,7 +3785,7 @@ add_task(async function test_ContileIntegration() {
   {
     info(
       "TopSitesFeed._fetchSites should handle empty payload properly " +
-        "from Contile"
+        "from MARS"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
     NimbusFeatures.newtab.getVariable.returns(true);
@@ -3294,9 +3793,6 @@ add_task(async function test_ContileIntegration() {
     fetchStub.resolves({
       ok: true,
       status: 200,
-      headers: new Map([
-        ["cache-control", "private, max-age=859, stale-if-error=10463"],
-      ]),
       json: () =>
         Promise.resolve({
           tiles: [],
@@ -3313,7 +3809,7 @@ add_task(async function test_ContileIntegration() {
   {
     info(
       "TopSitesFeed._fetchSites should handle no content properly " +
-        "from Contile"
+        "from MARS"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
     NimbusFeatures.newtab.getVariable.returns(true);
@@ -3329,72 +3825,36 @@ add_task(async function test_ContileIntegration() {
 
   {
     info(
-      "TopSitesFeed._fetchSites should set Caching Prefs after " +
-        "a successful request"
-    );
-    let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
-    NimbusFeatures.newtab.getVariable.returns(true);
-
-    let tiles = [
-      {
-        url: "https://www.test.com",
-        image_url: "images/test-com.png",
-        click_url: "https://www.test-click.com",
-        impression_url: "https://www.test-impression.com",
-        name: "test",
-      },
-      {
-        url: "https://www.test1.com",
-        image_url: "images/test1-com.png",
-        click_url: "https://www.test1-click.com",
-        impression_url: "https://www.test1-impression.com",
-        name: "test1",
-      },
-    ];
-    fetchStub.resolves({
-      ok: true,
-      status: 200,
-      headers: new Map([
-        ["cache-control", "private, max-age=859, stale-if-error=10463"],
-      ]),
-      json: () =>
-        Promise.resolve({
-          tiles,
-        }),
-    });
-
-    let fetched = await feed._contile._fetchSites();
-    Assert.ok(fetched);
-    Assert.ok(feed._contile.cache.set.calledWith("contile", tiles));
-    Assert.equal(
-      Services.prefs.getIntPref(CONTILE_CACHE_VALID_FOR_SECONDS_PREF),
-      11322
-    );
-    sandbox.restore();
-  }
-
-  {
-    info(
       "TopSitesFeed._fetchSites should return cached valid tiles " +
-        "when Contile returns error status"
+        "when MARS returns error status"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
     NimbusFeatures.newtab.getVariable.returns(true);
 
     let tiles = [
       {
-        url: "https://www.test-cached.com",
-        image_url: "images/test-com.png",
-        click_url: "https://www.test-click.com",
-        impression_url: "https://www.test-impression.com",
-        name: "test",
+        url: marsResponseTiles.newtab_tile_1[0].url,
+        image_url: marsResponseTiles.newtab_tile_1[0].image_url,
+        click_url: marsResponseTiles.newtab_tile_1[0].callbacks.click,
+        impression_url: marsResponseTiles.newtab_tile_1[0].callbacks.impression,
+        report_url: marsResponseTiles.newtab_tile_1[0].callbacks.report,
+        name: marsResponseTiles.newtab_tile_1[0].name,
+        id: marsResponseTiles.newtab_tile_1[0].name,
+        block_key: marsResponseTiles.newtab_tile_1[0].name,
+        image_size: 200,
+        attribution: null,
       },
       {
-        url: "https://www.test1-cached.com",
-        image_url: "images/test1-com.png",
-        click_url: "https://www.test1-click.com",
-        impression_url: "https://www.test1-impression.com",
-        name: "test1",
+        url: marsResponseTiles.newtab_tile_2[0].url,
+        image_url: marsResponseTiles.newtab_tile_2[0].image_url,
+        click_url: marsResponseTiles.newtab_tile_2[0].callbacks.click,
+        impression_url: marsResponseTiles.newtab_tile_2[0].callbacks.impression,
+        report_url: marsResponseTiles.newtab_tile_2[0].callbacks.report,
+        name: marsResponseTiles.newtab_tile_2[0].name,
+        id: marsResponseTiles.newtab_tile_2[0].name,
+        block_key: marsResponseTiles.newtab_tile_2[0].name,
+        image_size: 200,
+        attribution: null,
       },
     ];
 
@@ -3412,14 +3872,20 @@ add_task(async function test_ContileIntegration() {
     let fetched = await feed._contile._fetchSites();
     Assert.ok(fetched);
     Assert.equal(feed._contile.sites.length, 2);
-    Assert.equal(feed._contile.sites[0].url, "https://www.test-cached.com");
-    Assert.equal(feed._contile.sites[1].url, "https://www.test1-cached.com");
+    Assert.equal(
+      feed._contile.sites[0].url,
+      marsResponseTiles.newtab_tile_1[0].url
+    );
+    Assert.equal(
+      feed._contile.sites[1].url,
+      marsResponseTiles.newtab_tile_2[0].url
+    );
     sandbox.restore();
   }
 
   {
     info(
-      "TopSitesFeed._fetchSites should not be successful when contile " +
+      "TopSitesFeed._fetchSites should not be successful when MARS " +
         "returns an error and no valid tiles are cached"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
@@ -3441,25 +3907,36 @@ add_task(async function test_ContileIntegration() {
   {
     info(
       "TopSitesFeed._fetchSites should return cached valid tiles " +
-        "filtering blocked tiles when Contile returns error status"
+        "filtering blocked tiles when MARS returns error status"
     );
     let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
     NimbusFeatures.newtab.getVariable.returns(true);
 
     let tiles = [
       {
-        url: "https://foo.com",
-        image_url: "images/foo-com.png",
-        click_url: "https://www.foo-click.com",
-        impression_url: "https://www.foo-impression.com",
-        name: "foo",
+        url: marsResponseTiles.newtab_tile_foo[0].url,
+        image_url: marsResponseTiles.newtab_tile_foo[0].image_url,
+        click_url: marsResponseTiles.newtab_tile_foo[0].callbacks.click,
+        impression_url:
+          marsResponseTiles.newtab_tile_foo[0].callbacks.impression,
+        report_url: marsResponseTiles.newtab_tile_foo[0].callbacks.report,
+        name: marsResponseTiles.newtab_tile_foo[0].name,
+        id: marsResponseTiles.newtab_tile_foo[0].name,
+        block_key: marsResponseTiles.newtab_tile_foo[0].name,
+        image_size: 200,
+        attribution: null,
       },
       {
-        url: "https://www.test1-cached.com",
-        image_url: "images/test1-com.png",
-        click_url: "https://www.test1-click.com",
-        impression_url: "https://www.test1-impression.com",
-        name: "test1",
+        url: marsResponseTiles.newtab_tile_1[0].url,
+        image_url: marsResponseTiles.newtab_tile_1[0].image_url,
+        click_url: marsResponseTiles.newtab_tile_1[0].callbacks.click,
+        impression_url: marsResponseTiles.newtab_tile_1[0].callbacks.impression,
+        report_url: marsResponseTiles.newtab_tile_1[0].callbacks.report,
+        name: marsResponseTiles.newtab_tile_1[0].name,
+        id: marsResponseTiles.newtab_tile_1[0].name,
+        block_key: marsResponseTiles.newtab_tile_1[0].name,
+        image_size: 200,
+        attribution: null,
       },
     ];
     feed._contile.cache.get.returns({ contile: tiles });
@@ -3476,7 +3953,10 @@ add_task(async function test_ContileIntegration() {
     let fetched = await feed._contile._fetchSites();
     Assert.ok(fetched);
     Assert.equal(feed._contile.sites.length, 1);
-    Assert.equal(feed._contile.sites[0].url, "https://www.test1-cached.com");
+    Assert.equal(
+      feed._contile.sites[0].url,
+      marsResponseTiles.newtab_tile_1[0].url
+    );
     sandbox.restore();
   }
 
@@ -3492,34 +3972,11 @@ add_task(async function test_ContileIntegration() {
     fetchStub.resolves({
       ok: true,
       status: 200,
-      headers: new Map([
-        ["cache-control", "private, max-age=859, stale-if-error=10463"],
-      ]),
       json: () =>
         Promise.resolve({
-          tiles: [
-            {
-              url: "https://www.test.com",
-              image_url: "images/test-com.png",
-              click_url: "https://www.test-click.com",
-              impression_url: "https://www.test-impression.com",
-              name: "test",
-            },
-            {
-              url: "https://test1.com",
-              image_url: "images/test1-com.png",
-              click_url: "https://www.test1-click.com",
-              impression_url: "https://www.test1-impression.com",
-              name: "test1",
-            },
-            {
-              url: "https://test2.com",
-              image_url: "images/test2-com.png",
-              click_url: "https://www.test2-click.com",
-              impression_url: "https://www.test2-impression.com",
-              name: "test2",
-            },
-          ],
+          newtab_tile_1: marsResponseTiles.newtab_tile_1,
+          newtab_tile_2: marsResponseTiles.newtab_tile_2,
+          newtab_tile_3: marsResponseTiles.newtab_tile_3,
         }),
     });
 
@@ -3527,9 +3984,18 @@ add_task(async function test_ContileIntegration() {
 
     Assert.ok(fetched);
     Assert.equal(feed._contile.sites.length, 3);
-    Assert.equal(feed._contile.sites[0].url, "https://www.test.com");
-    Assert.equal(feed._contile.sites[1].url, "https://test1.com");
-    Assert.equal(feed._contile.sites[2].url, "https://test2.com");
+    Assert.equal(
+      feed._contile.sites[0].url,
+      marsResponseTiles.newtab_tile_1[0].url
+    );
+    Assert.equal(
+      feed._contile.sites[1].url,
+      marsResponseTiles.newtab_tile_2[0].url
+    );
+    Assert.equal(
+      feed._contile.sites[2].url,
+      marsResponseTiles.newtab_tile_3[0].url
+    );
     sandbox.restore();
   }
 
@@ -3553,14 +4019,12 @@ add_task(async function test_ContileIntegration() {
       "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled",
       true
     );
-    feed.store.state.Prefs.values["unifiedAds.tiles.enabled"] = true;
     feed.store.state.Prefs.values["unifiedAds.adsFeed.enabled"] = false;
     feed.store.state.Prefs.values["unifiedAds.endpoint"] =
       "https://test.endpoint/";
     feed.store.state.Prefs.values["discoverystream.placements.tiles"] = "1";
     feed.store.state.Prefs.values["discoverystream.placements.tiles.counts"] =
       "1";
-    feed.store.state.Prefs.values["unifiedAds.blockedAds"] = "";
 
     const TEST_PREFLIGHT_UA_STRING = "Some test UA";
     const TEST_PREFLIGHT_GEONAME_ID = "Some geo name";
@@ -3585,9 +4049,6 @@ add_task(async function test_ContileIntegration() {
       .resolves({
         ok: true,
         status: 200,
-        headers: new Map([
-          ["cache-control", "private, max-age=859, stale-if-error=10463"],
-        ]),
         json: () =>
           Promise.resolve({
             1: [
@@ -3701,14 +4162,12 @@ add_task(async function test_ContileIntegration() {
       "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled",
       true
     );
-    feed.store.state.Prefs.values["unifiedAds.tiles.enabled"] = true;
     feed.store.state.Prefs.values["unifiedAds.adsFeed.enabled"] = false;
     feed.store.state.Prefs.values["unifiedAds.endpoint"] =
       "https://test.endpoint/";
     feed.store.state.Prefs.values["discoverystream.placements.tiles"] = "1";
     feed.store.state.Prefs.values["discoverystream.placements.tiles.counts"] =
       "1";
-    feed.store.state.Prefs.values["unifiedAds.blockedAds"] = "";
     feed.store.state.Prefs.values.adsBackendConfig = {
       feature1: true,
       feature2: false,
@@ -3737,9 +4196,6 @@ add_task(async function test_ContileIntegration() {
       .resolves({
         ok: true,
         status: 200,
-        headers: new Map([
-          ["cache-control", "private, max-age=859, stale-if-error=10463"],
-        ]),
         json: () =>
           Promise.resolve({
             1: [
@@ -3829,6 +4285,312 @@ add_task(async function test_ContileIntegration() {
         placements: [
           {
             placement: "1",
+            count: 1,
+          },
+        ],
+        blocks: ["duckduckgo"],
+      })
+    );
+    sandbox.restore();
+  }
+
+  {
+    info(
+      "TopSitesFeed._fetchSites should send relevance scores without the context_id"
+    );
+    let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
+    const contextIdStub = sandbox
+      .stub(ContextId, "request")
+      .returns("ContextId");
+    const RELEVANCE = { t1: 0.3, t2: 0.1 };
+    sandbox
+      .stub(SponsoredTopSitesScoreProvider, "getScores")
+      .resolves(RELEVANCE);
+
+    Services.prefs.setStringPref(
+      "browser.newtabpage.activity-stream.discoverystream.ohttp.relayURL",
+      "https://relay.url"
+    );
+    Services.prefs.setStringPref(
+      "browser.newtabpage.activity-stream.discoverystream.ohttp.configURL",
+      "https://config.url"
+    );
+    Services.prefs.setBoolPref(
+      "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled",
+      true
+    );
+    feed.store.state.Prefs.values["unifiedAds.adsFeed.enabled"] = false;
+    feed.store.state.Prefs.values["unifiedAds.endpoint"] =
+      "https://test.endpoint/";
+    feed.store.state.Prefs.values["discoverystream.placements.tiles"] = "1";
+    feed.store.state.Prefs.values["discoverystream.placements.tiles.counts"] =
+      "1";
+
+    fetchStub.resolves({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({}),
+    });
+    sandbox
+      .stub(ObliviousHTTP, "getOHTTPConfig")
+      .resolves({ config: "config" });
+    const ohttpRequestStub = sandbox
+      .stub(ObliviousHTTP, "ohttpRequest")
+      .resolves({
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: () => Promise.resolve({ 1: [] }),
+      });
+
+    await feed._contile._fetchSites();
+
+    Services.prefs.clearUserPref(
+      "browser.newtabpage.activity-stream.discoverystream.ohttp.relayURL"
+    );
+    Services.prefs.clearUserPref(
+      "browser.newtabpage.activity-stream.discoverystream.ohttp.configURL"
+    );
+    Services.prefs.clearUserPref(
+      "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled"
+    );
+
+    Assert.ok(
+      ohttpRequestStub.calledOnce,
+      "ohttpRequest should be called once"
+    );
+    Assert.ok(contextIdStub.notCalled, "The context_id was not requested");
+    Assert.equal(
+      ohttpRequestStub.getCall(0).args[3].body,
+      JSON.stringify({
+        flags: {},
+        placements: [
+          {
+            placement: "1",
+            count: 1,
+          },
+        ],
+        blocks: ["duckduckgo"],
+        relevance: RELEVANCE,
+      }),
+      "The body should include the relevance scores and no context_id"
+    );
+    sandbox.restore();
+  }
+
+  {
+    info(
+      "TopSitesFeed._fetchSites should not send relevance scores without OHTTP"
+    );
+    let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
+    const CONTEXT_ID = "ContextId";
+    sandbox.stub(ContextId, "request").returns(CONTEXT_ID);
+    const getScoresStub = sandbox
+      .stub(SponsoredTopSitesScoreProvider, "getScores")
+      .resolves({ t1: 0.3 });
+
+    Services.prefs.setBoolPref(
+      "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled",
+      false
+    );
+    feed.store.state.Prefs.values["unifiedAds.adsFeed.enabled"] = false;
+    feed.store.state.Prefs.values["unifiedAds.endpoint"] =
+      "https://test.endpoint/";
+    feed.store.state.Prefs.values["discoverystream.placements.tiles"] = "1";
+    feed.store.state.Prefs.values["discoverystream.placements.tiles.counts"] =
+      "1";
+
+    fetchStub.resolves({
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      json: () => Promise.resolve({ 1: [] }),
+    });
+
+    await feed._contile._fetchSites();
+
+    Services.prefs.clearUserPref(
+      "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled"
+    );
+
+    Assert.ok(fetchStub.calledOnce, "The tiles were requested without OHTTP");
+    Assert.ok(getScoresStub.notCalled, "The scores were not read");
+    Assert.equal(
+      fetchStub.getCall(0).args[1].body,
+      JSON.stringify({
+        context_id: CONTEXT_ID,
+        flags: {},
+        placements: [
+          {
+            placement: "1",
+            count: 1,
+          },
+        ],
+        blocks: ["duckduckgo"],
+      }),
+      "The body should include the context_id and no relevance scores"
+    );
+    sandbox.restore();
+  }
+
+  {
+    info("TopSitesFeed._fetchSites handles mismatched tile counts");
+    let { feed, fetchStub } = prepFeed(getTopSitesFeedForTest(sandbox));
+    const CONTEXT_ID = "ContextId";
+    sandbox.stub(ContextId, "request").returns(CONTEXT_ID);
+
+    Services.prefs.setStringPref(
+      "browser.newtabpage.activity-stream.discoverystream.ohttp.relayURL",
+      "https://relay.url"
+    );
+    Services.prefs.setStringPref(
+      "browser.newtabpage.activity-stream.discoverystream.ohttp.configURL",
+      "https://config.url"
+    );
+    Services.prefs.setBoolPref(
+      "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled",
+      true
+    );
+    feed.store.state.Prefs.values["unifiedAds.adsFeed.enabled"] = false;
+    feed.store.state.Prefs.values["unifiedAds.endpoint"] =
+      "https://test.endpoint/";
+    feed.store.state.Prefs.values["discoverystream.placements.tiles"] =
+      "1, foo";
+    feed.store.state.Prefs.values["discoverystream.placements.tiles.counts"] =
+      "1";
+    feed.store.state.Prefs.values.adsBackendConfig = {
+      feature1: true,
+      feature2: false,
+    };
+
+    const TEST_PREFLIGHT_UA_STRING = "Some test UA";
+    const TEST_PREFLIGHT_GEONAME_ID = "Some geo name";
+    const TEST_PREFLIGHT_GEO_LOCATION = "Some geo location";
+
+    fetchStub.resolves({
+      ok: true,
+      status: 200,
+      json: () =>
+        Promise.resolve({
+          normalized_ua: TEST_PREFLIGHT_UA_STRING,
+          geoname_id: TEST_PREFLIGHT_GEONAME_ID,
+          geo_location: TEST_PREFLIGHT_GEO_LOCATION,
+        }),
+    });
+
+    const fakeOhttpConfig = { config: "config" };
+    sandbox.stub(ObliviousHTTP, "getOHTTPConfig").resolves(fakeOhttpConfig);
+
+    const ohttpRequestStub = sandbox
+      .stub(ObliviousHTTP, "ohttpRequest")
+      .resolves({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            1: [
+              {
+                block_key: 12345,
+                name: "test 1",
+                url: "https://www.test.com",
+                image_url: "images/test-com.png",
+                callbacks: {
+                  click: "https://www.test-click.com",
+                  impression: "https://www.test-impression.com",
+                },
+              },
+            ],
+            foo: [
+              {
+                block_key: 54321,
+                name: "test foo",
+                url: "https://www.test.com",
+                image_url: "images/test-com.png",
+                callbacks: {
+                  click: "https://www.test-click.com",
+                  impression: "https://www.test-impression.com",
+                },
+              },
+            ],
+          }),
+      });
+
+    let fetched = await feed._contile._fetchSites();
+
+    Assert.ok(fetchStub.calledOnce, "The preflight request was made.");
+
+    Assert.ok(fetched);
+    Assert.ok(
+      ohttpRequestStub.calledOnce,
+      "ohttpRequest should be called once"
+    );
+    const callArgs = ohttpRequestStub.getCall(0).args;
+    Assert.equal(callArgs[0], "https://relay.url", "relay URL should match");
+    Assert.deepEqual(
+      callArgs[1],
+      fakeOhttpConfig,
+      "config should be passed through"
+    );
+
+    const sentHeaders = callArgs[3].headers;
+    Assert.equal(
+      typeof sentHeaders,
+      "object",
+      "headers should be a plain object"
+    );
+    Assert.ok(
+      // We use instanceof here since isInstance isn't available for
+      // Headers, it seems.
+      // eslint-disable-next-line mozilla/use-isInstance
+      !(sentHeaders instanceof Headers),
+      "headers should not be a Headers instance"
+    );
+
+    Assert.equal(
+      sentHeaders["x-user-agent"],
+      TEST_PREFLIGHT_UA_STRING,
+      "Sent the x-user-agent header from preflight"
+    );
+    Assert.equal(
+      sentHeaders["x-geoname-id"],
+      TEST_PREFLIGHT_GEONAME_ID,
+      "Sent the x-geoname-id header from preflight"
+    );
+    Assert.equal(
+      sentHeaders["x-geo-location"],
+      TEST_PREFLIGHT_GEO_LOCATION,
+      "Sent the x-geo-location header from preflight"
+    );
+
+    info("TopSitesFeed._fetchSites should not send cookies via OHTTP");
+    Assert.equal(callArgs[3].credentials, "omit", "should not send cookies");
+
+    Services.prefs.clearUserPref(
+      "browser.newtabpage.activity-stream.discoverystream.ohttp.relayURL"
+    );
+    Services.prefs.clearUserPref(
+      "browser.newtabpage.activity-stream.discoverystream.ohttp.configURL"
+    );
+    Services.prefs.clearUserPref(
+      "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled"
+    );
+
+    info("TopSitesFeed._fetchSites should include correct body");
+    Assert.equal(
+      callArgs[3].body,
+      JSON.stringify({
+        context_id: CONTEXT_ID,
+        flags: {
+          feature1: true,
+          feature2: false,
+        },
+        placements: [
+          {
+            placement: "1",
+            count: 1,
+          },
+          {
+            placement: "foo",
             count: 1,
           },
         ],
@@ -4087,6 +4849,51 @@ add_task(async function test_pinSiteAtGrouped_clears_stale_custom_screenshot() {
   sandbox.restore();
 });
 
+// Editing a grouped pin's URL must replace that pin in place rather than
+// appending a second tile and leaving the original behind (bug 2073040).
+add_task(async function test_pin_grouped_edit_changed_url_replaces_pin() {
+  let sandbox = sinon.createSandbox();
+  let feed = getTopSitesFeedForTest(sandbox);
+  feed.store.state.Prefs.values = {
+    topSitesRows: 1,
+    topSitesMaxSitesPerRow: 8,
+    topSitesGroupedPins: true,
+  };
+  sandbox.stub(feed, "_broadcastPinnedSitesUpdated");
+  let pinnedLinks = [];
+  sandbox.stub(NewTabUtils.pinnedLinks, "links").get(() => pinnedLinks);
+  sandbox.stub(NewTabUtils.pinnedLinks, "save");
+  let saved;
+  sandbox.stub(feed, "_saveGroupedPins").callsFake(pins => (saved = pins));
+
+  const A = { url: "https://a.com" };
+  const B = { url: "https://b.com" };
+  const C = { url: "https://c.com" };
+  const B2 = { url: "https://b2.com" };
+  const S = { url: "https://search.com", searchTopSite: true };
+  const setPins = (links, rows) => {
+    pinnedLinks = links;
+    feed._linksWithDefaults = rows.map(link => ({ ...link, isPinned: true }));
+  };
+
+  info("changing a pin's URL replaces it at the same group position");
+  setPins([A, B, C], [A, B, C]);
+  await feed.pin({ data: { site: B2, index: 1 } });
+  Assert.deepEqual(saved, [A, B2, C]);
+
+  info("a hidden pin ahead of the edited one doesn't shift the target");
+  setPins([S, A, B], [A, B]);
+  await feed.pin({ data: { site: B2, index: 1 } });
+  Assert.deepEqual(saved, [S, A, B2]);
+
+  info("editing to a URL that's already pinned leaves one copy");
+  setPins([A, B, C], [A, B, C]);
+  await feed.pin({ data: { site: C, index: 1 } });
+  Assert.deepEqual(saved, [A, C]);
+
+  sandbox.restore();
+});
+
 add_task(async function test_fetchSites_callsAdsClientWhenEnabled() {
   let sandbox = sinon.createSandbox();
 
@@ -4121,6 +4928,22 @@ add_task(async function test_fetchSites_callsAdsClientWhenEnabled() {
     ohttp: true,
   };
   sandbox.stub(AdsClient, "requestOptions").returns(REQUEST_OPTIONS);
+  const RELEVANCE = { t1: 0.3 };
+  const getScoresStub = sandbox
+    .stub(SponsoredTopSitesScoreProvider, "getScores")
+    .resolves(RELEVANCE);
+  Services.prefs.setBoolPref(
+    "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled",
+    true
+  );
+  Services.prefs.setStringPref(
+    "browser.newtabpage.activity-stream.discoverystream.ohttp.relayURL",
+    "https://relay.url"
+  );
+  Services.prefs.setStringPref(
+    "browser.newtabpage.activity-stream.discoverystream.ohttp.configURL",
+    "https://config.url"
+  );
 
   sandbox.stub(TopSitesFeed.prototype, "_readDefaults").returns();
   sandbox.stub(NimbusFeatures.newtab, "getVariable").returns(true);
@@ -4143,12 +4966,211 @@ add_task(async function test_fetchSites_callsAdsClientWhenEnabled() {
     type: actionTypes.TOP_SITES_UPDATED,
   });
 
-  Assert.ok(AdsClient.requestOptions.calledOnce);
+  // The flags in adsBackendConfig only reach MARS if the prefs are passed.
+  Assert.ok(
+    AdsClient.requestOptions.calledOnceWithExactly(
+      feed.store.getState().Prefs.values,
+      "duckduckgo",
+      RELEVANCE
+    ),
+    "The prefs, blocks, and relevance scores were passed to requestOptions"
+  );
+  Assert.ok(getScoresStub.calledOnce, "The scores were read once");
   Assert.ok(
     ADS_CLIENT.requestTileAds.calledOnceWithExactly(
       sinon.match.any,
       REQUEST_OPTIONS
     )
+  );
+
+  Services.prefs.clearUserPref(
+    "browser.newtabpage.activity-stream.unifiedAds.ohttp.enabled"
+  );
+  Services.prefs.clearUserPref(
+    "browser.newtabpage.activity-stream.discoverystream.ohttp.relayURL"
+  );
+  Services.prefs.clearUserPref(
+    "browser.newtabpage.activity-stream.discoverystream.ohttp.configURL"
+  );
+  sandbox.restore();
+});
+
+add_task(async function test_fetchSitesWithAdsClient_keepsReportCallback() {
+  let sandbox = sinon.createSandbox();
+  sandbox.stub(AdsClient, "requestOptions").returns({});
+
+  const feed = getTopSitesFeedForTest(sandbox);
+  feed.adsClient = {
+    requestTileAds: sinon.fake.resolves(
+      new Map([
+        [
+          "newtab_tile_1",
+          {
+            blockKey: "block1",
+            name: "Tile 1",
+            url: "https://tile.example/",
+            imageUrl: "https://tile.example/img.png",
+            callbacks: {
+              click: "https://tile.example/click",
+              impression: "https://tile.example/impression",
+              report: "https://tile.example/report",
+            },
+          },
+        ],
+      ])
+    ),
+  };
+
+  const tiles = await feed._contile._fetchSitesWithAdsClient(
+    ["newtab_tile_1"],
+    {}
+  );
+
+  Assert.equal(
+    tiles.newtab_tile_1[0].callbacks.report,
+    "https://tile.example/report",
+    "The report callback is kept"
+  );
+
+  sandbox.restore();
+});
+
+add_task(async function test_readContile_setsSponsoredReportUrl() {
+  let sandbox = sinon.createSandbox();
+
+  const feed = getTopSitesFeedForTest(sandbox);
+  sandbox.stub(feed, "_contilePositions").get(() => [1]);
+  feed._contile._sites = [
+    {
+      id: "block1",
+      name: "Tile 1",
+      url: "https://tile.example/",
+      click_url: "https://tile.example/click",
+      impression_url: "https://tile.example/impression",
+      report_url: "https://tile.example/report",
+    },
+  ];
+  DEFAULT_TOP_SITES.length = 0;
+
+  feed._readContile();
+
+  Assert.equal(
+    DEFAULT_TOP_SITES[0].sponsored_report_url,
+    "https://tile.example/report",
+    "The sponsored tile link has the report url"
+  );
+
+  DEFAULT_TOP_SITES.length = 0;
+  sandbox.restore();
+});
+
+add_task(async function test_normalizeTileData_sorts() {
+  let sandbox = sinon.createSandbox();
+
+  const placements = [0, 1, 2, 3].map(i => ({
+    id: `placement_${i}`,
+    raw: [
+      {
+        block_key: `key_${i}`,
+        name: `name_${i}`,
+        url: `url_${i}`,
+        image_url: `image_${i}`,
+        callbacks: {
+          click: `click_${i}`,
+          impression: `impression_${i}`,
+          report: `report_${i}`,
+        },
+      },
+    ],
+    normalized: {
+      id: `key_${i}`,
+      block_key: `key_${i}`,
+      name: `name_${i}`,
+      url: `url_${i}`,
+      click_url: `click_${i}`,
+      image_url: `image_${i}`,
+      impression_url: `impression_${i}`,
+      report_url: `report_${i}`,
+      image_size: 200,
+      attribution: null,
+    },
+  }));
+
+  const feed = getTopSitesFeedForTest(sandbox);
+
+  Assert.deepEqual(
+    feed._contile._normalizeTileData({}, []),
+    { tiles: [] },
+    "_normalizeTileData should return empty tiles with no placements."
+  );
+
+  Assert.deepEqual(
+    feed._contile._normalizeTileData(
+      { [placements[0].id]: placements[0].raw },
+      []
+    ),
+    { tiles: [placements[0].normalized] },
+    "_normalizeTileData should return single tiles with single placement empty array."
+  );
+
+  Assert.deepEqual(
+    feed._contile._normalizeTileData(
+      { [placements[0].id]: placements[0].raw },
+      [placements[0].id]
+    ),
+    { tiles: [placements[0].normalized] },
+    "_normalizeTileData should return single tiles with single placement in array."
+  );
+
+  Assert.deepEqual(
+    feed._contile._normalizeTileData(
+      { [placements[0].id]: placements[0].raw },
+      [placements[1].id]
+    ),
+    { tiles: [placements[0].normalized] },
+    "_normalizeTileData should return single tiles with single placement not in array."
+  );
+
+  Assert.deepEqual(
+    feed._contile._normalizeTileData(
+      {
+        [placements[0].id]: placements[0].raw,
+        [placements[3].id]: placements[3].raw,
+        [placements[1].id]: placements[1].raw,
+        [placements[2].id]: placements[2].raw,
+      },
+      [placements[0].id, placements[1].id, placements[2].id, placements[3].id]
+    ),
+    {
+      tiles: [
+        placements[0].normalized,
+        placements[1].normalized,
+        placements[2].normalized,
+        placements[3].normalized,
+      ],
+    },
+    "_normalizeTileData should return sort placements by order in array."
+  );
+
+  Assert.deepEqual(
+    feed._contile._normalizeTileData(
+      {
+        [placements[0].id]: placements[0].raw,
+        [placements[3].id]: placements[3].raw,
+        [placements[1].id]: placements[1].raw,
+        [placements[2].id]: placements[2].raw,
+      },
+      [placements[0].id, placements[1].id]
+    ),
+    {
+      tiles: [
+        placements[0].normalized,
+        placements[1].normalized,
+        placements[3].normalized,
+        placements[2].normalized,
+      ],
+    },
+    "_normalizeTileData should return sort placements by order in array, leave others in place."
   );
 
   sandbox.restore();

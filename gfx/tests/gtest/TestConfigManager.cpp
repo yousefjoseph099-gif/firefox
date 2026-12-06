@@ -25,6 +25,8 @@ class MockGfxInfo final : public nsIGfxInfo {
   int32_t mStatusWrDComp = nsIGfxInfo::FEATURE_STATUS_OK;
   int32_t mStatusGLNorm16Textures = nsIGfxInfo::FEATURE_STATUS_OK;
   int32_t mStatusMetalAngle = nsIGfxInfo::FEATURE_STATUS_OK;
+  int32_t mStatusGlAngle = nsIGfxInfo::FEATURE_STATUS_OK;
+  int32_t mStatusVulkanAngle = nsIGfxInfo::FEATURE_STATUS_OK;
   Maybe<bool> mHasBattery = Some(false);
   const char* mVendorId = "0x10de";
   const char* mDeviceId = "";
@@ -62,6 +64,12 @@ class MockGfxInfo final : public nsIGfxInfo {
       case nsIGfxInfo::FEATURE_WEBRENDER_ANGLE_METAL:
         *_retval = mStatusMetalAngle;
         break;
+      case nsIGfxInfo::FEATURE_WEBRENDER_ANGLE_GL:
+        *_retval = mStatusGlAngle;
+        break;
+      case nsIGfxInfo::FEATURE_WEBRENDER_ANGLE_VULKAN:
+        *_retval = mStatusVulkanAngle;
+        break;
       default:
         return NS_ERROR_NOT_IMPLEMENTED;
     }
@@ -93,11 +101,6 @@ class MockGfxInfo final : public nsIGfxInfo {
   }
 
   NS_IMETHOD GetTextScaleFactor(float* aTextScaleFactor) override {
-    return NS_ERROR_NOT_IMPLEMENTED;
-  }
-
-  NS_IMETHODIMP GetEmbeddedInFirefoxReality(
-      bool* aEmbeddedInFirefoxReality) override {
     return NS_ERROR_NOT_IMPLEMENTED;
   }
 
@@ -289,8 +292,10 @@ class GfxConfigManager : public ::testing::Test, public gfxConfigManager {
 
     mFeatureD3D11HwAngle = &mFeatures.mD3D11HwAngle;
     mFeatureMetalAngle = &mFeatures.mMetalAngle;
+    mFeatureGlAngle = &mFeatures.mGlAngle;
+    mFeatureVulkanAngle = &mFeatures.mVulkanAngle;
     // Test as if we're on Windows by default.
-    mFeatureWrAngleBackend = mFeatureD3D11HwAngle;
+    mFeatureWrAngleBackends = {mFeatureD3D11HwAngle};
     mFeatureD3D11Compositing = &mFeatures.mD3D11Compositing;
 
     // By default, turn everything on. This effectively assumes we are on
@@ -301,7 +306,10 @@ class GfxConfigManager : public ::testing::Test, public gfxConfigManager {
     mFeatureGPUProcess->EnableByDefault();
 
     mWrCompositorEnabled.emplace(true);
+    // Keep the existing tests on the non-layer compositor configuration.
+    mWrLayerCompositorEnabled = false;
     mWrAngleEnabled.emplace(true);
+    mAngleVulkanEnabled.emplace(true);
     mWrPartialPresent = true;
     mWrShaderCache.emplace(true);
     mWrOptimizedShaders = true;
@@ -311,7 +319,6 @@ class GfxConfigManager : public ::testing::Test, public gfxConfigManager {
     mWrScissoredCacheClearsEnabled = true;
     ++mHwStretchingSupport.mBoth;
     mIsNightly = true;
-    mIsEarlyBetaOrEarlier = true;
   }
 
   void TearDown() override {
@@ -326,6 +333,8 @@ class GfxConfigManager : public ::testing::Test, public gfxConfigManager {
     mFeatures.mHwCompositing.Reset();
     mFeatures.mD3D11HwAngle.Reset();
     mFeatures.mMetalAngle.Reset();
+    mFeatures.mGlAngle.Reset();
+    mFeatures.mVulkanAngle.Reset();
     mFeatures.mD3D11Compositing.Reset();
     mFeatures.mGPUProcess.Reset();
     mFeatures.mGLNorm16Textures.Reset();
@@ -343,6 +352,8 @@ class GfxConfigManager : public ::testing::Test, public gfxConfigManager {
     FeatureState mHwCompositing;
     FeatureState mD3D11HwAngle;
     FeatureState mMetalAngle;
+    FeatureState mGlAngle;
+    FeatureState mVulkanAngle;
     FeatureState mD3D11Compositing;
     FeatureState mGPUProcess;
     FeatureState mGLNorm16Textures;
@@ -372,7 +383,7 @@ TEST_F(GfxConfigManager, WebRenderDefault) {
 }
 
 TEST_F(GfxConfigManager, WebRenderDefaultRelease) {
-  mIsNightly = mIsEarlyBetaOrEarlier = false;
+  mIsNightly = false;
   ConfigureWebRender();
 
   EXPECT_TRUE(mFeatures.mWr.IsEnabled());
@@ -458,6 +469,30 @@ TEST_F(GfxConfigManager, WebRenderScaledResolutionNoHwStretching) {
   EXPECT_TRUE(mFeatures.mGPUProcess.IsEnabled());
   EXPECT_TRUE(mFeatures.mD3D11HwAngle.IsEnabled());
   EXPECT_TRUE(mFeatures.mGLNorm16Textures.IsEnabled());
+}
+
+TEST_F(GfxConfigManager,
+       WebRenderLayerCompositorScaledResolutionNoHwStretching) {
+  mWrLayerCompositorEnabled = true;
+  ++mHwStretchingSupport.mNone;
+  mScaledResolution = true;
+  ConfigureWebRender();
+
+  EXPECT_TRUE(mFeatures.mWr.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWrCompositor.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWrDComp.IsEnabled());
+}
+
+TEST_F(GfxConfigManager, WebRenderLayerCompositorNoHwStretchingDCompDisabled) {
+  mWrLayerCompositorEnabled = true;
+  ++mHwStretchingSupport.mNone;
+  mScaledResolution = true;
+  mWrDCompWinEnabled = false;
+  ConfigureWebRender();
+
+  EXPECT_TRUE(mFeatures.mWr.IsEnabled());
+  EXPECT_FALSE(mFeatures.mWrCompositor.IsEnabled());
+  EXPECT_FALSE(mFeatures.mWrDComp.IsEnabled());
 }
 
 TEST_F(GfxConfigManager, WebRenderEnabledWithDisableHwCompositingNoWr) {
@@ -645,8 +680,37 @@ TEST_F(GfxConfigManager, WebRenderD3D11HwAngleDisabledAndRequired) {
   EXPECT_TRUE(mFeatures.mGLNorm16Textures.IsEnabled());
 }
 
+TEST_F(GfxConfigManager, WebRenderGlAngleEnabled) {
+  mFeatureWrAngleBackends = {mFeatureGlAngle};
+  ConfigureWebRender();
+
+  EXPECT_TRUE(mFeatures.mGlAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWrAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWr.IsEnabled());
+}
+
+TEST_F(GfxConfigManager, WebRenderGlAngleBlocked) {
+  mFeatureWrAngleBackends = {mFeatureGlAngle};
+  mMockGfxInfo->mStatusGlAngle = nsIGfxInfo::FEATURE_BLOCKED_DEVICE;
+  ConfigureWebRender();
+
+  EXPECT_FALSE(mFeatures.mGlAngle.IsEnabled());
+  EXPECT_FALSE(mFeatures.mWrAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWr.IsEnabled());
+}
+
+TEST_F(GfxConfigManager, WebRenderGlAngleDisabledByPref) {
+  mFeatureWrAngleBackends = {mFeatureGlAngle};
+  mWrAngleEnabled = Some(false);
+  ConfigureWebRender();
+
+  EXPECT_TRUE(mFeatures.mGlAngle.IsEnabled());
+  EXPECT_FALSE(mFeatures.mWrAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWr.IsEnabled());
+}
+
 TEST_F(GfxConfigManager, WebRenderMetalAngleBlocked) {
-  mFeatureWrAngleBackend = mFeatureMetalAngle;
+  mFeatureWrAngleBackends = {mFeatureMetalAngle};
   mMockGfxInfo->mStatusMetalAngle = nsIGfxInfo::FEATURE_BLOCKED_DEVICE;
   ConfigureWebRender();
 
@@ -662,6 +726,52 @@ TEST_F(GfxConfigManager, WebRenderMetalAngleBlocked) {
   EXPECT_TRUE(mFeatures.mGPUProcess.IsEnabled());
   EXPECT_FALSE(mFeatures.mMetalAngle.IsEnabled());
   EXPECT_TRUE(mFeatures.mGLNorm16Textures.IsEnabled());
+}
+
+// Ensures ANGLE's Vulkan backend can be disabled by its pref.
+TEST_F(GfxConfigManager, WebRenderVulkanAngleDisabledByPref) {
+  mFeatureWrAngleBackends = {mFeatureVulkanAngle};
+  mAngleVulkanEnabled = Some(false);
+  ConfigureWebRender();
+
+  EXPECT_FALSE(mFeatures.mVulkanAngle.IsEnabled());
+  EXPECT_FALSE(mFeatures.mWrAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWr.IsEnabled());
+}
+
+// Ensure ANGLE remains enabled when some backends are blocked but at least one
+// is still enabled.
+TEST_F(GfxConfigManager, WebRenderAngleBackendsPartiallyBlocked) {
+  mFeatureWrAngleBackends = {mFeatureGlAngle, mFeatureVulkanAngle};
+  mMockGfxInfo->mStatusGlAngle = nsIGfxInfo::FEATURE_BLOCKED_DEVICE;
+  ConfigureWebRender();
+
+  EXPECT_FALSE(mFeatures.mGlAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mVulkanAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWrAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWr.IsEnabled());
+}
+
+// Ensure ANGLE is disabled when all available backends are blocked.
+TEST_F(GfxConfigManager, WebRenderAngleBackendsAllBlocked) {
+  mFeatureWrAngleBackends = {mFeatureGlAngle, mFeatureVulkanAngle};
+  mMockGfxInfo->mStatusGlAngle = nsIGfxInfo::FEATURE_BLOCKED_DEVICE;
+  mMockGfxInfo->mStatusVulkanAngle = nsIGfxInfo::FEATURE_BLOCKED_DEVICE;
+  ConfigureWebRender();
+
+  EXPECT_FALSE(mFeatures.mGlAngle.IsEnabled());
+  EXPECT_FALSE(mFeatures.mVulkanAngle.IsEnabled());
+  EXPECT_FALSE(mFeatures.mWrAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWr.IsEnabled());
+}
+
+// Ensure ANGLE is disabled when there are no available backends.
+TEST_F(GfxConfigManager, WebRenderAngleNoBackends) {
+  mFeatureWrAngleBackends = {};
+  ConfigureWebRender();
+
+  EXPECT_FALSE(mFeatures.mWrAngle.IsEnabled());
+  EXPECT_TRUE(mFeatures.mWr.IsEnabled());
 }
 
 TEST_F(GfxConfigManager, WebRenderGPUProcessDisabled) {
@@ -683,7 +793,7 @@ TEST_F(GfxConfigManager, WebRenderGPUProcessDisabled) {
 }
 
 TEST_F(GfxConfigManager, WebRenderIntelBatteryNoHwStretchingNotNightly) {
-  mIsNightly = mIsEarlyBetaOrEarlier = false;
+  mIsNightly = false;
   ++mHwStretchingSupport.mNone;
   mScaledResolution = true;
   mMockGfxInfo->mHasBattery.ref() = true;
@@ -781,7 +891,7 @@ TEST_F(GfxConfigManager, WebRenderForceSoftwareForceEnabledEnvvar) {
 }
 
 TEST_F(GfxConfigManager, WebRenderSoftwareReleaseWindowsGPUProcessDisabled) {
-  mIsNightly = mIsEarlyBetaOrEarlier = false;
+  mIsNightly = false;
   mMockGfxInfo->mStatusWr = nsIGfxInfo::FEATURE_BLOCKED_DEVICE;
   mFeatures.mGPUProcess.UserDisable("", ""_ns);
   ConfigureWebRender();

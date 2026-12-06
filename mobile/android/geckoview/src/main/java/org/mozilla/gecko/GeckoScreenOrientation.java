@@ -23,6 +23,7 @@ import org.mozilla.gecko.util.ThreadUtils;
  */
 public class GeckoScreenOrientation {
   private static final String LOGTAG = "GeckoScreenOrientation";
+  private static final boolean DEBUG = false;
 
   // Make sure that any change in hal/HalScreenConfiguration.h happens here too.
   public enum ScreenOrientation {
@@ -83,13 +84,21 @@ public class GeckoScreenOrientation {
     update();
   }
 
-  /** Add a listener that will be notified when the screen orientation has changed. */
+  /**
+   * Add a listener that will be notified when the screen orientation has changed.
+   *
+   * @param aListener the listener to add
+   */
   public void addListener(final OrientationChangeListener aListener) {
     ThreadUtils.assertOnUiThread();
     mListeners.add(aListener);
   }
 
-  /** Remove a OrientationChangeListener again. */
+  /**
+   * Remove a OrientationChangeListener again.
+   *
+   * @param aListener the listener to remove
+   */
   public void removeListener(final OrientationChangeListener aListener) {
     ThreadUtils.assertOnUiThread();
     mListeners.remove(aListener);
@@ -148,7 +157,7 @@ public class GeckoScreenOrientation {
       return false;
     }
     mScreenOrientation = screenOrientation;
-    Log.d(LOGTAG, "updating to new orientation " + mScreenOrientation);
+    if (DEBUG) Log.d(LOGTAG, "updating to new orientation " + mScreenOrientation);
     notifyListeners(mScreenOrientation);
     ScreenManagerHelper.refreshScreenInfo();
     return true;

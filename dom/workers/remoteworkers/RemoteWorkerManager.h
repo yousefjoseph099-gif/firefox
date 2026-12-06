@@ -5,7 +5,7 @@
 #ifndef mozilla_dom_RemoteWorkerManager_h
 #define mozilla_dom_RemoteWorkerManager_h
 
-#include "base/process.h"
+#include "mozilla/ProcessType.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/RemoteWorkerTypes.h"
@@ -36,18 +36,18 @@ class RemoteWorkerManager final {
   void UnregisterActor(RemoteWorkerServiceParent* aActor);
 
   void Launch(RemoteWorkerController* aController,
-              const RemoteWorkerData& aData, base::ProcessId aProcessId);
+              const RemoteWorkerData& aData, GeckoChildID aChildID);
 
-  static bool MatchRemoteType(const nsACString& processRemoteType,
-                              const nsACString& workerRemoteType);
+  static bool MatchRemoteType(const RemoteType& processRemoteType,
+                              const RemoteType& workerRemoteType);
 
   /**
    * Get the child process RemoteType where a RemoteWorker should be
    * launched.
    */
-  static Result<nsCString, nsresult> GetRemoteType(
+  static Result<RemoteType, nsresult> GetRemoteType(
       const nsCOMPtr<nsIPrincipal>& aPrincipal, WorkerKind aWorkerKind,
-      const nsACString& aCurrentRemoteType);
+      const RemoteType& aCurrentRemoteType);
 
   static bool HasExtensionPrincipal(const RemoteWorkerData& aData);
 
@@ -61,10 +61,10 @@ class RemoteWorkerManager final {
   };
 
   TargetActorAndKeepAlive SelectTargetActor(const RemoteWorkerData& aData,
-                                            base::ProcessId aProcessId);
+                                            GeckoChildID aChildID);
 
   TargetActorAndKeepAlive SelectTargetActorInternal(
-      const RemoteWorkerData& aData, base::ProcessId aProcessId) const;
+      const RemoteWorkerData& aData, GeckoChildID aChildID) const;
 
   void LaunchInternal(RemoteWorkerController* aController,
                       RemoteWorkerServiceParent* aTargetActor,
@@ -79,8 +79,8 @@ class RemoteWorkerManager final {
   void AsyncCreationFailed(RemoteWorkerController* aController);
 
   // Iterate through all RemoteWorkerServiceParent actors with the given
-  // remoteType, starting from the actor related to a child process with pid
-  // aProcessId if needed and available or from a random index otherwise (as if
+  // remoteType, starting from the actor related to a child process with child
+  // ID aChildID if needed and available or from a random index otherwise (as if
   // iterating through a circular array).
   //
   // aCallback should be a invokable object with a function signature of
@@ -93,8 +93,8 @@ class RemoteWorkerManager final {
   // doesn't need to worry about proxy-releasing the ContentParent if it isn't
   // moved out of the parameter.
   template <typename Callback>
-  void ForEachActor(Callback&& aCallback, const nsACString& aRemoteType,
-                    Maybe<base::ProcessId> aProcessId = Nothing()) const;
+  void ForEachActor(Callback&& aCallback, const RemoteType& aRemoteType,
+                    Maybe<GeckoChildID> aChildID = Nothing()) const;
 
   // The list of existing RemoteWorkerServiceParent actors for child processes.
   // Raw pointers because RemoteWorkerServiceParent actors unregister themselves

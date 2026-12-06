@@ -7,7 +7,7 @@ use api::units::*;
 use euclid::{Point2D, Rect, Box2D, Size2D, SideOffsets2D};
 use euclid::{Transform2D, Transform3D, Vector2D};
 use plane_split::{Clipper, Polygon};
-use std::{i32, f32, fmt, ptr};
+use std::{fmt, ptr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::mem::replace;
@@ -315,12 +315,7 @@ impl<Src, Dst> MatrixHelpers<Src, Dst> for Transform3D<f32, Src, Dst> {
      *  a  b  0  1
      */
     fn is_2d_scale_translation(&self) -> bool {
-        (self.m33 - 1.0).abs() < NEARLY_ZERO &&
-            (self.m44 - 1.0).abs() < NEARLY_ZERO &&
-            self.m12.abs() < NEARLY_ZERO && self.m13.abs() < NEARLY_ZERO && self.m14.abs() < NEARLY_ZERO &&
-            self.m21.abs() < NEARLY_ZERO && self.m23.abs() < NEARLY_ZERO && self.m24.abs() < NEARLY_ZERO &&
-            self.m31.abs() < NEARLY_ZERO && self.m32.abs() < NEARLY_ZERO && self.m34.abs() < NEARLY_ZERO &&
-            self.m43.abs() < NEARLY_ZERO
+        api::is_2d_scale_translation(self)
     }
 
     fn as_grid_aligned_rotation(&self) -> Option<(ScaleOffset, bool)> {
@@ -550,9 +545,6 @@ pub mod test {
     use euclid::default::{Box2D, Point2D, Size2D, Transform3D};
     use euclid::{Angle, approxeq::ApproxEq};
     use std::f32::consts::PI;
-    use crate::clip::{is_left_of_line, polygon_contains_point};
-    use crate::prim_store::PolygonKey;
-    use api::FillRule;
 
     #[test]
     fn is_2d_on_z_plane() {
@@ -689,6 +681,50 @@ pub mod test {
         validate_convert(&xref);
     }
 
+    #[test]
+    fn scale_offset_small_scale_rotation() {
+        // A skewed transform under a very small scale, as found in Google
+        // Slides documents that use EMUs as the unit of their content.
+        let skew = LayoutTransform::new(
+            1.6586037, -0.33344102, 0.0, 0.0,
+            0.25011343, 1.2441154, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            267258.0, 6441.637, 0.0, 1.0,
+        );
+        let xref = skew.then_scale(0.00041010499, 0.00041010499, 1.0);
+        assert!(ScaleOffset::from_transform(&xref).is_none());
+        assert!(!xref.is_2d_scale_translation());
+
+        let xref = LayoutTransform::rotation(0.0, 0.0, 1.0, euclid::Angle::degrees(1.0))
+            .then_scale(0.001, 0.001, 1.0);
+        assert!(ScaleOffset::from_transform(&xref).is_none());
+
+        let xref = LayoutTransform::scale(0.001, 0.002, 1.0)
+            .then_translate(vec3(50.0, 240.0, 0.0));
+        validate_convert(&xref);
+        assert!(xref.is_2d_scale_translation());
+
+        let xref = LayoutTransform::scale(0.0, 1.0, 1.0);
+        assert!(ScaleOffset::from_transform(&xref).is_some());
+    }
+
+    #[test]
+    fn scale_offset_small_scale_perspective() {
+        let mut xref = LayoutTransform::scale(0.0004, 0.0004, 1.0);
+        xref.m14 = 0.00001;
+        assert!(ScaleOffset::from_transform(&xref).is_none());
+        assert!(!xref.is_2d_scale_translation());
+
+        let mut xref = LayoutTransform::scale(0.0004, 0.0004, 1.0);
+        xref.m24 = 0.00001;
+        assert!(ScaleOffset::from_transform(&xref).is_none());
+        assert!(!xref.is_2d_scale_translation());
+
+        let mut xref = LayoutTransform::scale(1.0, 1.0, 1.0);
+        xref.m14 = 0.00001;
+        assert!(ScaleOffset::from_transform(&xref).is_some());
+    }
+
     fn validate_inverse(xref: &LayoutTransform) {
         let s0 = ScaleOffset::from_transform(xref).unwrap();
         let s1 = s0.inverse().pre_transform(&s0);
@@ -746,83 +782,6 @@ pub mod test {
         let s1 = ScaleOffset::new(1.0, 0.0, 10.0, 20.0);
         let i1 = s1.inverse();
         assert_eq!(i1, ScaleOffset::new(0.0, 0.0, 0.0, 0.0));
-    }
-
-    #[test]
-    fn polygon_clip_is_left_of_point() {
-        // Define points of a line through (1, -3) and (-2, 6) to test against.
-        // If the triplet consisting of these two points and the test point
-        // form a counter-clockwise triangle, then the test point is on the
-        // left. The easiest way to visualize this is with an "ascending"
-        // line from low-Y to high-Y.
-        let p0_x = 1.0;
-        let p0_y = -3.0;
-        let p1_x = -2.0;
-        let p1_y = 6.0;
-
-        // Test some points to the left of the line.
-        assert!(is_left_of_line(-9.0, 0.0, p0_x, p0_y, p1_x, p1_y) > 0.0);
-        assert!(is_left_of_line(-1.0, 1.0, p0_x, p0_y, p1_x, p1_y) > 0.0);
-        assert!(is_left_of_line(1.0, -4.0, p0_x, p0_y, p1_x, p1_y) > 0.0);
-
-        // Test some points on the line.
-        assert!(is_left_of_line(-3.0, 9.0, p0_x, p0_y, p1_x, p1_y) == 0.0);
-        assert!(is_left_of_line(0.0, 0.0, p0_x, p0_y, p1_x, p1_y) == 0.0);
-        assert!(is_left_of_line(100.0, -300.0, p0_x, p0_y, p1_x, p1_y) == 0.0);
-
-        // Test some points to the right of the line.
-        assert!(is_left_of_line(0.0, 1.0, p0_x, p0_y, p1_x, p1_y) < 0.0);
-        assert!(is_left_of_line(-4.0, 13.0, p0_x, p0_y, p1_x, p1_y) < 0.0);
-        assert!(is_left_of_line(5.0, -12.0, p0_x, p0_y, p1_x, p1_y) < 0.0);
-    }
-
-    #[test]
-    fn polygon_clip_contains_point() {
-        // We define the points of a self-overlapping polygon, which we will
-        // use to create polygons with different windings and fill rules.
-        let p0 = LayoutPoint::new(4.0, 4.0);
-        let p1 = LayoutPoint::new(6.0, 4.0);
-        let p2 = LayoutPoint::new(4.0, 7.0);
-        let p3 = LayoutPoint::new(2.0, 1.0);
-        let p4 = LayoutPoint::new(8.0, 1.0);
-        let p5 = LayoutPoint::new(6.0, 7.0);
-
-        let poly_clockwise_nonzero = PolygonKey::new(
-            &[p5, p4, p3, p2, p1, p0].to_vec(), FillRule::Nonzero
-        );
-        let poly_clockwise_evenodd = PolygonKey::new(
-            &[p5, p4, p3, p2, p1, p0].to_vec(), FillRule::Evenodd
-        );
-        let poly_counter_clockwise_nonzero = PolygonKey::new(
-            &[p0, p1, p2, p3, p4, p5].to_vec(), FillRule::Nonzero
-        );
-        let poly_counter_clockwise_evenodd = PolygonKey::new(
-            &[p0, p1, p2, p3, p4, p5].to_vec(), FillRule::Evenodd
-        );
-
-        // We define a rect that provides a bounding clip area of
-        // the polygon.
-        let rect = LayoutRect::from_size(LayoutSize::new(10.0, 10.0));
-
-        // And we'll test three points of interest.
-        let p_inside_once = LayoutPoint::new(5.0, 3.0);
-        let p_inside_twice = LayoutPoint::new(5.0, 5.0);
-        let p_outside = LayoutPoint::new(9.0, 9.0);
-
-        // We should get the same results for both clockwise and
-        // counter-clockwise polygons.
-        // For nonzero polygons, the inside twice point is considered inside.
-        for poly_nonzero in vec![poly_clockwise_nonzero, poly_counter_clockwise_nonzero].iter() {
-            assert_eq!(polygon_contains_point(&p_inside_once, &rect, &poly_nonzero), true);
-            assert_eq!(polygon_contains_point(&p_inside_twice, &rect, &poly_nonzero), true);
-            assert_eq!(polygon_contains_point(&p_outside, &rect, &poly_nonzero), false);
-        }
-        // For evenodd polygons, the inside twice point is considered outside.
-        for poly_evenodd in vec![poly_clockwise_evenodd, poly_counter_clockwise_evenodd].iter() {
-            assert_eq!(polygon_contains_point(&p_inside_once, &rect, &poly_evenodd), true);
-            assert_eq!(polygon_contains_point(&p_inside_twice, &rect, &poly_evenodd), false);
-            assert_eq!(polygon_contains_point(&p_outside, &rect, &poly_evenodd), false);
-        }
     }
 
     // Ensures that mapping or unmapping an input rect with negative size returns a rect

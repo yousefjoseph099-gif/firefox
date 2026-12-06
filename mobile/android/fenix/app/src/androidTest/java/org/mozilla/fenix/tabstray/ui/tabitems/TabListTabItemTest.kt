@@ -1,15 +1,26 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 package org.mozilla.fenix.tabstray.ui.tabitems
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import mozilla.components.compose.draggable.ItemInteractionState
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mozilla.fenix.tabstray.TabsTrayTestTag
-import org.mozilla.fenix.tabstray.browser.compose.TabItemInteractionState
 import org.mozilla.fenix.tabstray.data.createTab
+import org.mozilla.fenix.tabstray.telemetry.OnTabClose
+import org.mozilla.fenix.tabstray.telemetry.TabCloseType
 
 /**
  * Note - this test runs in the androidTest directory due to difficulties handling the Bitmaps coming from
@@ -22,7 +33,7 @@ class TabListTabItemTest {
     @Test
     fun verifyDraggedItemScale() {
         composeTestRule.setContent {
-            ComposableUnderTest(interactionState = TabItemInteractionState(isDragged = true))
+            ComposableUnderTest(interactionState = ItemInteractionState(isDragged = true))
         }
         composeTestRule.waitUntil("Dragged item is scaled at 75%") {
             composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_ROOT).fetchSemanticsNode().config[ScaleKey] == 0.75f
@@ -32,7 +43,7 @@ class TabListTabItemTest {
     @Test
     fun verifyUndraggedItemScale() {
         composeTestRule.setContent {
-            ComposableUnderTest(interactionState = TabItemInteractionState(isDragged = false))
+            ComposableUnderTest(interactionState = ItemInteractionState(isDragged = false))
         }
         composeTestRule.waitUntil("Undragged item is scaled at 100%") {
             composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_ROOT).fetchSemanticsNode().config[ScaleKey] == 1f
@@ -42,7 +53,7 @@ class TabListTabItemTest {
     @Test
     fun verifyDraggedItemAlpha() {
         composeTestRule.setContent {
-            ComposableUnderTest(interactionState = TabItemInteractionState(isDragged = true))
+            ComposableUnderTest(interactionState = ItemInteractionState(isDragged = true))
         }
         composeTestRule.waitUntil("Dragged item opacity is 70%") {
             composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_ROOT).fetchSemanticsNode().config[AlphaKey] == 0.7f
@@ -52,7 +63,7 @@ class TabListTabItemTest {
     @Test
     fun verifyUndraggedItemAlpha() {
         composeTestRule.setContent {
-            ComposableUnderTest(interactionState = TabItemInteractionState(isDragged = false))
+            ComposableUnderTest(interactionState = ItemInteractionState(isDragged = false))
         }
         composeTestRule.waitUntil("Undragged item opacity is 100%") {
             composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_ROOT).fetchSemanticsNode().config[AlphaKey] == 1f
@@ -62,7 +73,7 @@ class TabListTabItemTest {
     @Test
     fun verifyHeldUndraggedItemAlpha() {
         composeTestRule.setContent {
-            ComposableUnderTest(interactionState = TabItemInteractionState(isDragged = false, isHeld = true))
+            ComposableUnderTest(interactionState = ItemInteractionState(isDragged = false, isHeld = true))
         }
         composeTestRule.waitUntil("Held item opacity is 100%") {
             composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_ROOT).fetchSemanticsNode().config[AlphaKey] == 1f
@@ -72,7 +83,7 @@ class TabListTabItemTest {
     @Test
     fun verifyHeldUndraggedItemScale() {
         composeTestRule.setContent {
-            ComposableUnderTest(interactionState = TabItemInteractionState(isDragged = false, isHeld = true))
+            ComposableUnderTest(interactionState = ItemInteractionState(isDragged = false, isHeld = true))
         }
         composeTestRule.waitUntil("Held item scale is 100%") {
             composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_ROOT).fetchSemanticsNode().config[ScaleKey] == 1f
@@ -82,7 +93,7 @@ class TabListTabItemTest {
     @Test
     fun verifyHeldDraggedItemAlpha() {
         composeTestRule.setContent {
-            ComposableUnderTest(interactionState = TabItemInteractionState(isDragged = true, isHeld = true))
+            ComposableUnderTest(interactionState = ItemInteractionState(isDragged = true, isHeld = true))
         }
         composeTestRule.waitUntil("Held item opacity is 100%") {
             composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_ROOT).fetchSemanticsNode().config[AlphaKey] == 1f
@@ -92,22 +103,72 @@ class TabListTabItemTest {
     @Test
     fun verifyHeldDraggedItemScale() {
         composeTestRule.setContent {
-            ComposableUnderTest(interactionState = TabItemInteractionState(isDragged = true, isHeld = true))
+            ComposableUnderTest(interactionState = ItemInteractionState(isDragged = true, isHeld = true))
         }
         composeTestRule.waitUntil("Held item scale is 100%") {
             composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_ROOT).fetchSemanticsNode().config[ScaleKey] == 1f
         }
     }
 
+    @Test
+    fun verifyMediaIndicatorVisible() {
+        composeTestRule.setContent {
+            ComposableUnderTest(isMediaActive = true)
+        }
+        composeTestRule
+            .onNodeWithTag(
+                TabsTrayTestTag.TAB_ITEM_MEDIA_INDICATOR,
+                useUnmergedTree = true,
+            )
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun verifyMediaIndicatorNotVisible() {
+        composeTestRule.setContent {
+            ComposableUnderTest(isMediaActive = false)
+        }
+        composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_MEDIA_INDICATOR).assertDoesNotExist()
+    }
+
+    @Test
+    fun verifyTappingCloseButtonPassesTapCloseType() {
+        var closeType: TabCloseType? = null
+        composeTestRule.setContent {
+            ComposableUnderTest(onTabClose = { _, type -> closeType = type })
+        }
+
+        composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_CLOSE).performClick()
+
+        composeTestRule.runOnIdle { assertEquals(TabCloseType.TAP, closeType) }
+    }
+
+    @Test
+    fun verifySwipingItemPassesSwipeCloseType() {
+        var closeType: TabCloseType? = null
+        composeTestRule.setContent {
+            ComposableUnderTest(swipingEnabled = true, onTabClose = { _, type -> closeType = type })
+        }
+
+        composeTestRule.onNodeWithTag(TabsTrayTestTag.TAB_ITEM_ROOT).performTouchInput { swipeLeft() }
+
+        composeTestRule.runOnIdle { assertEquals(TabCloseType.SWIPE, closeType) }
+    }
+
     @Composable
-    private fun ComposableUnderTest(interactionState: TabItemInteractionState = TabItemInteractionState()) {
+    private fun ComposableUnderTest(
+        interactionState: ItemInteractionState = ItemInteractionState(),
+        isMediaActive: Boolean = false,
+        swipingEnabled: Boolean = false,
+        onTabClose: OnTabClose = { _, _ -> },
+    ) {
         TabListTabItem(
-            tab = createTab(url = "mozilla.org"),
-            onCloseClick = { _ -> },
+            tab = createTab(url = "mozilla.org", isMediaActive = isMediaActive),
+            onTabClose = onTabClose,
             onClick = { _ -> },
             onLongClick = { _ -> },
             interactionState = interactionState,
-            swipingEnabled = false,
+            swipingEnabled = swipingEnabled,
         )
     }
 }

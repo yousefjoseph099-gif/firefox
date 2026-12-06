@@ -66,15 +66,14 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
         update_settings = None
     extra_files = []
     if update_settings:
-        extra_files.append(
-            (update_settings, "Frameworks/UpdateSettings.framework/UpdateSettings")
-        )
-    extra_files.append(
-        (
-            "macos-frameworks/UpdateSettings/Info.plist",
-            "Frameworks/UpdateSettings.framework/Resources/Info.plist",
-        )
-    )
+        extra_files.append((
+            update_settings,
+            "Frameworks/UpdateSettings.framework/UpdateSettings",
+        ))
+    extra_files.append((
+        "macos-frameworks/UpdateSettings/Info.plist",
+        "Frameworks/UpdateSettings.framework/Resources/Info.plist",
+    ))
     MacOSBundle(
         f"!/{FINAL_TARGET}/updater.app",
         skeleton="macbuild/Contents",
@@ -91,6 +90,13 @@ GENERATED_FILES += [
     "secondaryCert.h",
     "xpcshellCert.h",
 ]
+
+if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+    GENERATED_FILES += ["UpdaterCodeSigningRequirements.h"]
+    code_signing_reqs = GENERATED_FILES["UpdaterCodeSigningRequirements.h"]
+    code_signing_reqs.script = "gen_code_signing_requirements_header.py:create_header"
+    code_signing_reqs.force = True
+    EXPORTS += ["!UpdaterCodeSigningRequirements.h"]
 
 primary_cert = GENERATED_FILES["primaryCert.h"]
 secondary_cert = GENERATED_FILES["secondaryCert.h"]
@@ -140,3 +146,15 @@ else:
 
 if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
     FINAL_TARGET_FILES.icons += ["updater.png"]
+
+SOURCE_HEADERS += [
+    "archivereader.h",
+    "crctable.h",
+    "progressui.h",
+    "resource.h",
+]
+
+if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+    SOURCE_HEADERS += [
+        "UpdaterHelperProtocol.h",
+    ]

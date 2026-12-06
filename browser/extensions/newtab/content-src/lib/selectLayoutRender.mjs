@@ -2,6 +2,83 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import {
+  isSpaceOverridden,
+  resolveFirstSlotWidgetsBySection,
+  selectWidgetsRowAd,
+  SPACE_IDS,
+} from "resource://newtab/common/PageLayoutVariants.mjs";
+
+/**
+ * A copy of the layout rows holding only the named sections. Components with no
+ * sections left, and rows left with no components, are dropped so the caller can
+ * tell an empty feed from a full one by the row count alone.
+ *
+ * @param {Array} layoutRender - rows from selectLayoutRender
+ * @param {string[]} sectionKeys - sectionKeys to keep
+ * @returns {Array}
+ */
+export function keepOnlySections(layoutRender, sectionKeys) {
+  const keep = new Set(sectionKeys);
+  return layoutRender.reduce((rows, row) => {
+    const components = (row.components ?? []).reduce((kept, component) => {
+      const sections = component?.data?.sections;
+      if (!sections) {
+        kept.push(component);
+        return kept;
+      }
+      const filtered = sections.filter(section => keep.has(section.sectionKey));
+      if (filtered.length) {
+        kept.push({
+          ...component,
+          data: { ...component.data, sections: filtered },
+        });
+      }
+      return kept;
+    }, []);
+    if (components.length) {
+      rows.push({ ...row, components });
+    }
+    return rows;
+  }, []);
+}
+
+const EDITORS_PICKS_SECTION_KEY = "editors-picks-2";
+
+/**
+ * Swap the Editors' Pick story into a fixed tile of a section's data, after ads
+ * are placed. Merino puts the pick at received_rank 1. Swapping, rather than
+ * moving, leaves ads and their ad-eligible flags in their slots.
+ *
+ * @param {Array} data - section data with ads already placed
+ * @param {number} position - index of the tile to pin the pick to
+ * @returns {Array}
+ */
+export function pinEditorsPick(data, position) {
+  const index = data.findIndex(
+    rec =>
+      rec.received_rank === 1 &&
+      rec.source_section_id === EDITORS_PICKS_SECTION_KEY
+  );
+  const target = data[position];
+  if (index === -1 || !target || target.flight_id) {
+    return data;
+  }
+  const result = [...data];
+  result[position] = {
+    ...data[index],
+    is_editors_pick: true,
+    is_ad_eligible_position: target.is_ad_eligible_position,
+  };
+  if (index !== position) {
+    result[index] = {
+      ...target,
+      is_ad_eligible_position: data[index].is_ad_eligible_position,
+    };
+  }
+  return result;
+}
+
 export const selectLayoutRender = ({ state = {}, prefs = {} }) => {
   const { layout, feeds, spocs } = state;
   let spocIndexPlacementMap = {};
@@ -81,7 +158,9 @@ export const selectLayoutRender = ({ state = {}, prefs = {} }) => {
 
   // Filter sections is Recommended Stories are turned off
   const pocketEnabled =
-    prefs["feeds.section.topstories"] && prefs["feeds.system.topstories"];
+    (prefs["feeds.section.topstories"] ||
+      isSpaceOverridden(SPACE_IDS.STORIES, prefs)) &&
+    prefs["feeds.system.topstories"];
   if (!pocketEnabled) {
     filterArray.push(
       // Bug 1980459 - Do not remove Widgets if DS is disabled
@@ -136,6 +215,11 @@ export const selectLayoutRender = ({ state = {}, prefs = {} }) => {
     return { ...component, data };
   };
 
+  // Ads can only fill a position when both the user and Mozilla have sponsored
+  // content enabled, matching DiscoveryStreamFeed.showSponsoredStories.
+  const showSponsoredStories =
+    prefs.showSponsored && prefs["system.showSponsored"];
+
   // TODO update devtools to show placements
   const handleSpocs = (data = [], spocsPositions, spocsPlacement) => {
     let result = [...data];
@@ -150,8 +234,13 @@ export const selectLayoutRender = ({ state = {}, prefs = {} }) => {
         // Since banner-type ads are placed by row and don't use the normal spoc position,
         // dont combine with content
         const excludedSpocs = ["billboard", "leaderboard"];
+        // @experiment(remove) { bug 2069496 }
+        // The widgets row takes one ad off the top, so every story ad shifts
+        // up a position. It is the same object the row renders, so drop that
+        // one item and leave any other ad sharing its url in place.
+        const rowAd = selectWidgetsRowAd(prefs, spocs);
         const filteredSpocs = spocsData?.items?.filter(
-          item => !excludedSpocs.includes(item.format)
+          item => !excludedSpocs.includes(item.format) && item !== rowAd
         );
         result = fillSpocPositionsForPlacement(
           result,
@@ -159,6 +248,16 @@ export const selectLayoutRender = ({ state = {}, prefs = {} }) => {
           filteredSpocs,
           placementName
         );
+      }
+
+      // These positions are ad-eligible even when no ad was available to fill
+      // them, so flag whichever card ended up in each one for telemetry.
+      if (showSponsoredStories) {
+        for (const { index } of spocsPositions) {
+          if (result[index]) {
+            result[index] = { ...result[index], is_ad_eligible_position: true };
+          }
+        }
       }
     }
     return result;
@@ -237,34 +336,76 @@ export const selectLayoutRender = ({ state = {}, prefs = {} }) => {
     const spocsPlacement = component?.placement;
 
     const sectionsEnabled = prefs["discoverystream.sections.enabled"];
+    const sections = sectionsEnabled
+      ? handleSections(data.sections, data.recommendations)
+      : [];
+    // @experiment(remove-conditional) { bug 2078816 }
+    // Keep for spaces-thematic-v1.
+    const firstSlotWidgets = resolveFirstSlotWidgetsBySection(
+      prefs,
+      sections.map(section => section.sectionKey)
+    );
+    const editorsPickEnabled =
+      prefs.trainhopConfig?.editorsPick?.enabled ??
+      prefs["discoverystream.editorsPick.enabled"];
+    const editorsPickPosition =
+      prefs.trainhopConfig?.editorsPick?.position ??
+      prefs["discoverystream.editorsPick.position"];
     data = {
       ...data,
       ...(sectionsEnabled
         ? {
-            sections: handleSections(data.sections, data.recommendations).map(
-              section => {
-                const sectionsSpocsPositions = [];
-                const smallestBreakpointLayout =
-                  section.layout.responsiveLayouts
-                    // Initial position for spocs is going to be for the smallest breakpoint.
-                    // We can then move it from there via breakpoints.
-                    .find(item => item.columnCount === 1);
+            sections: sections.map(section => {
+              // Before the ads, so their indexes count the widget and they
+              // still land on their tiles.
+              const firstSlotWidget = firstSlotWidgets[section.sectionKey];
+              const sectionData = firstSlotWidget
+                ? [
+                    { type: "widget", widgetId: firstSlotWidget },
+                    ...section.data,
+                  ]
+                : section.data;
+              const sectionsSpocsPositions = [];
+              const smallestBreakpointLayout = section.layout.responsiveLayouts
+                // Initial position for spocs is going to be for the smallest breakpoint.
+                // We can then move it from there via breakpoints.
+                .find(item => item.columnCount === 1);
 
-                smallestBreakpointLayout.tiles.forEach(tile => {
-                  if (tile.hasAd && section.allowAds !== false) {
-                    sectionsSpocsPositions.push({ index: tile.position });
-                  }
-                });
-                return {
-                  ...section,
-                  data: handleSpocs(
-                    section.data,
-                    sectionsSpocsPositions,
-                    spocsPlacement
-                  ),
-                };
-              }
-            ),
+              // A carousel fills one tile with several recommendations, so each
+              // tile after it reads from an index offset by the number of slides.
+              const carouselTile = smallestBreakpointLayout.tiles.find(
+                tile => tile.carousel
+              );
+              const carouselSlideCount =
+                prefs.trainhopConfig?.carousel?.slideCount ??
+                prefs["discoverystream.carousel.slideCount"];
+              // The carousel's own tile accounts for one of those slides.
+              const carouselExtra = carouselTile ? carouselSlideCount - 1 : 0;
+
+              smallestBreakpointLayout.tiles.forEach(tile => {
+                if (tile.hasAd && section.allowAds !== false) {
+                  const isAfterCarousel =
+                    carouselTile && tile.position > carouselTile.position;
+                  sectionsSpocsPositions.push({
+                    index:
+                      tile.position + (isAfterCarousel ? carouselExtra : 0),
+                  });
+                }
+              });
+              const dataWithSpocs = handleSpocs(
+                sectionData,
+                sectionsSpocsPositions,
+                spocsPlacement
+              );
+              return {
+                ...section,
+                data:
+                  editorsPickEnabled &&
+                  section.sectionKey === "top_stories_section"
+                    ? pinEditorsPick(dataWithSpocs, editorsPickPosition)
+                    : dataWithSpocs,
+              };
+            }),
             // We don't fill spocs in recs if sections are enabled,
             // because recs are not going to be seen.
             recommendations: data.recommendations,

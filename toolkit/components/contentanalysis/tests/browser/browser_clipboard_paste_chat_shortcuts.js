@@ -49,7 +49,7 @@ function assertContentAnalysisRequest(
   );
   is(
     request.operationTypeForDisplay,
-    Ci.nsIContentAnalysisRequest.eClipboard,
+    Ci.nsIContentAnalysisRequest.ePasteClipboard,
     "request has correct operationTypeForDisplay"
   );
   is(request.filePath, null, "request filePath should match");
@@ -72,6 +72,7 @@ function assertContentAnalysisRequest(
 add_task(async function testClipboardPasteIntoChatShortcut() {
   await SpecialPowers.pushPrefEnv({
     set: [
+      ["browser.highlightToSearch.featureGate", false],
       ["browser.ml.chat.shortcuts", true],
       ["browser.ml.chat.shortcuts.custom", true],
       ["browser.ml.chat.provider", CHAT_PROVIDER_URL],
@@ -89,8 +90,10 @@ add_task(async function testClipboardPasteIntoChatShortcut() {
     });
     goDoCommand("cmd_selectAll");
     await selectPromise;
-    BrowserTestUtils.synthesizeMouseAtCenter(
+    BrowserTestUtils.synthesizeMouse(
       browser,
+      60,
+      10,
       { type: "mouseup" },
       browser
     );

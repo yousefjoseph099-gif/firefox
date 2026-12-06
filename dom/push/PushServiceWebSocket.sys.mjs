@@ -2,24 +2,28 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { PushDB } from "resource://gre/modules/PushDB.sys.mjs";
-import { PushRecord } from "resource://gre/modules/PushRecord.sys.mjs";
-import { PushCrypto } from "resource://gre/modules/PushCrypto.sys.mjs";
+import { PushDB } from "moz-src:///dom/push/PushDB.sys.mjs";
+import { PushRecord } from "moz-src:///dom/push/PushRecord.sys.mjs";
+import { PushCrypto } from "moz-src:///dom/push/PushCrypto.sys.mjs";
 
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   ObjectUtils: "resource://gre/modules/ObjectUtils.sys.mjs",
-  pushBroadcastService: "resource://gre/modules/PushBroadcastService.sys.mjs",
+  pushBroadcastService: "moz-src:///dom/push/PushBroadcastService.sys.mjs",
 });
 
 const kPUSHWSDB_DB_NAME = "pushapi";
-const kPUSHWSDB_DB_VERSION = 5; // Change this if the IndexedDB format changes
+const kPUSHWSDB_DB_VERSION = 6; // Change this if the IndexedDB format changes
 const kPUSHWSDB_STORE_NAME = "pushapi";
 
 // WebSocket close code sent by the server to indicate that the client should
 // not automatically reconnect.
 const kBACKOFF_WS_STATUS_CODE = 4774;
+
+// Notified once the connection is ready to receive push messages. Not part of
+// `nsIPushService`.
+export const OBSERVER_TOPIC_PUSH_SERVICE_READY = "push-service-ready";
 
 // Maps ack statuses, unsubscribe reasons, and delivery error reasons to codes
 // included in request payloads.
@@ -54,7 +58,7 @@ const prefs = Services.prefs.getBranch("dom.push.");
 ChromeUtils.defineLazyGetter(lazy, "console", () => {
   return console.createInstance({
     maxLogLevelPref: "dom.push.loglevel",
-    prefix: "PushServiceWebSocket",
+    logModule: "PushServiceWebSocket",
   });
 });
 
@@ -603,6 +607,7 @@ export var PushServiceWebSocket = {
       this._UAID = reply.uaid;
       this._currentState = STATE_READY;
       prefs.addObserver("userAgentID", this);
+      Services.obs.notifyObservers(null, OBSERVER_TOPIC_PUSH_SERVICE_READY);
 
       // Handle broadcasts received in response to the "hello" message.
       if (!lazy.ObjectUtils.isEmpty(reply.broadcasts)) {
@@ -786,6 +791,11 @@ export var PushServiceWebSocket = {
    */
   _handleNotificationReply(reply) {
     lazy.console.debug("handleNotificationReply()");
+    // Not acked on purpose, so the server sends it again next time
+    if (this._mainPushService.ignoresNewMessages) {
+      lazy.console.debug("handleNotificationReply: Ignoring new message");
+      return;
+    }
     if (this._dataEnabled) {
       this._handleDataUpdate(reply);
       return;

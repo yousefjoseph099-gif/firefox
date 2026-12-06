@@ -549,7 +549,9 @@ static bool CreateExtraBindingInfoVector(
     bool isShadowed = false;
 
     id = unwrappedBindingKeys[i];
-    cx->recordRefToId(id);
+    if (!cx->wrapOrRecordRefToId(&id)) {
+      return false;
+    }
 
     bool found;
     if (!HasProperty(cx, cx->global(), id, &found)) {
@@ -594,7 +596,9 @@ static WithEnvironmentObject* CreateExtraBindingsEnvironment(
     }
 
     id = unwrappedBindingKeys[i];
-    cx->recordRefToId(id);
+    if (!cx->wrapOrRecordRefToId(&id)) {
+      return nullptr;
+    }
     JS::Rooted<JS::Value> val(cx, unwrappedBindingValues[i]);
     if (!cx->compartment()->wrap(cx, &val) ||
         !NativeDefineDataProperty(cx, extraBindingsObj, id, val, 0)) {
@@ -672,11 +676,25 @@ JSScript* frontend::CompileGlobalScript(
                                  NoExtraBindings);
 }
 
+static bool IsEvalScriptReusable(const CompilationState& compilationState) {
+  // JSOp::CallSiteObj is used for tagged template literals. The strings array
+  // passed to the tag function is required to be the same object every time a
+  // literal is evaluated, so it is stored per-Script. If we cached an eval
+  // script with a JSOp::CallSiteObj (including in inner functions) then object
+  // identity would be the same across separate evals, which violates the spec.
+  for (const ScriptStencilExtra& extra : compilationState.scriptExtra) {
+    if (extra.hasCallSiteObj()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 template <typename Unit>
 static JSScript* CompileEvalScriptImpl(
     JSContext* cx, const JS::ReadOnlyCompileOptions& options,
     SourceText<Unit>& srcBuf, JS::Handle<js::Scope*> enclosingScope,
-    JS::Handle<JSObject*> enclosingEnv) {
+    JS::Handle<JSObject*> enclosingEnv, bool* isReusable) {
   JS::Rooted<JSScript*> script(cx);
   {
     AutoReportFrontendContext fc(cx);
@@ -705,6 +723,10 @@ static JSScript* CompileEvalScriptImpl(
       return nullptr;
     }
 
+    if (isReusable) {
+      *isReusable = IsEvalScriptReusable(compiler.compilationState());
+    }
+
     Rooted<CompilationGCOutput> gcOutput(cx);
     {
       BorrowingCompilationStencil borrowingStencil(compiler.stencil());
@@ -724,9 +746,10 @@ JSScript* frontend::CompileEvalScript(JSContext* cx,
                                       const JS::ReadOnlyCompileOptions& options,
                                       JS::SourceText<char16_t>& srcBuf,
                                       JS::Handle<js::Scope*> enclosingScope,
-                                      JS::Handle<JSObject*> enclosingEnv) {
+                                      JS::Handle<JSObject*> enclosingEnv,
+                                      bool* isReusable) {
   return CompileEvalScriptImpl(cx, options, srcBuf, enclosingScope,
-                               enclosingEnv);
+                               enclosingEnv, isReusable);
 }
 
 template <typename Unit>
@@ -1504,6 +1527,7 @@ static bool DelazifyCanonicalScriptedFunctionImpl(
       .setSelfHostingMode(false)
       .setEagerDelazificationStrategy(lazy->delazificationMode())
       .setEagerBaselineStrategy(JS::EagerBaselineOption::None);
+  options.allowHTMLComments = !lazy->hasModuleGoal();
 
   Rooted<CompilationInput> input(cx, CompilationInput(options));
   input.get().initFromLazy(cx, lazy, ss);
@@ -1586,7 +1610,7 @@ static const CompilationStencil* DelazifyCanonicalScriptedFunctionImpl(
 
   const ScriptStencilExtra& extra = script.scriptExtra();
 
-#if defined(EARLY_BETA_OR_EARLIER) || defined(DEBUG)
+#if defined(NIGHTLY_BUILD) || defined(DEBUG)
   MOZ_ASSERT(!script.isEagerlyCompiledInInitial(),
              "Script is already compiled in initial stencil!");
   const ScriptStencil& data = script.scriptDataFromEnclosing();
@@ -1615,6 +1639,7 @@ static const CompilationStencil* DelazifyCanonicalScriptedFunctionImpl(
       .setScriptSourceOffset(sourceStart)
       .setNoScriptRval(false)
       .setSelfHostingMode(false);
+  options.allowHTMLComments = !extra.hasModuleGoal();
 
   // CompilationInput initialized with initFromStencil only reference
   // information from the CompilationStencil context and the ref-counted

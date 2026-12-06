@@ -71,17 +71,14 @@ namespace webrtc {
 
 class MockPeerConnectionInternal : public PeerConnectionInternal {
  public:
-  MockPeerConnectionInternal() {}
+  MockPeerConnectionInternal() {
+    // By default, observer callbacks don't close or release the PeerConnection.
+    ON_CALL(*this, RunWithObserver).WillByDefault(::testing::Return(true));
+    ON_CALL(*this, SetIceConnectionState)
+        .WillByDefault(::testing::Return(true));
+  }
   ~MockPeerConnectionInternal() override = default;
   // PeerConnectionInterface
-  MOCK_METHOD(scoped_refptr<StreamCollectionInterface>,
-              local_streams,
-              (),
-              (override));
-  MOCK_METHOD(scoped_refptr<StreamCollectionInterface>,
-              remote_streams,
-              (),
-              (override));
   MOCK_METHOD(bool, AddStream, (MediaStreamInterface*), (override));
   MOCK_METHOD(void, RemoveStream, (MediaStreamInterface*), (override));
   MOCK_METHOD(RTCErrorOr<scoped_refptr<RtpSenderInterface>>,
@@ -292,7 +289,12 @@ class MockPeerConnectionInternal : public PeerConnectionInternal {
   MOCK_METHOD(DataChannelController*, data_channel_controller, (), (override));
   MOCK_METHOD(PortAllocator*, port_allocator, (), (override));
   MOCK_METHOD(LegacyStatsCollector*, legacy_stats, (), (override));
-  MOCK_METHOD(void,
+  MOCK_METHOD(PeerConnectionTracerInterface*, tracer, (), (override));
+  MOCK_METHOD(const PeerConnectionTracerInterface*,
+              tracer,
+              (),
+              (const, override));
+  MOCK_METHOD(bool,
               RunWithObserver,
               (absl::AnyInvocable<void(webrtc::PeerConnectionObserver*) &&>),
               (override));
@@ -300,7 +302,7 @@ class MockPeerConnectionInternal : public PeerConnectionInternal {
               ice_connection_state_internal,
               (),
               (override));
-  MOCK_METHOD(void,
+  MOCK_METHOD(bool,
               SetIceConnectionState,
               (PeerConnectionInterface::IceConnectionState),
               (override));
@@ -319,7 +321,10 @@ class MockPeerConnectionInternal : public PeerConnectionInternal {
                const RtpTransceiverInit&,
                bool),
               (override));
-  MOCK_METHOD(RTCError, StartSctpTransport, (const SctpOptions&), (override));
+  MOCK_METHOD(void,
+              StartSctpTransport,
+              (const SctpOptions&, ScopedOperationsBatcher&),
+              (override));
   MOCK_METHOD(void,
               AddRemoteCandidate,
               (absl::string_view, const webrtc::Candidate&),
@@ -336,7 +341,6 @@ class MockPeerConnectionInternal : public PeerConnectionInternal {
 
   // PeerConnectionInternal
   MOCK_METHOD(Thread*, network_thread, (), (const, override));
-  MOCK_METHOD(Thread*, worker_thread, (), (const, override));
   MOCK_METHOD(bool, initial_offerer, (), (const, override));
   MOCK_METHOD(
       std::vector<
@@ -385,6 +389,7 @@ class MockPeerConnectionInternal : public PeerConnectionInternal {
               (int channel_id, DataChannelInterface::DataState),
               (override));
   MOCK_METHOD(PayloadTypePicker&, payload_type_picker, (), (override));
+  MOCK_METHOD(bool, CanAttemptDtlsStunPiggybacking, (), (const, override));
 };
 
 }  // namespace webrtc

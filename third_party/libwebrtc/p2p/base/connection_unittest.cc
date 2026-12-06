@@ -11,11 +11,13 @@
 #include "p2p/base/connection.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <list>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +33,7 @@
 #include "p2p/base/port.h"
 #include "p2p/base/port_interface.h"
 #include "p2p/base/transport_description.h"
+#include "p2p/dtls/dtls_stun_piggyback_callbacks.h"
 #include "p2p/test/test_port.h"
 #include "rtc_base/buffer.h"
 #include "rtc_base/network.h"
@@ -57,8 +60,10 @@ constexpr uint64_t kTiebreaker2 = 22222;
 
 class ConnectionTest : public ::testing::Test {
  public:
-  ConnectionTest()
-      : ss_(new VirtualSocketServer()),
+  explicit ConnectionTest(absl::string_view field_trials = "")
+      : env_(CreateTestEnvironment(
+            {.field_trials = field_trials, .time = &time_controller_})),
+        ss_(new VirtualSocketServer()),
         socket_factory_(ss_.get()) {
     lport_ = CreateTestPort(kLocalAddr1, "lfrag", "lpass", kTiebreaker1);
     rport_ = CreateTestPort(kLocalAddr2, "rfrag", "rpass", kTiebreaker2);
@@ -87,7 +92,7 @@ class ConnectionTest : public ::testing::Test {
   void SendPingAndCaptureReply(Connection* lconn,
                                Connection* rconn,
                                int64_t ms,
-                               BufferT<uint8_t>* reply) {
+                               Buffer* reply) {
     TestPort* lport =
         lconn->PortForTest() == lport_.get() ? lport_.get() : rport_.get();
     TestPort* rport =
@@ -111,7 +116,7 @@ class ConnectionTest : public ::testing::Test {
   void SendPingAndReceiveResponse(Connection* lconn,
                                   Connection* rconn,
                                   int64_t ms) {
-    BufferT<uint8_t> reply;
+    Buffer reply;
     SendPingAndCaptureReply(lconn, rconn, ms, &reply);
 
     lconn->OnReadPacket(ReceivedIpPacket(reply, SocketAddress(), std::nullopt));
@@ -129,15 +134,16 @@ class ConnectionTest : public ::testing::Test {
                                            absl::string_view username,
                                            absl::string_view password,
                                            uint64_t tiebreaker) {
-    Port::PortParametersRef args = {
-        .env = env_,
-        .network_thread = time_controller_.GetMainThread(),
-        .socket_factory = &socket_factory_,
-        .network = MakeNetwork(addr),
-        .ice_username_fragment = username,
-        .ice_password = password,
-        .ice_tiebreaker = tiebreaker};
-    auto port = std::make_unique<TestPort>(args, 0, 0);
+    auto port = std::make_unique<TestPort>(
+        Port::PortParametersRef{
+            .env = env_,
+            .network_thread = time_controller_.GetMainThread(),
+            .socket_factory = &socket_factory_,
+            .network = MakeNetwork(addr),
+            .ice_username_fragment = username,
+            .ice_password = password,
+            .ice_tiebreaker = tiebreaker},
+        0, 0);
     port->SubscribeRoleConflict([this]() { OnRoleConflict(); });
     return port;
   }
@@ -146,7 +152,7 @@ class ConnectionTest : public ::testing::Test {
   const Environment& env() const { return env_; }
 
   GlobalSimulatedTimeController time_controller_{Timestamp::Zero()};
-  const Environment env_ = CreateTestEnvironment({.time = &time_controller_});
+  const Environment env_;
   int num_state_changes_ = 0;
   std::unique_ptr<VirtualSocketServer> ss_;
   BasicPacketSocketFactory socket_factory_;
@@ -179,7 +185,7 @@ TEST_F(ConnectionTest, ConnectionForgetLearnedState) {
 
   EXPECT_TRUE(lconn->writable());
   EXPECT_TRUE(lconn->receiving());
-  EXPECT_NEAR(lconn->GetRttEstimate().GetAverage(), 10, 0.5);
+  EXPECT_NEAR(lconn->GetRttEstimate().GetAverage(), 10.5, 0.5);
   EXPECT_LT(lconn->GetRttEstimate().GetVariance(),
             std::numeric_limits<double>::infinity());
 
@@ -201,7 +207,7 @@ TEST_F(ConnectionTest, ConnectionForgetLearnedStateDiscardsPendingPings) {
   EXPECT_TRUE(lconn->writable());
   EXPECT_TRUE(lconn->receiving());
 
-  BufferT<uint8_t> reply;
+  Buffer reply;
   SendPingAndCaptureReply(lconn, rconn, 10, &reply);
 
   lconn->ForgetLearnedState();
@@ -395,6 +401,108 @@ TEST_F(ConnectionTest, TooBigDeltaIsNotSent) {
 
   EXPECT_FALSE(received_goog_delta_ack);
 }
+
+using DtlsStunPiggybackConnectionTest = ConnectionTest;
+
+TEST_F(DtlsStunPiggybackConnectionTest, SpedAttributesExecuteCallbacks) {
+  int rconn_callback_count = 0;
+  std::optional<size_t> rconn_data_size;
+  std::optional<size_t> rconn_ack_size;
+  int lconn_callback_count = 0;
+  std::optional<size_t> lconn_data_size;
+  std::optional<size_t> lconn_ack_size;
+
+  const absl::string_view kRequestData = "request";
+  std::vector<uint32_t> acks;
+  acks.push_back(0);
+  // lconn sends embedded data and acks.
+  Connection* lconn = CreateConnection(ICEROLE_CONTROLLING);
+  lconn->RegisterDtlsPiggyback(DtlsStunPiggybackCallbacks(
+      /*send_data=*/
+      [&](StunMessageType type)
+          -> std::pair<std::optional<absl::string_view>,
+                       std::optional<std::vector<uint32_t>>> {
+        return {kRequestData, {acks}};
+      },
+      /*recv_data=*/
+      [&](std::optional<std::span<uint8_t>> data,
+          std::optional<std::vector<uint32_t>> ack) {
+        ++lconn_callback_count;
+        if (data.has_value()) {
+          lconn_data_size = data->size();
+        }
+        if (ack.has_value()) {
+          lconn_ack_size = ack->size();
+        }
+      }));
+  // rconn does not send embedded data and acks.
+  Connection* rconn = CreateConnection(ICEROLE_CONTROLLED);
+  rconn->RegisterDtlsPiggyback(DtlsStunPiggybackCallbacks(
+      /*send_data=*/
+      [](StunMessageType type)
+          -> std::pair<std::optional<absl::string_view>,
+                       std::optional<std::vector<uint32_t>>> { return {}; },
+      /*recv_data=*/
+      [&](std::optional<std::span<uint8_t>> data,
+          std::optional<std::vector<uint32_t>> ack) {
+        ++rconn_callback_count;
+        if (data.has_value()) {
+          rconn_data_size = data->size();
+        }
+        if (ack.has_value()) {
+          rconn_ack_size = ack->size();
+        }
+      }));
+
+  Buffer reply;
+  SendPingAndCaptureReply(lconn, rconn, env().clock().CurrentTime().ms(),
+                          &reply);
+  lconn->OnReadPacket(ReceivedIpPacket(reply, SocketAddress(), std::nullopt));
+
+  // rconn received data and acks from lconn.
+  EXPECT_EQ(rconn_callback_count, 1);
+  EXPECT_EQ(rconn_data_size, kRequestData.size());
+  EXPECT_EQ(rconn_ack_size, acks.size());
+  // lconn received no data and no acks from rconn.
+  EXPECT_EQ(lconn_callback_count, 1);
+  EXPECT_EQ(lconn_data_size, std::nullopt);
+  EXPECT_EQ(lconn_ack_size, std::nullopt);
+}
+
+class ConnectionMovingAverageWeightInversionTest
+    : public ConnectionTest,
+      public ::testing::WithParamInterface<bool> {
+ public:
+  ConnectionMovingAverageWeightInversionTest()
+      : ConnectionTest(GetParam()
+                           ? "WebRTC-MovingAverageWeightInversion/Enabled/"
+                           : "WebRTC-MovingAverageWeightInversion/Disabled/") {}
+};
+
+TEST_P(ConnectionMovingAverageWeightInversionTest,
+       RttEstimateUsesMovingAverageWeightInversionFieldTrial) {
+  Connection* lconn = CreateConnection(ICEROLE_CONTROLLING);
+  Connection* rconn = CreateConnection(ICEROLE_CONTROLLED);
+
+  SendPingAndReceiveResponse(lconn, rconn, 10);
+  time_controller_.AdvanceTime(TimeDelta::Millis(1000));
+  SendPingAndReceiveResponse(lconn, rconn, 100);
+
+  if (GetParam()) {
+    // With the weight inversion fix enabled, the RTT estimate is pulled towards
+    // newer RTT samples more readily than without the fix.
+    EXPECT_GT(lconn->GetRttEstimate().GetAverage(), 80.0);
+  } else {
+    EXPECT_LT(lconn->GetRttEstimate().GetAverage(), 30.0);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         ConnectionMovingAverageWeightInversionTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Fixed" : "Legacy";
+                         });
 
 }  // namespace
 }  // namespace webrtc

@@ -21,6 +21,7 @@ gcloud:
   performance-metrics: true
 
   test-targets:
+    - notAnnotation org.mozilla.fenix.customannotations.Converted
     - notPackage org.mozilla.fenix.syncintegration
     - notPackage org.mozilla.fenix.experimentintegration
     - notPackage org.mozilla.fenix.ui.efficiency.tests
@@ -29,6 +30,7 @@ gcloud:
     - notPackage org.mozilla.fenix.ui.efficiency.generation.pairs.shards
     - notPackage org.mozilla.fenix.ui.efficiency.generation.interaction.shards
     - notPackage org.mozilla.fenix.ui.efficiency.generation.behavior.shards
+    - notPackage org.mozilla.fenix.ui.efficiency.core
 
   device:
     - model: MediumPhone.arm

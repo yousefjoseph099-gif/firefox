@@ -9,8 +9,8 @@ origin:
   description: A fast regular expression engine from V8
   url: https://v8.dev
 
-  release: 5280f012d5ce0714c8db750cbada4251c76412c7 (Sat Aug 15 17:50:49 2026).
-  revision: 5280f012d5ce0714c8db750cbada4251c76412c7
+  release: f8e74b163471aba777cfe6b5e570465c8f8c238f (Mon Nov 09 23:47:18 2026).
+  revision: f8e74b163471aba777cfe6b5e570465c8f8c238f
 
   license: BSD-3-Clause
   license-file: LICENSE.v8
@@ -19,21 +19,24 @@ vendoring:
   url: https://chromium.googlesource.com/v8/v8.git
   source-hosting: googlesource
   vendor-directory: js/src/irregexp/
-  skip-vendoring-steps: ['fetch', 'move-contents']
-  patches:
-    - patches/public-regexp-destructor.patch
-    - patches/icu4x.patch
-    - patches/iostream-include.patch
-    - patches/remove-using-enum.patch
-    - patches/regexp-tracer-unique-ptr.patch
-    - patches/fix-include.patch
-    - patches/disable-bytecode-analysis.patch
-    - patches/unused-variables.patch
-
-  update-actions:
-    - action: run-script
-      script: 'import-irregexp.py'
-      cwd: '{yaml_dir}'
+  skip-steps: ['fetch']
+  stages:
+    - name: import
+      actions:
+        - action: run-script
+          script: 'import-irregexp.py'
+          args: ['{revision}']
+          cwd: '{yaml_dir}'
+    - name: patches
+      patches:
+        - patches/public-regexp-destructor.patch
+        - patches/icu4x.patch
+        - patches/iostream-include.patch
+        - patches/remove-using-enum.patch
+        - patches/regexp-tracer-unique-ptr.patch
+        - patches/fix-include.patch
+        - patches/disable-bytecode-analysis.patch
+        - patches/unused-variables.patch
 
 updatebot:
   maintainer-phab: iain

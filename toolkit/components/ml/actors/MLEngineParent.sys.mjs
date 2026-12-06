@@ -20,6 +20,7 @@ import { MLTelemetry } from "chrome://global/content/ml/MLTelemetry.sys.mjs";
  * } from "../ml.d.ts"
  * @import { WasmRecord } from "../../translations/translations.d.ts"
  * @import { ModelHub } from "chrome://global/content/ml/ModelHub.sys.mjs"
+ * @import { FailedStep } from "chrome://global/content/ml/MLTelemetry.sys.mjs"
  * @import { ProgressAndStatusCallbackParams } from "chrome://global/content/ml/Utils.sys.mjs"
  * @import { PipelineOptions } from "chrome://global/content/ml/EngineProcess.sys.mjs";
  */
@@ -34,22 +35,40 @@ const lazy = XPCOMUtils.declareLazy({
   Progress: "chrome://global/content/ml/Utils.sys.mjs",
   OPFS: "chrome://global/content/ml/OPFS.sys.mjs",
   BACKENDS: "chrome://global/content/ml/EngineProcess.sys.mjs",
+  EngineProcess: "chrome://global/content/ml/EngineProcess.sys.mjs",
   stringifyForLog: "chrome://global/content/ml/Utils.sys.mjs",
   console: () =>
     console.createInstance({
       maxLogLevelPref: "browser.ml.logLevel",
-      prefix: "GeckoMLEngineParent",
+      logModule: "GeckoMLEngineParent",
     }),
   mlUtils: { service: "@mozilla.org/ml-utils;1", iid: Ci.nsIMLUtils },
   CHECK_FOR_MEMORY: { pref: "browser.ml.checkForMemory" },
   MINIMUM_PHYSICAL_MEMORY: { pref: "browser.ml.minimumPhysicalMemory" },
 });
 
+/**
+ * The token counts of a finished run, from the backend's metrics or from the
+ * usage a completions endpoint reports.
+ *
+ * @param {any} [metrics] - The metrics a backend returns with its response.
+ * @param {any} [usage] - The usage of a chat completion.
+ */
+function runTokenCounts(metrics, usage) {
+  return {
+    inputTokens: metrics?.inputTokens ?? usage?.prompt_tokens,
+    cachedInputTokens: usage?.prompt_tokens_details?.cached_tokens,
+    outputTokens: metrics?.outputTokens ?? usage?.completion_tokens,
+  };
+}
+
 const ONE_GiB = 1024 * 1024 * 1024;
 const RS_RUNTIME_COLLECTION = "ml-onnx-runtime";
+
 const RS_INFERENCE_OPTIONS_COLLECTION = "ml-inference-options";
 const RS_ALLOW_DENY_COLLECTION = "ml-model-allow-deny-list";
 const TERMINATE_TIMEOUT = 5000;
+const MAX_CONSECUTIVE_CRASHES = 3;
 
 const RUNTIME_ROOT_IN_OPFS = "mlRuntimeFiles";
 
@@ -88,6 +107,77 @@ export class NotEnoughMemoryError extends Error {
    */
   getDetails() {
     return `Required Memory: ${(this.requiredMemory / ONE_GiB).toFixed(2)} GiB, Available Memory: ${(this.availableMemory / ONE_GiB).toFixed(2)} GiB`;
+  }
+}
+
+/**
+ * Waits for a promise, rejecting with the signal's reason instead once the
+ * signal aborts, so an abandoned caller doesn't stay queued behind it.
+ *
+ * @param {Promise<void>} promise
+ * @param {?AbortSignal} signal
+ * @returns {Promise<void>}
+ */
+async function waitUnlessAborted(promise, signal) {
+  if (!signal) {
+    await promise;
+    return;
+  }
+  const { promise: settled, resolve, reject } = Promise.withResolvers();
+  const settle = { resolve, reject };
+  forwardSettlement(promise, settle);
+  const onAbort = () => settle.reject?.(signal.reason);
+  if (signal.aborted) {
+    onAbort();
+  } else {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  try {
+    await settled;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    settle.resolve = settle.reject = null;
+  }
+}
+
+/**
+ * Settles `settle` the way `promise` settles. The reaction holds only
+ * `settle`, so a long-lived `promise` releases a caller that gave up, and its
+ * abort reason, once `settle` is emptied. Defined outside async functions so
+ * the reaction doesn't capture their scope.
+ *
+ * @param {Promise<void>} promise
+ * @param {{resolve: ?Function, reject: ?Function}} settle
+ */
+function forwardSettlement(promise, settle) {
+  promise.then(
+    value => settle.resolve?.(value),
+    error => settle.reject?.(error)
+  );
+}
+
+/**
+ * Makes the handler for an engine's port messages. It lives as long as the
+ * port, so it is built here rather than in setupPortCommunication, whose
+ * scope holds the caller's abort signal and would keep its window alive.
+ *
+ * @param {MLEngine} engine
+ * @param {PromiseWithResolvers<void>} newPortResolvers
+ * @returns {(message: MessageEvent) => void}
+ */
+function portMessageHandler(engine, newPortResolvers) {
+  return message => engine.handlePortMessage(message, newPortResolvers);
+}
+
+/**
+ * Thrown when the inference process dies, and when an engine stops reopening
+ * after repeated crashes.
+ */
+export class InferenceProcessCrash extends Error {
+  /** @param {string} message */
+  constructor(message) {
+    super(message);
+    this.name = "InferenceProcessCrash";
   }
 }
 
@@ -191,6 +281,14 @@ export class MLEngineParent extends JSProcessActorParent {
   #modelFilesInUse = new Map();
 
   /**
+   * The failed step of the last model file request of each engine being
+   * created. Null when the file arrived.
+   *
+   * @type {Map<string, FailedStep | null>}
+   */
+  #lastModelFileStep = new Map();
+
+  /**
    * The callback to call for updating about notifications such as dowload progress status.
    *
    * @type {?function(ProgressAndStatusCallbackParams):void}
@@ -239,43 +337,58 @@ export class MLEngineParent extends JSProcessActorParent {
    * @param {object} params Parameters object.
    * @param {PipelineOptions} params.pipelineOptions
    * @param {?function(ProgressAndStatusCallbackParams):void} params.notificationsCallback A function to call to indicate progress status.
-   * @param {?AbortSignal} params.abortSignal - AbortSignal to cancel the download.
+   * @param {?AbortSignal} params.abortSignal - Cancels creating the engine,
+   *   including waiting on another creation of it.
    * @returns {Promise<MLEngine<FeatureId>>}
    */
   async getEngine({ pipelineOptions, notificationsCallback, abortSignal }) {
-    if (
-      lazy.CHECK_FOR_MEMORY &&
-      lazy.mlUtils.totalPhysicalMemory < lazy.MINIMUM_PHYSICAL_MEMORY * ONE_GiB
-    ) {
-      throw new NotEnoughMemoryError({
-        availableMemory: lazy.mlUtils.totalPhysicalMemory,
-        requiredMemory: lazy.MINIMUM_PHYSICAL_MEMORY * ONE_GiB,
-      });
-    }
-
     const { featureId, engineId } = pipelineOptions;
-    if (!engineId) {
-      throw new Error("Expected to receive an engineId in the PipelineOptions");
-    }
-
-    // Allow notifications callback changes even when reusing engine.
-    this.notificationsCallback = notificationsCallback;
-
-    if (MLEngineParent.engineLocks.has(engineId)) {
-      // Wait for the existing lock to resolve
-      await MLEngineParent.engineLocks.get(engineId);
-    }
-    /** @type {PromiseWithResolvers<void>} */
-    const { promise: lockPromise, resolve: resolveLock } =
-      Promise.withResolvers();
-    MLEngineParent.engineLocks.set(engineId, lockPromise);
 
     /** @type {?AbortController} */
     // Parent-owned controller used to cancel engine-related operations
     // (e.g. model downloads) when the engine is terminated.
     let abortController = null;
+    /** @type {?Function} */
+    let forwardCallerAbort = null;
+    /** @type {?PromiseWithResolvers<void>} */
+    let lock = null;
+    let start = ChromeUtils.now();
 
     try {
+      if (
+        lazy.CHECK_FOR_MEMORY &&
+        lazy.mlUtils.totalPhysicalMemory <
+          lazy.MINIMUM_PHYSICAL_MEMORY * ONE_GiB
+      ) {
+        throw new NotEnoughMemoryError({
+          availableMemory: lazy.mlUtils.totalPhysicalMemory,
+          requiredMemory: lazy.MINIMUM_PHYSICAL_MEMORY * ONE_GiB,
+        });
+      }
+
+      if (!engineId) {
+        throw new Error(
+          "Expected to receive an engineId in the PipelineOptions"
+        );
+      }
+
+      abortSignal?.throwIfAborted();
+
+      // Allow notifications callback changes even when reusing engine.
+      this.notificationsCallback = notificationsCallback;
+
+      if (MLEngineParent.engineLocks.has(engineId)) {
+        // Wait for the existing lock to resolve
+        await waitUnlessAborted(
+          MLEngineParent.engineLocks.get(engineId),
+          abortSignal
+        );
+      }
+      lock = Promise.withResolvers();
+      MLEngineParent.engineLocks.set(engineId, lock.promise);
+      this.#lastModelFileStep.delete(engineId);
+      start = ChromeUtils.now();
+
       const currentEngine = MLEngine.getInstance(engineId);
       if (currentEngine) {
         if (
@@ -303,21 +416,21 @@ export class MLEngineParent extends JSProcessActorParent {
         );
       }
 
-      const start = ChromeUtils.now();
-
       // Parent-owned controller used to cancel engine-related operations
       // (e.g. model downloads) if the engine is terminated during creation.
       abortController = new AbortController();
 
-      // Allow cancellation from either the parent or an optional caller-provided signal.
-      const signals = [abortController.signal, abortSignal].filter(s =>
-        AbortSignal.isInstance(s)
-      );
+      // Forward the caller's abort without its reason: the stored signal
+      // outlives the caller and must not keep its window alive.
+      forwardCallerAbort = () => abortController.abort();
+      abortSignal?.addEventListener("abort", forwardCallerAbort, {
+        once: true,
+      });
 
       // Signal passed to operations initiated by the engine.
       MLEngineParent.engineCreationAbortSignal.set(
         engineId,
-        AbortSignal.any(signals)
+        abortController.signal
       );
 
       // Keep the controller so the parent can trigger cancellation.
@@ -331,41 +444,53 @@ export class MLEngineParent extends JSProcessActorParent {
         mlEngineParent: this,
         pipelineOptions,
         notificationsCallback,
+        abortSignal,
       });
 
-      // Observe ipc:content-shutdown to detect inference process crashes.
-      // Use a weak reference so this observer doesn't root the engine
-      // and its pending request promises, which may prevent windows
-      // that triggered inference from being cycle-collected.
-      Services.obs.addObserver(engine, "ipc:content-shutdown", true);
-      engine.isObserving = true;
-
-      const creationTime = ChromeUtils.now() - start;
-
-      engine.telemetry.recordEngineCreationSuccessFlow({
+      engine.telemetry.recordEngineCreation({
         engineId,
-        duration: creationTime,
+        modelId: engine.modelId,
+        backend: engine.pipelineOptions.backend,
+        purpose: MLTelemetry.enginePurpose(pipelineOptions),
+        duration: ChromeUtils.now() - start,
       });
 
-      // TODO - What happens if the engine is already killed here?
       return engine;
     } catch (error) {
+      // Aborted by the caller, or by terminating the engine.
+      const aborted = !!(
+        abortSignal?.aborted || abortController?.signal.aborted
+      );
       // Abort any pending operations as the engine creating failed
       abortController?.abort();
-      const { modelId, taskName, flowId } = pipelineOptions;
-      const telemetry = new MLTelemetry({ featureId, flowId });
-      telemetry.recordEngineCreationFailure({
-        modelId,
+      const { modelId, backend, flowId } = pipelineOptions;
+      const telemetry = new MLTelemetry({
         featureId,
-        taskName,
+        flowId,
+        hostProcess: "inference",
+      });
+      telemetry.recordEngineCreation({
         engineId,
+        modelId,
+        backend,
+        purpose: MLTelemetry.enginePurpose(pipelineOptions),
+        duration: ChromeUtils.now() - start,
         error,
+        aborted,
+        failedStep:
+          this.#lastModelFileStep.get(engineId) ??
+          MLTelemetry.failedStep(error),
       });
 
       throw error;
     } finally {
-      MLEngineParent.engineLocks.delete(engineId);
-      resolveLock();
+      abortSignal?.removeEventListener("abort", forwardCallerAbort);
+      // Only the request that took the lock releases it.
+      if (lock) {
+        this.#lastModelFileStep.delete(engineId);
+        MLEngineParent.engineLocks.delete(engineId);
+        lock.resolve();
+      }
     }
   }
 
@@ -408,6 +533,11 @@ export class MLEngineParent extends JSProcessActorParent {
       case "MLEngine:GetWorkerConfig":
         return MLEngineParent.getWorkerConfig();
 
+      case "MLEngine:GetNativeOnnxRuntimeAvailability":
+        // Routed through EngineProcess so the child shares the parent's single
+        // cached probe result instead of running its own.
+        return lazy.EngineProcess.requestIsNativeOnnxRuntimeAvailable();
+
       case "MLEngine:DestroyEngineProcess":
         if (this.processKeepAlive) {
           ChromeUtils.addProfilerMarker(
@@ -433,7 +563,8 @@ export class MLEngineParent extends JSProcessActorParent {
             await MLEngine.removeInstance(
               message.json.engineId,
               message.json.shutdown,
-              /* replacement */ false
+              /* replacement */ false,
+              message.json.idle
             );
           } catch (e) {
             lazy.console.error("Failed to remove instance", e);
@@ -485,7 +616,7 @@ export class MLEngineParent extends JSProcessActorParent {
    * the model hub root or an absolute URL.
    * @param {string} config.featureId - The engine id.
    * @param {string} config.sessionId - Shared across the same model download session.
-   * @returns {Promise<[string, object]>} The file local path and headers
+   * @returns {Promise<[File, object]>} The model file and headers
    */
   async getModelFile({
     engineId,
@@ -501,10 +632,9 @@ export class MLEngineParent extends JSProcessActorParent {
     // Create the model hub instance if needed
     if (this.modelHub === null) {
       lazy.console.debug("Creating model hub instance");
-      this.modelHub = new lazy.ModelHub({
+      this.modelHub = await MLEngineParent.createModelHub({
         rootUrl,
         urlTemplate,
-        allowDenyList: await MLEngineParent.getAllowDenyList(),
       });
     }
 
@@ -520,19 +650,26 @@ export class MLEngineParent extends JSProcessActorParent {
     // if this errors out, it will be caught in the worker
     const parsedUrl = this.modelHub.parseUrl(url, { rootUrl, urlTemplate });
 
-    const [data, headers] = await this.modelHub.getModelDataAsFile({
-      engineId,
-      taskName,
-      model: parsedUrl.model,
-      revision: parsedUrl.revision,
-      file: parsedUrl.file,
-      modelHubRootUrl: rootUrl,
-      modelHubUrlTemplate: urlTemplate,
-      progressCallback: this.notificationsCallback?.bind(this),
-      abortSignal: MLEngineParent.engineCreationAbortSignal.get(engineId),
-      featureId,
-      sessionId,
-    });
+    let filePath, headers;
+    try {
+      [filePath, headers] = await this.modelHub.getModelDataAsFile({
+        engineId,
+        taskName,
+        model: parsedUrl.model,
+        revision: parsedUrl.revision,
+        file: parsedUrl.file,
+        modelHubRootUrl: rootUrl,
+        modelHubUrlTemplate: urlTemplate,
+        progressCallback: this.notificationsCallback?.bind(this),
+        abortSignal: MLEngineParent.engineCreationAbortSignal.get(engineId),
+        featureId,
+        sessionId,
+      });
+      this.#lastModelFileStep.set(engineId, null);
+    } catch (error) {
+      this.#lastModelFileStep.set(engineId, MLTelemetry.failedStep(error));
+      throw error;
+    }
 
     // Keep the latest revision for each task, model
     this.#modelFilesInUse.set(`${taskName}-${parsedUrl.model}`, {
@@ -540,7 +677,7 @@ export class MLEngineParent extends JSProcessActorParent {
       ...parsedUrl,
     });
 
-    const sizeMB = Math.round(headers.fileSize / (1024 * 1024));
+    const sizeMB = Math.round((headers.fileSize ?? 0) / (1024 * 1024));
     lazy.console.debug(
       `Model ${parsedUrl.model} was fetched from ${url}, size ${sizeMB}MiB`
     );
@@ -551,7 +688,13 @@ export class MLEngineParent extends JSProcessActorParent {
       `Downloaded model ${parsedUrl.file}: ${sizeMB}MB`
     );
 
-    return [data, headers];
+    try {
+      const handle = await lazy.OPFS.getFileHandle(filePath);
+      return [await handle.getFile(), headers];
+    } catch (error) {
+      this.#lastModelFileStep.set(engineId, "model-cache");
+      throw error;
+    }
   }
 
   /**
@@ -561,7 +704,8 @@ export class MLEngineParent extends JSProcessActorParent {
    * @param {string} config.engineId - The engine id.
    * @param {string} config.model - The model name (organization/name).
    * @param {string} config.revision - The model revision.
-   * @param {string} config.featureId - The engine id.
+   * @param {string} config.featureId - The feature id of the engine.
+   * @param {?string} [config.purpose] - The purpose the engine was created with.
    * @param {string} config.sessionId - Shared across the same model download session.
    * @returns {Promise<void>}
    */
@@ -570,6 +714,7 @@ export class MLEngineParent extends JSProcessActorParent {
     model,
     revision,
     featureId,
+    purpose,
     sessionId,
   }) {
     if (this.modelHub === null) {
@@ -582,6 +727,7 @@ export class MLEngineParent extends JSProcessActorParent {
       engineId,
       sessionId,
       featureId,
+      purpose,
       model,
       revision,
     });
@@ -654,6 +800,28 @@ export class MLEngineParent extends JSProcessActorParent {
   }
 
   /**
+   * Creates a ModelHub instance configured with the shared allow/deny list.
+   *
+   * @param {object} [config]
+   * @param {string} [config.rootUrl] - Root URL used to download models.
+   * @param {string} [config.urlTemplate] - URL template for model files.
+   * @returns {Promise<ModelHub>}
+   */
+  static async createModelHub({ rootUrl, urlTemplate } = {}) {
+    const config = {
+      allowDenyList: await MLEngineParent.getAllowDenyList(),
+    };
+    // Unset hub fields arrive as null; let the ModelHub defaults apply.
+    if (rootUrl != null) {
+      config.rootUrl = rootUrl;
+    }
+    if (urlTemplate != null) {
+      config.urlTemplate = urlTemplate;
+    }
+    return new lazy.ModelHub(config);
+  }
+
+  /**
    * Gets the inference options from remote settings given a feature id or task name.
    *
    * Each feature can store default options in Remote Settings.
@@ -662,7 +830,7 @@ export class MLEngineParent extends JSProcessActorParent {
    *
    * @param {string} featureId - id of the feature
    * @param {string} taskName - name of the inference task
-   * @param {string|null} modelId - name of the model id
+   * @param {string|null} [modelId] - name of the model id
    * @returns {Promise<RemoteSettingsInferenceOptions | { runtimeFilename: string }>}
    */
 
@@ -762,10 +930,10 @@ export class MLEngineParent extends JSProcessActorParent {
     const fileObject = await lazy.OPFS.download({
       savePath: `${RUNTIME_ROOT_IN_OPFS}/${localRoot}/${version}/${filename}`,
       deletePreviousVersions: true,
-      skipIfExists: true,
+      useCache: true,
       source: baseURL + location,
-      sha256Hash: hash,
-      fileSize: size,
+      expectedHash: hash,
+      expectedFileSize: size,
     });
 
     return fileObject.arrayBuffer();
@@ -1022,6 +1190,14 @@ export class MLEngine {
   static #instances = new Map();
 
   /**
+   * Inference process crashes per engineId since its last successful run.
+   * Counted per engineId because reopening hands runs to a new engine.
+   *
+   * @type {Map<string, number>}
+   */
+  static #consecutiveCrashes = new Map();
+
+  /**
    * @type {MessagePort | null}
    */
   #port = null;
@@ -1038,10 +1214,61 @@ export class MLEngine {
    */
   #requests = new Map();
 
+  /** @type {Set<number>} */
+  #canceledRequests = new Set();
+
+  /** @type {Promise<MLEngine<FeatureID>> | null} */
+  #liveEnginePromise = null;
+
   /**
-   * @type {"uninitialized" | "ready" | "error" | "closed" | "crashed"}
+   * The live engine this engine created, as opposed to one another holder
+   * already had, which terminate() must leave running.
+   *
+   * @type {MLEngine<FeatureID> | null}
+   */
+  #ownedLiveEngine = null;
+
+  /**
+   * Set by terminate(), so an idle shutdown that crosses it closes the engine
+   * rather than suspending it.
+   */
+  #terminating = false;
+
+  /**
+   * @returns {boolean} Whether an idle shutdown leaves the engine to reopen on
+   *   its next run.
+   */
+  #reopensAfterIdle() {
+    return !this.#terminating && this.engineStatus !== "closed";
+  }
+
+  /**
+   * "suspended" means the inference process shut the engine down for being
+   * idle or crashed, and runs are forwarded to a live engine with the same
+   * options. "crashed" means it crashed MAX_CONSECUTIVE_CRASHES times in a row
+   * without a successful run, and runs are no longer forwarded.
+   *
+   * @type {"uninitialized" | "ready" | "error" | "closed" | "crashed" | "suspended"}
    */
   engineStatus = "uninitialized";
+
+  /**
+   * The model the engine's process loaded. pipelineOptions keeps the
+   * requested model, which engine reuse compares.
+   *
+   * @type {string | null}
+   */
+  #resolvedModelId = null;
+
+  /**
+   * The model the engine loaded, or the one it was asked for until its
+   * process reports it.
+   *
+   * @returns {string | null}
+   */
+  get modelId() {
+    return this.#resolvedModelId ?? this.pipelineOptions.modelId;
+  }
 
   /**
    * Whether this engine is currently registered as an "ipc:content-shutdown"
@@ -1072,13 +1299,25 @@ export class MLEngine {
    * @param {string} engineId - The ID of the engine instance to be removed.
    * @param {boolean} shutdown - Flag indicating whether to shutdown the engine.
    * @param {boolean} replacement - Flag indicating whether the engine is being replaced.
+   * @param {boolean} [idle] - Whether the inference process removed the engine for being idle.
    * @returns {Promise<void>} A promise that resolves once the engine is removed.
    */
-  static async removeInstance(engineId, shutdown, replacement) {
+  static async removeInstance(engineId, shutdown, replacement, idle = false) {
     for (const [id, engine] of MLEngine.#instances.entries()) {
       if (engine.engineId == engineId) {
         lazy.console.debug(`Removing engine ${engineId}`);
-        await engine.terminate(shutdown, replacement);
+        if (idle) {
+          // The port message reporting the idle shutdown can arrive after this
+          // one, and terminating here would close the port before it does.
+          if (engine.#reopensAfterIdle()) {
+            engine.setEngineStatus("suspended");
+          }
+        } else if (engine.#port !== null) {
+          // Engines without a port are suspended or already gone. Terminating a
+          // suspended engine waits on its reopen, which may be the getEngine
+          // call that is replacing it here.
+          await engine.terminate(shutdown, replacement);
+        }
         // Abort any pending operations for the engine
         MLEngineParent.engineCreationAbortControllers.get(engineId)?.abort();
         MLEngine.#instances.delete(id);
@@ -1122,32 +1361,12 @@ export class MLEngine {
     this.telemetry = new MLTelemetry({
       featureId: pipelineOptions.featureId,
       flowId: pipelineOptions.flowId,
+      hostProcess: "inference",
     });
     this.QueryInterface = ChromeUtils.generateQI([
       "nsIObserver",
       "nsISupportsWeakReference",
     ]);
-  }
-
-  /**
-   * Validates an inference request before sending to child process.
-   *
-   * @param {object} request - The request to validate
-   * @returns {object|null} The validated request, or null if blocked
-   */
-  #validateRequest(request) {
-    return request;
-  }
-
-  /**
-   * Validates an inference response after receiving from child process.
-   *
-   * @param {object} response - The response to validate
-   * @returns {object|null} The validated response, or null if blocked
-   */
-  #validateResponse(response) {
-    lazy.console.debug("[MLSecurity] Validating response:", response);
-    return response;
   }
 
   /**
@@ -1170,17 +1389,30 @@ export class MLEngine {
 
     if (
       aTopic === "ipc:content-shutdown" &&
-      childID === this.mlEngineParent.childID
+      childID === this.mlEngineParent.childID &&
+      this.engineStatus !== "closed"
     ) {
       const pid = aSubject.get("osPid");
       lazy.console.error(
         `Got abnormal shutdown of the inference process (pid=${pid})`
       );
+      if (this.#port !== null) {
+        MLEngine.#consecutiveCrashes.set(
+          this.engineId,
+          (MLEngine.#consecutiveCrashes.get(this.engineId) ?? 0) + 1
+        );
+      }
       this.#port = null;
-      const err = new Error(
+      const err = new InferenceProcessCrash(
         `The inference process was shutdown (pid=${pid}), childId=${childID}`
       );
-      this.setEngineStatus("crashed");
+      this.setEngineStatus(
+        MLEngine.#consecutiveCrashes.get(this.engineId) >=
+          MAX_CONSECUTIVE_CRASHES
+          ? "crashed"
+          : "suspended"
+      );
+      this.#rejectRequests(err);
       throw err;
     }
   }
@@ -1194,12 +1426,15 @@ export class MLEngine {
    * @param {MLEngineParent} config.mlEngineParent - The parent machine learning engine associated with this instance.
    * @param {PipelineOptions} config.pipelineOptions - The options for configuring the pipeline associated with this instance.
    * @param {?function(ProgressAndStatusCallbackParams):void} config.notificationsCallback - The initialization progress callback function to call.
+   * @param {?AbortSignal} [config.abortSignal] - The caller's signal, which
+   *   stops waiting for the engine to be ready once it aborts.
    * @returns {Promise<MLEngine<FeatureId>>}
    */
   static async initialize({
     mlEngineParent,
     pipelineOptions,
     notificationsCallback,
+    abortSignal,
   }) {
     lazy.console.debug("Initializing ML engine", pipelineOptions);
 
@@ -1225,10 +1460,20 @@ export class MLEngine {
       // If you also keep a child port reference inside the instance, close it here too.
       // try { mlEngine.#childPort?.close?.(); } catch {}
       mlEngine.#port = null;
+      if (mlEngine.isObserving) {
+        Services.obs.removeObserver(mlEngine, "ipc:content-shutdown");
+        mlEngine.isObserving = false;
+      }
       return err;
     };
     try {
-      await mlEngine.setupPortCommunication();
+      await mlEngine.setupPortCommunication(abortSignal);
+      // Observe ipc:content-shutdown to detect inference process crashes.
+      // Use a weak reference so this observer doesn't root the engine
+      // and its pending request promises, which may prevent windows
+      // that triggered inference from being cycle-collected.
+      Services.obs.addObserver(mlEngine, "ipc:content-shutdown", true);
+      mlEngine.isObserving = true;
 
       try {
         // Only attempt this after comms are up.
@@ -1243,6 +1488,7 @@ export class MLEngine {
           new Error(`Failed to delete previous model revisions: ${message}`)
         );
       }
+      abortSignal?.throwIfAborted();
       return mlEngine;
     } catch (err) {
       // setupPortCommunication already tries to clean up, but make this idempotent.
@@ -1295,7 +1541,7 @@ export class MLEngine {
   /**
    * Sets the engine status and emits a statusChanged event.
    *
-   * @param {"uninitialized" | "ready" | "error" | "closed" | "crashed"} status - The new status of the engine.
+   * @param {"uninitialized" | "ready" | "error" | "closed" | "crashed" | "suspended"} status - The new status of the engine.
    */
   setEngineStatus(status) {
     this.engineStatus = status;
@@ -1305,11 +1551,15 @@ export class MLEngine {
   /**
    * Create a MessageChannel to communicate with the engine directly.
    * And ensure the engine is fully initialized with all required files for the current model version downloaded.
+   *
+   * @param {?AbortSignal} [abortSignal] - The caller's signal, which stops
+   *   waiting for the engine to be ready once it aborts.
    */
-  async setupPortCommunication() {
+  async setupPortCommunication(abortSignal) {
     if (this.#port !== null) {
       throw new Error("Port already exists");
     }
+    abortSignal?.throwIfAborted();
     lazy.console.debug("Creating ML engine port");
     const { port1: childPort, port2: parentPort } = new MessageChannel();
     const transferables = [childPort];
@@ -1319,11 +1569,7 @@ export class MLEngine {
     // Wire messages before attempting to send the port
 
     // @ts-expect-error - The onmessage event isn't particularly well typed at this time.
-    this.#port.onmessage =
-      /**
-       * @param {MessageEvent} message
-       */
-      message => this.handlePortMessage(message, newPortResolvers);
+    this.#port.onmessage = portMessageHandler(this, newPortResolvers);
 
     /**
      * Helper to clean up on failure
@@ -1335,13 +1581,28 @@ export class MLEngine {
         if (this.#port && this.#port.onmessage) {
           this.#port.removeEventListener("message", this.#port.onmessage);
         }
-      } catch {}
+      } catch (e) {
+        lazy.console.warn("Failed to remove port message listener", e);
+      }
       try {
-        this.#port?.close?.();
-      } catch {}
+        this.#port?.postMessage({
+          type: "EnginePort:Terminate",
+          shutdown: true,
+          replacement: false,
+        });
+      } catch (e) {
+        lazy.console.warn("Failed to send terminate message to port", e);
+      }
+      try {
+        this.discardPort();
+      } catch (e) {
+        lazy.console.warn("Failed to discard port", e);
+      }
       try {
         childPort.close();
-      } catch {}
+      } catch (e) {
+        lazy.console.warn("Failed to close child port", e);
+      }
       this.#port = null;
 
       // Make sure the awaiting code is released
@@ -1369,14 +1630,37 @@ export class MLEngine {
       }
       throw error;
     }
+
+    // Nothing else ends the wait for EngineReady if the inference process
+    // shuts down before replying, or if the caller gives up. The stored
+    // creation signal isn't used: removing an idle instance of the same engine
+    // aborts it, which must not end a reopen.
+    const { childID } = this.mlEngineParent;
+    const shutdownObserver = {
+      observe(subject) {
+        subject.QueryInterface(Ci.nsIPropertyBag2);
+        if (subject.get("childID") === childID) {
+          const message =
+            "The inference process shut down before the engine was ready";
+          newPortResolvers.reject(
+            subject.get("abnormal")
+              ? new InferenceProcessCrash(message)
+              : new Error(message)
+          );
+        }
+      },
+    };
+    Services.obs.addObserver(shutdownObserver, "ipc:content-shutdown");
     try {
-      await newPortResolvers.promise;
+      await waitUnlessAborted(newPortResolvers.promise, abortSignal);
       this.setEngineStatus("ready");
     } catch (error) {
       // If the resolver rejected for any other reason, still tidy up
       this.setEngineStatus("error");
       cleanupOnError(error);
       throw error;
+    } finally {
+      Services.obs.removeObserver(shutdownObserver, "ipc:content-shutdown");
     }
   }
 
@@ -1391,6 +1675,9 @@ export class MLEngine {
     switch (data.type) {
       case "EnginePort:EngineReady": {
         if (data.error) {
+          if (data.failedStep) {
+            MLTelemetry.setFailedStep(data.error, data.failedStep);
+          }
           newPortResolvers.reject(data.error);
         } else {
           // The child reports the backend it actually used; record it so
@@ -1399,35 +1686,38 @@ export class MLEngine {
           if (data.resolvedBackend) {
             this.pipelineOptions.backend = data.resolvedBackend;
           }
+          this.#resolvedModelId = data.resolvedModelId ?? this.#resolvedModelId;
           newPortResolvers.resolve();
         }
 
         break;
       }
       case "EnginePort:RunResponse": {
-        const { response, error, requestId, resourcesBefore, resourcesAfter } =
-          data;
+        const {
+          response,
+          error,
+          errorDetails,
+          requestId,
+          resourcesBefore,
+          resourcesAfter,
+        } = data;
+        this.#resolvedModelId = data.resolvedModelId ?? this.#resolvedModelId;
+        if (this.#canceledRequests.delete(requestId)) {
+          break;
+        }
         const request = this.#requests.get(requestId);
         if (request) {
           if (error) {
-            this.telemetry.recordRunInferenceFailure(error);
+            if (errorDetails && typeof error === "object") {
+              Object.assign(error, errorDetails);
+            }
             request.reject(error);
           } else if (response) {
-            // Validate response before returning to caller
-            /** @type {any} */
-            const validatedResponse = this.#validateResponse(response);
-            if (!validatedResponse) {
-              request.reject(new Error("Response failed security validation"));
-            } else {
-              this.telemetry.recordRunInferenceSuccessFlow(
-                this.engineId,
-                validatedResponse.metrics
-              );
-              // Attach resource metrics from the child process
-              validatedResponse.resourcesBefore = resourcesBefore;
-              validatedResponse.resourcesAfter = resourcesAfter;
-              request.resolve(validatedResponse);
-            }
+            MLEngine.#consecutiveCrashes.delete(this.engineId);
+            // Attach resource metrics from the child process
+            response.resourcesBefore = resourcesBefore;
+            response.resourcesAfter = resourcesAfter;
+            request.resolve(response);
           }
         } else {
           lazy.console.error(
@@ -1442,9 +1732,14 @@ export class MLEngine {
       case "EnginePort:EngineTerminated": {
         // The engine was terminated, and if a new run is needed a new port
         // will need to be requested.
-        this.setEngineStatus("closed");
+        this.setEngineStatus(
+          data.idle && this.#reopensAfterIdle() ? "suspended" : "closed"
+        );
         newPortResolvers?.reject(
           new Error("Engine was terminated before initialization completed.")
+        );
+        this.#rejectRequests(
+          new Error("Engine was terminated before the request completed.")
         );
 
         this.discardPort();
@@ -1484,9 +1779,22 @@ export class MLEngine {
   };
 
   /**
+   * Rejects every request still waiting for a response.
+   *
+   * @param {Error} error
+   */
+  #rejectRequests(error) {
+    for (const request of this.#requests.values()) {
+      request.reject(error);
+    }
+    this.#requests.clear();
+  }
+
+  /**
    * Discards the current port and closes the connection.
    */
   discardPort() {
+    this.#canceledRequests.clear();
     if (this.#port !== null) {
       this.#port.postMessage({ type: "EnginePort:Discard" });
       this.#port.close();
@@ -1502,14 +1810,37 @@ export class MLEngine {
    * @returns {Promise<void>} A promise that resolves once the engine is terminated.
    */
   async terminate(shutdown, replacement) {
+    if (this.engineStatus === "suspended") {
+      this.setEngineStatus("closed");
+      // The inference process already removed a suspended engine. Its port
+      // can still be open if that message beat the port's own, so drop it now
+      // or a later run would wait on it.
+      this.discardPort();
+    }
+    if (this.#liveEnginePromise) {
+      const liveEngine = await this.#liveEnginePromise.catch(() => null);
+      if (liveEngine === this.#ownedLiveEngine) {
+        await liveEngine?.terminate(shutdown, replacement);
+      }
+      this.#liveEnginePromise = null;
+    }
     if (this.#port !== null) {
       lazy.console.debug(`Terminating engine ${this.engineId}`);
+      this.#terminating = true;
       this.#port.postMessage({
         type: "EnginePort:Terminate",
         shutdown,
         replacement,
       });
-      await this.#waitForStatus("closed");
+      try {
+        await this.#waitForStatus("closed");
+      } catch (error) {
+        this.#terminating = false;
+        this.#rejectRequests(
+          new Error("Engine was terminated before the request completed.")
+        );
+        throw error;
+      }
     }
   }
 
@@ -1551,12 +1882,158 @@ export class MLEngine {
   }
 
   /**
+   * Returns the live engine for this engine's options, reused or created
+   * through getEngine so holders of the same engineId don't evict each other.
+   *
+   * @returns {Promise<MLEngine<FeatureID>>}
+   */
+  async #resolveLiveEngine() {
+    if (
+      MLEngine.#consecutiveCrashes.get(this.engineId) >= MAX_CONSECUTIVE_CRASHES
+    ) {
+      this.setEngineStatus("crashed");
+      throw new InferenceProcessCrash(
+        `The inference process crashed ${MAX_CONSECUTIVE_CRASHES} times in a row, not reopening the engine.`
+      );
+    }
+    const liveEnginePromise = lazy.EngineProcess.getMLEngineParent().then(
+      async mlEngineParent => {
+        const existingEngine = MLEngine.getInstance(this.engineId);
+        // Coerce the return type since getEngine can't key off of the engineId.
+        const liveEngine = /** @type {MLEngine<FeatureID>} */ (
+          await mlEngineParent.getEngine({
+            pipelineOptions: this.pipelineOptions,
+            notificationsCallback: this.notificationsCallback,
+            abortSignal: null,
+          })
+        );
+        if (liveEngine !== existingEngine) {
+          this.#ownedLiveEngine = liveEngine;
+        }
+        return liveEngine;
+      }
+    );
+    this.#liveEnginePromise = liveEnginePromise;
+    const liveEngine = await liveEnginePromise;
+    if (this.engineStatus === "closed") {
+      throw new Error("Engine was terminated before the request completed.");
+    }
+    return liveEngine;
+  }
+
+  /**
+   * Resolves the live engine for a run on this suspended one, and records
+   * the run as failed when the engine cannot be reopened.
+   *
+   * @param {{ purpose: string | null, flowId?: string | symbol }} who - The
+   *   purpose and flow of the run.
+   * @returns {Promise<MLEngine<FeatureID>>}
+   */
+  async #liveEngineForRun(who) {
+    const beforeRun = ChromeUtils.now();
+    try {
+      return await this.#resolveLiveEngine();
+    } catch (error) {
+      this.#recordRun({ beforeRun, ...who, error });
+      throw error;
+    }
+  }
+
+  /**
+   * Builds the error of a run on an engine without a port. It is an
+   * InferenceProcessCrash once the engine has stopped reopening.
+   *
+   * @param {string} message
+   * @returns {Error}
+   */
+  #portGoneError(message) {
+    return this.engineStatus === "crashed"
+      ? new InferenceProcessCrash(message)
+      : new Error(message);
+  }
+
+  /**
+   * Records the engine_run event of a finished run. The parameters are those
+   * of MLTelemetry.recordEngineRun that do not describe the engine.
+   *
+   * @param {object} run
+   * @param {number} run.beforeRun
+   * @param {unknown} [run.error]
+   * @param {{cpuTime: number | null, memory: number | null} | null} [run.resourcesBefore]
+   * @param {{cpuTime: number | null, memory: number | null} | null} [run.resourcesAfter]
+   * @param {number | null} [run.inputTokens]
+   * @param {number | null} [run.cachedInputTokens]
+   * @param {number | null} [run.outputTokens]
+   * @param {number | null} [run.timeToFirstChunk]
+   * @param {number | null} [run.averageChunkTime]
+   * @param {string | null} [run.finishReason]
+   * @param {string | null} [run.purpose]
+   * @param {string | symbol} [run.flowId]
+   * @param {boolean} [run.aborted]
+   */
+  #recordRun({
+    beforeRun,
+    error = null,
+    resourcesBefore = null,
+    resourcesAfter = null,
+    inputTokens = null,
+    cachedInputTokens = null,
+    outputTokens = null,
+    timeToFirstChunk = null,
+    averageChunkTime = null,
+    finishReason = null,
+    purpose = null,
+    flowId,
+    aborted = false,
+  }) {
+    this.telemetry.recordEngineRun({
+      engineId: this.engineId,
+      modelId: this.modelId,
+      backend: this.pipelineOptions.backend,
+      beforeRun,
+      error,
+      resourcesBefore,
+      resourcesAfter,
+      inputTokens,
+      cachedInputTokens,
+      outputTokens,
+      timeToFirstChunk,
+      averageChunkTime,
+      finishReason,
+      purpose,
+      flowId,
+      aborted: aborted || (error !== null && this.engineStatus === "closed"),
+    });
+  }
+
+  /**
    * Run the inference request
    *
    * @param {EngineRequests[FeatureID]} request
+   * @param {object} [options]
+   * @param {AbortSignal} [options.signal]
+   * @param {string} [options.purpose] - The purpose of the run. Defaults
+   *   to the engine's purpose option, then to its feature id.
+   * @param {string | symbol} [options.flowId] - The flow of the run.
+   *   Defaults to the engine's flow. MLTelemetry.NO_FLOW records none.
    * @returns {Promise<EngineResponses[FeatureID]>}
    */
-  async run(request) {
+  async run(request, { signal, purpose, flowId } = {}) {
+    MLTelemetry.checkRunFlowId(flowId);
+    purpose ??= MLTelemetry.enginePurpose(this.pipelineOptions);
+    const who = { purpose, flowId };
+    signal?.throwIfAborted();
+    if (this.engineStatus === "suspended") {
+      const liveEngine = await this.#liveEngineForRun(who);
+      return liveEngine.run(request, { signal, ...who });
+    }
+    // If the port is null maybe the inference process has shut down
+    if (this.#port === null) {
+      const error = this.#portGoneError("Port does not exist");
+      this.#recordRun({ beforeRun: ChromeUtils.now(), ...who, error });
+      throw error;
+    }
+
     /** @type {PromiseWithResolvers<EngineResponses[FeatureID]>} */
     const resolvers = Promise.withResolvers();
     const requestId = this.#nextRequestId++;
@@ -1571,38 +2048,51 @@ export class MLEngine {
       transferables.push(request.data);
     }
 
-    // If the port is null maybe the inference process has shut down
-    if (this.#port === null) {
-      throw new Error("Port does not exist");
-    }
-
-    // Validate request before sending to child process
-    const validatedRequest = this.#validateRequest(request);
-    if (!validatedRequest) {
-      throw new Error("Request failed security validation");
-    }
-
     const beforeRun = ChromeUtils.now();
 
     this.#port.postMessage(
       {
         type: "EnginePort:Run",
         requestId,
-        request: validatedRequest,
+        request,
         engineRunOptions: { enableInferenceProgress: false },
       },
       transferables
     );
 
-    const result = await resolvers.promise;
+    const onAbort = () => {
+      if (this.#requests.get(requestId) !== resolvers) {
+        return;
+      }
+      this.#canceledRequests.add(requestId);
+      this.#requests.delete(requestId);
+      resolvers.reject(signal.reason);
+      this.#port?.postMessage({ type: "EnginePort:Cancel", requestId });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
 
-    this.telemetry.recordEngineRun({
+    let result;
+    try {
+      result = await resolvers.promise;
+    } catch (error) {
+      this.#recordRun({
+        beforeRun,
+        ...who,
+        error,
+        aborted: !!signal?.aborted,
+      });
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+
+    this.#recordRun({
       beforeRun,
+      ...who,
       resourcesBefore: result.resourcesBefore,
       resourcesAfter: result.resourcesAfter,
-      engineId: this.engineId,
-      modelId: this.pipelineOptions.modelId,
-      backend: this.pipelineOptions.backend,
+      finishReason: result.finishReason,
+      ...runTokenCounts(result.metrics, result.usage),
     });
 
     return result;
@@ -1612,11 +2102,30 @@ export class MLEngine {
    * Run the inference request using an async generator function.
    *
    * @param {EngineRequests[FeatureID]} request - The inference request containing the input data.
+   * @param {object} [options]
+   * @param {string} [options.purpose] - The purpose of the run. Defaults
+   *   to the engine's purpose option, then to its feature id.
+   * @param {string | symbol} [options.flowId] - The flow of the run.
+   *   Defaults to the engine's flow. MLTelemetry.NO_FLOW records none.
    * @returns {AsyncGenerator<ChunkResponse>} An async generator yielding chunks of generated responses.
    */
-  async *runWithGenerator(request) {
+  async *runWithGenerator(request, { purpose, flowId } = {}) {
+    MLTelemetry.checkRunFlowId(flowId);
+    purpose ??= MLTelemetry.enginePurpose(this.pipelineOptions);
+    const who = { purpose, flowId };
     lazy.console.debug(`runWithGenerator called for request ${request}`);
+    if (this.engineStatus === "suspended") {
+      const liveEngine = await this.#liveEngineForRun(who);
+      return yield* liveEngine.runWithGenerator(request, who);
+    }
     const startTime = ChromeUtils.now();
+
+    // If the port is null maybe the inference process has shut down
+    if (this.#port === null) {
+      const error = this.#portGoneError("The port is null");
+      this.#recordRun({ beforeRun: startTime, ...who, error });
+      throw error;
+    }
 
     // Create a promise to track when the engine has fully completed all runs
     const responseChunkResolvers = new ResponseOrChunkResolvers();
@@ -1649,23 +2158,12 @@ export class MLEngine {
       transferables.push(request.data);
     }
 
-    // If the port is null maybe the inference process has shut down
-    if (this.#port === null) {
-      throw new Error("The port is null");
-    }
-
-    // Validate request before sending to child process
-    const validatedRequest = this.#validateRequest(request);
-    if (!validatedRequest) {
-      throw new Error("Request failed security validation");
-    }
-
     // Send the request to the engine via postMessage with optional transferables
     this.#port.postMessage(
       {
         type: "EnginePort:Run",
         requestId,
-        request: validatedRequest,
+        request,
         engineRunOptions: { enableInferenceProgress: true },
       },
       transferables
@@ -1682,6 +2180,8 @@ export class MLEngine {
     // Collect both the token and text counts, as the tokens aren't always available.
     let tokenCount = 0;
     let characterCount = 0;
+    // Sent by a completions endpoint in the last chunk of a stream.
+    let usage = null;
 
     // Only generated (non-prompt) chunks are counted for cadence telemetry.
     let firstChunkTime = null;
@@ -1692,123 +2192,183 @@ export class MLEngine {
     let chunkPromise = responseChunkResolvers.getAndAdvanceChunkPromise();
     let chunkStartTime = ChromeUtils.now();
 
-    // Loop to yield chunks as they arrive
-    while (true) {
-      // Wait for the chunk with a timeout
-      const chunk = await Promise.race([chunkPromise, timeoutPromise(10)]);
+    let recorded = false;
 
-      // If there was no timeout we can yield the chunk and move to the next
-      if (!chunk.timeout) {
-        lazy.console.debug(
-          `Chunk received ${lazy.stringifyForLog(chunk.metadata)}`
-        );
-        tokenCount += chunk.metadata.tokens?.length ?? 0;
-        characterCount += chunk.metadata.text?.length ?? 0;
+    /**
+     * Report the run once, from whichever path reaches its end first.
+     *
+     * @param {any} result - The engine's response for the run, if it gave one.
+     * @param {object} [ending]
+     * @param {unknown} [ending.error] - What the run threw.
+     * @param {boolean} [ending.aborted] - Whether the consumer stopped
+     *   reading the stream.
+     */
+    const recordRun = (result, { error = null, aborted = false } = {}) => {
+      if (recorded) {
+        return;
+      }
+      recorded = true;
 
-        if (!chunk.metadata.isPrompt) {
-          const now = ChromeUtils.now();
-          if (firstChunkTime === null) {
-            firstChunkTime = now;
-          } else {
-            interChunkTimeTotal += now - lastChunkTime;
+      // Tokens may not be available.
+      let markerText;
+      if (tokenCount) {
+        markerText = `${tokenCount} tokens`;
+      } else if (characterCount) {
+        markerText = `${characterCount} characters`;
+      } else {
+        markerText = "an empty response";
+      }
+
+      ChromeUtils.addProfilerMarker(
+        "MLEngineParent",
+        { startTime },
+        `runWithGenerator generated ${markerText}` +
+          ` (${this.pipelineOptions.backend} ${this.modelId})`
+      );
+
+      this.#recordRun({
+        beforeRun: startTime,
+        ...who,
+        error,
+        aborted,
+        resourcesBefore: result?.resourcesBefore,
+        resourcesAfter: result?.resourcesAfter,
+        finishReason: result?.finishReason,
+        ...runTokenCounts(result?.metrics, usage),
+        timeToFirstChunk:
+          firstChunkTime === null ? null : firstChunkTime - startTime,
+        averageChunkTime:
+          generatedChunkCount > 1
+            ? interChunkTimeTotal / (generatedChunkCount - 1)
+            : null,
+      });
+    };
+
+    // A consumer that abandons this generator resumes it at the `finally`
+    // without ever reaching the assignment after the loop.
+    let loopEnded = false;
+    let loopError = null;
+    let lastChunkYielded = false;
+
+    try {
+      // Loop to yield chunks as they arrive
+      while (true) {
+        // Wait for the chunk with a timeout
+        const chunk = await Promise.race([chunkPromise, timeoutPromise(10)]);
+
+        // If there was no timeout we can yield the chunk and move to the next
+        if (!chunk.timeout) {
+          lazy.console.debug(
+            `Chunk received ${lazy.stringifyForLog(chunk.metadata)}`
+          );
+          tokenCount += chunk.metadata.tokens?.length ?? 0;
+          characterCount += chunk.metadata.text?.length ?? 0;
+          usage = chunk.metadata.usage ?? usage;
+
+          const { isPrompt, text, tokens, toolCalls } = chunk.metadata;
+          if (!isPrompt && (text || tokens?.length || toolCalls)) {
+            const now = ChromeUtils.now();
+            if (firstChunkTime === null) {
+              firstChunkTime = now;
+            } else {
+              interChunkTimeTotal += now - lastChunkTime;
+            }
+            lastChunkTime = now;
+            generatedChunkCount++;
           }
-          lastChunkTime = now;
-          generatedChunkCount++;
+
+          lastChunkYielded =
+            chunk.statusText === lazy.Progress.ProgressStatusText.DONE;
+          yield {
+            text: chunk.metadata.text,
+            tokens: chunk.metadata.tokens,
+            isPrompt: chunk.metadata.isPrompt,
+            toolCalls: chunk.metadata.toolCalls,
+            usage: chunk.metadata.usage,
+          };
+
+          // Be a bit defensive here in getting the metadata, as different engines may
+          // report different things back.
+          let markerText;
+          if (chunk.metadata.tokens?.length) {
+            markerText = `${chunk.metadata.tokens?.length} tokens`;
+          } else if (chunk.metadata.text?.length) {
+            markerText = `${chunk.metadata.text?.length} characters`;
+          } else {
+            markerText = "empty response";
+          }
+
+          ChromeUtils.addProfilerMarker(
+            "MLEngineParent",
+            { startTime: chunkStartTime },
+            `chunk generated ${markerText}` +
+              ` (${this.pipelineOptions.backend} ${this.modelId})`
+          );
+
+          chunkStartTime = ChromeUtils.now();
+          chunkPromise = responseChunkResolvers.getAndAdvanceChunkPromise();
+        } else if (this.#port === null) {
+          // in case of a timeout check if the inference process is still alive
+          lazy.console.error("The port was closed.");
+          if (this.engineStatus === "crashed") {
+            throw new InferenceProcessCrash(
+              "The inference process has crashed, the port is null. This was for the following request: " +
+                lazy.stringifyForLog(request)
+            );
+          }
+          break;
         }
 
-        yield {
-          text: chunk.metadata.text,
-          tokens: chunk.metadata.tokens,
-          isPrompt: chunk.metadata.isPrompt,
-          toolCalls: chunk.metadata.toolCalls,
-          usage: chunk.metadata.usage,
-        };
-
-        // Be a bit defensive here in getting the metadata, as different engines may
-        // report different things back.
-        let markerText;
-        if (chunk.metadata.tokens?.length) {
-          markerText = `${chunk.metadata.tokens?.length} tokens`;
-        } else if (chunk.metadata.text?.length) {
-          markerText = `${chunk.metadata.text?.length} characters`;
-        } else {
-          markerText = "empty response";
+        // Warn if the engine completed before receiving all chunks
+        if (completed) {
+          lazy.console.warn(
+            "Warning: The run completed before the last chunk was received. The full output may not have been received."
+          );
+          break;
         }
 
-        ChromeUtils.addProfilerMarker(
-          "MLEngineParent",
-          { startTime: chunkStartTime },
-          `chunk generated ${markerText}` +
-            ` (${this.pipelineOptions.backend} ${this.pipelineOptions.modelId})`
+        // Check if this is the last chunk or if an error occurred
+        if (
+          chunk.statusText === lazy.Progress.ProgressStatusText.DONE ||
+          !chunk.ok
+        ) {
+          break;
+        }
+      }
+      loopEnded = true;
+    } catch (error) {
+      loopError = error;
+      throw error;
+    } finally {
+      if (!loopEnded && lastChunkYielded && !loopError) {
+        completionPromise.then(
+          result => recordRun(result),
+          error => recordRun(null, { error })
         );
+      } else if (!loopEnded) {
+        this.#port?.postMessage({ type: "EnginePort:Cancel", requestId });
 
-        chunkStartTime = ChromeUtils.now();
-        chunkPromise = responseChunkResolvers.getAndAdvanceChunkPromise();
-      } else if (this.#port === null) {
-        // in case of a timeout check if the inference process is still alive
-        lazy.console.error("The port was closed.");
-        if (this.engineStatus === "crashed") {
-          throw new Error(
-            "The inference process has crashed, the port is null. This was for the following request: " +
-              lazy.stringifyForLog(request)
+        if (loopError) {
+          recordRun(null, { error: loopError });
+        } else {
+          completionPromise.then(
+            result => recordRun(result, { aborted: true }),
+            () => recordRun(null, { aborted: true })
           );
         }
-        break;
-      }
-
-      // Warn if the engine completed before receiving all chunks
-      if (completed) {
-        lazy.console.warn(
-          "Warning: The run completed before the last chunk was received. The full output may not have been received."
-        );
-        break;
-      }
-
-      // Check if this is the last chunk or if an error occurred
-      if (
-        chunk.statusText === lazy.Progress.ProgressStatusText.DONE ||
-        !chunk.ok
-      ) {
-        break;
       }
     }
 
     // Wait for the engine to fully complete before exiting
-    const result = await completionPromise;
-
-    // Tokens may not be available.
-    let markerText;
-    if (tokenCount) {
-      markerText = `${tokenCount} tokens`;
-    } else if (characterCount) {
-      markerText = `${characterCount} characters`;
-    } else {
-      markerText = "an empty response";
+    let result;
+    try {
+      result = await completionPromise;
+    } catch (error) {
+      recordRun(null, { error });
+      throw error;
     }
 
-    ChromeUtils.addProfilerMarker(
-      "MLEngineParent",
-      { startTime },
-      `runWithGenerator generated ${markerText}` +
-        ` (${this.pipelineOptions.backend} ${this.pipelineOptions.modelId})`
-    );
-
-    this.telemetry.recordEngineRun({
-      beforeRun: startTime,
-      resourcesBefore: result.resourcesBefore,
-      resourcesAfter: result.resourcesAfter,
-      engineId: this.engineId,
-      modelId: this.pipelineOptions.modelId,
-      backend: this.pipelineOptions.backend,
-      tokenCount,
-      characterCount,
-      timeToFirstChunk:
-        firstChunkTime === null ? null : firstChunkTime - startTime,
-      averageChunkTime:
-        generatedChunkCount > 1
-          ? interChunkTimeTotal / (generatedChunkCount - 1)
-          : null,
-    });
+    recordRun(result);
 
     return result;
   }

@@ -22,6 +22,7 @@ import org.mozilla.gecko.annotation.JNITarget;
 
 public final class GeckoLoader {
   private static final String LOGTAG = "GeckoLoader";
+  private static final boolean DEBUG = false;
 
   private static File sGREDir;
 
@@ -103,7 +104,6 @@ public final class GeckoLoader {
     }
   }
 
-  @SuppressWarnings("deprecation") // for Build.CPU_ABI
   public static synchronized void setupGeckoEnvironment(
       final Context context,
       final boolean isChildProcess,
@@ -172,8 +172,6 @@ public final class GeckoLoader {
           "MOZ_ANDROID_CRASH_HANDLER=" + context.getPackageName() + "/" + crashHandler.getName());
     }
 
-    putenv("MOZ_ANDROID_CPU_ABI=" + Build.CPU_ABI);
-
     // env from extras could have reset out linker flags; set them again.
     loadLibsSetupLocked(context);
   }
@@ -210,7 +208,7 @@ public final class GeckoLoader {
       throw new IllegalStateException("Invalid library path for libmozglue.so: " + mozglue);
     }
     final String base = mozglue.substring(0, lastSlash);
-    Log.d(LOGTAG, "Library base=" + base);
+    if (DEBUG) Log.d(LOGTAG, "Library base=" + base);
     return base;
   }
 
@@ -239,11 +237,6 @@ public final class GeckoLoader {
     loadLibsSetupLocked(context);
     loadNSSLibsNative();
     sNSSLibsLoaded = true;
-  }
-
-  @SuppressWarnings("deprecation")
-  private static String getCPUABI() {
-    return android.os.Build.CPU_ABI;
   }
 
   /**
@@ -301,7 +294,7 @@ public final class GeckoLoader {
           final byte[] bytes = new byte[1024];
           int read;
 
-          Log.d(LOGTAG, "Copying " + libPath + " to " + outPath);
+          if (DEBUG) Log.d(LOGTAG, "Copying " + libPath + " to " + outPath);
           boolean failed = false;
           try {
             while ((read = in.read(bytes, 0, 1024)) != -1) {
@@ -354,7 +347,9 @@ public final class GeckoLoader {
   /**
    * The first two attempts at loading a library: directly, and then using the app library path.
    *
-   * <p>Returns null or the cause exception.
+   * @param context the application context
+   * @param lib the library name, without the "lib" prefix or ".so" suffix
+   * @return null; a failed load throws a RuntimeException instead
    */
   public static Throwable doLoadLibrary(final Context context, final String lib) {
     try {
@@ -391,8 +386,9 @@ public final class GeckoLoader {
     loadGeckoLibsNative();
   }
 
-  @SuppressWarnings("serial")
   public static class AbortException extends Exception {
+    private static final long serialVersionUID = 1L;
+
     public AbortException(final String msg) {
       super(msg);
     }

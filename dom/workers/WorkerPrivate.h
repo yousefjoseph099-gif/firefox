@@ -62,8 +62,12 @@ class Dispatchable;
 
 namespace mozilla {
 class ThrottledEventQueue;
+namespace intl {
+struct FluentArg;
+}  // namespace intl
 namespace dom {
 
+enum class FluentResourceFile : uint8_t;
 class PRemoteWorkerDebuggerChild;
 class PRemoteWorkerDebuggerParent;
 class RemoteWorkerChild;
@@ -143,10 +147,40 @@ class MOZ_CAPABILITY("mutex") SharedMutex {
 
 nsString ComputeWorkerPrivateId();
 
+class WorkerPrivate;
+
+// The font visibility state of a worker. Unlike the WorkerPrivate, this can be
+// kept alive and used from any thread.
+class WorkerFontVisibilityProvider final : public FontVisibilityProvider {
+ public:
+  NS_INLINE_DECL_THREADSAFE_REFCOUNTING(WorkerFontVisibilityProvider)
+
+  // Must be called on the parent thread, while aWorkerPrivate is being
+  // constructed.
+  explicit WorkerFontVisibilityProvider(const WorkerPrivate& aWorkerPrivate);
+
+  FONT_VISIBILITY_PROVIDER_IMPL
+
+  void SetShouldResistFingerprinting(bool aValue) {
+    mShouldResistFingerprinting = aValue;
+  }
+
+ private:
+  ~WorkerFontVisibilityProvider() = default;
+
+  Atomic<bool, Relaxed> mShouldResistFingerprinting;
+  const Maybe<RFPTargetSet> mOverriddenFingerprintingSettings;
+  const bool mIsChrome;
+  const bool mIsPrivateBrowsing;
+  const uint64_t mWindowID;
+  const nsCOMPtr<nsICookieJarSettings> mCookieJarSettings;
+  const Maybe<FontVisibility> mInheritedFontVisibility;
+  const FontVisibility mFontVisibility;
+};
+
 class WorkerPrivate final
     : public RelativeTimeline,
-      public SupportsCheckedUnsafePtr<CheckIf<DiagnosticAssertEnabled>>,
-      public FontVisibilityProvider {
+      public SupportsCheckedUnsafePtr<CheckIf<DiagnosticAssertEnabled>> {
  public:
   // Callback invoked on the parent thread when the worker's cancellation is
   // about to be requested.  This covers both calls to
@@ -220,21 +254,18 @@ class WorkerPrivate final
   // things.
   using TerminationCallback = std::function<void(void)>;
 
-  struct LocationInfo {
-    nsCString mHref;
-    nsCString mProtocol;
-    nsCString mHost;
-    nsCString mHostname;
-    nsCString mPort;
-    nsCString mPathname;
-    nsCString mSearch;
-    nsCString mHash;
-    nsString mOrigin;
-  };
-
   NS_INLINE_DECL_REFCOUNTING(WorkerPrivate)
 
-  FONT_VISIBILITY_PROVIDER_IMPL
+  FontVisibility GetFontVisibility() const {
+    return mFontVisibilityProvider->GetFontVisibility();
+  }
+  WorkerFontVisibilityProvider* GetFontVisibilityProvider() const {
+    return mFontVisibilityProvider;
+  }
+  bool ShouldResistFingerprinting(RFPTarget aTarget) const;
+  bool IsPrivateBrowsing() const {
+    return mLoadInfo.mOriginAttributes.IsPrivateBrowsing();
+  }
 
   static already_AddRefed<WorkerPrivate> Constructor(
       JSContext* aCx, const nsAString& aScriptURL, bool aIsChromeWorker,
@@ -449,6 +480,14 @@ class WorkerPrivate final
       const nsTArray<nsString>& aParams = nsTArray<nsString>(),
       const mozilla::SourceLocation& aLocation =
           mozilla::JSCallingLocation::Get());
+
+  static void ReportErrorToConsole(uint32_t aErrorFlags,
+                                   const nsCString& aCategory,
+                                   FluentResourceFile aFile,
+                                   const nsCString& aL10nId,
+                                   const nsTArray<intl::FluentArg>& aArgs,
+                                   const mozilla::SourceLocation& aLocation =
+                                       mozilla::JSCallingLocation::Get());
 
   int32_t SetTimeout(JSContext* aCx, TimeoutHandler* aHandler, int32_t aTimeout,
                      bool aIsInterval, Timeout::Reason aReason,
@@ -758,8 +797,6 @@ class WorkerPrivate final
     return duration.ToMilliseconds();
   }
 
-  LocationInfo& GetLocationInfo() { return mLocationInfo; }
-
   void CopyJSSettings(workerinternals::JSSettings& aSettings) {
     mozilla::MutexAutoLock lock(mMutex);
     aSettings = mJSSettings;
@@ -986,20 +1023,25 @@ class WorkerPrivate final
 
   void EvictFromBFCache();
 
-  nsIContentSecurityPolicy* GetCsp() const {
+  PolicyContainer* GetPolicyContainer() const {
     AssertIsOnMainThread();
-    return mLoadInfo.mCSP;
+    return mLoadInfo.mPolicyContainer;
   }
 
-  nsresult SetCsp(nsIContentSecurityPolicy* aCSP);
+  nsIContentSecurityPolicy* GetCsp() const {
+    return PolicyContainer::GetCSP(GetPolicyContainer());
+  }
 
-  nsresult SetCSPFromHeaderValues(const nsACString& aCSPHeaderValue,
-                                  const nsACString& aCSPReportOnlyHeaderValue);
+  nsresult SetPolicyContainerFromHeaders(
+      const PolicyContainer::Headers& aHeaders);
 
   void StorePolicyContainerArgsOnClient();
 
-  const mozilla::ipc::CSPInfo& GetCSPInfo() const {
-    return mLoadInfo.mCSPContext->CSPInfo();
+  Maybe<const mozilla::ipc::CSPInfo&> GetCSPInfo() const {
+    if (!mLoadInfo.mCSPContext) {
+      return Nothing();
+    }
+    return SomeRef(mLoadInfo.mCSPContext->CSPInfo());
   }
 
   OffThreadCSPContext* GetCSPContext() const {
@@ -1121,8 +1163,9 @@ class WorkerPrivate final
   // Whether this worker exposes its debugger through the parent-process
   // RemoteWorkerDebugger mechanism (true) or registers its nsIWorkerDebugger on
   // the local main thread (false). Latched at construction from
-  // dom.worker.remoteDebugger.enabled; always false in the parent process. The
-  // two mechanisms are mutually exclusive for a given worker.
+  // dom.worker.remoteDebugger.enabled, and for a parent-process worker also
+  // from RemoteWorkerService::IsInitialized(); see the mUseRemoteDebugger
+  // initializer. The two mechanisms are mutually exclusive for a given worker.
   bool UseRemoteDebugger() const { return mUseRemoteDebugger; }
 
   void SetIsQueued(const bool& aQueued);
@@ -1142,12 +1185,13 @@ class WorkerPrivate final
 
   void CycleCollect();
 
-  nsresult SetPrincipalsAndCSPOnMainThread(nsIPrincipal* aPrincipal,
-                                           nsIPrincipal* aPartitionedPrincipal,
-                                           nsILoadGroup* aLoadGroup,
-                                           nsIContentSecurityPolicy* aCsp);
+  nsresult SetPrincipalsOnMainThread(nsIPrincipal* aPrincipal,
+                                     nsIPrincipal* aPartitionedPrincipal,
+                                     nsILoadGroup* aLoadGroup);
 
-  nsresult SetPrincipalsAndCSPFromChannel(nsIChannel* aChannel);
+  nsresult SetPolicyContainerOnMainThread(PolicyContainer* aPolicyContainer);
+
+  nsresult SetPrincipalsAndPolicyContainerFromChannel(nsIChannel* aChannel);
 
   bool FinalChannelPrincipalIsValid(nsIChannel* aChannel);
 
@@ -1465,6 +1509,7 @@ class WorkerPrivate final
   class EventTarget;
   friend class EventTarget;
   friend class AutoSyncLoopHolder;
+  friend class WorkerFontVisibilityProvider;
 
   class MemoryReporter;
   friend class MemoryReporter;
@@ -1512,7 +1557,6 @@ class WorkerPrivate final
   // The lifetime of these objects within LoadInfo is managed explicitly;
   // they do not need to be cycle collected.
   WorkerLoadInfo mLoadInfo;
-  LocationInfo mLocationInfo;
 
   // Protected by mMutex.
   workerinternals::JSSettings mJSSettings MOZ_GUARDED_BY(mMutex);
@@ -1600,6 +1644,13 @@ class WorkerPrivate final
   mozilla::ipc::Endpoint<PRemoteWorkerDebuggerParent> mDebuggerParentEp;
   bool mRemoteDebuggerRegistered MOZ_GUARDED_BY(mMutex);
   bool mRemoteDebuggerReady MOZ_GUARDED_BY(mMutex);
+  // Whether the worker thread has finished trying to bind the current
+  // PRemoteWorkerDebugger child endpoint, either by binding it or by ending
+  // without one. Until then mRemoteDebugger being null is not conclusive, so
+  // this is the predicate EnableRemoteDebugger waits on. Cleared whenever
+  // CreateRemoteDebuggerEndpoints arms a new endpoint pair, so that a
+  // freeze/thaw cycle waits for the new binding rather than the old one.
+  bool mRemoteDebuggerBindingDone MOZ_GUARDED_BY(mMutex);
   // True while the parent thread is blocked in Enable/DisableRemoteDebugger
   // waiting for the register/unregister handshake reply (RecvRegisterDone /
   // RecvUnregisterDone) to run on the worker thread. That reply is delivered on
@@ -1824,7 +1875,7 @@ class WorkerPrivate final
 
   RefPtr<WorkerParentRef> mParentRef;
 
-  FontVisibility mFontVisibility;
+  const RefPtr<WorkerFontVisibilityProvider> mFontVisibilityProvider;
 };
 
 class AutoSyncLoopHolder {

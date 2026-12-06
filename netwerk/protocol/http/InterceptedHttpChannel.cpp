@@ -4,6 +4,8 @@
 
 #include "InterceptedHttpChannel.h"
 
+#include <memory>
+
 #include "NetworkMarker.h"
 #include "mozilla/Logging.h"
 #include "mozilla/SchedulerGroup.h"
@@ -62,6 +64,7 @@ void InterceptedHttpChannel::ReleaseListeners() {
   mBodyReader = nullptr;
   mReleaseHandle = nullptr;
   mProgressSink = nullptr;
+  mHasProgressSink = false;
   mBodyCallback = nullptr;
   mPump = nullptr;
 
@@ -226,6 +229,12 @@ nsresult InterceptedHttpChannel::FollowSyntheticRedirect() {
 
   bool rewriteToGET = ShouldRewriteRedirectToGET(mResponseHead->Status(),
                                                  mRequestHead.ParsedMethod());
+
+  // A streaming body has no source, so it cannot be resent.
+  // https://fetch.spec.whatwg.org/#http-redirect-fetch
+  if (!rewriteToGET && LoadUploadStreamIsStreaming()) {
+    return NS_ERROR_NET_BODY_NOT_REPLAYABLE;
+  }
 
   nsCOMPtr<nsIChannel> newChannel;
   nsCOMPtr<nsILoadInfo> redirectLoadInfo =
@@ -492,9 +501,10 @@ InterceptedHttpChannel::CreateForSynthesis(
   RefPtr<InterceptedHttpChannel> ref = new InterceptedHttpChannel(
       aCreationTime, aCreationTimestamp, aAsyncOpenTimestamp);
 
-  ref->mResponseHead = MakeUnique<nsHttpResponseHead>(*aHead);
+  ref->mResponseHead = std::make_unique<nsHttpResponseHead>(*aHead);
   ref->mBodyReader = aBody;
   ref->mBodyCallback = aBodyCallback;
+  ref->mInterceptionHandled = true;
 
   return ref.forget();
 }
@@ -737,6 +747,16 @@ InterceptedHttpChannel::ResetInterception(bool aBypass) {
     return mStatus;
   }
 
+  if (NS_WARN_IF(mInterceptionHandled)) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  // A streaming body handed to the worker must be returned before fallback.
+  if (LoadUploadStreamIsStreaming() && !mUploadStream) {
+    return NS_ERROR_NET_BODY_NOT_REPLAYABLE;
+  }
+
+  mInterceptionHandled = true;
   mInterceptionReset = true;
 
   uint32_t flags = nsIChannelEventSink::REDIRECT_INTERNAL;
@@ -844,7 +864,7 @@ InterceptedHttpChannel::SynthesizeStatus(uint16_t aStatus,
   }
 
   if (!mSynthesizedResponseHead) {
-    mSynthesizedResponseHead.reset(new nsHttpResponseHead());
+    mSynthesizedResponseHead = std::make_unique<nsHttpResponseHead>();
   }
 
   nsAutoCString statusLine;
@@ -866,7 +886,7 @@ InterceptedHttpChannel::SynthesizeHeader(const nsACString& aName,
   }
 
   if (!mSynthesizedResponseHead) {
-    mSynthesizedResponseHead.reset(new nsHttpResponseHead());
+    mSynthesizedResponseHead = std::make_unique<nsHttpResponseHead>();
   }
 
   nsAutoCString header = aName + ": "_ns + aValue;
@@ -903,6 +923,12 @@ InterceptedHttpChannel::StartSynthesizedResponse(
     return NS_OK;
   }
 
+  // Not assigned to rv so that the in-progress response isn't canceled.
+  if (NS_WARN_IF(mInterceptionHandled)) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+  mInterceptionHandled = true;
+
   // Take ownership of the body callbacks  If a failure occurs we will
   // automatically Cancel() the channel.  This will then invoke OnStopRequest()
   // which will invoke the correct callback.  In the case of an opaque response
@@ -913,7 +939,7 @@ InterceptedHttpChannel::StartSynthesizedResponse(
   mSynthesizedCacheInfo = aSynthesizedCacheInfo;
 
   if (!mSynthesizedResponseHead) {
-    mSynthesizedResponseHead.reset(new nsHttpResponseHead());
+    mSynthesizedResponseHead = std::make_unique<nsHttpResponseHead>();
   }
 
   mResponseHead = std::move(mSynthesizedResponseHead);
@@ -1150,6 +1176,7 @@ InterceptedHttpChannel::OnStartRequest(nsIRequest* aRequest) {
   if (!mProgressSink) {
     GetCallback(mProgressSink);
   }
+  mHasProgressSink = !!mProgressSink;
 
   MOZ_ASSERT_IF(!mLoadInfo->GetServiceWorkerTaintingSynthesized(),
                 mLoadInfo->GetLoadingPrincipal());
@@ -1273,7 +1300,7 @@ InterceptedHttpChannel::OnDataAvailable(nsIRequest* aRequest,
     aInputStream->ReadSegments(NS_DiscardSegment, nullptr, aCount, &unused);
     return mStatus;
   }
-  if (mProgressSink) {
+  if (mHasProgressSink) {
     if (!(mLoadFlags & HttpBaseChannel::LOAD_BACKGROUND)) {
       mProgress = aOffset + aCount;
       MaybeCallStatusAndProgress();

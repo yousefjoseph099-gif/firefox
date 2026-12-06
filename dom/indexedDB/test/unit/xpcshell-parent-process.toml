@@ -64,11 +64,18 @@ skip-if = [
 # Bug 1996558: incompatible with SQLite at-rest encryption; runs with encryption off.
 prefs = ["security.storage.encryption.sqlite.enabled=false"]
 
+["test_connection_idle_maintenance_writeLease.js"]
+requesttimeoutfactor = 4 # One-minute polling budget plus setup and cleanup.
+# Bug 1996558: incompatible with SQLite at-rest encryption; runs with encryption off.
+prefs = ["security.storage.encryption.sqlite.enabled=false"]
+
 ["test_databaseWorkStarted.js"]
 
 ["test_database_close_without_onclose.js"]
 
 ["test_database_onclose.js"]
+
+["test_external_file_corruption.js"]
 
 ["test_fileListUpgrade.js"]
 # Bug 1996558: migrates a plaintext profile fixture that obfsvfs cannot read; runs with SQLite encryption off.
@@ -93,6 +100,9 @@ skip-if = [
   "true",
 ]
 
+["test_maintenance_writeLease.js"]
+requesttimeoutfactor = 4 # One-minute polling budget plus setup and cleanup.
+
 ["test_marker_file.js"]
 
 ["test_maximal_serialized_object_size.js"]
@@ -110,6 +120,12 @@ prefs = ["security.storage.encryption.sqlite.enabled=false"]
 ["test_mutableFileUpgrade.js"]
 # Bug 1996558: migrates a plaintext profile fixture that obfsvfs cannot read; runs with SQLite encryption off.
 prefs = ["security.storage.encryption.sqlite.enabled=false"]
+
+["test_obsoleteDatabaseRemovalFailure.js"]
+prefs = [
+  "dom.quotaManager.loadQuotaFromCache=false",
+  "dom.quotaManager.loadQuotaFromSecondaryCache=false",
+]
 
 ["test_obsoleteOriginAttributesUpgrade.js"]
 # Bug 1996558: migrates a plaintext profile fixture that obfsvfs cannot read; runs with SQLite encryption off.
@@ -168,3 +184,7 @@ skip-if = [
 prefs = ["security.storage.encryption.sqlite.enabled=false"]
 
 ["test_wasm_put_get_values.js"]
+
+["test_writeLease.js"]
+requesttimeoutfactor = 4 # One-minute polling budget plus setup and cleanup.
+prefs = ["dom.simpleDB.enabled=true"]

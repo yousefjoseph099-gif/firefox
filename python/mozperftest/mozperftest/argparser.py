@@ -2,8 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 import copy
+import inspect
 import os
-import sys
 from argparse import ArgumentParser, Namespace
 
 import mozlog
@@ -28,7 +28,6 @@ FLAVORS = (
     "mobile-browser",
     "doc",
     "xpcshell",
-    "webpagetest",
     "mochitest",
     "eval-mochitest",
     "custom-script",
@@ -49,7 +48,7 @@ class Options:
             "metavar": "TEST",
             "default": [],
             "help": "Test to run. Can be a single test file or URL or a directory"
-            " of tests (to run recursively). If omitted, the entire suite is run.",
+            " of tests (to run recursively).",
         },
         "--test-iterations": {
             "type": int,
@@ -201,8 +200,11 @@ class PerftestArgumentParser(ArgumentParser):
 
         # let's parse what the user really gave us in the CLI
         # in a new namespace
-        if sys.version_info.minor >= 13 or (
-            sys.version_info.minor == 12 and sys.version_info.micro > 7
+        # The private _parse_known_args gained `intermixed` (but parse_args did
+        # not); detect it rather than gating on version, since it was backported.
+        if (
+            "intermixed"
+            in inspect.signature(ArgumentParser._parse_known_args).parameters
         ):
             user_namespace, extras = super()._parse_known_args(
                 arg_strings, Namespace(), intermixed=intermixed
@@ -218,12 +220,8 @@ class PerftestArgumentParser(ArgumentParser):
 
         return namespace, extras
 
-    def parse_args(self, args=None, namespace=None, intermixed=False):
+    def parse_args(self, args=None, namespace=None):
         self.parse_helper(args)
-        if sys.version_info.minor >= 13 or (
-            sys.version_info.minor == 12 and sys.version_info.micro > 7
-        ):
-            return super().parse_args(args, namespace, intermixed=intermixed)
         return super().parse_args(args, namespace)
 
     def parse_known_args(self, args=None, namespace=None):
@@ -263,7 +261,7 @@ class SideBySideOptions:
             {
                 "type": str,
                 "required": True,
-                "help": "The base revision to compare a new revision to.",
+                "help": "The new revision to compare to the base revision.",
             },
         ],
         [
@@ -354,9 +352,8 @@ class SideBySideOptions:
             {
                 "type": str,
                 "default": None,
-                "help": "This is where the data will be saved. Defaults to CWD. "
-                + "You can include a name for the file here, otherwise it will "
-                + "default to side-by-side.mp4.",
+                "help": "Directory where the results are saved. Defaults to "
+                + "artifacts/side-by-side/<test-name> in the source tree.",
             },
         ],
         [
@@ -435,14 +432,14 @@ class ChangeDetectorOptions:
             {
                 "type": str,
                 "help": "The name of the test task to get data from in the "
-                "base revision e.g. browsertime-tp6m-geckoview-sina-nofis.",
+                "new revision e.g. browsertime-tp6m-geckoview-sina-nofis.",
             },
         ],
         [
             ["--new-platform"],
             {
                 "type": str,
-                "help": "Platform to analyze in base revision e.g. "
+                "help": "Platform to analyze in the new revision e.g. "
                 "test-android-hw-a51-11-0-aarch64-shippable-qr/opt.",
             },
         ],
@@ -495,8 +492,7 @@ class ChangeDetectorOptions:
             {
                 "action": "store_true",
                 "default": False,
-                "help": "If set, we won't try to download artifacts again and we'll "
-                + "try using what already exists in the output folder.",
+                "help": "Currently ignored by the change-detector.",
             },
         ],
         [
@@ -504,8 +500,7 @@ class ChangeDetectorOptions:
             {
                 "action": "store_true",
                 "default": False,
-                "help": "If set, the downloaded task group data will be deleted before "
-                + "it gets re-downloaded.",
+                "help": "Currently ignored by the change-detector.",
             },
         ],
     ]

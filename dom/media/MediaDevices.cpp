@@ -12,12 +12,12 @@
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/dom/BrowsingContext.h"
 #include "mozilla/dom/Document.h"
-#include "mozilla/dom/FeaturePolicyUtils.h"
 #include "mozilla/dom/MediaDeviceInfo.h"
 #include "mozilla/dom/MediaDevicesBinding.h"
 #include "mozilla/dom/MediaStreamBinding.h"
 #include "mozilla/dom/MediaTrackSupportedConstraintsBinding.h"
 #include "mozilla/dom/NavigatorBinding.h"
+#include "mozilla/dom/PermissionsPolicyUtils.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/WindowContext.h"
 #include "mozilla/intl/Localization.h"
@@ -270,11 +270,12 @@ RefPtr<MediaDeviceSetRefCnt> MediaDevices::FilterExposedDevices(
   }
   // Only expose devices which are allowed to use:
   // https://w3c.github.io/mediacapture-main/#dom-mediadevices-enumeratedevices
-  bool dropMics = !FeaturePolicyUtils::IsFeatureAllowed(doc, u"microphone"_ns);
-  bool dropCams = !FeaturePolicyUtils::IsFeatureAllowed(doc, u"camera"_ns);
+  bool dropMics =
+      !PermissionsPolicyUtils::IsFeatureAllowed(doc, u"microphone"_ns);
+  bool dropCams = !PermissionsPolicyUtils::IsFeatureAllowed(doc, u"camera"_ns);
   bool dropSpeakers =
       !Preferences::GetBool("media.setsinkid.enabled") ||
-      !FeaturePolicyUtils::IsFeatureAllowed(doc, u"speaker-selection"_ns);
+      !PermissionsPolicyUtils::IsFeatureAllowed(doc, u"speaker-selection"_ns);
   bool shouldResistFingerprinting =
       window->AsGlobal()->ShouldResistFingerprinting(RFPTarget::MediaDevices);
   bool legacy = IsLegacyMode(window);
@@ -321,7 +322,7 @@ RefPtr<MediaDeviceSetRefCnt> MediaDevices::FilterExposedDevices(
             RefPtr l10n = Localization::Create(resourceIds, /*sync*/ true);
             nsAutoCString translation;
             IgnoredErrorResult rv;
-            l10n->FormatValueSync("default-audio-output-device-label"_ns, {},
+            l10n->FormatValueSync("default-audio-output-device-label"_ns,
                                   translation, rv);
             if (!rv.Failed()) {
               AppendUTF8toUTF16(translation, mDefaultOutputLabel);
@@ -369,13 +370,15 @@ RefPtr<MediaDeviceSetRefCnt> MediaDevices::FilterExposedDevices(
       // If we haven't seen a microphone, insert a fake one.
       if (!seenKinds.Contains(MediaDeviceKind::Audioinput)) {
         fakeEngine->EnumerateDevices(MediaSourceEnum::Microphone,
-                                     MediaSinkEnum::Other, fakeDevices);
+                                     MediaSinkEnum::Other,
+                                     /* aChromeCaller = */ false, fakeDevices);
         exposed->InsertElementAt(0, fakeDevices->LastElement());
       }
       // If we haven't seen a camera, insert a fake one.
       if (!seenKinds.Contains(MediaDeviceKind::Videoinput)) {
         fakeEngine->EnumerateDevices(MediaSourceEnum::Camera,
-                                     MediaSinkEnum::Other, fakeDevices);
+                                     MediaSinkEnum::Other,
+                                     /* aChromeCaller = */ false, fakeDevices);
         exposed->InsertElementAt(1, fakeDevices->LastElement());
       }
       // If we haven't seen a speaker, insert a fake one.
@@ -609,6 +612,10 @@ already_AddRefed<Promise> MediaDevices::GetDisplayMedia(
     p->MaybeRejectWithInvalidStateError("The document is not fully active.");
     return p.forget();
   }
+  /* Consume user activation with this's relevant global object. */
+  if (aCallerType != CallerType::System) {
+    wc->ConsumeTransientUserGestureActivation();
+  }
   // We ask for "screen" sharing.
   //
   // If this is a privileged call or permission is disabled, this gives us full
@@ -625,9 +632,16 @@ already_AddRefed<Promise> MediaDevices::GetDisplayMedia(
       ->GetUserMedia(owner, c, aCallerType)
       ->Then(
           GetCurrentSerialEventTarget(), __func__,
-          [this, self, p](RefPtr<DOMMediaStream>&& aStream) {
-            if (!GetWindowIfCurrent()) {
+          [this, self, p, aCallerType](RefPtr<DOMMediaStream>&& aStream) {
+            nsPIDOMWindowInner* window = GetWindowIfCurrent();
+            if (!window) {
               return;  // leave promise pending after navigation.
+            }
+            /* Set the last activation timestamp to the current high
+             * resolution time. */
+            if (WindowContext* wc = window->GetWindowContext();
+                wc && aCallerType != CallerType::System) {
+              wc->NotifyUserGestureActivation();
             }
             p->MaybeResolve(std::move(aStream));
           },

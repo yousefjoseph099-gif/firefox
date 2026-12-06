@@ -6,24 +6,28 @@ package org.mozilla.fenix.ui.efficiency.selectors
 
 import org.mozilla.fenix.R
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
+import org.mozilla.fenix.library.historymetadata.ui.HISTORY_METADATA_GROUP_ITEM_TEST_TAG
+import org.mozilla.fenix.library.historymetadata.ui.HISTORY_METADATA_GROUP_LIST_TEST_TAG
+import org.mozilla.fenix.ui.efficiency.helpers.PageReadinessProfiles
 import org.mozilla.fenix.ui.efficiency.helpers.Selector
+import org.mozilla.fenix.ui.efficiency.helpers.SelectorContainer
 import org.mozilla.fenix.ui.efficiency.helpers.SelectorStrategy
 
-object HistorySearchGroupSelectors {
+object HistorySearchGroupSelectors : SelectorContainer {
     val NAVIGATION_TOOLBAR =
         Selector(
             strategy = SelectorStrategy.UIAUTOMATOR_WITH_RES_ID,
             value = "navigationToolbar",
             description = "Library navigation toolbar",
-            groups = listOf("requiredForPage"),
+            readiness = PageReadinessProfiles.IDENTITY_ANCHOR,
         )
 
-    val ITEM_URL =
+    val LIST =
         Selector(
-            strategy = SelectorStrategy.UIAUTOMATOR_WITH_RES_ID,
-            value = "url",
-            description = "Search group item URL",
-            groups = listOf("requiredForPage"),
+            strategy = SelectorStrategy.COMPOSE_BY_TAG,
+            value = HISTORY_METADATA_GROUP_LIST_TEST_TAG,
+            description = "Search group item list",
+            readiness = PageReadinessProfiles.READY_CONTENT,
         )
 
     // The screen's toolbar title is the search term itself, which is precisely why HistoryPage cannot stand
@@ -34,33 +38,29 @@ object HistorySearchGroupSelectors {
             strategy = SelectorStrategy.UIAUTOMATOR_WITH_TEXT,
             value = searchTerm,
             description = "'$searchTerm' search group toolbar title",
-            groups = listOf(),
         )
 
-    // Espresso and not UiAutomator, deliberately: this row gets long-pressed to enter multi-selection mode,
+    // Compose and not UiAutomator, deliberately: this row gets long-pressed to enter multi-selection mode,
     // and UiObject.longClick() is not held long enough for it — the row treats the gesture as a tap and opens
-    // the page instead, which silently takes the test to the browser. Espresso's longClick() honours the
-    // platform long-press timeout, which is what the legacy robot relies on.
+    // the page instead, which silently takes the test to the browser. mozLongClick holds a Compose long-press
+    // on the text for TEXT_MERGED selectors.
     @Suppress("ktlint:standard:function-naming", "FunctionName")
     fun ITEM_WITH_URL(url: String = "") =
         Selector(
-            strategy = SelectorStrategy.ESPRESSO_BY_TEXT,
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT_MERGED,
             value = url,
             description = "Search group item '$url'",
-            groups = listOf(),
         )
 
-    // On this screen the row's overflow view is repurposed as a per-row delete cross carrying the content
-    // description "Delete" (HistoryMetadataGroupItemViewHolder). Every row has one, so the row is identified
-    // by its sibling URL text, exactly as the legacy robot does.
+    // Every row has a delete cross carrying the content description "Delete" (HistoryMetadataGroupItem), so
+    // the row is identified by its HISTORY_METADATA_GROUP_ITEM_TEST_TAG.<url> test tag.
     @Suppress("ktlint:standard:function-naming", "FunctionName")
-    fun ITEM_DELETE_BUTTON(url: String = "") =
+    fun ITEM_DELETE_BUTTON(url: String) =
         Selector(
-            strategy = SelectorStrategy.ESPRESSO_BY_ID_WITH_SIBLING_TEXT,
-            value = "overflow_menu",
-            secondaryValue = url,
+            strategy = SelectorStrategy.COMPOSE_BY_CONTENT_DESCRIPTION_UNDER_TAG,
+            value = getStringResource(R.string.history_delete_item),
+            secondaryValue = "$HISTORY_METADATA_GROUP_ITEM_TEST_TAG.$url",
             description = "Delete button for '$url'",
-            groups = listOf(),
         )
 
     // The multi-selection toolbar's overflow button. Espresso's openActionBarOverflowOrOptionsMenu, which the
@@ -71,7 +71,6 @@ object HistorySearchGroupSelectors {
             strategy = SelectorStrategy.UIAUTOMATOR_WITH_DESCRIPTION_CONTAINS,
             value = getStringResource(R.string.content_description_menu),
             description = "Multi-select toolbar overflow button",
-            groups = listOf(),
         )
 
     // The Delete entry in the multi-selection toolbar's overflow menu. Matched on text, which the per-row
@@ -81,17 +80,5 @@ object HistorySearchGroupSelectors {
             strategy = SelectorStrategy.UIAUTOMATOR_WITH_TEXT,
             value = getStringResource(R.string.history_delete_item),
             description = "Multi-select overflow Delete menu item",
-            groups = listOf(),
-        )
-
-    val all =
-        listOf(
-            NAVIGATION_TOOLBAR,
-            ITEM_URL,
-            TOOLBAR_TITLE(),
-            ITEM_WITH_URL(),
-            ITEM_DELETE_BUTTON(),
-            MULTI_SELECT_OVERFLOW_BUTTON,
-            MULTI_SELECT_DELETE_MENU_ITEM,
         )
 }

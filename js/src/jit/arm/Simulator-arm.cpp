@@ -1918,7 +1918,11 @@ bool Simulator::overRecursed(uintptr_t newsp) const {
 }
 
 bool Simulator::overRecursedWithExtra(uint32_t extra) const {
-  uintptr_t newsp = get_register(sp) - extra;
+  uintptr_t cursp = get_register(sp);
+  if (extra >= cursp) {
+    return true;
+  }
+  uintptr_t newsp = cursp - extra;
   return newsp <= stackLimit();
 }
 
@@ -2447,14 +2451,14 @@ void Simulator::softwareInterrupt(SimInstruction* instr) {
 }
 
 void Simulator::canonicalizeNaN(double* value) {
-  if (!wasm::CodeExists && !wasm::LookupCodeBlock(get_pc_as<void*>()) &&
+  if (!wasm::CodeExists() && !wasm::LookupCodeBlock(get_pc_as<void*>()) &&
       FPSCR_default_NaN_mode_) {
     *value = JS::CanonicalizeNaN(*value);
   }
 }
 
 void Simulator::canonicalizeNaN(float* value) {
-  if (!wasm::CodeExists && !wasm::LookupCodeBlock(get_pc_as<void*>()) &&
+  if (!wasm::CodeExists() && !wasm::LookupCodeBlock(get_pc_as<void*>()) &&
       FPSCR_default_NaN_mode_) {
     *value = JS::CanonicalizeNaN(*value);
   }

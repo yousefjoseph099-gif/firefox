@@ -46,23 +46,6 @@ first_startup:
     send_in_pings:
       - first-startup
 
-  normandy_init_time:
-    type: quantity
-    unit: milliseconds
-    description: >
-      Number of milliseconds until Normandy.init resolved in FirstStartup.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1841138
-    data_reviews:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1841138
-    data_sensitivity:
-      - technical
-    notification_emails:
-      - mconley@mozilla.com
-    expires: never
-    send_in_pings:
-      - first-startup
-
   nimbus_store_init_time: &nimbus_startup_metric
     type: quantity
     unit: milliseconds
@@ -306,9 +289,6 @@ popup_notification:
       = Action (3 is unused), 5 = Click outside (unused), 6 = Leave page, 7 =
       Use 'X' (unused), 8 = Not now (unused), 10 = Open submenu, 11 = Learn
       more. Add 20 if happened after reopen.)
-
-      This metric was generated to correspond to the Legacy Telemetry enumerated
-      histogram POPUP_NOTIFICATION_STATS.
     range_min: 0
     range_max: 40
     bucket_count: 41
@@ -324,16 +304,12 @@ popup_notification:
     notification_emails:
       - emz@mozilla.com
     expires: never
-    telemetry_mirror: POPUP_NOTIFICATION_STATS
 
   main_action:
     type: labeled_timing_distribution
     description: >
       (Bug 1207089) Time in ms between initially requesting a popup notification
       and triggering the main action, keyed by ID
-
-      This metric was generated to correspond to the Legacy Telemetry
-      exponential histogram POPUP_NOTIFICATION_MAIN_ACTION_MS.
     time_unit: millisecond
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1207089
@@ -344,16 +320,12 @@ popup_notification:
     notification_emails:
       - emz@mozilla.com
     expires: never
-    telemetry_mirror: POPUP_NOTIFICATION_MAIN_ACTION_MS
 
   dismissal:
     type: labeled_timing_distribution
     description: >
       (Bug 1207089) Time in ms between displaying a popup notification and
       dismissing it without an action the first time, keyed by ID
-
-      This metric was generated to correspond to the Legacy Telemetry
-      exponential histogram POPUP_NOTIFICATION_DISMISSAL_MS.
     time_unit: millisecond
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1207089
@@ -364,4 +336,3 @@ popup_notification:
     notification_emails:
       - emz@mozilla.com
     expires: never
-    telemetry_mirror: POPUP_NOTIFICATION_DISMISSAL_MS

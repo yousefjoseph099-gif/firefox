@@ -7,8 +7,6 @@ const PREF_NAME = "browser.link.open_newwindow.override.external";
 const PREF_VALUE_FEATURE_ON = Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_AFTER_CURRENT;
 const PREF_VALUE_FEATURE_OFF = Ci.nsIBrowserDOMWindow.OPEN_NEWTAB_BACKGROUND;
 
-const NOVA_PREF = "browser.nova.enabled";
-
 // Bookkeeping prefs written by other idle-daily observers, reset below so this
 // test doesn't leak state into the rest of its chunk.
 const COLLATERAL_PREFS = [
@@ -85,34 +83,53 @@ add_task(async function test_idleDailyRerecordsPrefValues() {
 });
 
 /**
- * browser.nova.enabled is reported on the same schedule, so that we can tell
- * how many people turn the Nova redesign off once it is enabled by default.
+ * The theme picker's appearance and native theme settings are reported on the
+ * same schedule, so that we can tell how often they differ from the default.
  */
-add_task(async function test_idleDailyRecordsNovaEnabled() {
-  // The task above already fired idle-daily, so clear that value: otherwise the
-  // first iteration below could pass without anything having been recorded.
+add_task(async function test_idleDailyRecordsThemePickerValues() {
   await resetTelemetry();
   Assert.equal(
-    Glean.nova.enabled.testGetValue(),
+    Glean.themePicker.appearance.testGetValue(),
     null,
-    "the metric should start out unset"
+    "appearance should start out unset"
+  );
+  Assert.equal(
+    Glean.themePicker.nativeTheme.testGetValue(),
+    null,
+    "nativeTheme should start out unset"
   );
 
-  for (let novaEnabled of [true, false]) {
-    await SpecialPowers.pushPrefEnv({ set: [[NOVA_PREF, novaEnabled]] });
+  const cases = [
+    { prefs: [["ui.systemUsesDarkTheme", 0]], appearance: "light" },
+    { prefs: [["ui.systemUsesDarkTheme", 1]], appearance: "dark" },
+    { prefs: [], appearance: "device" },
+  ];
+  for (let { prefs, appearance } of cases) {
+    for (let nativeTheme of [true, false]) {
+      await SpecialPowers.pushPrefEnv({
+        set: [...prefs, ["browser.theme.native-theme", nativeTheme]],
+      });
 
-    Services.obs.notifyObservers(null, "idle-daily");
+      Services.obs.notifyObservers(null, "idle-daily");
 
-    await TestUtils.waitForCondition(
-      () => Glean.nova.enabled.testGetValue() === novaEnabled,
-      `wait for idle-daily to record browser.nova.enabled=${novaEnabled}`
-    );
-    Assert.equal(
-      Glean.nova.enabled.testGetValue(),
-      novaEnabled,
-      `idle-daily should have recorded browser.nova.enabled=${novaEnabled}`
-    );
+      await TestUtils.waitForCondition(
+        () =>
+          Glean.themePicker.appearance.testGetValue() === appearance &&
+          Glean.themePicker.nativeTheme.testGetValue() === nativeTheme,
+        `wait for idle-daily to record appearance=${appearance} nativeTheme=${nativeTheme}`
+      );
+      Assert.equal(
+        Glean.themePicker.appearance.testGetValue(),
+        appearance,
+        `idle-daily should have recorded appearance=${appearance}`
+      );
+      Assert.equal(
+        Glean.themePicker.nativeTheme.testGetValue(),
+        nativeTheme,
+        `idle-daily should have recorded nativeTheme=${nativeTheme}`
+      );
 
-    await SpecialPowers.popPrefEnv();
+      await SpecialPowers.popPrefEnv();
+    }
   }
 });

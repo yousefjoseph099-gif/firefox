@@ -493,7 +493,8 @@ enum StackKind {
 /*
  * Default maximum size for the generational nursery in bytes. This is the
  * initial value. In the browser this configured by the
- * javascript.options.mem.nursery.max_kb pref.
+ * javascript.options.mem.nursery.max_kb and
+ * javascript.options.mem.worker.nursery.max_kb prefs.
  */
 const uint32_t DefaultNurseryMaxBytes = 64 * js::gc::ChunkSize;
 
@@ -543,8 +544,7 @@ class JS_PUBLIC_API GCCellPtr {
     return asCell();
   }
 
-  bool operator==(const GCCellPtr other) const { return ptr == other.ptr; }
-  bool operator!=(const GCCellPtr other) const { return ptr != other.ptr; }
+  bool operator==(const GCCellPtr& other) const = default;
 
   // Simplify checks to the kind.
   template <typename T, typename = std::enable_if_t<JS::IsBaseTraceType_v<T>>>

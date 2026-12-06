@@ -14,7 +14,9 @@
 #include "mozilla/Atomics.h"
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/MozPromise.h"
+#include "mozilla/Span.h"
 #include "mozilla/StaticPtr.h"
+#include "mozilla/dom/RemoteType.h"
 #include "mozilla/ipc/SharedMemoryHandle.h"
 #include "nsCOMPtr.h"
 #include "nsIObserver.h"
@@ -109,7 +111,13 @@ class Preferences final : public nsIPrefService,
   static void FinishInitializingUserPrefs();
 
   // Returns the singleton instance which is addreffed.
-  static already_AddRefed<Preferences> GetInstanceForService();
+  // If passed in, aRv is set to why this failed to initialize
+  // the service, or NS_OK if it succeeded or wasn't attempted. A failure to
+  // read the default prefs from the omnijar is always reported as
+  // NS_ERROR_OMNIJAR_CORRUPT, and startup relies on this to decide whether to
+  // tell the user that the installation is damaged.
+  static already_AddRefed<Preferences> GetInstanceForService(
+      nsresult* aRv = nullptr);
 
   // Finallizes global members.
   static void Shutdown();
@@ -293,7 +301,9 @@ class Preferences final : public nsIPrefService,
   // boundaries: the callback fires for aPref itself and for any pref that
   // extends it by one or more whole '.'-delimited segments, but not for a pref
   // that merely shares a leading substring (e.g. a "foo.bar" prefix does not
-  // match "foo.barbaz"). A trailing '.' is optional and is normalized away.
+  // match "foo.barbaz"). A trailing '.' is optional and is normalized away;
+  // a domain ending in more than one '.' is rejected with
+  // NS_ERROR_INVALID_ARG.
   template <typename T = void>
   static nsresult RegisterPrefixCallback(PrefChangedFunc aCallback,
                                          const nsACString& aPref,
@@ -329,39 +339,36 @@ class Preferences final : public nsIPrefService,
   // Variants of the above which register a single callback to handle multiple
   // preferences.
   //
-  // The array of preference names must be null terminated. It may be
-  // dynamically allocated, but the caller is responsible for keeping it alive
-  // until the callback is unregistered.
-  //
-  // Also note that the exact same aPrefs pointer must be passed to the
-  // Unregister call as was passed to the Register call.
+  // aPrefs is a non-owning view. Its pointer array and referenced preference
+  // strings must remain valid and unchanged until unregistration. Unregister
+  // with the same backing address and length used to register.
   template <typename T = void>
   static nsresult RegisterCallbacks(PrefChangedFunc aCallback,
-                                    const char* const* aPrefs,
+                                    Span<const char* const> aPrefs,
                                     T* aClosure = nullptr) {
     return RegisterCallbacks(aCallback, aPrefs, static_cast<void*>(aClosure),
                              false);
   }
   static nsresult RegisterCallbacksAndCall(PrefChangedFunc aCallback,
-                                           const char* const* aPrefs,
+                                           Span<const char* const> aPrefs,
                                            void* aClosure = nullptr);
   template <typename T = void>
   static nsresult UnregisterCallbacks(PrefChangedFunc aCallback,
-                                      const char* const* aPrefs,
+                                      Span<const char* const> aPrefs,
                                       T* aClosure = nullptr) {
     return UnregisterCallbacks(aCallback, aPrefs, static_cast<void*>(aClosure),
                                false);
   }
   template <typename T = void>
   static nsresult RegisterPrefixCallbacks(PrefChangedFunc aCallback,
-                                          const char* const* aPrefs,
+                                          Span<const char* const> aPrefs,
                                           T* aClosure = nullptr) {
     return RegisterCallbacks(aCallback, aPrefs, static_cast<void*>(aClosure),
                              true);
   }
   template <typename T = void>
   static nsresult UnregisterPrefixCallbacks(PrefChangedFunc aCallback,
-                                            const char* const* aPrefs,
+                                            Span<const char* const> aPrefs,
                                             T* aClosure = nullptr) {
     return UnregisterCallbacks(aCallback, aPrefs, static_cast<void*>(aClosure),
                                true);
@@ -436,7 +443,7 @@ class Preferences final : public nsIPrefService,
   // used to pass the update to content processes.
   static void GetPreference(dom::Pref* aPref,
                             const GeckoProcessType aDestinationProcessType,
-                            const nsACString& aDestinationRemoteType);
+                            const dom::RemoteType& aDestinationRemoteType);
   static void SetPreference(const dom::Pref& aPref);
 
 #ifdef DEBUG
@@ -460,6 +467,11 @@ class Preferences final : public nsIPrefService,
     uint32_t mCallbackCount = 0;  // distinct live+dead CallbackNode objects
   };
   static CallbackTrieStats GetCallbackTrieStatsForTesting();
+
+  // Test-only: synchronously reap expired weak observers and compact dead
+  // callback nodes, which normally happens lazily on an idle task. Lets tests
+  // deterministically run compaction that would otherwise race a notification.
+  static void ReapCallbacksForTesting();
 
   static void HandleDirty();
 
@@ -485,11 +497,11 @@ class Preferences final : public nsIPrefService,
                                      const nsACString& aPref, void* aClosure,
                                      bool aPrefixMatch);
   static nsresult RegisterCallbacks(PrefChangedFunc aCallback,
-                                    const char* const* aPrefs, void* aClosure,
-                                    bool aPrefixMatch);
+                                    Span<const char* const> aPrefs,
+                                    void* aClosure, bool aPrefixMatch);
   static nsresult UnregisterCallbacks(PrefChangedFunc aCallback,
-                                      const char* const* aPrefs, void* aClosure,
-                                      bool aPrefixMatch);
+                                      Span<const char* const> aPrefs,
+                                      void* aClosure, bool aPrefixMatch);
 
   static uint32_t UnregisterCallbacksForBranch(nsPrefBranch* aBranch);
 

@@ -70,12 +70,14 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
+  DownloadUtils: "resource://gre/modules/DownloadUtils.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   SitePermissions: "resource:///modules/SitePermissions.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
+  PermissionL10n: "moz-src:///browser/modules/PermissionL10n.sys.mjs",
   PERMISSION_UI_FEATURE_ID:
     "resource:///modules/PermissionPromptTargeting.sys.mjs",
   evalPermissionPromptTargeting:
@@ -101,22 +103,6 @@ XPCOMUtils.defineLazyServiceGetter(
   "@mozilla.org/site-category;1",
   Ci.nsISiteCategory
 );
-
-ChromeUtils.defineLazyGetter(lazy, "gBrandBundle", function () {
-  return Services.strings.createBundle(
-    "chrome://branding/locale/brand.properties"
-  );
-});
-
-ChromeUtils.defineLazyGetter(lazy, "gBrowserBundle", function () {
-  return Services.strings.createBundle(
-    "chrome://browser/locale/browser.properties"
-  );
-});
-
-ChromeUtils.defineLazyGetter(lazy, "gFluentStrings", function () {
-  return new Localization(["browser/permissions.ftl"], true /* aSync */);
-});
 
 import { SITEPERMS_ADDON_PROVIDER_PREF } from "resource://gre/modules/addons/siteperms-addon-utils.sys.mjs";
 
@@ -557,7 +543,14 @@ class PermissionPrompt {
                 promptAction.action,
                 scope
               );
-            } else {
+            } else if (this.browser.contentPrincipal.equals(this.principal)) {
+              // Browser-scoped permissions are only ever keyed to a tab's
+              // top-level document. A delegated request from a cross-origin
+              // subframe carries that subframe's own principal, and an entry
+              // stored under it would outlive the frame, be readable under a
+              // different first party, and be invisible to every path that
+              // lists or revokes permissions. Grant the request in flight and
+              // store nothing, so the next one prompts again.
               lazy.SitePermissions.setForPrincipal(
                 this.principal,
                 this.permissionKey,
@@ -615,13 +608,14 @@ class PermissionPrompt {
       throw new Error("permissionKey is required to show a post-prompt");
     }
 
-    if (!this.postPromptActions) {
+    let postPromptActions = this.postPromptActions;
+    if (!postPromptActions) {
       throw new Error("postPromptActions are required to show a post-prompt");
     }
 
     // Transform the PermissionPrompt actions into PopupNotification actions.
     let popupNotificationActions = [];
-    for (let promptAction of this.postPromptActions) {
+    for (let promptAction of postPromptActions) {
       let action = {
         label: promptAction.label,
         accessKey: promptAction.accessKey,
@@ -781,6 +775,16 @@ class SitePermsAddonInstallRequest extends PermissionPromptForRequest {
    * @param {Function} onError - Callback to invoke if the addon installation fails
    */
   async installSitePermAddon(onSuccess, onError) {
+    // The user chose to never allow add-on installs from this site, so the
+    // site permission add-on install would be denied anyway.
+    if (
+      Services.perms.testPermissionFromPrincipal(this.principal, "install") ==
+      Services.perms.DENY_ACTION
+    ) {
+      this.cancelWithRandomizedDelay();
+      return;
+    }
+
     try {
       await lazy.AddonManager.installSitePermsAddonFromWebpage(
         this.browser,
@@ -827,6 +831,19 @@ class SitePermsAddonInstallRequest extends PermissionPromptForRequest {
         this.cancel();
       }
     );
+  }
+
+  /**
+   * Cancels the request after a randomized delay between 3 and 13 seconds,
+   * which models the time the user might spend considering a prompt before
+   * denying it. This prevents sites from discerning that no prompt was shown.
+   */
+  cancelWithRandomizedDelay() {
+    const baseDelayMS = 3 * 1000;
+    const randomDelayMS = Cu.isInAutomation
+      ? 0
+      : Math.floor(Math.random() * 10 * 1000);
+    lazy.setTimeout(() => this.cancel(), baseDelayMS + randomDelayMS);
   }
 
   /**
@@ -892,8 +909,8 @@ class GeolocationPermissionPrompt extends PermissionPromptForRequest {
     }
 
     if (options.checkbox.show) {
-      options.checkbox.label = lazy.gBrowserBundle.GetStringFromName(
-        "geolocation.remember"
+      options.checkbox.label = lazy.PermissionL10n.formatValue(
+        "perm-geolocation-remember"
       );
     }
 
@@ -910,38 +927,33 @@ class GeolocationPermissionPrompt extends PermissionPromptForRequest {
 
   get message() {
     if (this.principal.schemeIs("file")) {
-      return lazy.gBrowserBundle.GetStringFromName(
-        "geolocation.shareWithFile4"
+      return lazy.PermissionL10n.formatValue(
+        "perm-geolocation-share-with-file"
       );
     }
 
     if (this.request.isRequestDelegatedToUnsafeThirdParty) {
-      return lazy.gBrowserBundle.formatStringFromName(
-        "geolocation.shareWithSiteUnsafeDelegation2",
-        ["<>", "{}"]
+      return lazy.PermissionL10n.formatValue(
+        "perm-geolocation-share-with-site-unsafe-delegation",
+        { host: "<>", thirdParty: "{}" }
       );
     }
 
-    return lazy.gBrowserBundle.formatStringFromName(
-      "geolocation.shareWithSite4",
-      ["<>"]
-    );
+    return lazy.PermissionL10n.formatValue("perm-geolocation-share-with-site", {
+      host: "<>",
+    });
   }
 
   get hintText() {
-    let productName = lazy.gBrandBundle.GetStringFromName("brandShortName");
-
     if (this.systemPermissionMsg == "sysdlg") {
-      return lazy.gBrowserBundle.formatStringFromName(
-        "geolocation.systemWillRequestPermission",
-        [productName]
+      return lazy.PermissionL10n.formatValue(
+        "perm-geolocation-system-will-request-permission"
       );
     }
 
     if (this.systemPermissionMsg == "syssetting") {
-      return lazy.gBrowserBundle.formatStringFromName(
-        "geolocation.needsSystemSetting",
-        [productName]
+      return lazy.PermissionL10n.formatValue(
+        "perm-geolocation-needs-system-setting"
       );
     }
 
@@ -951,17 +963,11 @@ class GeolocationPermissionPrompt extends PermissionPromptForRequest {
   get promptActions() {
     return [
       {
-        label: lazy.gBrowserBundle.GetStringFromName("geolocation.allow"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "geolocation.allow.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-geolocation-allow"),
         action: lazy.SitePermissions.ALLOW,
       },
       {
-        label: lazy.gBrowserBundle.GetStringFromName("geolocation.block"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "geolocation.block.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-geolocation-block"),
         action: lazy.SitePermissions.BLOCK,
       },
     ];
@@ -1045,7 +1051,7 @@ class XRPermissionPrompt extends PermissionPromptForRequest {
 
     if (options.checkbox.show) {
       options.checkbox.label =
-        lazy.gBrowserBundle.GetStringFromName("xr.remember");
+        lazy.PermissionL10n.formatValue("perm-xr-remember");
     }
 
     return options;
@@ -1061,24 +1067,22 @@ class XRPermissionPrompt extends PermissionPromptForRequest {
 
   get message() {
     if (this.principal.schemeIs("file")) {
-      return lazy.gBrowserBundle.GetStringFromName("xr.shareWithFile4");
+      return lazy.PermissionL10n.formatValue("perm-xr-share-with-file");
     }
 
-    return lazy.gBrowserBundle.formatStringFromName("xr.shareWithSite4", [
-      "<>",
-    ]);
+    return lazy.PermissionL10n.formatValue("perm-xr-share-with-site", {
+      host: "<>",
+    });
   }
 
   get promptActions() {
     return [
       {
-        label: lazy.gBrowserBundle.GetStringFromName("xr.allow2"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName("xr.allow2.accesskey"),
+        ...lazy.PermissionL10n.formatButton("perm-xr-allow"),
         action: lazy.SitePermissions.ALLOW,
       },
       {
-        label: lazy.gBrowserBundle.GetStringFromName("xr.block"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName("xr.block.accesskey"),
+        ...lazy.PermissionL10n.formatButton("perm-xr-block"),
         action: lazy.SitePermissions.BLOCK,
       },
     ];
@@ -1232,8 +1236,8 @@ class LoopbackNetworkPermissionPrompt extends LNAPermissionPromptBase {
     };
 
     if (options.checkbox.show) {
-      options.checkbox.label = lazy.gBrowserBundle.GetStringFromName(
-        "localhost.remember2"
+      options.checkbox.label = lazy.PermissionL10n.formatValue(
+        "perm-localhost-remember"
       );
     }
 
@@ -1249,26 +1253,19 @@ class LoopbackNetworkPermissionPrompt extends LNAPermissionPromptBase {
   }
 
   get message() {
-    return lazy.gBrowserBundle.formatStringFromName(
-      "localhost.allowWithSite2",
-      ["<>"]
-    );
+    return lazy.PermissionL10n.formatValue("perm-localhost-allow-with-site", {
+      host: "<>",
+    });
   }
 
   get promptActions() {
     return [
       {
-        label: lazy.gBrowserBundle.GetStringFromName("localhost.allowlabel"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "localhost.allow.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-localhost-allow"),
         action: lazy.SitePermissions.ALLOW,
       },
       {
-        label: lazy.gBrowserBundle.GetStringFromName("localhost.blocklabel"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "localhost.block.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-localhost-block"),
         action: lazy.SitePermissions.BLOCK,
       },
     ];
@@ -1328,7 +1325,9 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
       return null;
     }
     try {
-      let [message] = lazy.gFluentStrings.formatMessagesSync([{ id, args }]);
+      let [message] = lazy.PermissionL10n.l10n.formatMessagesSync([
+        { id, args },
+      ]);
       if (!message) {
         return null;
       }
@@ -1433,9 +1432,11 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
       return candidate;
     }
 
-    return lazy.gBrowserBundle.formatStringFromName(
-      "webNotifications.receiveFromSite3",
-      ["<>"]
+    return lazy.PermissionL10n.formatValue(
+      "perm-web-notifications-receive-from-site",
+      {
+        host: "<>",
+      }
     );
   }
 
@@ -1452,10 +1453,7 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
     let siteCategory = lazy.SiteCategory.getCategory(this.principal);
 
     let allowAction = {
-      label: lazy.gBrowserBundle.GetStringFromName("webNotifications.allow2"),
-      accessKey: lazy.gBrowserBundle.GetStringFromName(
-        "webNotifications.allow2.accesskey"
-      ),
+      ...lazy.PermissionL10n.formatButton("perm-web-notifications-allow"),
       action: lazy.SitePermissions.ALLOW,
       scope: lazy.SitePermissions.SCOPE_PERSISTENT,
       callback: () => {
@@ -1472,16 +1470,11 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
       this.browser
     );
     let blockAction = {
-      label: isBrowserPrivate
-        ? lazy.gBrowserBundle.GetStringFromName("webNotifications.block")
-        : lazy.gBrowserBundle.GetStringFromName("webNotifications.alwaysBlock"),
-      accessKey: isBrowserPrivate
-        ? lazy.gBrowserBundle.GetStringFromName(
-            "webNotifications.block.accesskey"
-          )
-        : lazy.gBrowserBundle.GetStringFromName(
-            "webNotifications.alwaysBlock.accesskey"
-          ),
+      ...lazy.PermissionL10n.formatButton(
+        isBrowserPrivate
+          ? "perm-web-notifications-block"
+          : "perm-web-notifications-always-block"
+      ),
       action: lazy.SitePermissions.BLOCK,
       scope: isBrowserPrivate
         ? lazy.SitePermissions.SCOPE_SESSION
@@ -1506,10 +1499,7 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
     let siteCategory = lazy.SiteCategory.getCategory(this.principal);
 
     let allowAction = {
-      label: lazy.gBrowserBundle.GetStringFromName("webNotifications.allow2"),
-      accessKey: lazy.gBrowserBundle.GetStringFromName(
-        "webNotifications.allow2.accesskey"
-      ),
+      ...lazy.PermissionL10n.formatButton("perm-web-notifications-allow"),
       action: lazy.SitePermissions.ALLOW,
       callback: () => {
         Glean.webNotificationPermission.promptInteraction.record({
@@ -1525,16 +1515,11 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
       this.browser
     );
     let blockAction = {
-      label: isBrowserPrivate
-        ? lazy.gBrowserBundle.GetStringFromName("webNotifications.block")
-        : lazy.gBrowserBundle.GetStringFromName("webNotifications.alwaysBlock"),
-      accessKey: isBrowserPrivate
-        ? lazy.gBrowserBundle.GetStringFromName(
-            "webNotifications.block.accesskey"
-          )
-        : lazy.gBrowserBundle.GetStringFromName(
-            "webNotifications.alwaysBlock.accesskey"
-          ),
+      ...lazy.PermissionL10n.formatButton(
+        isBrowserPrivate
+          ? "perm-web-notifications-block"
+          : "perm-web-notifications-always-block"
+      ),
       action: lazy.SitePermissions.BLOCK,
       callback: () => {
         Glean.webNotificationPermission.promptInteraction.record({
@@ -1650,10 +1635,7 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
     // never makes the consent prompt fetch a remote URL. Require the requester
     // to be same-origin with the tab's top-level document: mIconURL is that
     // top-level icon, and we must not render one origin's icon next to another
-    // origin's name in a consent prompt. (The platform already blocks cross-
-    // origin-iframe notification prompts via
-    // dom.webnotifications.allowcrossoriginiframe, default false; this enforces
-    // it locally too.)
+    // origin's name in a consent prompt.
     if (
       this.browser.mIconURL &&
       this.browser.contentPrincipal.equals(this.principal)
@@ -1793,8 +1775,8 @@ class LocalNetworkPermissionPrompt extends LNAPermissionPromptBase {
     };
 
     if (options.checkbox.show) {
-      options.checkbox.label = lazy.gBrowserBundle.GetStringFromName(
-        "localNetwork.remember2"
+      options.checkbox.label = lazy.PermissionL10n.formatValue(
+        "perm-local-network-remember"
       );
     }
 
@@ -1810,26 +1792,22 @@ class LocalNetworkPermissionPrompt extends LNAPermissionPromptBase {
   }
 
   get message() {
-    return lazy.gBrowserBundle.formatStringFromName(
-      "localNetwork.allowWithSite2",
-      ["<>"]
+    return lazy.PermissionL10n.formatValue(
+      "perm-local-network-allow-with-site",
+      {
+        host: "<>",
+      }
     );
   }
 
   get promptActions() {
     return [
       {
-        label: lazy.gBrowserBundle.GetStringFromName("localNetwork.allowLabel"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "localNetwork.allow.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-local-network-allow"),
         action: lazy.SitePermissions.ALLOW,
       },
       {
-        label: lazy.gBrowserBundle.GetStringFromName("localNetwork.blockLabel"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "localNetwork.block.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-local-network-block"),
         action: lazy.SitePermissions.BLOCK,
       },
     ];
@@ -1873,7 +1851,7 @@ class PersistentStoragePermissionPrompt extends PermissionPromptForRequest {
     };
 
     if (options.checkbox.show) {
-      options.checkbox.label = lazy.gFluentStrings.formatValueSync(
+      options.checkbox.label = lazy.PermissionL10n.formatValue(
         "perm-persistent-storage-remember"
       );
     }
@@ -1890,29 +1868,23 @@ class PersistentStoragePermissionPrompt extends PermissionPromptForRequest {
   }
 
   get message() {
-    return lazy.gBrowserBundle.formatStringFromName(
-      "persistentStorage.allowWithSite2",
-      ["<>"]
+    return lazy.PermissionL10n.formatValue(
+      "perm-persistent-storage-allow-with-site",
+      {
+        host: "<>",
+      }
     );
   }
 
   get promptActions() {
     return [
       {
-        label: lazy.gBrowserBundle.GetStringFromName("persistentStorage.allow"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "persistentStorage.allow.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-persistent-storage-allow"),
         action: Ci.nsIPermissionManager.ALLOW_ACTION,
         scope: lazy.SitePermissions.SCOPE_PERSISTENT,
       },
       {
-        label: lazy.gBrowserBundle.GetStringFromName(
-          "persistentStorage.block.label"
-        ),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "persistentStorage.block.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-persistent-storage-block"),
         action: lazy.SitePermissions.BLOCK,
       },
     ];
@@ -1965,7 +1937,7 @@ class MIDIPermissionPrompt extends SitePermsAddonInstallRequest {
 
     if (options.checkbox.show) {
       options.checkbox.label =
-        lazy.gBrowserBundle.GetStringFromName("midi.remember");
+        lazy.PermissionL10n.formatValue("perm-midi-remember");
     }
 
     return options;
@@ -1983,21 +1955,23 @@ class MIDIPermissionPrompt extends SitePermsAddonInstallRequest {
     let message;
     if (this.principal.schemeIs("file")) {
       if (this.isSysexPerm) {
-        message = lazy.gBrowserBundle.GetStringFromName(
-          "midi.shareSysexWithFile"
+        message = lazy.PermissionL10n.formatValue(
+          "perm-midi-share-sysex-with-file"
         );
       } else {
-        message = lazy.gBrowserBundle.GetStringFromName("midi.shareWithFile");
+        message = lazy.PermissionL10n.formatValue("perm-midi-share-with-file");
       }
     } else if (this.isSysexPerm) {
-      message = lazy.gBrowserBundle.formatStringFromName(
-        "midi.shareSysexWithSite",
-        ["<>"]
+      message = lazy.PermissionL10n.formatValue(
+        "perm-midi-share-sysex-with-site",
+        {
+          host: "<>",
+        }
       );
     } else {
-      message = lazy.gBrowserBundle.formatStringFromName("midi.shareWithSite", [
-        "<>",
-      ]);
+      message = lazy.PermissionL10n.formatValue("perm-midi-share-with-site", {
+        host: "<>",
+      });
     }
     return message;
   }
@@ -2005,17 +1979,11 @@ class MIDIPermissionPrompt extends SitePermsAddonInstallRequest {
   get promptActions() {
     return [
       {
-        label: lazy.gBrowserBundle.GetStringFromName("midi.allow.label"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "midi.allow.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-midi-allow"),
         action: Ci.nsIPermissionManager.ALLOW_ACTION,
       },
       {
-        label: lazy.gBrowserBundle.GetStringFromName("midi.block.label"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "midi.block.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-midi-block"),
         action: Ci.nsIPermissionManager.DENY_ACTION,
       },
     ];
@@ -2175,10 +2143,7 @@ class SerialPermissionPrompt extends SitePermsAddonInstallRequest {
     // Show device picker doorhanger
     try {
       let selectAction = {
-        label: lazy.gBrowserBundle.GetStringFromName("serial.allow.label"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "serial.allow.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-serial-allow"),
         callback: () => {
           // Get selected device index from menulist
           let document = this.browser.ownerDocument;
@@ -2197,10 +2162,7 @@ class SerialPermissionPrompt extends SitePermsAddonInstallRequest {
       };
 
       let cancelAction = {
-        label: lazy.gBrowserBundle.GetStringFromName("serial.block.label"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "serial.block.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-serial-block"),
         callback: () => {
           this.cancel();
         },
@@ -2277,12 +2239,11 @@ class SerialPermissionPrompt extends SitePermsAddonInstallRequest {
   get message() {
     let message;
     if (this.principal.schemeIs("file")) {
-      message = lazy.gBrowserBundle.GetStringFromName("serial.shareWithFile");
+      message = lazy.PermissionL10n.formatValue("perm-serial-share-with-file");
     } else {
-      message = lazy.gBrowserBundle.formatStringFromName(
-        "serial.shareWithSite",
-        ["<>"]
-      );
+      message = lazy.PermissionL10n.formatValue("perm-serial-share-with-site", {
+        host: "<>",
+      });
     }
     return message;
   }
@@ -2362,10 +2323,9 @@ class StorageAccessPermissionPrompt extends PermissionPromptForRequest {
       Services.urlFormatter.formatURLPref("app.support.baseURL") +
       "third-party-cookies";
     let hostPort = this.prettifyHostPort(this.principal.hostPort);
-    let hintText = lazy.gBrowserBundle.formatStringFromName(
-      "storageAccess1.hintText",
-      [hostPort]
-    );
+    let hintText = lazy.PermissionL10n.formatValue("perm-storage-access-hint", {
+      host: hostPort,
+    });
     return {
       learnMoreURL,
       displayURI: false,
@@ -2389,10 +2349,10 @@ class StorageAccessPermissionPrompt extends PermissionPromptForRequest {
       embeddingHost = this.siteOption.split("://").at(-1);
     }
 
-    return lazy.gBrowserBundle.formatStringFromName("storageAccess4.message", [
-      this.prettifyHostPort(this.principal.hostPort),
-      this.prettifyHostPort(embeddingHost),
-    ]);
+    return lazy.PermissionL10n.formatValue("perm-storage-access-message", {
+      host: this.prettifyHostPort(this.principal.hostPort),
+      embeddingHost: this.prettifyHostPort(embeddingHost),
+    });
   }
 
   get promptActions() {
@@ -2400,24 +2360,14 @@ class StorageAccessPermissionPrompt extends PermissionPromptForRequest {
 
     return [
       {
-        label: lazy.gBrowserBundle.GetStringFromName(
-          "storageAccess1.Allow.label"
-        ),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "storageAccess1.Allow.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-storage-access-allow"),
         action: Ci.nsIPermissionManager.ALLOW_ACTION,
         callback() {
           self.allow({ "storage-access": "allow" });
         },
       },
       {
-        label: lazy.gBrowserBundle.GetStringFromName(
-          "storageAccess1.DontAllow.label"
-        ),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "storageAccess1.DontAllow.accesskey"
-        ),
+        ...lazy.PermissionL10n.formatButton("perm-storage-access-block"),
         action: Ci.nsIPermissionManager.DENY_ACTION,
         callback() {
           self.cancel();
@@ -2428,6 +2378,393 @@ class StorageAccessPermissionPrompt extends PermissionPromptForRequest {
 
   get topLevelPrincipal() {
     return this.request.topLevelPrincipal;
+  }
+}
+
+// How long the success message stays up before the prompt goes away by itself.
+// WCAG 2.2 "Timing Adjustable" asks for at least five seconds for a message
+// that disappears on its own. A failed download is only ever surfaced here, so
+// that prompt stays up until the user dismisses it.
+const MODEL_DOWNLOAD_COMPLETE_TIMEOUT_MS = 5000;
+const MODEL_DOWNLOAD_NOTIFICATION_ID = "speech-recognition-model-download";
+const MODEL_DOWNLOAD_PROGRESS_NOTIFICATION_ID =
+  "speech-recognition-model-download-progress";
+const MODEL_DOWNLOAD_PROGRESS_TOPIC = "ml-model-download-progress";
+
+class SpeechRecognitionModelDownloadPermissionPrompt extends PermissionPromptForRequest {
+  #sizeMB;
+  #progressToken;
+  #cancelMessage;
+  #okMessage;
+  #downloadStartedAt;
+  #notification;
+  #progress;
+  #renderedPercent;
+  #requestSettled = false;
+  #observingProgress = false;
+  // Feeds DownloadUtils' hysteresis on the time estimate, so it does not jump
+  // around between updates. Infinity means "no estimate yet".
+  #lastSec = Infinity;
+
+  constructor(request) {
+    super();
+    this.request = request;
+    let types = request.types.QueryInterface(Ci.nsIArray);
+    let perm = types.queryElementAt(0, Ci.nsIContentPermissionType);
+    this.#sizeMB = perm.options.queryElementAt(0, Ci.nsISupportsString).data;
+    this.#progressToken = perm.options.queryElementAt(
+      1,
+      Ci.nsISupportsString
+    ).data;
+  }
+
+  get type() {
+    return MODEL_DOWNLOAD_NOTIFICATION_ID;
+  }
+
+  // No permissionKey on purpose: consenting to a download is a one-shot
+  // decision, never written to the permission manager, so a grant cannot be
+  // persisted and there is no "Remember this decision" checkbox.
+  get popupOptions() {
+    return {
+      displayURI: false,
+      checkbox: { show: false },
+    };
+  }
+
+  get notificationID() {
+    return MODEL_DOWNLOAD_NOTIFICATION_ID;
+  }
+
+  get anchorID() {
+    return "default-notification-icon";
+  }
+
+  get message() {
+    return lazy.PermissionL10n.formatValue(
+      "speech-recognition-model-download-message",
+      { sizeMB: this.#sizeMB }
+    );
+  }
+
+  get promptActions() {
+    let [allowMessage, notNowMessage, cancelMessage, okMessage] =
+      lazy.PermissionL10n.l10n
+        .formatMessagesSync([
+          { id: "speech-recognition-model-download-allow" },
+          { id: "speech-recognition-model-download-not-now" },
+          { id: "speech-recognition-model-download-cancel" },
+          { id: "speech-recognition-model-download-ok" },
+        ])
+        .map(msg =>
+          msg.attributes.reduce(
+            (acc, { name, value }) => ({ ...acc, [name]: value }),
+            {}
+          )
+        );
+    this.#cancelMessage = cancelMessage;
+    this.#okMessage = okMessage;
+
+    return [
+      {
+        label: allowMessage.label,
+        accessKey: allowMessage.accesskey,
+        action: lazy.SitePermissions.ALLOW,
+        callback: () => {
+          this.#showProgress(allowMessage);
+          this.allow();
+        },
+      },
+      {
+        label: notNowMessage.label,
+        accessKey: notNowMessage.accesskey,
+        action: lazy.SitePermissions.BLOCK,
+        callback: () => {
+          this.cancel();
+        },
+      },
+    ];
+  }
+
+  allow(choices) {
+    if (this.#requestSettled) {
+      return;
+    }
+    this.#requestSettled = true;
+    super.allow(choices);
+  }
+
+  cancel() {
+    if (this.#requestSettled) {
+      return;
+    }
+    this.#requestSettled = true;
+    super.cancel();
+  }
+
+  observe(subject, topic) {
+    if (topic != MODEL_DOWNLOAD_PROGRESS_TOPIC) {
+      return;
+    }
+
+    let props = subject.QueryInterface(Ci.nsIPropertyBag2);
+
+    // The topic carries the progress of every model download in the browser,
+    // not just ours: the token tells them apart.
+    if (props.getPropertyAsAString("token") != this.#progressToken) {
+      return;
+    }
+
+    this.#updateProgress({
+      progress: props.getPropertyAsInt32("progress"),
+      totalLoaded: props.getPropertyAsInt64("totalLoaded"),
+      total: props.getPropertyAsInt64("total"),
+      done: props.getPropertyAsBool("done"),
+      ok: props.getPropertyAsBool("ok"),
+    });
+  }
+
+  /**
+   * The <popupnotification> element showing this progress notification, or null.
+   */
+  #notificationElement() {
+    let browser = this.#notification?.browser;
+    let notificationEl = browser?.documentGlobal?.document.getElementById(
+      `${MODEL_DOWNLOAD_PROGRESS_NOTIFICATION_ID}-notification`
+    );
+    return notificationEl?.notification == this.#notification
+      ? notificationEl
+      : null;
+  }
+
+  #showProgress(allowMessage) {
+    let browser = this.browser;
+    let popupNotifications = browser.documentGlobal.PopupNotifications;
+    let message = lazy.PermissionL10n.formatValue(
+      "speech-recognition-model-download-progress-message"
+    );
+    let mainAction = {
+      label: allowMessage.label,
+      accessKey: allowMessage.accesskey,
+      disabled: true,
+      callback: () => {},
+    };
+    let cancelAction = {
+      label: this.#cancelMessage.label,
+      accessKey: this.#cancelMessage.accesskey,
+      disableSecurityDelay: true,
+      callback: () => {
+        if (this.#observingProgress) {
+          Cc["@mozilla.org/ml-modelhub;1"]
+            .getService(Ci.nsIMLModelHub)
+            .cancelDownload(this.#progressToken);
+        }
+      },
+    };
+
+    this.#downloadStartedAt = ChromeUtils.now();
+    this.#progress = { progress: 0, totalLoaded: 0, total: 0 };
+    this.#renderedPercent = null;
+    this.#lastSec = Infinity;
+    this.#notification = popupNotifications.show(
+      browser,
+      MODEL_DOWNLOAD_PROGRESS_NOTIFICATION_ID,
+      message,
+      this.anchorID,
+      mainAction,
+      [cancelAction],
+      {
+        displayURI: false,
+        escAction: "secondarybuttoncommand",
+        hideClose: true,
+        persistent: true,
+        eventCallback: topic => {
+          if (topic == "swapping") {
+            return true;
+          }
+          if (topic == "shown") {
+            this.#renderProgressUI(true);
+          }
+          if (topic == "removed") {
+            this.#stopObservingProgress();
+            this.#notification = null;
+          }
+          return false;
+        },
+      }
+    );
+
+    this.#renderProgressUI(true);
+
+    Services.obs.addObserver(this, MODEL_DOWNLOAD_PROGRESS_TOPIC);
+    this.#observingProgress = true;
+  }
+
+  /**
+   * Shows the progress content. Applied again if the element is re-rendered
+   * while the download is running, for example because the tab moved to another
+   * window, which uses that window's element.
+   */
+  #applyProgressUI() {
+    let notificationEl = this.#notificationElement();
+    if (!notificationEl) {
+      return;
+    }
+
+    notificationEl.toggleAttribute("model-download-in-progress", true);
+    notificationEl.querySelector(
+      "#speech-recognition-model-download-progress-content"
+    ).hidden = false;
+  }
+
+  /**
+   * Relabels the secondary button. _refreshPanel() rebuilds the button from
+   * the action, so the action has to change; the attributes update the button
+   * that is already rendered.
+   */
+  #setSecondaryLabel(message) {
+    let secondaryAction = this.#notification.secondaryActions[0];
+    secondaryAction.label = message.label;
+    secondaryAction.accessKey = message.accesskey;
+    let notificationEl = this.#notificationElement();
+    if (!notificationEl) {
+      return;
+    }
+    notificationEl.setAttribute("secondarybuttonlabel", secondaryAction.label);
+    notificationEl.setAttribute(
+      "secondarybuttonaccesskey",
+      secondaryAction.accessKey
+    );
+  }
+
+  #resetProgressUI() {
+    let notificationEl = this.#notificationElement();
+    if (!notificationEl) {
+      return;
+    }
+
+    notificationEl.toggleAttribute("model-download-in-progress", false);
+    notificationEl.toggleAttribute("model-download-succeeded", false);
+    notificationEl.toggleAttribute("model-download-failed", false);
+    notificationEl.querySelector(
+      "#speech-recognition-model-download-progress-content"
+    ).hidden = true;
+    notificationEl.querySelector(
+      "#speech-recognition-model-download-progress"
+    ).value = 0;
+    notificationEl.querySelector(
+      "#speech-recognition-model-download-progress-status"
+    ).textContent = "";
+  }
+
+  #updateProgress(progress) {
+    if (!this.#notification) {
+      return;
+    }
+    this.#progress = progress;
+
+    if (progress.done) {
+      this.#stopObservingProgress();
+
+      this.#notification.message = lazy.PermissionL10n.formatValue(
+        progress.ok
+          ? "speech-recognition-model-download-complete-message"
+          : "speech-recognition-model-download-failed-message"
+      );
+      // There is nothing left to accept or cancel: the secondary button becomes
+      // the acknowledgement. Escape uses that same action.
+      this.#setSecondaryLabel(this.#okMessage);
+
+      if (progress.ok) {
+        lazy.setTimeout(
+          () => this.#notification?.remove(),
+          MODEL_DOWNLOAD_COMPLETE_TIMEOUT_MS
+        );
+      }
+    }
+
+    this.#renderProgressUI();
+  }
+
+  #renderProgressUI(force = false) {
+    let notificationEl = this.#notificationElement();
+    if (!notificationEl) {
+      return;
+    }
+
+    if (force || !notificationEl.hasAttribute("model-download-in-progress")) {
+      this.#resetProgressUI();
+      this.#applyProgressUI();
+      this.#renderedPercent = null;
+      this.#lastSec = Infinity;
+    }
+
+    // The download reports progress for every chunk it receives, which is far
+    // more often than the whole percent the bar is drawn at changes: only touch
+    // the DOM when it does.
+    let percent = Math.floor(
+      Math.max(0, Math.min(100, this.#progress.progress ?? 0))
+    );
+    if (percent == this.#renderedPercent && !this.#progress.done) {
+      return;
+    }
+    this.#renderedPercent = percent;
+
+    let progressEl = notificationEl.querySelector(
+      "#speech-recognition-model-download-progress"
+    );
+    let statusEl = notificationEl.querySelector(
+      "#speech-recognition-model-download-progress-status"
+    );
+
+    progressEl.value = percent;
+    this.#setProgressStatus(statusEl, this.#progress);
+
+    if (!this.#progress.done) {
+      return;
+    }
+
+    notificationEl.setAttribute("label", this.#notification.message);
+    progressEl.value = this.#progress.ok ? 100 : percent;
+    statusEl.textContent = "";
+
+    notificationEl.toggleAttribute(
+      this.#progress.ok ? "model-download-succeeded" : "model-download-failed",
+      true
+    );
+  }
+
+  /**
+   * Writes the line below the progress bar, in the same shape the downloads
+   * panel uses: "7s left — 59 of 141 MB (12.4 MB/sec)".
+   */
+  #setProgressStatus(statusEl, progress) {
+    if (progress.total <= 0) {
+      statusEl.textContent = "";
+      return;
+    }
+
+    // Averaged over the download rather than taken between two notifications:
+    // chunks arrive far too often for an instantaneous rate to sit still.
+    let elapsedSeconds = (ChromeUtils.now() - this.#downloadStartedAt) / 1000;
+    let speed = elapsedSeconds > 0 ? progress.totalLoaded / elapsedSeconds : -1;
+
+    let [status, lastSec] = lazy.DownloadUtils.getDownloadStatus(
+      progress.totalLoaded,
+      progress.total,
+      speed,
+      this.#lastSec
+    );
+    this.#lastSec = lastSec;
+    statusEl.textContent = status;
+  }
+
+  #stopObservingProgress() {
+    if (!this.#observingProgress) {
+      return;
+    }
+    this.#observingProgress = false;
+    Services.obs.removeObserver(this, MODEL_DOWNLOAD_PROGRESS_TOPIC);
   }
 }
 
@@ -2442,4 +2779,5 @@ export const PermissionUI = {
   StorageAccessPermissionPrompt,
   LoopbackNetworkPermissionPrompt,
   LocalNetworkPermissionPrompt,
+  SpeechRecognitionModelDownloadPermissionPrompt,
 };

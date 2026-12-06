@@ -22,21 +22,6 @@ list-empty-get-language-packs-message =
 
 ##
 
-list-empty-installed =
-    .value = You don’t have any add-ons of this type installed
-
-list-empty-available-updates =
-    .value = No updates found
-
-list-empty-recent-updates =
-    .value = You haven’t recently updated any add-ons
-
-list-empty-find-updates =
-    .label = Check For Updates
-
-list-empty-button =
-    .label = Learn more about add-ons
-
 help-button = Add-ons Support
 sidebar-help-button-title =
     .title = Add-ons Support
@@ -44,18 +29,6 @@ sidebar-help-button-title =
 addons-settings-button = { -brand-short-name } Settings
 sidebar-settings-button-title =
     .title = { -brand-short-name } Settings
-
-show-unsigned-extensions-button =
-    .label = Some extensions could not be verified
-
-show-all-extensions-button =
-    .label = Show all extensions
-
-detail-version =
-    .label = Version
-
-detail-last-updated =
-    .label = Last Updated
 
 addon-detail-description-expand = Show more
 addon-detail-description-collapse = Show less
@@ -65,21 +38,6 @@ detail-contributions-description = The developer of this add-on asks that you he
 detail-contributions-button = Contribute
     .title = Contribute to the development of this add-on
     .accesskey = C
-
-detail-update-type =
-    .value = Automatic Updates
-
-detail-update-default =
-    .label = Default
-    .tooltiptext = Automatically install updates only if that’s the default
-
-detail-update-automatic =
-    .label = On
-    .tooltiptext = Automatically install updates
-
-detail-update-manual =
-    .label = Off
-    .tooltiptext = Don’t automatically install updates
 
 # Used as a description for the option to allow or block an add-on in private windows.
 detail-private-browsing-label = Run in Private Windows
@@ -92,85 +50,6 @@ detail-private-disallowed-description2 = This extension does not run while priva
 # Some special add-ons are privileged, run in private windows automatically, and this permission can't be revoked
 detail-private-required-label = Requires Access to Private Windows
 detail-private-required-description2 = This extension has access to your online activities while private browsing. <a data-l10n-name="learn-more">Learn more</a>
-
-detail-private-browsing-on =
-    .label = Allow
-    .tooltiptext = Enable in Private Browsing
-
-detail-private-browsing-off =
-    .label = Don’t Allow
-    .tooltiptext = Disable in Private Browsing
-
-detail-home =
-    .label = Homepage
-
-detail-home-value =
-    .value = { detail-home.label }
-
-detail-repository =
-    .label = Add-on Profile
-
-detail-repository-value =
-    .value = { detail-repository.label }
-
-detail-check-for-updates =
-    .label = Check for Updates
-    .accesskey = U
-    .tooltiptext = Check for updates for this add-on
-
-detail-show-preferences =
-    .label =
-        { PLATFORM() ->
-            [windows] Options
-           *[other] Preferences
-        }
-    .accesskey =
-        { PLATFORM() ->
-            [windows] O
-           *[other] P
-        }
-    .tooltiptext =
-        { PLATFORM() ->
-            [windows] Change this add-on’s options
-           *[other] Change this add-on’s preferences
-        }
-
-detail-rating =
-    .value = Rating
-
-addon-restart-now =
-    .label = Restart now
-
-disabled-unsigned-heading =
-    .value = Some add-ons have been disabled
-
-disabled-unsigned-description =
-    The following add-ons have not been verified for use in { -brand-short-name }. You can
-    <label data-l10n-name="find-addons">find replacements</label> or ask the developer to get them verified.
-
-disabled-unsigned-learn-more = Learn more about our efforts to help keep you safe online.
-
-disabled-unsigned-devinfo =
-    Developers interested in getting their add-ons verified can continue by reading our
-    <label data-l10n-name="learn-more">manual</label>.
-
-plugin-deprecation-description =
-    Missing something? Some plugins are no longer supported by { -brand-short-name }. <label data-l10n-name="learn-more">Learn More.</label>
-
-legacy-warning-show-legacy = Show legacy extensions
-
-legacy-extensions =
-    .value = Legacy Extensions
-
-legacy-extensions-description =
-    These extensions do not meet current { -brand-short-name } standards so they have been deactivated. <label data-l10n-name="legacy-learn-more">Learn about the changes to add-ons</label>
-
-private-browsing-description2 =
-    { -brand-short-name } is changing how extensions work in private browsing. Any new extensions you add to
-    { -brand-short-name } won’t run by default in Private Windows. Unless you allow it in settings, the
-    extension won’t work while private browsing, and won’t have access to your online activities
-    there. We’ve made this change to keep your private browsing private.
-    <label data-l10n-name="private-browsing-learn-more">Learn how to manage extension settings</label>
 
 aboutaddons-sidebar =
     .heading = Add-ons
@@ -338,20 +217,14 @@ discopane-notice-recommendations2 =
         extensions you’ve installed, profile preferences, and usage statistics.
 discopane-notice-learn-more = Learn more
 
-# Notice for the colorway theme removal
-colorway-removal-notice-message =
-    .heading = Your colorway theme(s) were removed.
-    .message =
-        { -brand-product-name } updated its colorways collection. We removed
-        the old version(s) from your “Saved Themes” list. Get new versions on
-        the add-ons site.
-colorway-removal-notice-learn-more = Learn more
-colorway-removal-notice-button = Get updated colorways themes
-
 # Notice to make user aware that themes are not applied in forced colors mode.
 # This notice is only visible on Windows.
 forced-colors-theme-notice =
     .message = Your Windows contrast settings are overriding { -brand-short-name } themes. Turn off these settings to use themes in { -brand-short-name }.
+
+# Message-bar notice shown in the about:addons themes list view after users opt in into the Smart Window mode.
+smartwindow-themes-notice =
+    .message = { -smart-window-brand-name } has its own built-in light and dark themes that follow your system settings.
 
 privacy-policy = Privacy Policy
 
@@ -400,8 +273,10 @@ permissions-addon-button = Permissions
 extension-enabled-heading = Enabled
 extension-disabled-heading = Disabled
 
-theme-enabled-heading = Enabled
-theme-disabled-heading2 = Saved Themes
+theme-enabled-heading2 =
+  .heading = Active Theme
+theme-disabled-heading3 =
+  .heading = Saved Themes
 
 plugin-enabled-heading = Enabled
 plugin-disabled-heading = Disabled
@@ -529,7 +404,9 @@ addon-permissions-learnmore = Learn more about permissions
 addon-permissions-managed-by-policy = Some permissions are managed by your organization.
 
 recommended-extensions-heading = Recommended Extensions
-recommended-themes-heading = Recommended Themes
+
+recommended-themes-card-heading =
+  .heading = Recommended Themes
 
 # Variables:
 #   $hostname (string) - Host where the permissions are granted
@@ -631,6 +508,7 @@ mlmodel-smart-tab-topic-engine = { -brand-short-name } uses this to suggest name
 mlmodel-smart-tab-embedding-engine = { -brand-short-name } uses this to suggest tabs for your tab groups
 
 mlmodel-formfill-engine = { -brand-short-name } uses this to help fill in address forms
+mlmodel-speech-recognition = { -brand-short-name } uses this for on-device speech recognition
 
 # AI Model will be downloaded on the users device and used locally
 addon-category-mlmodel = On-device AI
@@ -647,8 +525,6 @@ mlmodel-remove-addon-button =
 # Label for the aggregated value of all files for a model
 mlmodel-addon-detail-totalsize-label = File size
 mlmodel-addon-detail-last-used-label = Last used
-# This is a section label to describe what extensions or features use a specific local AI model
-mlmodel-addon-detail-used-by-label = Used by
 # This is a section label to describe the link to the model card on the Hugging Face website
 mlmodel-addon-detail-model-card = Model card
 # This is a label for the Model Card link to Hugging face
@@ -709,9 +585,19 @@ themes-mode-dark =
 themes-mode-device =
   .label = Device
 
+# Accessible name for the group of light/dark/device buttons.
+themes-mode =
+  .aria-label = Appearance
+
 # Heading for the in-product themes picker section in about:addons
 aboutaddons-themes-picker-heading =
     .heading = { -brand-product-name } themes
+
+# Heading for the section of the themes picker listing the classic themes
+# (a selection of official Firefox themes from previous Firefox releases,
+# for users who prefer a gradient-free look).
+aboutaddons-classic-themes-heading =
+    .heading = Classic themes
 
 # Show more / show less button at the bottom of the themes picker
 aboutaddons-themes-picker-see-more = Show more

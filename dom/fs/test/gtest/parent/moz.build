@@ -9,7 +9,10 @@ UNIFIED_SOURCES = [
     "FileSystemParentTestHelpers.cpp",
     "TestFileSystemHashSource.cpp",
     "TestFileSystemOriginInitialization.cpp",
+    "TestFileSystemOrphanCleanup.cpp",
     "TestFileSystemUsageTracking.cpp",
+    "TestFileSystemWritableFileStreamParent.cpp",
+    "TestFileSystemWriteLeaseOrdering.cpp",
 ]
 
 include("/ipc/chromium/chromium-config.mozbuild")
@@ -19,4 +22,10 @@ FINAL_LIBRARY = "xul-gtest"
 LOCAL_INCLUDES += [
     "/dom/fs/parent",
     "/dom/fs/test/gtest",
+    "/dom/quota",
+]
+
+SOURCE_HEADERS += [
+    "FileSystemParentTest.h",
+    "FileSystemParentTestHelpers.h",
 ]

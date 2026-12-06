@@ -14,7 +14,9 @@ from abc import ABCMeta, abstractmethod
 from collections.abc import Iterable
 from pathlib import Path
 
+from base_python_support import test_platform_from_label
 from logger.logger import RaptorLogger
+from mozperfcommon.detect import XtremeRegression
 from output import BrowsertimeOutput, RaptorOutput
 from utils import flatten
 
@@ -54,6 +56,7 @@ class PerftestResultsHandler(metaclass=ABCMeta):
         samply_profile=False,
         perf_profile=False,
         extra_summary_methods=[],
+        perfherder_extra_options=[],
         **kwargs,
     ):
         self.gecko_profile = gecko_profile
@@ -77,6 +80,8 @@ class PerftestResultsHandler(metaclass=ABCMeta):
         self.perf_profile = perf_profile
         self.existing_results = None
         self.extra_summary_methods = extra_summary_methods
+        self.xtreme_regressions = []
+        self.perfherder_extra_options = perfherder_extra_options
 
     @abstractmethod
     def add(self, new_result_json):
@@ -88,9 +93,9 @@ class PerftestResultsHandler(metaclass=ABCMeta):
     def build_extra_options(self, modifiers=None):
         extra_options = []
 
-        # If fields is not None, then we default to
+        # If modifiers is None, then we default to
         # checking all known fields. Otherwise, we only check
-        # the fields that were given to us.
+        # the modifiers that were given to us.
         if modifiers is None:
             if self.conditioned_profile:
                 # Don't add an option/tag for the base test case
@@ -127,6 +132,7 @@ class PerftestResultsHandler(metaclass=ABCMeta):
                     raise Exception(
                         f"Unknown test modifier {name} was provided as an extra option"
                     )
+        extra_options.extend(self.perfherder_extra_options)
 
         # Bug 1770225: Make this more dynamic, this will fail us again in the future
         self._clean_up_browser_options(extra_options=extra_options)
@@ -234,10 +240,7 @@ class PerftestResultsHandler(metaclass=ABCMeta):
             )
             return False
 
-        external_tools_path = os.environ["EXTERNALTOOLSPATH"]
-        schema_path = os.path.join(
-            external_tools_path, "performance-artifact-schema.json"
-        )
+        schema_path = os.environ["PERFHERDER_SCHEMA_PATH"]
         LOG.info(f"Validating PERFHERDER_DATA against {schema_path}")
         try:
             with builtins.open(schema_path, encoding="utf-8") as f:
@@ -252,6 +255,36 @@ class PerftestResultsHandler(metaclass=ABCMeta):
             LOG.info(str(e))
             return False
         return True
+
+    def _detect_xtreme_regressions(self, output, output_perfdata):
+        """Detect any extreme regressions here."""
+        platform = test_platform_from_label(os.environ.get("RAPTOR_TASK_LABEL", ""))
+        repository = (
+            os.environ.get("GECKO_HEAD_REPOSITORY", "").rstrip("/").rsplit("/", 1)[-1]
+        )
+        if (
+            not platform
+            or repository != "autoland"
+            or not output_perfdata
+            or not output.summarized_results
+        ):
+            LOG.info("Skipping the extreme regression detection")
+            return
+
+        try:
+            results = XtremeRegression(platform, revision_repository=repository).detect(
+                output.summarized_results
+            )
+            detections = [
+                result for result in results if result.get("exceeds_variance")
+            ]
+        except Exception as e:
+            LOG.warning(f"Error while detecting extreme regressions: {e}")
+            return
+
+        for detection in detections:
+            LOG.warning(f"Extreme regression detected: {detection}")
+        self.xtreme_regressions.extend(detections)
 
     @abstractmethod
     def summarize_and_output(self, test_config, tests, test_names):
@@ -347,7 +380,7 @@ class BrowsertimeResultsHandler(PerftestResultsHandler):
         Returns:
             list: A list of target subfolders for the result file.
         """
-        # Move results files if running a profling job
+        # Move results files if running a profiling job
         if is_profiling_job:
             return [self.browsertime_results_folders["profiler"]]
 
@@ -784,6 +817,7 @@ class BrowsertimeResultsHandler(PerftestResultsHandler):
                     raw_result,
                     conversion=conversion,
                     last_result=last_result,
+                    raw_results=raw_btresults,
                 )
             elif any(raw_result["extras"]):
                 # Each entry here is a separate cold pageload iteration
@@ -837,7 +871,8 @@ class BrowsertimeResultsHandler(PerftestResultsHandler):
                     "support_class instead of the results.py/output.py parsing."
                 )
 
-            _extract_android_power_vals()
+            if "powerUsage" not in bt_result["measurements"]:
+                _extract_android_power_vals()
 
             results.append(bt_result)
 
@@ -888,22 +923,21 @@ class BrowsertimeResultsHandler(PerftestResultsHandler):
 
     def summarize_and_output(self, test_config, tests, test_names):
         """
-        Retrieve, process, and output the browsertime test results. Currently supports page-load
-        type tests only.
+        Retrieve, process, and output the browsertime test results (pageload, benchmark,
+        power and custom data).
 
-        The Raptor framework either ran a single page-load test (one URL) - or - an entire suite
-        of page-load tests (multiple test URLs). Regardless, every test URL measured will
-        have its own 'browsertime.json' results file, located in a sub-folder names after the
-        Raptor test name, i.e.:
+        The Raptor framework either ran a single test - or - an entire suite of tests.
+        Regardless, every test will have its own 'browsertime.json' results file, located
+        in a sub-folder named after the Raptor test name, i.e.:
 
         browsertime-results/
-            raptor-tp6-amazon-firefox
+            amazon
                 browsertime.json
-            raptor-tp6-facebook-firefox
+            facebook
                 browsertime.json
-            raptor-tp6-google-firefox
+            google
                 browsertime.json
-            raptor-tp6-youtube-firefox
+            youtube
                 browsertime.json
 
         For each test URL that was measured, find the resulting 'browsertime.json' file, and pull
@@ -1081,7 +1115,6 @@ class BrowsertimeResultsHandler(PerftestResultsHandler):
                         "alert_change_type", None
                     )
 
-                    # All Browsertime measurements are elapsed times in milliseconds.
                     new_result["subtest_lower_is_better"] = test.get(
                         "subtest_lower_is_better", True
                     )
@@ -1201,6 +1234,8 @@ class BrowsertimeResultsHandler(PerftestResultsHandler):
         validate_success = True
         if not self.gecko_profile:
             validate_success = self._validate_treeherder_data(output, out_perfdata)
+            if validate_success and not run_local:
+                self._detect_xtreme_regressions(output, out_perfdata)
 
         if len(video_jobs) > 0:
             # The video list and application metadata (browser name and

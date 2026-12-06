@@ -4,6 +4,7 @@
 
 package org.mozilla.fenix.ui.efficiency.tests
 
+import android.Manifest
 import android.content.Context
 import android.hardware.camera2.CameraManager
 import mozilla.components.feature.contextmenu.R as contextMenuR
@@ -12,22 +13,30 @@ import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.R
+import org.mozilla.fenix.customannotations.Critical
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.helpers.AppAndSystemHelper
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
 import org.mozilla.fenix.helpers.MockBrowserDataHelper
+import org.mozilla.fenix.helpers.SearchDispatcher
 import org.mozilla.fenix.helpers.SearchMockServerRule
 import org.mozilla.fenix.helpers.TestAssetHelper.getGenericAsset
+import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
 import org.mozilla.fenix.helpers.TestHelper.appContext
-import org.mozilla.fenix.helpers.TestHelper.mDevice
+import org.mozilla.fenix.ui.efficiency.core.WaitPolicy
 import org.mozilla.fenix.ui.efficiency.helpers.BaseTest
+import org.mozilla.fenix.ui.efficiency.helpers.RequiresDeniedRuntimePermission
+import org.mozilla.fenix.ui.efficiency.navigation.LaunchConfig
 import org.mozilla.fenix.ui.efficiency.pageObjects.HistorySearchGroupPage
 import org.mozilla.fenix.ui.efficiency.pageObjects.SystemSettingsPage
+import org.mozilla.fenix.ui.efficiency.selectors.BookmarksSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.BrowserPageSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.HistorySelectors
 import org.mozilla.fenix.ui.efficiency.selectors.HomeSelectors
+import org.mozilla.fenix.ui.efficiency.selectors.MainMenuSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.SearchBarSelectors
+import org.mozilla.fenix.ui.efficiency.selectors.SettingsSearchDefaultSearchEngineSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.SettingsTurnOnSyncSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.SystemSettingsSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.TabDrawerSelectors
@@ -37,7 +46,7 @@ import org.mozilla.fenix.ui.efficiency.selectors.ToolbarSelectors
 // with isPocketEnabled = false. It matters for the search-group tests: with Pocket on, "Recently visited"
 // can sit below the fold, and mozVerify does not scroll — so a "group is displayed" assertion fails and, far
 // worse, a "group is gone" assertion passes for the wrong reason.
-class SearchTest : BaseTest(isPocketEnabled = false) {
+class SearchTest : BaseTest(LaunchConfig(isPocketEnabled = false)) {
 
     private val queryString = "firefox"
     private val generalEnginesList = listOf("DuckDuckGo", "Google", "Bing")
@@ -46,21 +55,21 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
     private val openLinkInPrivateTab =
         getStringResource(contextMenuR.string.mozac_feature_contextmenu_open_link_in_private_tab)
 
-    // get() so it binds to the composeRule of the current retry attempt, which BaseTest re-creates. Not on
-    // PageContext by design — see HistorySearchGroupPage.
+    // get() so it binds to the composeRule of the current test invocation. Not on PageContext by design —
+    // see HistorySearchGroupPage.
     private val searchGroup
         get() = HistorySearchGroupPage(composeRule)
 
     // SystemSettingsPage is not on PageContext (nothing referenced it until now) and this flow reaches the
     // Android Settings app through Fenix's own "Go to settings" intent rather than a registered edge, so it is
-    // instantiated locally. get() binds it to the current retry attempt's composeRule.
+    // instantiated locally. get() binds it to the current test invocation's composeRule.
     private val systemSettings
         get() = SystemSettingsPage(composeRule)
 
     // Legacy SearchTest drives these URLs off SearchMockServerRule, whose dispatcher 404s everything
     // except searchResults.html. That is load-bearing for verifyTabsSearchWithOpenTabsTest: the tabs
     // never load, so they have no title and the awesomebar row shows the URL, which is what the
-    // suggestion assertions match on. fenixTestRule.mockWebServer serves the asset for real, the tab
+    // suggestion assertions match on. BaseTest's mockWebServer serves the asset for real, the tab
     // gets the title "Test_Page_1", and the same assertions cannot match. Keep this rule to preserve
     // the legacy environment rather than re-pointing the assertions at titles.
     @get:Rule val searchMockServerRule = SearchMockServerRule()
@@ -76,7 +85,7 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
         on.searchBar.navigateToPage()
 
         // Then: the toolbar elements should load
-        on.searchBar.mozVerifyElementsByGroup("requiredForPage")
+        on.searchBar.mozVerifyReadiness()
     }
 
     // TestRail link:
@@ -92,7 +101,43 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
         on.searchBar.navigateToPage()
 
         // Then: the search bar elements should load
-        on.searchBar.mozVerifyElementsByGroup("requiredForPage")
+        on.searchBar.mozVerifyReadiness()
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/522918
+    @Critical
+    @Test
+    fun verifyClearSearchButtonTest() {
+        val firstPage = mockWebServer.getGenericAsset(1)
+        val secondPage = mockWebServer.getGenericAsset(2)
+
+        // From the homepage: type a term, clear it, then type again. The search bar stays in edit mode
+        // across the clear, which is what the manual case asserts.
+        on.searchBar.navigateToPage().mozEnterText(queryString, SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+        on.searchBar
+            .verifyTypedToolbarText(queryString)
+            .clickClearButton()
+            .verifySearchBarPlaceholder()
+            .mozVerify(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+            .mozEnterText("mozilla", SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+        on.searchBar.verifyTypedToolbarText("mozilla")
+
+        // Load a page, then tap the toolbar: its URL appears in the edit-mode search bar.
+        on.home.navigateToPage()
+        on.browserPage.navigateToPage(firstPage.url.toString()).verifyUrl(firstPage.url.toString())
+
+        // Clear the URL (the search bar stays open), then type a new URL and load it.
+        on.searchBar
+            .navigateToPage()
+            .verifyTypedToolbarText(firstPage.url.toString())
+            .clickClearButton()
+            .verifySearchBarPlaceholder()
+            .mozVerify(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+            .mozEnterText(secondPage.url.toString(), SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+            .mozPressEnter(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+            .mozWaitUntilAbsent(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+
+        on.browserPage.navigateToPage().verifyUrl(secondPage.url.toString())
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/235397
@@ -128,11 +173,40 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
                 .mozVerify(ToolbarSelectors.SEARCH_ENGINE_SELECTOR_ICON(searchEngine))
                 .mozEnterText("mozilla ", SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
                 .mozPressEnter(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+                .mozWaitUntilAbsent(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
 
             on.browserPage.navigateToPage().verifyUrl("mozilla")
 
             on.home.navigateToPage()
         }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1232638
+    @Critical
+    @Test
+    fun defaultSearchCodeDuckDuckGoUSTest() {
+        on.settingsSearchDefaultSearchEngine
+            .navigateToPage()
+            .mozClick(SettingsSearchDefaultSearchEngineSelectors.DEFAULT_SEARCH_ENGINE_OPTION("DuckDuckGo"))
+
+        on.home.navigateToPage()
+
+        on.searchBar
+            .navigateToPage()
+            .mozEnterText(queryString, SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+            .mozPressEnter(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+            .mozWaitUntilAbsent(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
+
+        on.browserPage.navigateToPage().verifyUrl(queryString)
+
+        on.mainMenu.navigateToPage().mozClick(MainMenuSelectors.BOOKMARK_THIS_PAGE_BUTTON)
+
+        // Bookmarking drops back onto the browser, but PageStateTracker still reads MainMenuPage,
+        // so navigateToPage() would flake on a stale start state. Click the menu button directly.
+        on.browserPage.mozClick(HomeSelectors.MAIN_MENU_BUTTON_UIAUTOMATOR)
+        on.mainMenu
+            .mozClick(MainMenuSelectors.BOOKMARKS_BUTTON)
+            .mozVerify(BookmarksSelectors.BOOKMARK_ITEM_URL("https://duckduckgo.com/?t=fpas&q=firefox"))
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2154215
@@ -158,7 +232,9 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
             .mozVerifyAnyContainsText(SearchBarSelectors.SEARCH_SUGGESTION, secondPageUrl)
             .mozClick(SearchBarSelectors.SEARCH_SUGGESTION_WITH_TEXT(firstPageUrl))
 
-        on.browserPage.navigateToPage().verifyUrl(firstPageUrl)
+        // The suggestion click already navigated to the browser, so verify the URL directly;
+        // navigateToPage()'s non-polling check can race the load and fail against the search bar.
+        on.browserPage.verifyUrl(firstPageUrl)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2154199
@@ -189,13 +265,14 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
             .mozVerifyAnyContainsText(SearchBarSelectors.SEARCH_SUGGESTION, secondPageUrl)
             .mozClick(SearchBarSelectors.SEARCH_SUGGESTION_WITH_TEXT(firstPageUrl))
 
-        // Settle on the browser page before asserting: clicking a suggestion leaves the page tracker on
-        // SearchBarComponent, so the later tab-drawer hop would otherwise be routed through the edit-mode
-        // toolbar, which no longer exists once the tab is showing.
-        on.browserPage.navigateToPage().mozVerify(ToolbarSelectors.TAB_COUNTER_WITH_COUNT("2"))
+        // Clicking a suggestion opens the tab in the browser but leaves PageStateTracker on SearchBarComponent,
+        // so navigateToPage() would flake gating readiness on the gone edit-mode toolbar. Verify the counter
+        // (which waits for the browser) and open the tray by clicking the counter directly, as the edge does.
+        on.browserPage
+            .mozVerify(ToolbarSelectors.TAB_COUNTER_WITH_COUNT("2"))
+            .mozClick(ToolbarSelectors.TAB_COUNTER_ANY_LAYOUT)
 
         on.tabDrawer
-            .navigateToPage()
             .verifyOpenTabsOrder(position = 1, tabTitle = firstPageUrl)
             .verifyOpenTabsOrder(position = 2, tabTitle = secondPageUrl)
     }
@@ -239,12 +316,7 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
             .mozPressEnter(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
             .mozWaitUntilAbsent(SearchBarSelectors.TOOLBAR_IN_EDIT_MODE)
 
-        // Re-enter the search bar by clicking the toolbar directly instead of taking the registered
-        // BrowserPage -> SearchBarComponent edge. That edge clicks the same element, but through mozClick,
-        // which throws when UiObject.click() returns false — and it does return false here because the node
-        // goes stale as the toolbar swaps into edit mode. The click itself lands, so mozClickIfPresent, which
-        // ignores the return value, is the faithful equivalent.
-        on.browserPage.navigateToPage().mozClickIfPresent(ToolbarSelectors.TOOLBAR_URL_BOX_UIAUTOMATOR)
+        on.browserPage.navigateToPage().mozClick(ToolbarSelectors.TOOLBAR_URL_BOX_UIAUTOMATOR2)
 
         on.searchBar
             // mozEnterText's own locate reports success on a Compose node that does not exist, so assert
@@ -417,26 +489,13 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1059459
     @SmokeTest
+    @RequiresDeniedRuntimePermission(Manifest.permission.CAMERA)
     @Test
     fun verifyQRScanningCameraAccessDialogTest() {
         // Same guard as legacy: with no camera the flow cannot be exercised, so skip rather than fail.
         val cameraManager = appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         Assume.assumeTrue(cameraManager.cameraIdList.isNotEmpty())
 
-        // This test ends with camera permission granted and pref_key_camera_permissions_needed flipped to
-        // false, and nothing in the harness restores either. Legacy gets away with it because the orchestrator
-        // wipes package data per test method; BaseTest's retry re-runs in the same process, where a second
-        // attempt would take a completely different path through TurnOnSyncFragment. So reset both up front.
-        // Clearing the flags matters as much as the revoke: the flow ends with "Deny and don't ask again",
-        // which sets FLAG_PERMISSION_USER_FIXED, and a plain revoke leaves it set — a second attempt is then
-        // auto-denied with no dialog at all and fails looking for a Deny button that never appears. Scoped to
-        // this app and this permission on purpose; the device-wide `pm reset-permissions` also strips
-        // permissions the instrumentation itself relies on and crashes the test process.
-        val cameraPermission = "android.permission.CAMERA"
-        mDevice.executeShellCommand(
-            "pm clear-permission-flags ${appContext.packageName} $cameraPermission user-fixed user-set"
-        )
-        mDevice.executeShellCommand("pm revoke ${appContext.packageName} $cameraPermission")
         appContext.components.settings.setCameraPermissionNeededState = true
 
         on.searchBar
@@ -444,9 +503,15 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
             .mozClick(SearchBarSelectors.SEARCH_ENGINE_SELECTOR)
             .mozClick(SearchBarSelectors.SEARCH_SHORTCUT("DuckDuckGo"))
             .mozClick(SearchBarSelectors.SCAN_BUTTON)
-            .mozClick(SystemSettingsSelectors.PERMISSION_DENY_BUTTON)
+            // Poll rather than mozClick's default single look: the deny buttons belong to
+            // GrantPermissionsActivity in another process, and SCAN_BUTTON returns as soon as the request
+            // intent is sent, roughly half a second before that activity is displayed.
+            .mozClick(SystemSettingsSelectors.PERMISSION_DENY_BUTTON, WaitPolicy.Poll(waitingTime))
             .mozClick(SearchBarSelectors.SCAN_BUTTON)
-            .mozClick(SystemSettingsSelectors.PERMISSION_DENY_AND_DONT_ASK_AGAIN_BUTTON)
+            .mozClick(
+                SystemSettingsSelectors.PERMISSION_DENY_AND_DONT_ASK_AGAIN_BUTTON,
+                WaitPolicy.Poll(waitingTime),
+            )
             // Back out until the homepage TOOLBAR is showing, not just HOMEPAGE_VIEW: the homepage view
             // resolves behind the search overlay, so anchoring on it returns immediately while the toolbar is
             // still covered — and HomePage's arrival check needs the menu button, so the following
@@ -473,5 +538,107 @@ class SearchTest : BaseTest(isPocketEnabled = false) {
         on.settingsTurnOnSync.returnFromSystemSettings().mozClick(SettingsTurnOnSyncSelectors.READY_TO_SCAN_BUTTON)
 
         on.searchBar.verifyScannerOpen()
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4363237
+    @Critical
+    @Test
+    fun verifyTheUIOfTheAddressBarInFocusModeTest() {
+        val searchTerm = "android"
+        val searchEngineName = "TestSearchEngine"
+
+        setUpMockTrendingSearchEngine(searchEngineName)
+
+        composeRule.activityRule.applySettingsExceptions {
+            it.showAddressBarInFocusMode = true
+            it.isTrendingSearchSuggestionsEnabled = true
+        }
+
+        // Seed the recent search directly: a live search only registers as "recent" once its tab accrues view
+        // time (recorded when the tab is backgrounded), so driving it through navigateToPage races the moment
+        // we open the search bar on the same tab. This records the history-metadata entry the provider reads.
+        MockBrowserDataHelper.createRecentSearch(searchTerm)
+
+        on.browserPage.navigateToPage(searchTerm)
+        on.searchBar
+            .navigateToPage()
+            .mozVerify(SearchBarSelectors.SEARCH_BAR_PLACEHOLDER)
+            .mozVerifyElementsByGroup(SearchBarSelectors.Group.AWESOME_BAR_CURRENT_SITE_ITEMS)
+            .mozVerify(SearchBarSelectors.RECENT_SEARCHES_HEADER)
+            .mozVerifyAnyContainsText(SearchBarSelectors.SEARCH_SUGGESTION, searchTerm)
+            .mozVerify(SearchBarSelectors.TRENDING_SEARCHES_HEADER(searchEngineName))
+            .mozVerifyAnyContainsText(SearchBarSelectors.SEARCH_SUGGESTION, SearchDispatcher.TRENDING_SEARCHES.first())
+            .mozVerifyAnyContainsText(SearchBarSelectors.SEARCH_SUGGESTION, SearchDispatcher.TRENDING_SEARCHES.last())
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4349538
+    @Critical
+    @Test
+    fun verifyHomepageItemSelectionFromTrendingViewTest() {
+        val searchEngineName = "TestSearchEngine"
+        val trendingSearch = SearchDispatcher.TRENDING_SEARCHES.first()
+
+        setUpMockTrendingSearchEngine(searchEngineName)
+
+        composeRule.activityRule.applySettingsExceptions {
+            it.isTrendingSearchSuggestionsEnabled = true
+            it.isHomepageTrendingRecentSearchEnabled = true
+        }
+
+        on.searchBar
+            .navigateToPage()
+            .mozVerify(SearchBarSelectors.TRENDING_SEARCHES_HEADER(searchEngineName))
+            .mozVerifyAnyContainsText(SearchBarSelectors.SEARCH_SUGGESTION, trendingSearch)
+            .mozClick(SearchBarSelectors.SEARCH_SUGGESTION_WITH_TEXT(trendingSearch))
+        on.browserPage.verifyUrl(trendingSearch).verifyPageContent("Page content: 4")
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4349552
+    @Critical
+    @Test
+    fun verifyHomepageItemSelectionFromTrendingViewInPrivateModeTest() {
+        val searchEngineName = "TestSearchEngine"
+        val trendingSearch = SearchDispatcher.TRENDING_SEARCHES.first()
+
+        setUpMockTrendingSearchEngine(searchEngineName)
+
+        composeRule.activityRule.applySettingsExceptions {
+            it.isTrendingSearchSuggestionsEnabled = true
+            it.shouldShowSearchSuggestionsInPrivate = true
+            it.isHomepageTrendingRecentSearchEnabled = true
+        }
+
+        on.home.navigateToPage()
+        on.home.mozClick(HomeSelectors.PRIVATE_BROWSING_BUTTON)
+
+        on.searchBar
+            .navigateToPage()
+            .mozVerify(SearchBarSelectors.TRENDING_SEARCHES_HEADER(searchEngineName))
+            .mozVerifyAnyContainsText(SearchBarSelectors.SEARCH_SUGGESTION, trendingSearch)
+            .mozClick(SearchBarSelectors.SEARCH_SUGGESTION_WITH_TEXT(trendingSearch))
+        on.browserPage
+            .verifyUrl(trendingSearch)
+            .verifyTabCounter("1", isPrivateBrowsingEnabled = true)
+            .verifyPageContent("Page content: 4")
+    }
+
+    /**
+     * Sets [name] as a custom general search engine whose trending-suggestions endpoint points at the mock server.
+     *
+     * Trending suggestions are fetched live from the engine, so the real default (Google) returns non-deterministic
+     * content — and an empty list on any fetch miss. Pointing the trending endpoint at the mock server, which returns a
+     * fixed set, is what makes the trending rows assertable. isGeneral = true so the engine stands in for the general
+     * default: it keeps the unified URL-bar placeholder and the recent-search suggestions that a topic-specific engine
+     * would otherwise suppress.
+     */
+    private fun setUpMockTrendingSearchEngine(name: String) {
+        val trendingUrl =
+            "http://localhost:${searchMockServerRule.server.port}/${SearchDispatcher.TRENDING_SEARCHES_PATH}"
+        MockBrowserDataHelper.setCustomSearchEngine(
+            searchMockServerRule.server,
+            name,
+            trendingUrl = trendingUrl,
+            isGeneral = true,
+        )
     }
 }

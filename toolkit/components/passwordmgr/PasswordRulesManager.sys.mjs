@@ -5,7 +5,6 @@
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  Logic: "resource://gre/modules/LoginManager.shared.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
   PasswordGenerator: "resource://gre/modules/shared/PasswordGenerator.sys.mjs",
   PasswordRulesParser:
@@ -49,11 +48,13 @@ export class PasswordRulesManagerParent extends JSWindowActorParent {
    */
   async generatePassword(uri, { inputMaxLength } = {}) {
     await this.initPasswordRulesCollection();
-    let originDisplayHost = uri.displayHost;
+    // Domains in the "password-rules" collection are stored in their ASCII
+    // form, so an IDN origin has to be compared using its ASCII host.
+    let originHost = uri.asciiHost;
     let records = await this._passwordRulesClient.get();
     let currentRecord;
     for (let record of records) {
-      if (Services.eTLD.hasRootDomain(originDisplayHost, record.Domain)) {
+      if (Services.eTLD.hasRootDomain(originHost, record.Domain)) {
         currentRecord = record;
         break;
       }
@@ -69,7 +70,8 @@ export class PasswordRulesManagerParent extends JSWindowActorParent {
       let currentRules = lazy.PasswordRulesParser.parsePasswordRules(
         currentRecord["password-rules"]
       );
-      let mapOfRules = lazy.Logic.transformRulesToMap(currentRules);
+      let mapOfRules =
+        lazy.PasswordRulesParser.transformRulesToMap(currentRules);
       Glean.pwmgr.numImprovedGeneratedPasswords[
         isCustomRule ? "true" : "false"
       ].add();

@@ -87,22 +87,9 @@ impl Color {
                 color_function.resolve_to_absolute(current_color)
             },
             Self::CurrentColor => *current_color,
-            Self::ColorMix(ref mix) => {
-                use crate::color::mix;
-
-                let fill = mix.omitted_weight().unwrap_or(0.0);
-
-                mix::mix_many(
-                    mix.interpolation,
-                    mix.items.iter().map(|item| {
-                        mix::ColorMixItem::new(
-                            item.color.resolve_to_absolute(current_color),
-                            item.percentage.as_ref().map_or(fill, |p| p.0),
-                        )
-                    }),
-                    mix.flags,
-                )
-            },
+            Self::ColorMix(ref mix) => mix
+                .mix_resolved(|color| Some(color.resolve_to_absolute(current_color)))
+                .unwrap_or(AbsoluteColor::TRANSPARENT_BLACK),
             Self::ContrastColor(ref c) => {
                 let bg_color = c.resolve_to_absolute(current_color);
                 Self::resolve_contrast_color(&bg_color)
@@ -112,8 +99,8 @@ impl Color {
 
     /// Performs the resolution of contrast-color given a background color.
     pub fn resolve_contrast_color(bg_color: &AbsoluteColor) -> AbsoluteColor {
-        if Self::contrast_ratio(&bg_color, &AbsoluteColor::BLACK)
-            > Self::contrast_ratio(&bg_color, &AbsoluteColor::WHITE)
+        if Self::contrast_ratio(bg_color, &AbsoluteColor::BLACK)
+            > Self::contrast_ratio(bg_color, &AbsoluteColor::WHITE)
         {
             AbsoluteColor::BLACK
         } else {
@@ -140,11 +127,7 @@ impl Color {
         let b = b.raw_components();
         let la = luminance(compute(a[0]), compute(a[1]), compute(a[2])) + 0.05;
         let lb = luminance(compute(b[0]), compute(b[1]), compute(b[2])) + 0.05;
-        if la > lb {
-            la / lb
-        } else {
-            lb / la
-        }
+        if la > lb { la / lb } else { lb / la }
     }
 }
 

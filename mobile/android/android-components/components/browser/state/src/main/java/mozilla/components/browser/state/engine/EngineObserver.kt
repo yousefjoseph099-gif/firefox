@@ -13,6 +13,7 @@ import mozilla.components.browser.state.action.ContentAction
 import mozilla.components.browser.state.action.CrashAction
 import mozilla.components.browser.state.action.EngineAction
 import mozilla.components.browser.state.action.MediaSessionAction
+import mozilla.components.browser.state.action.PictureInPictureAction
 import mozilla.components.browser.state.action.ReaderAction
 import mozilla.components.browser.state.action.TrackingProtectionAction
 import mozilla.components.browser.state.action.TranslationsAction
@@ -30,6 +31,7 @@ import mozilla.components.concept.engine.HitResult
 import mozilla.components.concept.engine.content.blocking.Tracker
 import mozilla.components.concept.engine.history.HistoryItem
 import mozilla.components.concept.engine.manifest.WebAppManifest
+import mozilla.components.concept.engine.media.PictureInPictureVideoDetails
 import mozilla.components.concept.engine.media.RecordingDevice
 import mozilla.components.concept.engine.mediasession.MediaSession
 import mozilla.components.concept.engine.permission.PermissionRequest
@@ -114,11 +116,12 @@ internal class EngineObserver(
         appIntent: Intent?,
         fallbackUrl: String?,
         appName: String?,
+        sourceUrl: String?,
     ) {
         dispatchAsync(
             ContentAction.UpdateAppIntentAction(
                 tabId,
-                AppIntentState(url, appIntent, fallbackUrl, appName),
+                AppIntentState(url, appIntent, fallbackUrl, appName, sourceUrl),
             )
         )
     }
@@ -148,6 +151,7 @@ internal class EngineObserver(
             dispatchAsync(ContentAction.ClearFindResultsAction(tabId))
             dispatchAsync(ContentAction.UpdateRefreshCanceledStateAction(tabId, false))
             dispatchAsync(TrackingProtectionAction.ClearTrackersAction(tabId))
+            dispatchAsync(PictureInPictureAction.UpdateAvailabilityAction(tabId, false))
         }
     }
 
@@ -256,6 +260,22 @@ internal class EngineObserver(
                 enabled,
             )
         )
+    }
+
+    override fun onEnterPictureInPicture(session: EngineSession, videoDetails: PictureInPictureVideoDetails) {
+        dispatchAsync(PictureInPictureAction.EnterAction(tabId, session, videoDetails))
+    }
+
+    override fun onPictureInPictureRequestFinished() {
+        dispatchAsync(PictureInPictureAction.ConsumeRequestAction(tabId))
+    }
+
+    override fun onExitPictureInPicture() {
+        dispatchAsync(PictureInPictureAction.ExitAction(tabId))
+    }
+
+    override fun onPictureInPictureAvailable() {
+        dispatchAsync(PictureInPictureAction.UpdateAvailabilityAction(tabId, true))
     }
 
     override fun onFullScreenChange(enabled: Boolean) {

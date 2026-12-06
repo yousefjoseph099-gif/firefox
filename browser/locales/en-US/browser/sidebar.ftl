@@ -8,6 +8,9 @@ menu-view-genai-chat =
 menu-view-contextual-password-manager =
   .label = Passwords
 
+menu-view-resource-monitor =
+  .label = Resource Monitor
+
 # Label for the Open Tabs entry in the View > Sidebars menu bar menu.
 # "Open Tabs" is a noun phrase referring to the tabs currently open in
 # the browser, not an instruction to open tabs.
@@ -56,6 +59,15 @@ sidebar-history-sort-option-date-and-site =
   .label = Date and site
 sidebar-history-sort-option-last-visited =
   .label = Last visited
+sidebar-history-sort-option-most-visited =
+  .label = Most visited
+
+# Promo shown in the history panel to people with a new profile, inviting them
+# to import their browsing history from another browser.
+sidebar-history-import-promo =
+  .message = Missing something? Grab history from another browser.
+sidebar-history-import-promo-button =
+  .label = Import to { -brand-short-name }
 
 ## Labels for sidebar search
 
@@ -99,20 +111,27 @@ sidebar-context-menu-manage-extension =
   .label = Manage extension
 sidebar-context-menu-report-extension =
   .label = Report extension
-sidebar-context-menu-open-in-tab =
+sidebar-context-menu-open-in-tab2 =
   .label = Open in New Tab
-sidebar-context-menu-open-in-container-tab =
+  .accesskey = w
+sidebar-context-menu-open-in-container-tab2 =
   .label = Open in New Container Tab
-sidebar-context-menu-open-in-window =
+  .accesskey = i
+sidebar-context-menu-open-in-window2 =
   .label = Open in New Window
-sidebar-context-menu-open-in-private-window =
+  .accesskey = N
+sidebar-context-menu-open-in-private-window2 =
   .label = Open in New Private Window
-sidebar-context-menu-forget-site =
+  .accesskey = P
+sidebar-context-menu-forget-site2 =
   .label = Clear All Data for Website…
-sidebar-context-menu-bookmark-tab =
+  .accesskey = f
+sidebar-context-menu-bookmark-tab2 =
   .label = Bookmark Tab…
-sidebar-context-menu-copy-link =
+  .accesskey = B
+sidebar-context-menu-copy-link2 =
   .label = Copy Link
+  .accesskey = L
 sidebar-context-menu-hide-sidebar =
   .label = Hide Sidebar
 sidebar-context-menu-enable-vertical-tabs =
@@ -121,8 +140,9 @@ sidebar-context-menu-customize-sidebar =
   .label = Customize Sidebar
 # Variables:
 #   $deviceName (String) - The name of the device the user is closing a tab for
-sidebar-context-menu-close-remote-tab =
+sidebar-context-menu-close-remote-tab2 =
   .label = Close tab on { $deviceName }
+  .accesskey = C
 sidebar-context-menu-remove-extension2 =
   .label = Remove from { -brand-short-name }
 sidebar-context-menu-unpin-extension =
@@ -130,28 +150,39 @@ sidebar-context-menu-unpin-extension =
 
 ## Labels for sidebar history context menu items
 
-sidebar-history-context-menu-delete-page-2 =
+sidebar-history-context-menu-delete-page-3 =
   .label = Delete Page from History
-sidebar-history-context-menu-bookmark-page =
+  .accesskey = D
+sidebar-history-context-menu-bookmark-page2 =
   .label = Bookmark Page…
-sidebar-history-context-menu-delete-pages =
+  .accesskey = B
+sidebar-history-context-menu-delete-pages2 =
   .label = Delete Pages from History
+  .accesskey = D
+# Deletes every page listed under a date or site heading in the history sidebar.
+sidebar-history-context-menu-delete2 =
+  .label = Delete
+  .accesskey = D
 
 ## Labels for sidebar bookmarks context menu items
 
-sidebar-bookmarks-context-menu-edit-bookmark =
+sidebar-bookmarks-context-menu-edit-bookmark2 =
   .label = Edit Bookmark…
-sidebar-bookmarks-context-menu-delete-bookmark =
+  .accesskey = E
+sidebar-bookmarks-context-menu-delete-bookmark2 =
   .label = Delete Bookmark
-sidebar-bookmarks-context-menu-delete-separator =
+  .accesskey = D
+sidebar-bookmarks-context-menu-delete-separator2 =
   .label = Delete
+  .accesskey = D
 
 ## Labels for sidebar open tabs context menu items
 
 # Label for the context menu item that closes the tab the user
 # right-clicked in the Open Tabs sidebar panel.
-sidebar-opentabs-context-close-tab =
+sidebar-opentabs-context-close-tab2 =
   .label = Close Tab
+  .accesskey = C
 
 ## Labels for the open tabs panel options menu
 
@@ -161,12 +192,14 @@ sidebar-opentabs-sort-by-heading =
   .label = Sort by
 
 # Sort option that lists tabs in the order they appear on the tab strip.
-sidebar-opentabs-sort-option-order =
+sidebar-opentabs-sort-option-order2 =
   .label = Tab order
+  .accesskey = T
 
 # Sort option that lists tabs by most recent activity, newest first.
-sidebar-opentabs-sort-option-recency =
+sidebar-opentabs-sort-option-recency2 =
   .label = Recently active
+  .accesskey = R
 
 ## Labels for the open tabs hover preview
 
@@ -208,6 +241,8 @@ sidebar-menu-customize-label =
   .label = Customize sidebar
 sidebar-menu-contextual-password-manager-label =
   .label = Passwords
+sidebar-menu-resource-monitor-label =
+  .label = Resource monitor
 sidebar-menu-more-tools-label =
   .label = More tools
 
@@ -338,7 +373,24 @@ sidebar-widget-hide-sidebar2 =
   .tooltiptext = Hide sidebar ({ $shortcut })
   .label = Sidebars
 
+# Used instead of the four sidebar-widget messages above while toggling the
+# sidebar has no keyboard shortcut, for example after it was removed in
+# about:keyboard.
+sidebar-widget-expand-sidebar-without-shortcut =
+  .tooltiptext = Expand sidebar
+  .label = Sidebars
+sidebar-widget-collapse-sidebar-without-shortcut =
+  .tooltiptext = Collapse sidebar
+  .label = Sidebars
+sidebar-widget-show-sidebar-without-shortcut =
+  .tooltiptext = Show sidebar
+  .label = Sidebars
+sidebar-widget-hide-sidebar-without-shortcut =
+  .tooltiptext = Hide sidebar
+  .label = Sidebars
+
 # Promotional message displayed in the expanded sidebar state for Vertical Tabs
 # users who do not have any pinned tabs. Indicates that they can drop tabs in
 # this area to pin them.
-sidebar-pins-promo-text = Drag important tabs here to keep them within reach
+sidebar-pins-promo-text-2 =
+  .heading = Drag important tabs here to keep them within reach

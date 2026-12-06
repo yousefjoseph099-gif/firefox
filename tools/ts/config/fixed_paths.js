@@ -9,7 +9,7 @@
  * build_paths.js script can't match automatically.
  *
  * If TypeScript or your editor can't find your (new) module in
- * `tools/@types/generated/tspaths.json` try running `mach ts paths` first.
+ * `tools/@types/generated/tspaths.json` try running `mach ts update` first.
  */
 exports.fixed = {
   "chrome://global/content/ml/NLPUtils.sys.mjs": [
@@ -45,7 +45,7 @@ exports.fixed = {
     "toolkit/components/crashes/CrashManager.in.sys.mjs",
   ],
   "resource://gre/modules/SomeModule.sys.mjs": undefined,
-  "resource://gre/modules/components-utils/ClientEnvironment.sys.mjs": [
+  "moz-src:///toolkit/components/utils/ClientEnvironment.sys.mjs": [
     "toolkit/components/utils/ClientEnvironment.sys.mjs",
   ],
   "resource://gre/modules/worker/myModule.js": undefined,

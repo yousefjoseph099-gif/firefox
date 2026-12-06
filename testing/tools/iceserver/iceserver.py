@@ -527,6 +527,7 @@ class StunHandler(object):
 
             allocate_response.add_message_integrity(turn_user, turn_realm, turn_pass)
             allocations[self.get_allocation_tuple()] = allocation
+            print("Allocation created for {}".format(self.get_allocation_tuple()))
         return allocate_response
 
     def handle_refresh(self, request):
@@ -762,7 +763,6 @@ class TcpStunHandlerFactory(protocol.Factory):
 
 
 class TcpStunHandlerBase(protocol.Protocol):
-
     def __init__(self, addr):
         self.address = addr
         self.stun_handler = None
@@ -929,19 +929,18 @@ def create_self_signed_cert(name):
     # date already? Who knows!
     key = rsa.generate_private_key(key_size=2048, public_exponent=65537)
 
-    subject = x509.Name(
-        [
-            x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
-            x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, "TX"),
-            x509.NameAttribute(NameOID.LOCALITY_NAME, "Dallas"),
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Mozilla test iceserver"),
-            x509.NameAttribute(NameOID.COMMON_NAME, name),
-        ]
-    )
+    subject = x509.Name([
+        x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
+        x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, "TX"),
+        x509.NameAttribute(NameOID.LOCALITY_NAME, "Dallas"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Mozilla test iceserver"),
+        x509.NameAttribute(NameOID.COMMON_NAME, name),
+    ])
 
     # create a self-signed cert
     cert = (
-        x509.CertificateBuilder()
+        x509
+        .CertificateBuilder()
         .subject_name(subject)
         .issuer_name(subject)
         .serial_number(1000)

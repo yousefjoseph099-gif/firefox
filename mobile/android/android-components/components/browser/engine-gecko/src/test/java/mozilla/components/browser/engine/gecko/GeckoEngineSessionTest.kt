@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper.getMainLooper
 import android.os.Message
 import android.view.WindowManager
+import androidx.annotation.OptIn
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.security.Principal
 import java.security.cert.X509Certificate
@@ -21,7 +22,6 @@ import mozilla.components.browser.engine.gecko.ext.isExcludedForTrackingProtecti
 import mozilla.components.browser.engine.gecko.permission.geckoContentPermission
 import mozilla.components.browser.engine.gecko.translate.GeckoTranslationUtils.intoTranslationError
 import mozilla.components.browser.engine.gecko.util.FakeEngineDownloadDelegate
-import mozilla.components.browser.errorpages.ErrorType
 import mozilla.components.concept.engine.DefaultSettings
 import mozilla.components.concept.engine.EngineSession
 import mozilla.components.concept.engine.EngineSession.LoadUrlFlags
@@ -38,12 +38,15 @@ import mozilla.components.concept.engine.content.blocking.Tracker
 import mozilla.components.concept.engine.history.HistoryItem
 import mozilla.components.concept.engine.history.HistoryTrackingDelegate
 import mozilla.components.concept.engine.manifest.WebAppManifest
+import mozilla.components.concept.engine.media.PictureInPictureVideoDetails
 import mozilla.components.concept.engine.permission.PermissionRequest
+import mozilla.components.concept.engine.request.ErrorType
 import mozilla.components.concept.engine.request.RequestInterceptor
 import mozilla.components.concept.engine.translate.TranslationError
 import mozilla.components.concept.engine.translate.TranslationOperation
 import mozilla.components.concept.engine.window.WindowRequest
 import mozilla.components.concept.fetch.Headers
+import mozilla.components.concept.fetch.Headers.Names.CONTENT_DISPOSITION
 import mozilla.components.concept.fetch.Response
 import mozilla.components.concept.storage.PageVisit
 import mozilla.components.concept.storage.RedirectSource
@@ -81,6 +84,7 @@ import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.ContentBlocking
+import org.mozilla.geckoview.ExperimentalGeckoViewApi
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
@@ -96,7 +100,10 @@ import org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_STORAGE_
 import org.mozilla.geckoview.GeckoSession.PermissionDelegate.PERMISSION_TRACKING
 import org.mozilla.geckoview.GeckoSession.ProgressDelegate.SecurityInformation
 import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.PdfViewerController
+import org.mozilla.geckoview.PictureInPictureController
 import org.mozilla.geckoview.SessionFinder
+import org.mozilla.geckoview.SessionPdfFileSaver
 import org.mozilla.geckoview.TranslationsController
 import org.mozilla.geckoview.TranslationsController.TranslationsException
 import org.mozilla.geckoview.WebRequestError
@@ -407,7 +414,7 @@ class GeckoEngineSessionTest {
             WebResponse.Builder("https://download.mozilla.org/anyfile.txt")
                 .addHeader(Headers.Names.CONTENT_TYPE, "image/png")
                 .addHeader(Headers.Names.CONTENT_LENGTH, "42")
-                .addHeader(Headers.Names.CONTENT_DISPOSITION, "attachment; filename=\"image%0Aimage.png\"\n")
+                .addHeader(CONTENT_DISPOSITION, "attachment; filename=\"image%0Aimage.png\"\n")
                 .skipConfirmation(true)
                 .requestExternalApp(true)
                 .body(mock())
@@ -664,8 +671,8 @@ class GeckoEngineSessionTest {
         engineSession.loadUrl("http://mozilla.org")
         verify(geckoSession).load(GeckoSession.Loader().uri("http://mozilla.org"))
 
-        engineSession.loadUrl("http://www.mozilla.org", flags = LoadUrlFlags.select(LoadUrlFlags.EXTERNAL))
-        verify(geckoSession).load(GeckoSession.Loader().uri("http://www.mozilla.org").flags(LoadUrlFlags.EXTERNAL))
+        engineSession.loadUrl("http://www.mozilla.org", flags = LoadUrlFlags.select(EXTERNAL))
+        verify(geckoSession).load(GeckoSession.Loader().uri("http://www.mozilla.org").flags(EXTERNAL))
 
         engineSession.loadUrl("http://www.mozilla.org", parent = parentEngineSession)
         verify(geckoSession)
@@ -702,16 +709,19 @@ class GeckoEngineSessionTest {
             .load(
                 GeckoSession.Loader()
                     .uri("https://example.com")
-                    .appLinkLaunchType(LoadUrlFlags.APP_LINK_LAUNCH_TYPE_UNKNOWN)
+                    .appLinkLaunchType(GeckoSession.APP_LINK_LAUNCH_TYPE_UNKNOWN)
             )
 
-        engineSession.loadUrl("http://mozilla.org")
-        verify(geckoSession)
-            .load(
-                GeckoSession.Loader()
-                    .uri("https://example.com")
-                    .appLinkLaunchType(LoadUrlFlags.APP_LINK_LAUNCH_TYPE_COLD)
+        listOf(
+                LoadUrlFlags.APP_LINK_LAUNCH_TYPE_COLD to GeckoSession.APP_LINK_LAUNCH_TYPE_COLD,
+                LoadUrlFlags.APP_LINK_LAUNCH_TYPE_WARM to GeckoSession.APP_LINK_LAUNCH_TYPE_WARM,
+                LoadUrlFlags.APP_LINK_LAUNCH_TYPE_HOT to GeckoSession.APP_LINK_LAUNCH_TYPE_HOT,
             )
+            .forEach { (flag, launchType) ->
+                engineSession.loadUrl("https://example.com", flags = LoadUrlFlags.select(flag))
+                verify(geckoSession)
+                    .load(GeckoSession.Loader().uri("https://example.com").appLinkLaunchType(launchType))
+            }
     }
 
     @Test
@@ -732,6 +742,20 @@ class GeckoEngineSessionTest {
         engineSession.loadUrl("FIDO:/12345678")
         verify(geckoSession, never()).load(GeckoSession.Loader().uri("fido:/12345678"))
         verify(geckoSession, never()).load(GeckoSession.Loader().uri("FIDO:/12345678"))
+    }
+
+    @Test
+    fun `loadUrl doesn't load URLs with blocked schemes hidden by tab, newline or leading control characters`() {
+        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
+
+        engineSession.loadUrl("jav\tascript:alert(1)")
+        engineSession.loadUrl("java\nscript:alert(1)")
+        engineSession.loadUrl(" \u0001javascript:alert(1)")
+        engineSession.loadUrl("f\tile:///sdcard/test.html")
+        engineSession.loadUrl("re\r\nsource://package/test.txt")
+        engineSession.loadUrl("fi\tdo:/12345678")
+
+        verify(geckoSession, never()).load(any())
     }
 
     @Test
@@ -762,14 +786,23 @@ class GeckoEngineSessionTest {
         assertFalse(flags.contains(LoadUrlFlags.NONE))
         assertTrue(flags.contains(LoadUrlFlags.BYPASS_CACHE))
         assertTrue(flags.contains(LoadUrlFlags.BYPASS_PROXY))
-        assertTrue(flags.contains(LoadUrlFlags.EXTERNAL))
+        assertTrue(flags.contains(EXTERNAL))
         assertTrue(flags.contains(LoadUrlFlags.ALLOW_POPUPS))
         assertTrue(flags.contains(LoadUrlFlags.BYPASS_CLASSIFIER))
         assertTrue(flags.contains(LoadUrlFlags.LOAD_FLAGS_FORCE_ALLOW_DATA_URI))
         assertTrue(flags.contains(LoadUrlFlags.LOAD_FLAGS_REPLACE_HISTORY))
-        assertTrue(flags.contains(LoadUrlFlags.LOAD_FLAGS_BYPASS_LOAD_URI_DELEGATE))
+        assertTrue(flags.contains(LOAD_FLAGS_BYPASS_LOAD_URI_DELEGATE))
         assertFalse(flags.contains(LoadUrlFlags.ALLOW_ADDITIONAL_HEADERS))
         assertFalse(flags.contains(LoadUrlFlags.ALLOW_JAVASCRIPT_URL))
+
+        val launchTypes =
+            LoadUrlFlags.select(
+                LoadUrlFlags.BYPASS_CACHE,
+                LoadUrlFlags.APP_LINK_LAUNCH_TYPE_COLD,
+                LoadUrlFlags.APP_LINK_LAUNCH_TYPE_WARM,
+                LoadUrlFlags.APP_LINK_LAUNCH_TYPE_HOT,
+            )
+        assertEquals(GeckoSession.LOAD_FLAGS_BYPASS_CACHE, launchTypes.getGeckoFlags())
     }
 
     @Test
@@ -1897,7 +1930,7 @@ class GeckoEngineSessionTest {
         val observers = mutableListOf<EngineSession.Observer>()
         val policy = TrackingProtectionPolicy.strict()
 
-        for (x in 1..5) {
+        repeat(5) {
             observers.add(spy(object : EngineSession.Observer {}))
         }
 
@@ -3194,6 +3227,58 @@ class GeckoEngineSessionTest {
     }
 
     @Test
+    fun `WHEN addSignatureToPdf is successful THEN onResult should be called`() {
+        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
+        val mockedGeckoEditor: PdfViewerController.SessionEditor = mock()
+
+        val geckoResult = GeckoResult<Void>()
+
+        whenever(geckoSession.pdfViewerEditor).thenReturn(mockedGeckoEditor)
+        whenever(mockedGeckoEditor.addSignature(any())).thenReturn(geckoResult)
+
+        var onResultCalled = false
+        var onExceptionCalled = false
+
+        engineSession.addSignatureToPdf(
+            "Test User",
+            onResult = { onResultCalled = true },
+            onException = { onExceptionCalled = true },
+        )
+
+        geckoResult.complete(null)
+        shadowOf(getMainLooper()).idle()
+
+        assertTrue(onResultCalled)
+        assertFalse(onExceptionCalled)
+    }
+
+    @Test
+    fun `WHEN addSignatureToPdf has an error THEN onException should be called`() {
+        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
+        val mockedGeckoEditor: PdfViewerController.SessionEditor = mock()
+
+        val geckoResult = GeckoResult<Void>()
+
+        whenever(geckoSession.pdfViewerEditor).thenReturn(mockedGeckoEditor)
+        whenever(mockedGeckoEditor.addSignature(any())).thenReturn(geckoResult)
+
+        var onResultCalled = false
+        var onExceptionCalled = false
+
+        engineSession.addSignatureToPdf(
+            "Test User",
+            onResult = { onResultCalled = true },
+            onException = { onExceptionCalled = true },
+        )
+
+        geckoResult.completeExceptionally(Exception())
+        shadowOf(getMainLooper()).idle()
+
+        assertFalse(onResultCalled)
+        assertTrue(onExceptionCalled)
+    }
+
+    @Test
     fun `WHEN session setNeverTranslateSiteSetting is successful THEN onResult should be called`() {
         val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
         val mockedGeckoController: TranslationsController.SessionTranslation = mock()
@@ -3712,6 +3797,7 @@ class GeckoEngineSessionTest {
                     appIntent: Intent?,
                     fallbackUrl: String?,
                     appName: String?,
+                    sourceUrl: String?,
                 ) {
                     observedUrl = url
                     observedIntent = appIntent
@@ -3814,6 +3900,7 @@ class GeckoEngineSessionTest {
                     appIntent: Intent?,
                     fallbackUrl: String?,
                     appName: String?,
+                    sourceUrl: String?,
                 ) {
                     observedUrl = url
                     observedIntent = appIntent
@@ -4074,17 +4161,20 @@ class GeckoEngineSessionTest {
                 var observedIntent: Intent? = null
                 var observedFallbackUrl: String? = null
                 var observedAppName: String? = null
+                var observedSourceUrl: String? = null
 
                 override fun onLaunchIntentRequest(
                     url: String,
                     appIntent: Intent?,
                     fallbackUrl: String?,
                     appName: String?,
+                    sourceUrl: String?,
                 ) {
                     observedUrl = url
                     observedIntent = appIntent
                     observedFallbackUrl = fallbackUrl
                     observedAppName = appName
+                    observedSourceUrl = sourceUrl
                 }
 
                 fun reset() {
@@ -4092,10 +4182,12 @@ class GeckoEngineSessionTest {
                     observedIntent = null
                     observedFallbackUrl = null
                     observedAppName = null
+                    observedSourceUrl = null
                 }
             }
 
         engineSession.register(observer)
+        engineSession.currentUrl = "https://www.mozilla.org"
 
         navigationDelegate.value.onLoadRequest(
             mock(),
@@ -4106,6 +4198,7 @@ class GeckoEngineSessionTest {
         assertEquals("result1", observer.observedUrl)
         assertEquals("fallback1", observer.observedFallbackUrl)
         assertEquals("app1", observer.observedAppName)
+        assertEquals("https://www.mozilla.org", observer.observedSourceUrl)
 
         observer.reset()
         navigationDelegate.value.onLoadRequest(
@@ -4117,6 +4210,7 @@ class GeckoEngineSessionTest {
         assertEquals("result2", observer.observedUrl)
         assertEquals("fallback2", observer.observedFallbackUrl)
         assertEquals("app2", observer.observedAppName)
+        assertEquals("https://www.mozilla.org", observer.observedSourceUrl)
 
         observer.reset()
         navigationDelegate.value.onLoadRequest(
@@ -4128,6 +4222,21 @@ class GeckoEngineSessionTest {
         assertEquals("result3", observer.observedUrl)
         assertEquals("fallback3", observer.observedFallbackUrl)
         assertEquals("app3", observer.observedAppName)
+        assertNull(observer.observedSourceUrl)
+
+        observer.reset()
+        navigationDelegate.value.onLoadRequest(
+            mock(),
+            mockLoadRequest("https://www.example.org", triggeredByRedirect = false, isDirectNavigation = true),
+        )
+        navigationDelegate.value.onLoadRequest(
+            mock(),
+            mockLoadRequest("sample:triggeredByRedirect", triggeredByRedirect = true, isDirectNavigation = false),
+        )
+
+        assertNotNull(observer.observedIntent)
+        assertEquals("result1", observer.observedUrl)
+        assertNull(observer.observedSourceUrl)
     }
 
     @Test
@@ -4217,6 +4326,7 @@ class GeckoEngineSessionTest {
                     appIntent: Intent?,
                     fallbackUrl: String?,
                     appName: String?,
+                    sourceUrl: String?,
                 ) {
                     observedUrl = url
                     observedIntent = appIntent
@@ -4299,6 +4409,7 @@ class GeckoEngineSessionTest {
                     appIntent: Intent?,
                     fallbackUrl: String?,
                     appName: String?,
+                    sourceUrl: String?,
                 ) {
                     observedUrl = url
                     observedIntent = appIntent
@@ -4371,6 +4482,7 @@ class GeckoEngineSessionTest {
                     appIntent: Intent?,
                     fallbackUrl: String?,
                     appName: String?,
+                    sourceUrl: String?,
                 ) {
                     observedUrl = url
                     observedIntent = appIntent
@@ -4559,7 +4671,7 @@ class GeckoEngineSessionTest {
     fun loadFlagsAreAligned() {
         assertEquals(LoadUrlFlags.BYPASS_CACHE, GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
         assertEquals(LoadUrlFlags.BYPASS_PROXY, GeckoSession.LOAD_FLAGS_BYPASS_PROXY)
-        assertEquals(LoadUrlFlags.EXTERNAL, GeckoSession.LOAD_FLAGS_EXTERNAL)
+        assertEquals(EXTERNAL, GeckoSession.LOAD_FLAGS_EXTERNAL)
         assertEquals(LoadUrlFlags.ALLOW_POPUPS, GeckoSession.LOAD_FLAGS_ALLOW_POPUPS)
         assertEquals(LoadUrlFlags.BYPASS_CLASSIFIER, GeckoSession.LOAD_FLAGS_BYPASS_CLASSIFIER)
         assertEquals(LoadUrlFlags.LOAD_FLAGS_FORCE_ALLOW_DATA_URI, GeckoSession.LOAD_FLAGS_FORCE_ALLOW_DATA_URI)
@@ -4889,13 +5001,20 @@ class GeckoEngineSessionTest {
 
     @Test
     fun `WHEN requestPdfToDownload THEN notify observers`() {
+        var seenContentDisposition: String? = null
         val engineSession =
             GeckoEngineSession(
                     runtime = mock(),
                     geckoSessionProvider = geckoSessionProvider,
                     defaultSettings =
                         DefaultSettings(
-                            downloadDelegate = FakeEngineDownloadDelegate(guessFileName = { _, _, _ -> "Mozilla.pdf" })
+                            downloadDelegate =
+                                FakeEngineDownloadDelegate(
+                                    guessFileName = { contentDisposition, _, _ ->
+                                        seenContentDisposition = contentDisposition
+                                        "Mozilla.pdf"
+                                    }
+                                )
                         ),
                 )
                 .apply {
@@ -4924,10 +5043,241 @@ class GeckoEngineSessionTest {
             }
         )
 
+        whenever(geckoSession.isPdfJs).thenReturn(GeckoResult.fromValue(false))
         whenever(geckoSession.saveAsPdf()).thenReturn(GeckoResult.fromValue(mock()))
 
         engineSession.requestPdfToDownload()
         shadowOf(getMainLooper()).idle()
+
+        assertEquals("attachment; filename=\"Mozilla.pdf\";", seenContentDisposition)
+    }
+
+    @Test
+    fun `GIVEN a PDF is showing the document WHEN requestPdfToDownload THEN it describes the download`() {
+        var seenUrl: String? = null
+        var seenContentDisposition: String? = null
+        val engineSession =
+            GeckoEngineSession(
+                    runtime = mock(),
+                    geckoSessionProvider = geckoSessionProvider,
+                    defaultSettings =
+                        DefaultSettings(
+                            downloadDelegate =
+                                FakeEngineDownloadDelegate(
+                                    guessFileName = { contentDisposition, _, _ ->
+                                        seenContentDisposition = contentDisposition
+                                        "pdfForm.pdf"
+                                    }
+                                )
+                        ),
+                )
+                .apply {
+                    currentUrl = "content://com.android.providers.downloads.documents/document/1"
+                    currentTitle = "Untitled document - pdfForm.pdf"
+                }
+        engineSession.register(
+            object : EngineSession.Observer {
+                override fun onExternalResource(
+                    url: String,
+                    fileName: String?,
+                    contentLength: Long?,
+                    contentType: String?,
+                    cookie: String?,
+                    userAgent: String?,
+                    isPrivate: Boolean,
+                    skipConfirmation: Boolean,
+                    openInApp: Boolean,
+                    response: Response?,
+                ) {
+                    seenUrl = url
+                }
+            }
+        )
+
+        val pdfFileSaver = mock<SessionPdfFileSaver>()
+        whenever(pdfFileSaver.save(false))
+            .thenReturn(
+                GeckoResult.fromValue(
+                    WebResponse.Builder("blob:resource://pdf.js/0123")
+                        .statusCode(200)
+                        .addHeader("Content-Disposition", "attachment; filename=\"pdfForm.pdf\"")
+                        .body("%PDF-1.4".byteInputStream())
+                        .build()
+                )
+            )
+        whenever(geckoSession.pdfFileSaver).thenReturn(pdfFileSaver)
+        whenever(geckoSession.isPdfJs).thenReturn(GeckoResult.fromValue(true))
+
+        engineSession.requestPdfToDownload()
+        shadowOf(getMainLooper()).idle()
+
+        assertEquals(
+            "The URL comes from PDF.",
+            "blob:resource://pdf.js/0123",
+            seenUrl,
+        )
+        assertEquals(
+            "The PDF's own file name names it, not the tab title.",
+            "attachment; filename=\"pdfForm.pdf\";",
+            seenContentDisposition,
+        )
+    }
+
+    @Test
+    fun `GIVEN the PDF has no usable file name WHEN requestPdfToDownload THEN the tab title names it`() {
+        var seenContentDisposition: String? = null
+        val engineSession =
+            GeckoEngineSession(
+                    runtime = mock(),
+                    geckoSessionProvider = geckoSessionProvider,
+                    defaultSettings =
+                        DefaultSettings(
+                            downloadDelegate =
+                                FakeEngineDownloadDelegate(
+                                    guessFileName = { contentDisposition, _, _ ->
+                                        seenContentDisposition = contentDisposition
+                                        "Mozilla.pdf"
+                                    }
+                                )
+                        ),
+                )
+                .apply { currentTitle = "Mozilla" }
+
+        val pdfFileSaver = mock<SessionPdfFileSaver>()
+        whenever(pdfFileSaver.save(false))
+            .thenReturn(
+                GeckoResult.fromValue(
+                    WebResponse.Builder("blob:resource://pdf.js/0123")
+                        .statusCode(200)
+                        .addHeader("Content-Disposition", "attachment; filename=\".pdf\"")
+                        .body("%PDF-1.4".byteInputStream())
+                        .build()
+                )
+            )
+        whenever(geckoSession.pdfFileSaver).thenReturn(pdfFileSaver)
+        whenever(geckoSession.isPdfJs).thenReturn(GeckoResult.fromValue(true))
+
+        engineSession.requestPdfToDownload()
+        shadowOf(getMainLooper()).idle()
+
+        assertEquals("attachment; filename=\"Mozilla.pdf\";", seenContentDisposition)
+    }
+
+    @Test
+    fun `GIVEN a local PDF WHEN requestPdfToDownload THEN the delegate names it`() {
+        var seenContentDisposition: String? = null
+        var seenContentUri: String? = null
+        val engineSession =
+            GeckoEngineSession(
+                    runtime = mock(),
+                    geckoSessionProvider = geckoSessionProvider,
+                    defaultSettings =
+                        DefaultSettings(
+                            downloadDelegate =
+                                FakeEngineDownloadDelegate(
+                                    guessFileName = { contentDisposition, _, _ ->
+                                        seenContentDisposition = contentDisposition
+                                        "guessed.pdf"
+                                    },
+                                    getContentFileName = { uri ->
+                                        seenContentUri = uri
+                                        "test.pdf"
+                                    },
+                                )
+                        ),
+                )
+                .apply {
+                    currentUrl = "content://media/external/downloads/29"
+                    currentTitle = "Title"
+                }
+
+        val pdfFileSaver = mock<SessionPdfFileSaver>()
+        whenever(pdfFileSaver.save(false))
+            .thenReturn(
+                GeckoResult.fromValue(
+                    WebResponse.Builder("blob:resource://pdf.js/0123")
+                        .statusCode(200)
+                        .addHeader("Content-Disposition", "attachment; filename=\"other.pdf\"")
+                        .body("%PDF-1.4".byteInputStream())
+                        .build()
+                )
+            )
+        whenever(geckoSession.pdfFileSaver).thenReturn(pdfFileSaver)
+        whenever(geckoSession.isPdfJs).thenReturn(GeckoResult.fromValue(true))
+
+        engineSession.requestPdfToDownload()
+        shadowOf(getMainLooper()).idle()
+
+        assertEquals("content://media/external/downloads/29", seenContentUri)
+        assertEquals(
+            "The delegate's filename names a local PDF, not the tab title.",
+            "attachment; filename=\"test.pdf\";",
+            seenContentDisposition,
+        )
+    }
+
+    @Test
+    fun `GIVEN a PDF is showing the document WHEN requestPdfToShare THEN the response is given a filename`() {
+        val engineSession = GeckoEngineSession(runtime = mock(), geckoSessionProvider = geckoSessionProvider)
+        val pdfFileSaver = mock<SessionPdfFileSaver>()
+        whenever(pdfFileSaver.save(true))
+            .thenReturn(
+                GeckoResult.fromValue(
+                    WebResponse.Builder("blob:resource://pdf.js/0123")
+                        .statusCode(200)
+                        .addHeader("Content-Disposition", "attachment; filename=\"Test.pdf\"")
+                        .body("%PDF-1.4".byteInputStream())
+                        .build()
+                )
+            )
+        whenever(geckoSession.pdfFileSaver).thenReturn(pdfFileSaver)
+        whenever(geckoSession.isPdfJs).thenReturn(GeckoResult.fromValue(true))
+        var sharedResponse: Response? = null
+
+        engineSession.requestPdfToShare(onResult = { sharedResponse = it }, onException = {})
+        shadowOf(getMainLooper()).idle()
+
+        assertEquals(
+            listOf("attachment; filename=\"Test.pdf\";"),
+            sharedResponse?.headers?.getAll(CONTENT_DISPOSITION),
+        )
+        assertEquals("application/pdf", sharedResponse?.headers?.get(Headers.Names.CONTENT_TYPE))
+    }
+
+    @Test
+    fun `GIVEN a web PDF WHEN requestPdfToShare THEN the Content-Disposition filename is used`() {
+        val engineSession =
+            GeckoEngineSession(
+                    runtime = mock(),
+                    geckoSessionProvider = geckoSessionProvider,
+                    defaultSettings = DefaultSettings(downloadDelegate = FakeEngineDownloadDelegate()),
+                )
+                .apply {
+                    currentUrl = "https://example.com/other.pdf"
+                    currentTitle = "Title"
+                }
+        val pdfFileSaver = mock<SessionPdfFileSaver>()
+        whenever(pdfFileSaver.save(true))
+            .thenReturn(
+                GeckoResult.fromValue(
+                    WebResponse.Builder("blob:resource://pdf.js/0123")
+                        .statusCode(200)
+                        .addHeader("Content-Disposition", "attachment; filename=\"test.pdf\"")
+                        .body("%PDF-1.4".byteInputStream())
+                        .build()
+                )
+            )
+        whenever(geckoSession.pdfFileSaver).thenReturn(pdfFileSaver)
+        whenever(geckoSession.isPdfJs).thenReturn(GeckoResult.fromValue(true))
+        var sharedResponse: Response? = null
+
+        engineSession.requestPdfToShare(onResult = { sharedResponse = it }, onException = {})
+        shadowOf(getMainLooper()).idle()
+
+        assertEquals(
+            listOf("attachment; filename=\"test.pdf\";"),
+            sharedResponse?.headers?.getAll(CONTENT_DISPOSITION),
+        )
     }
 
     @Test
@@ -4956,6 +5306,7 @@ class GeckoEngineSessionTest {
             }
         )
 
+        whenever(geckoSession.isPdfJs).thenReturn(GeckoResult.fromValue(false))
         whenever(geckoSession.saveAsPdf())
             .thenReturn(GeckoResult.fromValue(null))
             .thenReturn(GeckoResult.fromException(IllegalStateException()))
@@ -5027,7 +5378,7 @@ class GeckoEngineSessionTest {
                 runtime = mock(),
                 geckoSessionProvider = geckoSessionProvider,
             )
-        class MockGeckoPrintException() : GeckoPrintException()
+        class MockGeckoPrintException : GeckoPrintException()
         whenever(geckoSession.didPrintPageContent()).thenReturn(GeckoResult.fromException(MockGeckoPrintException()))
 
         engineSession.register(
@@ -5068,6 +5419,305 @@ class GeckoEngineSessionTest {
         shadowOf(getMainLooper()).idle()
 
         assertTrue(onResultCalled)
+    }
+
+    private val pictureInPictureSettings = DefaultSettings(pictureInPictureWindowAvailable = true)
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `notifies observers when a video becomes available for picture-in-picture`() {
+        mockSessionPictureInPicture()
+        val engineSession =
+            GeckoEngineSession(
+                runtime,
+                geckoSessionProvider = geckoSessionProvider,
+                defaultSettings = pictureInPictureSettings,
+            )
+        val delegate = capturePictureInPictureDelegate()
+        var notified = false
+        engineSession.register(
+            object : EngineSession.Observer {
+                override fun onPictureInPictureAvailable() {
+                    notified = true
+                }
+            }
+        )
+
+        delegate.onPictureInPictureAvailable(geckoSession)
+
+        assertTrue(notified)
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `source session is kept active while its picture-in-picture window is open`() {
+        val sessionPictureInPicture = mockSessionPictureInPicture()
+        GeckoEngineSession(
+            runtime,
+            geckoSessionProvider = geckoSessionProvider,
+            defaultSettings = pictureInPictureSettings,
+        )
+        val delegate = capturePictureInPictureDelegate()
+
+        delegate.onEnterPictureInPicture(geckoSession, "token", mock())
+
+        verify(sessionPictureInPicture).setKeepActive(true)
+        verify(geckoSession, never()).setActive(anyBoolean())
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `source session the view stopped showing is deactivated once Gecko closes its picture-in-picture window`() {
+        val sessionPictureInPicture = mockSessionPictureInPicture()
+        whenever(sessionPictureInPicture.setKeepActive(false)).thenReturn(true)
+        GeckoEngineSession(
+            runtime,
+            geckoSessionProvider = geckoSessionProvider,
+            defaultSettings = pictureInPictureSettings,
+        )
+        val delegate = capturePictureInPictureDelegate()
+
+        delegate.onEnterPictureInPicture(geckoSession, "token", mock())
+        delegate.onExitPictureInPicture(geckoSession)
+
+        verify(sessionPictureInPicture).setKeepActive(false)
+        verify(geckoSession).setActive(false)
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `source session the view still shows stays active once Gecko closes its picture-in-picture window`() {
+        val sessionPictureInPicture = mockSessionPictureInPicture()
+        whenever(sessionPictureInPicture.setKeepActive(false)).thenReturn(false)
+        GeckoEngineSession(
+            runtime,
+            geckoSessionProvider = geckoSessionProvider,
+            defaultSettings = pictureInPictureSettings,
+        )
+        val delegate = capturePictureInPictureDelegate()
+
+        delegate.onEnterPictureInPicture(geckoSession, "token", mock())
+        delegate.onExitPictureInPicture(geckoSession)
+
+        verify(sessionPictureInPicture).setKeepActive(false)
+        verify(geckoSession, never()).setActive(anyBoolean())
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `source session the view stopped showing is deactivated once the application closes its picture-in-picture window`() {
+        val sessionPictureInPicture = mockSessionPictureInPicture()
+        whenever(sessionPictureInPicture.setKeepActive(false)).thenReturn(true)
+        val engineSession =
+            GeckoEngineSession(
+                runtime,
+                geckoSessionProvider = geckoSessionProvider,
+                defaultSettings = pictureInPictureSettings,
+            )
+        val delegate = capturePictureInPictureDelegate()
+
+        delegate.onEnterPictureInPicture(geckoSession, "token", mock())
+        engineSession.exitPictureInPicture()
+
+        verify(sessionPictureInPicture).exit()
+        verify(sessionPictureInPicture).setKeepActive(false)
+        verify(geckoSession).setActive(false)
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `source session the view still shows stays active once the application closes its picture-in-picture window`() {
+        val sessionPictureInPicture = mockSessionPictureInPicture()
+        whenever(sessionPictureInPicture.setKeepActive(false)).thenReturn(false)
+        val engineSession =
+            GeckoEngineSession(
+                runtime,
+                geckoSessionProvider = geckoSessionProvider,
+                defaultSettings = pictureInPictureSettings,
+            )
+        val delegate = capturePictureInPictureDelegate()
+
+        delegate.onEnterPictureInPicture(geckoSession, "token", mock())
+        engineSession.exitPictureInPicture()
+
+        verify(sessionPictureInPicture).exit()
+        verify(sessionPictureInPicture).setKeepActive(false)
+        verify(geckoSession, never()).setActive(anyBoolean())
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `picture-in-picture request is reported finished once Gecko completes it`() {
+        val sessionPictureInPicture = mockSessionPictureInPicture()
+        val result = GeckoResult<Void>()
+        whenever(sessionPictureInPicture.request()).thenReturn(result)
+        val engineSession =
+            GeckoEngineSession(
+                runtime,
+                geckoSessionProvider = geckoSessionProvider,
+                defaultSettings = pictureInPictureSettings,
+            )
+        var isFinished = false
+        engineSession.register(
+            object : EngineSession.Observer {
+                override fun onPictureInPictureRequestFinished() {
+                    isFinished = true
+                }
+            }
+        )
+
+        engineSession.requestPictureInPicture()
+        shadowOf(getMainLooper()).idle()
+        assertFalse(isFinished)
+
+        result.complete(null)
+        shadowOf(getMainLooper()).idle()
+        assertTrue(isFinished)
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `picture-in-picture request is reported finished once Gecko fails it`() {
+        val sessionPictureInPicture = mockSessionPictureInPicture()
+        val result = GeckoResult<Void>()
+        whenever(sessionPictureInPicture.request()).thenReturn(result)
+        val engineSession =
+            GeckoEngineSession(
+                runtime,
+                geckoSessionProvider = geckoSessionProvider,
+                defaultSettings = pictureInPictureSettings,
+            )
+        var isFinished = false
+        engineSession.register(
+            object : EngineSession.Observer {
+                override fun onPictureInPictureRequestFinished() {
+                    isFinished = true
+                }
+            }
+        )
+
+        engineSession.requestPictureInPicture()
+        result.completeExceptionally(IllegalStateException())
+        shadowOf(getMainLooper()).idle()
+
+        assertTrue(isFinished)
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `picture-in-picture session from Gecko is passed on to observers loading a blank page`() {
+        val sessionPictureInPicture = mockSessionPictureInPicture()
+        val engineSession =
+            GeckoEngineSession(
+                runtime,
+                geckoSessionProvider = geckoSessionProvider,
+                defaultSettings = pictureInPictureSettings,
+            )
+
+        val enteredSession = enterPictureInPicture(engineSession, "token")
+
+        assertEquals(GeckoEngineSession.ABOUT_BLANK, (enteredSession as GeckoEngineSession).initialLoadRequest?.url)
+        verify(sessionPictureInPicture).setKeepActive(true)
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `picture-in-picture request from Gecko without a placement token is ignored`() {
+        val sessionPictureInPicture = mockSessionPictureInPicture()
+        val engineSession =
+            GeckoEngineSession(
+                runtime,
+                geckoSessionProvider = geckoSessionProvider,
+                defaultSettings = pictureInPictureSettings,
+            )
+
+        val enteredSession = enterPictureInPicture(engineSession, "")
+
+        assertNull(enteredSession)
+        verify(sessionPictureInPicture, never()).setKeepActive(anyBoolean())
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `picture-in-picture session inherits the private mode and contextual identity of its source`() {
+        mockSessionPictureInPicture()
+        val engineSession =
+            GeckoEngineSession(
+                runtime,
+                privateMode = true,
+                contextId = "1",
+                geckoSessionProvider = geckoSessionProvider,
+                defaultSettings = pictureInPictureSettings,
+            )
+
+        val settings = (enterPictureInPicture(engineSession, "token") as GeckoEngineSession).geckoSession.settings
+
+        assertTrue(settings.usePrivateMode)
+        assertEquals("1", settings.contextId)
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    @Test
+    fun `picture-in-picture video details from Gecko are passed on to observers`() {
+        mockSessionPictureInPicture()
+        val engineSession =
+            GeckoEngineSession(
+                runtime,
+                geckoSessionProvider = geckoSessionProvider,
+                defaultSettings = pictureInPictureSettings,
+            )
+        val delegate = capturePictureInPictureDelegate()
+        var observedDetails: PictureInPictureVideoDetails? = null
+        engineSession.register(
+            object : EngineSession.Observer {
+                override fun onEnterPictureInPicture(
+                    session: EngineSession,
+                    videoDetails: PictureInPictureVideoDetails,
+                ) {
+                    observedDetails = videoDetails
+                }
+            }
+        )
+        val geckoDetails: PictureInPictureController.VideoDetails = mock()
+        ReflectionUtils.setField(geckoDetails, "videoWidth", 360)
+        ReflectionUtils.setField(geckoDetails, "videoHeight", 640)
+
+        delegate.onEnterPictureInPicture(geckoSession, "token", geckoDetails)
+
+        assertEquals(PictureInPictureVideoDetails(videoWidth = 360, videoHeight = 640), observedDetails)
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    private fun enterPictureInPicture(engineSession: GeckoEngineSession, placementToken: String): EngineSession? {
+        val delegate = capturePictureInPictureDelegate()
+        var enteredSession: EngineSession? = null
+        engineSession.register(
+            object : EngineSession.Observer {
+                override fun onEnterPictureInPicture(
+                    session: EngineSession,
+                    videoDetails: PictureInPictureVideoDetails,
+                ) {
+                    enteredSession = session
+                }
+            }
+        )
+        delegate.onEnterPictureInPicture(geckoSession, placementToken, mock())
+        return enteredSession
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    private fun mockSessionPictureInPicture(): PictureInPictureController.SessionPictureInPicture {
+        val sessionPictureInPicture = mock<PictureInPictureController.SessionPictureInPicture>()
+        whenever(geckoSession.sessionPictureInPicture).thenReturn(sessionPictureInPicture)
+        whenever(sessionPictureInPicture.exit()).thenReturn(GeckoResult())
+        return sessionPictureInPicture
+    }
+
+    @OptIn(ExperimentalGeckoViewApi::class)
+    private fun capturePictureInPictureDelegate(): PictureInPictureController.SessionPictureInPicture.Delegate {
+        val captor = argumentCaptor<PictureInPictureController.SessionPictureInPicture.Delegate>()
+        verify(geckoSession).pictureInPictureDelegate = captor.capture()
+        return captor.value
     }
 
     private fun mockGeckoSession(): GeckoSession {

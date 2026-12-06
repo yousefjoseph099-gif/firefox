@@ -11,7 +11,6 @@
 
 use std::{
     cell::RefCell,
-    convert::TryFrom as _,
     fmt::{self, Debug, Formatter},
     os::raw::{c_uint, c_void},
     pin::Pin,
@@ -21,7 +20,10 @@ use std::{
 use crate::{
     SECStatus,
     agentio::as_c_void,
-    constants::{Extension, HandshakeMessage, TLS_HS_CLIENT_HELLO, TLS_HS_ENCRYPTED_EXTENSIONS},
+    constants::{
+        Extension, HandshakeMessage, TLS_ALERT_UNSUPPORTED_EXTENSION, TLS_HS_CLIENT_HELLO,
+        TLS_HS_ENCRYPTED_EXTENSIONS,
+    },
     err::Res,
     nss_prelude::PRBool,
     null_safe_slice,
@@ -32,19 +34,20 @@ use crate::{
     },
 };
 
-experimental_api!(SSL_InstallExtensionHooks(
-    fd: *mut PRFileDesc,
-    extension: u16,
-    writer: SSLExtensionWriter,
-    writer_arg: *mut c_void,
-    handler: SSLExtensionHandler,
-    handler_arg: *mut c_void,
-));
-
-experimental_api!(SSL_CallExtensionWriterOnEchInner(
-    fd: *mut PRFileDesc,
-    enabled: PRBool,
-));
+experimental_api! {
+    SSL_InstallExtensionHooks(
+        fd: *mut PRFileDesc,
+        extension: u16,
+        writer: SSLExtensionWriter,
+        writer_arg: *mut c_void,
+        handler: SSLExtensionHandler,
+        handler_arg: *mut c_void,
+    );
+    SSL_CallExtensionWriterOnEchInner(
+        fd: *mut PRFileDesc,
+        enabled: PRBool,
+    );
+}
 
 pub enum ExtensionWriterResult {
     Write(usize),
@@ -62,6 +65,9 @@ pub trait ExtensionHandler {
     /// Supply the bytes of the extension (without a type and length);
     /// the default implementation writes a zero-length extension
     /// to both the `ClientHello` and `EncryptedExtensions` message.
+    ///
+    /// The buffer is zeroed before each call.  Returning a length larger
+    /// than the buffer fails the handshake.
     ///
     /// The value of `ch_outer` is only relevant when ECH is enabled;
     /// it will be `false` when ECH is disabled or for the inner `ClientHello`.
@@ -83,7 +89,7 @@ pub trait ExtensionHandler {
     fn handle(&mut self, msg: HandshakeMessage, _d: &[u8]) -> ExtensionHandlerResult {
         match msg {
             TLS_HS_CLIENT_HELLO | TLS_HS_ENCRYPTED_EXTENSIONS => ExtensionHandlerResult::Ok,
-            _ => ExtensionHandlerResult::Alert(110), // unsupported_extension
+            _ => ExtensionHandlerResult::Alert(TLS_ALERT_UNSUPPORTED_EXTENSION),
         }
     }
 }
@@ -125,11 +131,13 @@ impl ExtensionTracker {
             |msg| (msg, false),
         );
         let d = unsafe { std::slice::from_raw_parts_mut(data, max_len as usize) };
+        d.fill(0); // So a length beyond what the handler wrote can't send stale NSS buffer contents.
         // provided by NSS for writing the output length.
         unsafe {
             Self::wrap_handler_call(arg, |handler| match handler.write(msg, ch_outer, d) {
                 ExtensionWriterResult::Write(sz) => {
-                    *len = c_uint::try_from(sz).expect("integer overflow from extension writer");
+                    // NSS fails the handshake when this exceeds `max_len`.
+                    *len = c_uint::try_from(sz).unwrap_or(c_uint::MAX);
                     1
                 }
                 ExtensionWriterResult::Skip => 0,

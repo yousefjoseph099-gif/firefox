@@ -5,6 +5,8 @@
 #ifndef SSLTokensCache_h_
 #define SSLTokensCache_h_
 
+#include <functional>
+
 #include "CertVerifier.h"  // For EVStatus
 #include "mozilla/Maybe.h"
 #include "mozilla/OriginAttributes.h"
@@ -32,13 +34,10 @@
 #endif
 
 class CommonSocketControl;
-struct SslTokensPersistedRecord;
-
-namespace mozilla {
-namespace ipc {
-class ByteBuf;
-}
-}  // namespace mozilla
+class nsITimer;
+class mozIStorageConnection;
+class mozIStorageService;
+class mozIStorageStatement;
 
 namespace mozilla {
 namespace net {
@@ -52,7 +51,8 @@ struct SessionCacheInfo {
   nsTArray<uint8_t> mServerCertBytes;
   Maybe<nsTArray<nsTArray<uint8_t>>> mSucceededCertChainBytes;
   Maybe<bool> mIsBuiltCertChainRootBuiltInRoot;
-  nsITransportSecurityInfo::OverridableErrorCategory mOverridableErrorCategory;
+  nsITransportSecurityInfo::OverridableErrorCategory mOverridableErrorCategory =
+      nsITransportSecurityInfo::OverridableErrorCategory::ERROR_UNSET;
   Maybe<nsTArray<nsTArray<uint8_t>>> mHandshakeCertificatesBytes;
 };
 
@@ -74,36 +74,25 @@ class SSLTokensCache : public nsIMemoryReporter,
                       uint32_t aTokenLen, CommonSocketControl* aSocketControl);
   static nsresult Put(const nsACString& aKey, const uint8_t* aToken,
                       uint32_t aTokenLen, CommonSocketControl* aSocketControl,
-                      PRTime aExpirationTime);
+                      PRTime aExpirationTime, bool aPlaintextSecret = false);
   static nsresult Get(const nsACString& aKey, nsTArray<uint8_t>& aToken,
-                      SessionCacheInfo& aResult, uint64_t* aTokenId = nullptr);
+                      SessionCacheInfo& aResult, uint64_t* aTokenId = nullptr,
+                      bool* aRestored = nullptr);
   static nsresult Remove(const nsACString& aKey, uint64_t aId);
   static nsresult RemoveAll(const nsACString& aKey);
   static void Clear();
   // Clears the NSS in-memory client session cache (if NSS is initialized)
-  // and all resumption tokens, and (in the parent process) forwards the
-  // clear to the socket process via IPC. This is the entry point for
-  // "clear the TLS session cache" from anywhere in the tree; PSM no longer
-  // has its own copy of this logic.
+  // and all resumption tokens. This is the entry point for "clear the TLS
+  // session cache" from anywhere in the tree; PSM no longer has its own copy
+  // of this logic.
   static void ClearSessionCacheAndTokens();
-  // Forwards the IPC clear request to the socket process; no-op in non-parent
-  // processes.
-  static void ForwardClearToSocketProcess();
-  // Forwards a PBM-scoped cache-clear request to the socket process (parent
-  // only). The socket process clears only PBM SSLTokensCache entries and the
-  // NSS session cache; normal-browsing tokens are preserved.
-  static void ForwardClearPrivateBrowsingToSocketProcess();
   // Remove only private-browsing entries (privateBrowsingId != 0).
   static void ClearPrivateBrowsing();
-  // Socket-process only: clears the NSS in-memory client session cache (if
-  // NSS is initialized) and private-browsing resumption tokens. Invoked by
-  // the socket process in response to a PBM-scoped clear request.
-  static void ClearSessionCacheAndPBMTokens();
   static void RemoveByHostAndOAPattern(
       const nsACString& aHost, const mozilla::OriginAttributesPattern& aPattern)
       MOZ_EXCLUDES(sLock);
-  // Removes aHost's matching resumption tokens, clears the NSS in-memory
-  // client session cache, and forwards the clear to the socket process.
+  // Removes aHost's matching resumption tokens and clears the NSS in-memory
+  // client session cache.
   static void ClearSessionCacheAndTokensForHost(
       const nsACString& aHost, const mozilla::OriginAttributesPattern& aPattern)
       MOZ_EXCLUDES(sLock);
@@ -111,30 +100,25 @@ class SSLTokensCache : public nsIMemoryReporter,
       const nsACString& aSite, const mozilla::OriginAttributesPattern& aPattern)
       MOZ_EXCLUDES(sLock);
 
-  // Serialize the current cache state into STCF format for IPC transport.
-  static nsTArray<uint8_t> SerializeForIPC();
-
-  // Replace the cache with STCF data received via IPC. aRestored is the
-  // provenance to record for the incoming records (see mRestored).
-  static void DeserializeFromIPC(mozilla::Span<const uint8_t> aData,
-                                 bool aRestored);
-  // Dispatches DeserializeFromIPC to a background thread; no-ops on empty buf.
-  static void DeserializeFromIPCAsync(mozilla::ipc::ByteBuf&& aBuf,
-                                      bool aRestored);
+  using CertDERByFingerprint = SSLTokensCacheCertDERByFingerprint;
+  using CertHashChain = Maybe<CopyableTArray<SSLTokensCacheCertHash>>;
 
   // Non-consuming snapshot of all current records, for about:networking.
-  static void GetAllRecords(nsTArray<SSLTokensCacheRecordInfo>& aOut);
+  static void GetAllRecords(SSLTokensCacheSnapshot& aOut);
 
-  // Replaces the cache with aRecords, received directly via IPC from the
-  // socket process (bypassing the Rust/STCF format). Each record's own
-  // restored field is preserved, unlike DeserializeFromIPC which always
-  // records the same provenance for the whole batch.
-  static void ReplaceAllRecords(nsTArray<SSLTokensCacheRecordInfo>&& aRecords);
+  // Bytes of the cache capacity that a record, excluding its certs, or a cert
+  // takes.
+  static uint32_t RecordSize(const nsACString& aKey,
+                             Span<const uint8_t> aCompressedPayload,
+                             const CertHashChain& aSucceededHashes,
+                             const CertHashChain& aHandshakeHashes);
+  static uint32_t CertSize(Span<const uint8_t> aDER);
 
   // aDecompressedLength, if non-null, receives the size of the decompressed
   // payload (token + serialized SessionCacheInfo combined), for reporting
   // the compression ratio against the compressed size.
-  static bool DecodeCompressedPayload(mozilla::Span<const uint8_t> aCompressed,
+  static bool DecodeCompressedPayload(const SSLTokensCacheRecordInfo& aRec,
+                                      const CertDERByFingerprint& aCerts,
                                       nsTArray<uint8_t>& aToken,
                                       SessionCacheInfo& aInfo,
                                       uint32_t* aDecompressedLength = nullptr);
@@ -142,14 +126,20 @@ class SSLTokensCache : public nsIMemoryReporter,
 #ifdef ENABLE_TESTS
   // Test-only helpers.
   static void TriggerWriteForTest(const nsACString& aPath);
-  static void LoadForTest(const nsACString& aPath);
+  static void LoadForTest(const nsACString& aPath, bool* aCorrupted = nullptr);
   static uint32_t CountForTest();
+  static uint32_t CertRowsLoadedForTest();
   static void PutForTest(const nsACString& aKey);
   static uint32_t CacheSizeForTest();
+  static void ReplaceAllRecordsForTest(SSLTokensCacheSnapshot&& aSnapshot);
+  static void HoldLoadForTest(bool aHold);
+  static void PauseLoadAfterRowsForTest(uint32_t aRows);
+  static void FailDBOpensForTest(uint32_t aCount);
 #endif
 
  private:
   class TokenCacheRecord;  // defined below
+  using StringPredicate = std::function<bool(const nsACString&)>;
 
   SSLTokensCache();
   virtual ~SSLTokensCache();
@@ -167,10 +157,14 @@ class SSLTokensCache : public nsIMemoryReporter,
   void EvictIfNecessary() MOZ_REQUIRES(sLock);
   void LogStats() MOZ_REQUIRES(sLock);
   void ClearCacheLocked() MOZ_REQUIRES(sLock);
-  // Returns true if a token for aKey with aOverridableError should be
-  // persisted to disk (not PBM and no cert-error override).
-  static bool ShouldPersistKey(const nsACString& aKey,
-                               uint8_t aOverridableError);
+  // Returns true if aRec should be persisted to disk (plaintext, unexpired, not
+  // PBM and no cert-error override).
+  static bool ShouldPersist(const TokenCacheRecord& aRec, PRTime aNow);
+  // ShouldPersist() without the plaintext requirement.
+  static bool ShouldPersistIgnoringPlaintext(const TokenCacheRecord& aRec,
+                                             PRTime aNow);
+  static bool MatchesAny(const nsTArray<StringPredicate>& aPredicates,
+                         const nsACString& aKey);
 
   // Reconcile persistence infrastructure with the current pref value.
   // The signature matches PrefChangedFunc so it can be passed directly to
@@ -189,78 +183,154 @@ class SSLTokensCache : public nsIMemoryReporter,
   // Persistence state (parent process only)
   bool mPrefCallbackRegistered{false};  // main-thread-only
   bool mWriteObserversRegistered MOZ_GUARDED_BY(sLock){false};
-  nsCOMPtr<nsIFile> mBackingFile MOZ_GUARDED_BY(sLock);
-  nsCOMPtr<nsISerialEventTarget> mWriteTaskQueue MOZ_GUARDED_BY(sLock);
+  // Created lazily and kept alive across a pref-disable, so every DB
+  // operation serializes on the same target. Needs no explicit shutdown.
+  nsCOMPtr<nsISerialEventTarget> mDBQueue MOZ_GUARDED_BY(sLock);
+  // Resolved once on the main thread, since NS_GetSpecialDirectory asserts
+  // NS_IsMainThread(); read-only afterwards via GetCachedDBFile().
+  nsCOMPtr<nsIFile> mDBFile MOZ_GUARDED_BY(sLock);
+  // False once persistence is off, even though mDBQueue stays alive.
+  bool mDBActive MOZ_GUARDED_BY(sLock){false};
   bool mLoadComplete MOZ_GUARDED_BY(sLock){false};
   TimeStamp mLoadStartTime MOZ_GUARDED_BY(sLock);
   // Bumped by Clear() to invalidate in-flight background loads.
   uint32_t mLoadGeneration MOZ_GUARDED_BY(sLock){0};
+  // Removals whose matching rows are queued for deletion from disk.
+  nsTArray<StringPredicate> mPendingDBRemovals MOZ_GUARDED_BY(sLock);
+  nsCOMPtr<nsITimer> mDBDeleteTimer MOZ_GUARDED_BY(sLock);
+  // Removals made during the startup load; PutFromPersisted skips matches.
+  nsTArray<StringPredicate> mRemovalsBeforeLoad MOZ_GUARDED_BY(sLock);
+  // Null once persistence is off.
+  nsISerialEventTarget* ActiveDBQueueLocked() const MOZ_REQUIRES(sLock);
+  template <typename F>
+  static void DispatchToDBQueue(nsISerialEventTarget* aQueue, const char* aName,
+                                F&& aFunction);
   void DoWrite(bool aSynchronous) MOZ_EXCLUDES(sLock);
   void RegisterShutdownBlocker() MOZ_EXCLUDES(sLock);
   void RemoveShutdownBlocker() MOZ_EXCLUDES(sLock);
+  // Unregisters aInstance from the memory reporter, observers and pref
+  // callbacks. Called exactly once, from whichever teardown path runs.
+  static void UnregisterFromServices(SSLTokensCache* aInstance)
+      MOZ_EXCLUDES(sLock);
   nsCOMPtr<nsIAsyncShutdownClient> mShutdownBarrier MOZ_GUARDED_BY(sLock);
-  // Sets up gInstance's mBackingFile/mWriteTaskQueue and captures load
-  // timing. Returns the path to load on success, empty if ProfD is
-  // unavailable. Parent-process only; caller must hold sLock and have
-  // verified mBackingFile is not yet set.
-  static nsCString SetupPersistenceLocked(uint32_t& aLoadGen)
+
+  // Creates mDBQueue if needed and marks persistence active. The caller must
+  // check storage service availability before taking sLock, since
+  // do_GetService must not run under it.
+  static bool SetupPersistenceLocked(uint32_t& aLoadGen,
+                                     bool aStorageServiceAvailable)
       MOZ_REQUIRES(sLock);
-  static void DispatchLoad(nsCString aPath, uint32_t aLoadGen);
+  // Dispatches open+migrate+load to mDBQueue.
+  static void DispatchOpenAndLoad(uint32_t aLoadGen);
   static void OnLoadCompleteNotify(uint32_t aCount);
-  // Builds a TokenCacheRecord from its raw persisted/IPC fields. Shared by
-  // PutFromPersisted (Rust FFI records) and ReplaceAllRecords (IPC struct
-  // records).
+  // Builds a TokenCacheRecord from its raw persisted fields.
   static UniquePtr<TokenCacheRecord> MakeRecord(
       const nsACString& aKey, PRTime aExpirationTime, uint8_t aOverridableError,
-      bool aRestored, nsTArray<uint8_t>&& aCompressedPayload);
+      bool aRestored, bool aPlaintextSecret, CertHashChain&& aSucceededHashes,
+      CertHashChain&& aHandshakeHashes, nsTArray<uint8_t>&& aCompressedPayload);
 
-  // aExpectedGen: mLoadGeneration captured at load start; insertion is skipped
-  // if Clear() has run since (generation mismatch).
-  // Returns true if the record was inserted, false if skipped (generation
-  // mismatch after a concurrent Clear()).
-  static bool PutFromPersisted(const SslTokensPersistedRecord* aRec,
+  // Skips insertion, returning false, if Clear() bumped mLoadGeneration past
+  // aExpectedGen since the load started, or if a cert can't be resolved.
+  static bool PutFromPersisted(const SSLTokensCacheRecordInfo& aRec,
+                               const CertDERByFingerprint& aCerts,
                                uint32_t aExpectedGen, bool aRestored);
 
-  struct LoadCtx {
-    uint32_t loadGen;
-    uint32_t count = 0;
-  };
-  static void LoadCallback(void* aCtx, const SslTokensPersistedRecord* aRec);
-  // Ctx for PutFromPersistedCallback, shared by DeserializeFromIPC and
-  // LoadForTest, which need to pass aRestored through the C FFI callback.
-  struct PersistedPutCtx {
-    uint32_t loadGen;
-    bool restored;
-  };
+  // False once persistence is off, so a task queued earlier can't recreate
+  // the DB file.
+  static bool IsPersistenceStillActive();
+
+  // Null if persistence was never activated. Safe on the DB task queue.
+  static already_AddRefed<nsIFile> GetCachedDBFile();
+
+  // The following run on the DB task queue only, each opening and closing
+  // its own connection.
+  static bool OpenDB(nsCOMPtr<mozIStorageConnection>& aConn);
+  // IsPersistenceStillActive + OpenDB; caller must Close() the result.
+  static already_AddRefed<mozIStorageConnection> OpenActiveDB();
+  static uint32_t LoadFromDB(uint32_t aLoadGen);
+  static bool WriteSnapshotToDB(SSLTokensCacheSnapshot&& aSnapshot);
+  // Writes a snapshot, but only once the startup load has completed. If it
+  // fails with pending removals, the DB is removed.
+  static void CollectAndWriteSnapshotIfLoaded();
+  // Removes the DB on failure.
+  static void ClearDB();
+  // Removes the DB on failure.
+  static void DeleteMatchesFromDB(nsTArray<StringPredicate>&& aRemovals);
+  static nsresult DeleteMatchesFrom(mozIStorageConnection* aConn,
+                                    const nsTArray<StringPredicate>& aRemovals);
+  // Removes the DB file so undeleted rows can't be loaded again.
+  static void RemoveDBFileAfterFailure();
+  static void RemoveDBFileSync();
+  // Best-effort removal so a fresh DB is created on next open. Unlike
+  // Places, an ephemeral cache gains nothing from keeping a corrupt backup.
+  static bool RemoveDBFile(nsIFile* aDbFile);
+#ifdef DEBUG
+  // Stronger than !NS_IsMainThread(): asserts we're specifically on mDBQueue.
+  static void AssertOnDBThread();
+#endif
+
+  // Schema helpers, shared with the test-only hooks below. EnsureSchema
+  // creates or recreates the ssl_tokens table as needed.
+  static nsresult EnsureSchema(mozIStorageConnection* aConn);
+  static nsresult CreateSchemaOn(mozIStorageConnection* aConn);
+  static nsresult PrepareInsertStatement(
+      mozIStorageConnection* aConn,
+      nsCOMPtr<mozIStorageStatement>& aStmtInsert);
+  static nsresult DeleteAllRows(mozIStorageConnection* aConn);
+  static nsresult WriteSnapshotTo(mozIStorageConnection* aConn,
+                                  mozIStorageStatement* aStmtInsert,
+                                  const SSLTokensCacheSnapshot& aSnapshot);
+  // aCorrupted is set if a row fails to read or the certificates it references
+  // are missing, unreadable or don't match their hashes. OpenDB handles
+  // corruption found at open time.
+  static uint32_t LoadValidRecordsFrom(mozIStorageConnection* aConn,
+                                       uint32_t aLoadGen,
+                                       bool* aCorrupted = nullptr);
+  // Loads the certs of both chains from the ssl_certs table into aOut and
+  // verifies that each cert's SHA-256 matches the hash referring to it.
+  // Returns false if a cert is missing or doesn't match, or if aPayloadLen plus
+  // the chains' total DER size exceeds kMaxPayloadSize.
+  static bool LoadRecordCerts(mozIStorageStatement* aCertStmt,
+                              uint32_t aPayloadLen,
+                              const CertHashChain& aSucceededHashes,
+                              const CertHashChain& aHandshakeHashes,
+                              CertDERByFingerprint& aOut, bool* aCorrupted);
+
   static nsDependentCSubstring BasePartFromKey(const nsACString& aKey);
   static nsDependentCSubstring HostFromBasePart(
       const nsDependentCSubstring& aBasePart);
   static OriginAttributes OAFromPeerId(const nsACString& aPeerId);
-  static void RemoveByMatchAndOAPattern(
-      const nsACString& aValue, const nsACString& aSeparatedValue,
-      const mozilla::OriginAttributesPattern& aPattern) MOZ_EXCLUDES(sLock);
+  static void RemoveByHostMatchAndOAPattern(
+      const mozilla::OriginAttributesPattern& aPattern,
+      StringPredicate&& aHostMatches) MOZ_EXCLUDES(sLock);
 
-  // Builds a snapshot of all currently cached records that should be
-  // persisted (filtered by ShouldPersistKey). Each snapshot record
-  // borrows the token bytes via raw pointer (valid only while sLock is
-  // held); cert chain fields are cloned so the snapshot owns them.
-  nsTArray<SslTokensPersistedRecord> CollectSnapshotLocked() const
-      MOZ_REQUIRES(sLock);
-  static nsTArray<uint8_t> SerializeSnapshotLocked() MOZ_REQUIRES(sLock);
-  // Builds a snapshot of all currently cached records as
-  // SSLTokensCacheRecordInfo. If aFilterForPersistence is true, applies the
-  // same filtering as CollectSnapshotLocked (excludes PBM / cert-error
-  // overrides); GetAllRecords() uses this unfiltered.
-  void CollectRecordInfosLocked(nsTArray<SSLTokensCacheRecordInfo>& aOut,
+  // Snapshot owning its key and payload bytes, so it can cross threads and
+  // processes. aFilterForPersistence applies ShouldPersist.
+  void CollectRecordInfosLocked(SSLTokensCacheSnapshot& aOut,
                                 bool aFilterForPersistence) const
+      MOZ_REQUIRES(sLock);
+
+  // If mCertStore has no cert for aHash, stores aDER; otherwise increments
+  // that cert's refcount.
+  void StoreOrAddRefCertLocked(const SSLTokensCacheCertHash& aHash,
+                               Span<const uint8_t> aDER) MOZ_REQUIRES(sLock);
+  // Returns false, taking none, if any cert is missing from aCerts.
+  bool StoreOrAddRefCertsLocked(const CertHashChain& aSucceededHashes,
+                                const CertHashChain& aHandshakeHashes,
+                                const CertDERByFingerprint& aCerts)
+      MOZ_REQUIRES(sLock);
+  // Decrements the refcount of each cert; removes a cert when it reaches 0.
+  void ReleaseCertHashesLocked(const CertHashChain& aSucceededHashes,
+                               const CertHashChain& aHandshakeHashes)
       MOZ_REQUIRES(sLock);
   // Removes entries matching aPredicate.
   template <typename Pred>
   void RemoveMatchingLocked(Pred&& aPredicate) MOZ_REQUIRES(sLock);
-  // FFI callback used by DeserializeFromIPC and LoadForTest; aCtx is a
-  // PersistedPutCtx*.
-  static void PutFromPersistedCallback(void* aCtx,
-                                       const SslTokensPersistedRecord* aRec);
+  // Also deletes matching DB rows, including those not loaded into memory.
+  static void RemoveMatchingAndQueueDeletes(StringPredicate&& aPredicate)
+      MOZ_EXCLUDES(sLock);
+  // Dispatches the queued removals to mDBQueue.
+  static void FlushPendingDBDeletes() MOZ_EXCLUDES(sLock);
 
   class TokenCacheRecord {
    public:
@@ -270,17 +340,21 @@ class SSLTokensCache : public nsIMemoryReporter,
 
     nsCString mKey;
     PRTime mExpirationTime = 0;
+    CertHashChain mSucceededHashes;
+    CertHashChain mHandshakeHashes;
     // Compressed (token || serialized SessionCacheInfo). Storing them together
     // lets the compressor find redundancies across the NSS token and the cert
     // chain fields (both carry the same cert DER).
     nsTArray<uint8_t> mCompressedPayload;
-    // Cached separately to allow ShouldPersistKey() filtering without
+    // Cached separately to allow ShouldPersist() filtering without
     // decompressing the payload.
     uint8_t mOverridableError = 0;
     uint64_t mId = 0;
-    // Not part of the on-storage/IPC format; in-memory only, for
-    // about:networking.
+    // Not part of the on-storage format; in-memory only, for
+    // about:networking and telemetry.
     bool mRestored = false;
+    // Only plaintext records resume after a restart.
+    bool mPlaintextSecret = false;
   };
 
   class TokenCacheEntry {
@@ -311,6 +385,15 @@ class SSLTokensCache : public nsIMemoryReporter,
   nsClassHashtable<nsCStringHashKey, TokenCacheEntry> mTokenCacheRecords
       MOZ_GUARDED_BY(sLock);
   nsTArray<TokenCacheRecord*> mExpirationArray MOZ_GUARDED_BY(sLock);
+
+  struct CertStoreEntry {
+    uint32_t Size() const;
+
+    nsTArray<uint8_t> mDER;
+    uint32_t mRefCount = 0;
+  };
+  // Certs of all records, each stored once and keyed by SHA-256 hash.
+  nsTHashMap<nsCStringHashKey, CertStoreEntry> mCertStore MOZ_GUARDED_BY(sLock);
 };
 
 // Scriptable entry point (@mozilla.org/network/ssl-tokens-cache;1) for

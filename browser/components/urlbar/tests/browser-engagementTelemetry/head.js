@@ -13,6 +13,7 @@ ChromeUtils.defineESModuleGetters(this, {
     "resource://testing-common/CustomizableUITestUtils.sys.mjs",
   QuickSuggest: "moz-src:///browser/components/urlbar/QuickSuggest.sys.mjs",
   sinon: "resource://testing-common/Sinon.sys.mjs",
+  WeaveService: "moz-src:///services/sync/Weave.sys.mjs",
 });
 
 const lazy = {};
@@ -51,98 +52,6 @@ ChromeUtils.defineLazyGetter(this, "PlacesFrecencyRecalculator", () => {
     Ci.nsIObserver
   ).wrappedJSObject;
 });
-
-async function addTopSites(url) {
-  for (let i = 0; i < 5; i++) {
-    await PlacesTestUtils.addVisits(url);
-  }
-  await updateTopSites(sites => {
-    return sites && sites[0] && sites[0].url == url;
-  });
-}
-
-// The engagement, abandonment, exposure, and bounce events can be recorded
-// parent-side after an async actor round-trip on the message path, so these wait
-// for the events before asserting (see waitForGleanTelemetry). They resolve
-// immediately on the default in-process path. Disable is recorded in-process, so
-// it stays synchronous.
-function assertAbandonmentTelemetry(expectedExtraList) {
-  return waitForGleanTelemetry("abandonment", expectedExtraList);
-}
-
-function assertEngagementTelemetry(expectedExtraList) {
-  return waitForGleanTelemetry("engagement", expectedExtraList);
-}
-
-function assertExposureTelemetry(expectedExtraList) {
-  return waitForGleanTelemetry("exposure", expectedExtraList);
-}
-
-function assertDisableTelemetry(expectedExtraList) {
-  assertGleanTelemetry("disable", expectedExtraList);
-}
-
-function assertBounceTelemetry(expectedExtraList) {
-  return waitForGleanTelemetry("bounce", expectedExtraList);
-}
-
-/**
- * Waits for the expected number of events to be recorded, then asserts on them
- * with `assertGleanTelemetry`. With `browser.urlbar.ipc.chromeMessagePassing`,
- * telemetry is recorded parent-side after an async actor round-trip, so a test
- * that asserts synchronously right after the triggering action can race it. The
- * `assert{Abandonment,Engagement,Exposure,Bounce}Telemetry` helpers go through here; on
- * the default in-process path the events are already recorded, so the wait
- * resolves immediately.
- *
- * @param {string} telemetryName The Glean metric name.
- * @param {object[]} expectedExtraList The expected events' extra keys.
- */
-async function waitForGleanTelemetry(telemetryName, expectedExtraList) {
-  const camelName = telemetryName.replaceAll(/_(.)/g, (match, p1) =>
-    p1.toUpperCase()
-  );
-  await TestUtils.waitForCondition(
-    () =>
-      (Glean.urlbar[camelName].testGetValue() ?? []).length >=
-      expectedExtraList.length,
-    `Waiting for ${expectedExtraList.length} ${telemetryName} telemetry event(s)`
-  ).catch(() => {
-    // Fall through to assertGleanTelemetry for a precise assertion failure.
-  });
-  assertGleanTelemetry(telemetryName, expectedExtraList);
-}
-
-function assertGleanTelemetry(telemetryName, expectedExtraList) {
-  const camelName = telemetryName.replaceAll(/_(.)/g, (match, p1) =>
-    p1.toUpperCase()
-  );
-  const telemetries = Glean.urlbar[camelName].testGetValue() ?? [];
-  info(
-    "Asserting Glean telemetry is correct, actual events are: " +
-      JSON.stringify(telemetries)
-  );
-  Assert.equal(
-    telemetries.length,
-    expectedExtraList.length,
-    "Telemetry event length matches expected event length."
-  );
-
-  for (let i = 0; i < telemetries.length; i++) {
-    const telemetry = telemetries[i];
-    Assert.equal(telemetry.category, "urlbar");
-    Assert.equal(telemetry.name, telemetryName);
-
-    const expectedExtra = expectedExtraList[i];
-    for (const key of Object.keys(expectedExtra)) {
-      Assert.equal(
-        telemetry.extra[key],
-        expectedExtra[key],
-        `${key} is correct`
-      );
-    }
-  }
-}
 
 async function ensureQuickSuggestInit({ ...args } = {}) {
   return lazy.QuickSuggestTestUtils.ensureQuickSuggestInit({
@@ -263,8 +172,7 @@ async function doPasteAndGo(data) {
   await SimpleTest.promiseClipboardChange(data, () => {
     clipboardHelper.copyString(data);
   });
-  const inputBox = gURLBar.querySelector("moz-input-box");
-  const contextMenu = inputBox.menupopup;
+  const contextMenu = window.EditContextMenu.popup;
   const onPopup = BrowserTestUtils.waitForEvent(contextMenu, "popupshown");
   EventUtils.synthesizeMouseAtCenter(gURLBar.inputField, {
     type: "contextmenu",
@@ -272,7 +180,9 @@ async function doPasteAndGo(data) {
   });
   await onPopup;
   const onLoad = BrowserTestUtils.browserLoaded(browser);
-  const menuitem = inputBox.getMenuItem("paste-and-go");
+  const menuitem = contextMenu.querySelector(
+    '[anonid="paste-and-go"]:not([hidden])'
+  );
   contextMenu.activateItem(menuitem);
   await onLoad;
 }
@@ -281,15 +191,16 @@ async function doTest(testFn) {
   await Services.fog.testFlushAllChildren();
   Services.fog.testResetFOG();
 
-  gURLBar.controller.engagementEvent.reset();
+  gURLBar.controller.session.reset();
   await PlacesUtils.history.clear();
   await PlacesUtils.bookmarks.eraseEverything();
   await PlacesTestUtils.clearHistoryVisits();
   await PlacesTestUtils.clearInputHistory();
   await UrlbarTestUtils.formHistory.clear(window);
   await QuickSuggest.clearDismissedSuggestions();
-  await updateTopSites(() => true);
+  let cleanupTopSites = await updateTopSites(() => true);
   await BrowserTestUtils.withNewTab(gBrowser, testFn);
+  await cleanupTopSites();
 }
 
 async function initGroupTest() {
@@ -420,11 +331,8 @@ async function loadRemoteTab(url) {
       return Promise.resolve();
     },
   };
-  const weaveXPCService = Cc["@mozilla.org/weave/service;1"].getService(
-    Ci.nsISupports
-  ).wrappedJSObject;
-  const oldWeaveServiceReady = weaveXPCService.ready;
-  weaveXPCService.ready = true;
+  const oldWeaveServiceReady = WeaveService.ready;
+  WeaveService.ready = true;
   sandbox
     .stub(syncedTabs._internal, "getTabClients")
     .callsFake(() => Promise.resolve(Cu.cloneInto([REMOTE_TAB], {})));
@@ -432,7 +340,7 @@ async function loadRemoteTab(url) {
   return {
     async unload() {
       sandbox.restore();
-      weaveXPCService.ready = oldWeaveServiceReady;
+      WeaveService.ready = oldWeaveServiceReady;
       syncedTabs._internal = originalSyncedTabsInternal;
       // Reset internal cache in UrlbarProviderRemoteTabs.
       Services.obs.notifyObservers(null, "weave:engine:sync:finish", "tabs");

@@ -3,7 +3,11 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "BaseHistory.h"
+#include "nsAboutProtocolUtils.h"
+#include "nsIFileURL.h"
+#include "nsNetUtil.h"
 #include "nsThreadUtils.h"
+#include "mozilla/Chunks.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/Link.h"
@@ -22,7 +26,19 @@ static constexpr nsLiteralCString kDisallowedSchemes[] = {
     "javascript"_ns,    "mailbox"_ns,        "news"_ns,
     "page-icon"_ns,     "resource"_ns,       "view-source"_ns,
     "moz-extension"_ns, "moz-page-thumb"_ns, "moz-src"_ns,
-    "x-moz-ews"_ns,     "x-moz-graph"_ns};
+    "x-moz-ews"_ns,     "x-moz-graph"_ns,    "moz-newtab-wallpaper"_ns};
+
+// about:smartpage renders a page the user asked Firefox to generate, so unlike
+// the rest of about: it belongs in history alongside the pages they browsed to.
+static bool IsSmartPage(nsIURI* aURI, const nsACString& aScheme) {
+  if (!aScheme.EqualsLiteral("about") ||
+      !StaticPrefs::browser_smartwindow_aitab_enabled()) {
+    return false;
+  }
+  nsAutoCString module;
+  return NS_SUCCEEDED(NS_GetAboutModuleName(aURI, module)) &&
+         module.EqualsLiteral("smartpage");
+}
 
 bool BaseHistory::CanStore(nsIURI* aURI) {
   nsAutoCString scheme;
@@ -30,12 +46,23 @@ bool BaseHistory::CanStore(nsIURI* aURI) {
     return false;
   }
 
-  if (!scheme.EqualsLiteral("http") && !scheme.EqualsLiteral("https")) {
+  if (!scheme.EqualsLiteral("http") && !scheme.EqualsLiteral("https") &&
+      !IsSmartPage(aURI, scheme)) {
     for (const nsLiteralCString& disallowed : kDisallowedSchemes) {
       if (scheme.Equals(disallowed)) {
         return false;
       }
     }
+  }
+
+  // Other URLs mapping to files are internal resources.
+  nsCOMPtr<nsIURI> innermost = NS_GetInnermostURI(aURI);
+  if (!innermost) {
+    return false;
+  }
+  nsCOMPtr<nsIFileURL> fileURL = do_QueryInterface(innermost);
+  if (fileURL && !innermost->SchemeIs("file")) {
+    return false;
   }
 
   nsAutoCString spec;
@@ -45,6 +72,9 @@ bool BaseHistory::CanStore(nsIURI* aURI) {
 
 void BaseHistory::ScheduleVisitedQuery(nsIURI* aURI,
                                        dom::ContentParent* aForProcess) {
+  if (!CanStore(aURI)) {
+    return;
+  }
   mPendingQueries.WithEntryHandle(aURI, [&](auto&& entry) {
     auto& set = entry.OrInsertWith([] { return ContentParentSet(); });
     if (aForProcess) {
@@ -164,6 +194,34 @@ void BaseHistory::NotifyVisited(
   }
 }
 
+void BaseHistory::NotifyHistoryCleared() {
+  MOZ_ASSERT(NS_IsMainThread());
+
+  for (auto& entry : mTrackedURIs) {
+    ObservingLinks& links = *entry.GetModifiableData();
+    if (links.mStatus != VisitedStatus::Visited) {
+      continue;
+    }
+    links.mStatus = VisitedStatus::Unvisited;
+    for (Link* link : links.mLinks.BackwardRange()) {
+      link->VisitedQueryFinished(/* visited = */ false);
+    }
+  }
+
+  if (!XRE_IsParentProcess()) {
+    return;
+  }
+
+  // Results not sent yet would mark the URIs visited again in the children.
+  for (auto& result : mPendingResults) {
+    result.mResult.visited() = false;
+  }
+
+  for (auto* cp : ContentParent::AllProcesses(ContentParent::eLive)) {
+    (void)NS_WARN_IF(!cp->SendNotifyGlobalHistoryCleared());
+  }
+}
+
 void BaseHistory::NotifyVisitedInThisProcess(nsIURI* aURI,
                                              VisitedStatus aStatus) {
   if (NS_WARN_IF(!aURI)) {
@@ -210,8 +268,14 @@ void BaseHistory::SendPendingVisitedResultsToChildProcesses() {
         resultsForProcess.AppendElement(result.mResult);
       }
     }
-    if (!resultsForProcess.IsEmpty()) {
-      (void)NS_WARN_IF(!cp->SendNotifyVisited(resultsForProcess));
+    // Split the results so each message stays under the IPC size limit. URIs
+    // are at most `browser.history.maxUrlLength` long (see CanStore), so a
+    // chunk of kMaxVisitedResultsPerMessage results fits comfortably.
+    static constexpr size_t kMaxVisitedResultsPerMessage = 10000;
+    for (Span chunk : Chunks(resultsForProcess, kMaxVisitedResultsPerMessage)) {
+      if (NS_WARN_IF(!cp->SendNotifyVisited(chunk))) {
+        break;
+      }
     }
   }
 }

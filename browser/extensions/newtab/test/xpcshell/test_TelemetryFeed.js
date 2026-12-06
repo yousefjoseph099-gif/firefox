@@ -3,64 +3,6 @@
 
 "use strict";
 
-const { updateAppInfo } = ChromeUtils.importESModule(
-  "resource://testing-common/AppInfo.sys.mjs"
-);
-
-ChromeUtils.defineESModuleGetters(this, {
-  AboutNewTab: "resource:///modules/AboutNewTab.sys.mjs",
-  AdsClient: "resource://newtab/lib/AdsClient.sys.mjs",
-  ContextId: "moz-src:///browser/modules/ContextId.sys.mjs",
-  actionCreators: "resource://newtab/common/Actions.mjs",
-  actionTypes: "resource://newtab/common/Actions.mjs",
-  ExtensionSettingsStore:
-    "resource://gre/modules/ExtensionSettingsStore.sys.mjs",
-  GleanSessionType: "resource://newtab/lib/TelemetryFeed.sys.mjs",
-  HomePage: "resource:///modules/HomePage.sys.mjs",
-  NewTabContentPing: "resource://newtab/lib/NewTabContentPing.sys.mjs",
-  NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
-  sinon: "resource://testing-common/Sinon.sys.mjs",
-  TelemetryController: "resource://gre/modules/TelemetryController.sys.mjs",
-  TelemetryFeed: "resource://newtab/lib/TelemetryFeed.sys.mjs",
-  TelemetryTestUtils: "resource://testing-common/TelemetryTestUtils.sys.mjs",
-});
-
-const FAKE_UUID = "{foo-123-foo}";
-const PREF_IMPRESSION_ID = "browser.newtabpage.activity-stream.impressionId";
-const PREF_TELEMETRY = "browser.newtabpage.activity-stream.telemetry";
-const PREF_PRIVATE_PING_ENABLED =
-  "browser.newtabpage.activity-stream.telemetry.privatePing.enabled";
-const PREF_IS_MERINO_FEED_EXPERIMENT =
-  "browser.newtabpage.activity-stream.discoverystream.merino-feed-experiment";
-const PREF_ENDPOINTS =
-  "browser.newtabpage.activity-stream.discoverystream.endpoints";
-const PREF_UNIFIED_ADS_TILES_ENABLED =
-  "browser.newtabpage.activity-stream.unifiedAds.tiles.enabled";
-const PREF_UNIFIED_ADS_SPOCS_ENABLED =
-  "browser.newtabpage.activity-stream.unifiedAds.spocs.enabled";
-
-add_setup(async function setup() {
-  do_get_profile();
-  // FOG needs to be initialized in order for data to flow.
-  Services.fog.initializeFOG();
-
-  await TelemetryController.testReset();
-
-  updateAppInfo({
-    name: "XPCShell",
-    ID: "xpcshell@tests.mozilla.org",
-    version: "122",
-    platformVersion: "122",
-  });
-
-  let sandbox = sinon.createSandbox();
-  sandbox.stub(ContextId, "requestSynchronously").returns(FAKE_UUID);
-
-  registerCleanupFunction(() => {
-    sandbox.restore();
-  });
-});
-
 add_task(async function test_construction() {
   let testInstance = new TelemetryFeed();
   Assert.ok(
@@ -345,6 +287,140 @@ add_task(async function test_topsites_change_display_event() {
   });
 });
 
+add_task(async function test_wallpaper_saved_click_event() {
+  info(
+    "TelemetryFeed should record a wallpaper_saved_click event that can tell " +
+      "saved images apart, which wallpaper_click cannot"
+  );
+  Services.fog.testResetFOG();
+
+  const PORT_ID = "port-saved-click";
+  let instance = new TelemetryFeed();
+  let session = instance.addSession(PORT_ID);
+
+  instance.handleWallpaperUserEvent({
+    type: actionTypes.WALLPAPER_SAVED_APPLIED,
+    meta: { fromTarget: PORT_ID },
+    data: { saved_wallpaper_count: 4 },
+  });
+
+  const events = Glean.newtab.wallpaperSavedClick.testGetValue();
+  Assert.equal(events.length, 1, "One wallpaper_saved_click event");
+  Assert.deepEqual(events[0].extra, {
+    saved_wallpaper_count: "4",
+    newtab_visit_id: session.session_id,
+  });
+
+  Assert.equal(
+    Glean.newtab.wallpaperClick.testGetValue(),
+    null,
+    "It is its own event, so nothing was added to one that cannot train-hop"
+  );
+});
+
+add_task(async function test_wallpaper_saved_click_not_recorded_elsewhere() {
+  info(
+    "TelemetryFeed should not record wallpaper_saved_click for a wallpaper " +
+      "picked outside Your images"
+  );
+  Services.fog.testResetFOG();
+
+  const PORT_ID = "port-builtin-click";
+  let instance = new TelemetryFeed();
+  instance.addSession(PORT_ID);
+
+  instance.handleWallpaperUserEvent({
+    type: actionTypes.WALLPAPER_CLICK,
+    meta: { fromTarget: PORT_ID },
+    data: {
+      selected_wallpaper: "celestial-1",
+      had_previous_wallpaper: false,
+      had_uploaded_previously: false,
+    },
+  });
+
+  Assert.equal(
+    Glean.newtab.wallpaperSavedClick.testGetValue(),
+    null,
+    "Nothing recorded for a shipped wallpaper"
+  );
+  Assert.equal(
+    Glean.newtab.wallpaperClick.testGetValue().length,
+    1,
+    "The existing event still fires"
+  );
+});
+
+add_task(async function test_wallpaper_saved_remove_event() {
+  info("TelemetryFeed should record removing a saved wallpaper");
+  Services.fog.testResetFOG();
+
+  const PORT_ID = "port-saved-remove";
+  let instance = new TelemetryFeed();
+  let session = instance.addSession(PORT_ID);
+
+  instance.onAction({
+    type: actionTypes.WALLPAPER_SAVED_REMOVED,
+    meta: { fromTarget: PORT_ID },
+    data: { saved_wallpaper_count: 2, was_applied: true },
+  });
+
+  const events = Glean.newtab.wallpaperSavedRemove.testGetValue();
+  Assert.equal(events.length, 1, "One wallpaper_saved_remove event");
+  Assert.deepEqual(
+    events[0].extra,
+    {
+      saved_wallpaper_count: "2",
+      was_applied: "true",
+      newtab_visit_id: session.session_id,
+    },
+    "The counts are recorded and the filename is not"
+  );
+});
+
+add_task(async function test_no_saved_wallpaper_events_without_the_parent() {
+  info(
+    "Asking to apply or remove records nothing: only the parent knows whether " +
+      "it happened"
+  );
+  Services.fog.testResetFOG();
+
+  const PORT_ID = "port-requested-only";
+  let instance = new TelemetryFeed();
+  instance.addSession(PORT_ID);
+
+  instance.handleWallpaperUserEvent({
+    type: actionTypes.WALLPAPER_CLICK,
+    meta: { fromTarget: PORT_ID },
+    data: {
+      selected_wallpaper: "custom",
+      had_previous_wallpaper: true,
+      had_uploaded_previously: true,
+    },
+  });
+  instance.onAction({
+    type: actionTypes.WALLPAPER_REMOVE_UPLOAD,
+    meta: { fromTarget: PORT_ID },
+    data: { filename: "v1-custom-dark-center-abc" },
+  });
+
+  Assert.equal(
+    Glean.newtab.wallpaperSavedClick.testGetValue(),
+    null,
+    "Nothing is recorded for a request to apply"
+  );
+  Assert.equal(
+    Glean.newtab.wallpaperSavedRemove.testGetValue(),
+    null,
+    "Nor for a request to remove"
+  );
+  Assert.equal(
+    Glean.newtab.wallpaperClick.testGetValue().length,
+    1,
+    "The existing click event is untouched"
+  );
+});
+
 add_task(async function test_topsites_change_display_event_no_session() {
   info(
     "TelemetryFeed.handleSetPref should not record a topsites.change_display " +
@@ -363,6 +439,114 @@ add_task(async function test_topsites_change_display_event_no_session() {
     Glean.topsites.changeDisplay.testGetValue(),
     null,
     "No change_display event was recorded"
+  );
+});
+
+add_task(async function test_customize_panel_open_event() {
+  info("handleUserEvent records newtab.customize_panel_open with the visit id");
+  Services.fog.testResetFOG();
+  const PORT_ID = "port123";
+  let instance = new TelemetryFeed();
+  let session = instance.addSession(PORT_ID);
+
+  instance.handleUserEvent({
+    meta: { fromTarget: PORT_ID },
+    data: {
+      event: "SHOW_PERSONALIZE",
+      source: "settings",
+      subpanel: "widgets_management",
+    },
+  });
+
+  let events = Glean.newtab.customizePanelOpen.testGetValue();
+  Assert.equal(events.length, 1, "One customize_panel_open event");
+  Assert.deepEqual(events[0].extra, {
+    newtab_visit_id: session.session_id,
+    source: "settings",
+    subpanel: "widgets_management",
+  });
+});
+
+add_task(async function test_customize_panel_open_event_without_subpanel() {
+  info("handleUserEvent leaves subpanel out when the action has none");
+  Services.fog.testResetFOG();
+  const PORT_ID = "port123";
+  let instance = new TelemetryFeed();
+  let session = instance.addSession(PORT_ID);
+
+  instance.handleUserEvent({
+    meta: { fromTarget: PORT_ID },
+    data: { event: "SHOW_PERSONALIZE", source: "customize_button" },
+  });
+
+  let events = Glean.newtab.customizePanelOpen.testGetValue();
+  Assert.equal(events.length, 1, "One customize_panel_open event");
+  Assert.deepEqual(events[0].extra, {
+    newtab_visit_id: session.session_id,
+    source: "customize_button",
+  });
+});
+
+add_task(async function test_customize_panel_subpanel_open_event() {
+  info(
+    "handleUserEvent records newtab.customize_panel_subpanel_open with the panel"
+  );
+  Services.fog.testResetFOG();
+  const PORT_ID = "port123";
+  let instance = new TelemetryFeed();
+  let session = instance.addSession(PORT_ID);
+
+  instance.handleUserEvent({
+    meta: { fromTarget: PORT_ID },
+    data: { event: "SHOW_PERSONALIZE_SUBPANEL", source: "themes_management" },
+  });
+
+  let events = Glean.newtab.customizePanelSubpanelOpen.testGetValue();
+  Assert.equal(events.length, 1, "One customize_panel_subpanel_open event");
+  Assert.deepEqual(events[0].extra, {
+    newtab_visit_id: session.session_id,
+    panel: "themes_management",
+  });
+});
+
+add_task(async function test_explore_more_themes_click_event() {
+  info("handleUserEvent records newtab.appearance_explore_more_themes_click");
+  Services.fog.testResetFOG();
+  const PORT_ID = "port123";
+  let instance = new TelemetryFeed();
+  let session = instance.addSession(PORT_ID);
+
+  instance.handleUserEvent({
+    meta: { fromTarget: PORT_ID },
+    data: { event: "EXPLORE_MORE_THEMES_CLICK" },
+  });
+
+  let events = Glean.newtab.appearanceExploreMoreThemesClick.testGetValue();
+  Assert.equal(events.length, 1, "One explore_more_themes_click event");
+  Assert.deepEqual(events[0].extra, { newtab_visit_id: session.session_id });
+});
+
+add_task(async function test_customize_panel_events_need_a_session() {
+  info("None of the customize panel events record without a session");
+  Services.fog.testResetFOG();
+  let instance = new TelemetryFeed();
+  const meta = { fromTarget: "port-with-no-session" };
+
+  instance.handleUserEvent({ meta, data: { event: "SHOW_PERSONALIZE" } });
+  instance.handleUserEvent({
+    meta,
+    data: { event: "SHOW_PERSONALIZE_SUBPANEL", source: "themes_management" },
+  });
+  instance.handleUserEvent({
+    meta,
+    data: { event: "EXPLORE_MORE_THEMES_CLICK" },
+  });
+
+  Assert.equal(Glean.newtab.customizePanelOpen.testGetValue(), null);
+  Assert.equal(Glean.newtab.customizePanelSubpanelOpen.testGetValue(), null);
+  Assert.equal(
+    Glean.newtab.appearanceExploreMoreThemesClick.testGetValue(),
+    null
   );
 });
 
@@ -1281,7 +1465,7 @@ add_task(async function test_sendPageTakeoverData_newtab_category_custom() {
   sandbox.restore();
 });
 
-add_task(async function test_sendPageTakeoverData_newtab_category_custom() {
+add_task(async function test_sendPageTakeoverData_no_custom_url() {
   info(
     "TelemetryFeed.sendPageTakeoverData should not set home|newtab " +
       "category if neither about:{home,newtab} are set to custom URL"
@@ -1397,7 +1581,6 @@ add_task(
     );
     let sandbox = sinon.createSandbox();
     Services.prefs.setStringPref(PREF_ENDPOINTS, "https://test.reporting.net/");
-    Services.prefs.setBoolPref(PREF_UNIFIED_ADS_SPOCS_ENABLED, true);
 
     sandbox.stub(AdsClient, "isEnabled").returns(true);
     const ADS_CLIENT = { recordImpression: sinon.fake.resolves() };
@@ -1434,7 +1617,6 @@ add_task(
     Assert.ok(AdsClient.callbackOptions.calledOnce);
     Assert.ok(ADS_CLIENT.recordImpression.calledOnce);
 
-    Services.prefs.clearUserPref(PREF_UNIFIED_ADS_SPOCS_ENABLED);
     Services.prefs.clearUserPref(PREF_ENDPOINTS);
     sandbox.restore();
   }
@@ -1454,6 +1636,46 @@ add_task(
     } catch (e) {
       Assert.ok(true, "Should have thrown for a missing session.");
     }
+  }
+);
+
+add_task(
+  async function test_handleDiscoveryStreamImpressionStats_is_ad_eligible_position() {
+    info(
+      "TelemetryFeed.handleDiscoveryStreamImpressionStats should record " +
+        "is_ad_eligible_position on the pocket.impression event"
+    );
+
+    let sandbox = sinon.createSandbox();
+    let instance = new TelemetryFeed();
+    Services.fog.testResetFOG();
+
+    const SESSION_ID = "decafc0ffee";
+    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
+
+    instance.handleDiscoveryStreamImpressionStats("port123", {
+      tiles: [
+        { id: 1, pos: 0, is_ad_eligible_position: true },
+        // selectLayoutRender only flags eligible positions, so an unflagged
+        // card is what a non-eligible one actually looks like here.
+        { id: 2, pos: 1 },
+      ],
+    });
+
+    let impressions = Glean.pocket.impression.testGetValue();
+    Assert.equal(impressions.length, 2, "Should have recorded 2 impressions");
+    Assert.equal(
+      impressions[0].extra.is_ad_eligible_position,
+      String(true),
+      "An ad-eligible position should be flagged"
+    );
+    Assert.equal(
+      impressions[1].extra.is_ad_eligible_position,
+      undefined,
+      "An unflagged card should omit the key"
+    );
+
+    sandbox.restore();
   }
 );
 
@@ -1534,7 +1756,7 @@ add_task(
       source: "newtab",
       position: 1,
       reporting_url: "https://test.reporting.net/",
-      advertiser: "adnoid ads",
+      advertiser_name: "adnoid ads",
     };
     const SESSION_ID = "decafc0ffee";
     sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
@@ -1544,7 +1766,6 @@ add_task(
 
     Assert.deepEqual(impressions[0].extra, {
       advertiser_name: "adnoid ads",
-      tile_id: data.tile_id,
       newtab_visit_id: SESSION_ID,
       is_sponsored: String(true),
       position: String(1),
@@ -1567,7 +1788,7 @@ add_task(
 
     let data = {
       type: "click",
-      advertiser: "test advertiser",
+      advertiser_name: "test advertiser",
       tile_id: 42,
       source: "newtab",
       position: 0,
@@ -1581,7 +1802,6 @@ add_task(
 
     Assert.deepEqual(clicks[0].extra, {
       advertiser_name: "test advertiser",
-      tile_id: data.tile_id,
       newtab_visit_id: SESSION_ID,
       is_sponsored: String(true),
       position: String(0),
@@ -1621,7 +1841,6 @@ add_task(
 
     let sandbox = sinon.createSandbox();
     Services.prefs.setStringPref(PREF_ENDPOINTS, "https://test.reporting.net/");
-    Services.prefs.setBoolPref(PREF_UNIFIED_ADS_TILES_ENABLED, true);
 
     sandbox.stub(AdsClient, "isEnabled").returns(true);
     const ADS_CLIENT = { recordImpression: sinon.fake.resolves() };
@@ -1648,14 +1867,13 @@ add_task(
         source: "newtab",
         position: 1,
         reporting_url: "https://test.reporting.net/",
-        advertiser: "adnoid ads",
+        advertiser_name: "adnoid ads",
       },
     });
 
     Assert.ok(AdsClient.callbackOptions.calledOnce);
     Assert.ok(ADS_CLIENT.recordImpression.calledOnce);
 
-    Services.prefs.clearUserPref(PREF_UNIFIED_ADS_TILES_ENABLED);
     Services.prefs.clearUserPref(PREF_ENDPOINTS);
     sandbox.restore();
   }
@@ -1670,7 +1888,6 @@ add_task(
 
     let sandbox = sinon.createSandbox();
     Services.prefs.setStringPref(PREF_ENDPOINTS, "https://test.reporting.net/");
-    Services.prefs.setBoolPref(PREF_UNIFIED_ADS_TILES_ENABLED, true);
 
     sandbox.stub(AdsClient, "isEnabled").returns(true);
     const ADS_CLIENT = { recordClick: sinon.fake.resolves() };
@@ -1697,14 +1914,13 @@ add_task(
         source: "newtab",
         position: 1,
         reporting_url: "https://test.reporting.net/",
-        advertiser: "adnoid ads",
+        advertiser_name: "adnoid ads",
       },
     });
 
     Assert.ok(AdsClient.callbackOptions.calledOnce);
     Assert.ok(ADS_CLIENT.recordClick.calledOnce);
 
-    Services.prefs.clearUserPref(PREF_UNIFIED_ADS_TILES_ENABLED);
     Services.prefs.clearUserPref(PREF_ENDPOINTS);
     sandbox.restore();
   }
@@ -1726,8 +1942,8 @@ add_task(
       source: "newtab",
       position: 0,
       isPinned: false,
-      smartScores: { moo: 1 },
-      smartWeights: { moo: 0 },
+      smart_scores: { moo: 1 },
+      smart_weights: { moo: 0 },
     };
     const SESSION_ID = "decafc0ffee";
     sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
@@ -1750,6 +1966,88 @@ add_task(
 );
 
 add_task(
+  async function test_handleTopSitesOrganicImpressionStats_is_ad_eligible_position() {
+    info(
+      "TelemetryFeed.handleTopSitesOrganicImpressionStats should report " +
+        "an organic tile sitting in an ad-eligible position"
+    );
+
+    let sandbox = sinon.createSandbox();
+    let instance = new TelemetryFeed();
+    Services.fog.testResetFOG();
+
+    const SESSION_ID = "decafc0ffee";
+    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
+
+    await instance.handleTopSitesOrganicImpressionStats({
+      data: {
+        type: "impression",
+        source: "newtab",
+        position: 0,
+        is_ad_eligible_position: true,
+      },
+    });
+    // TopSitesFeed only flags eligible positions, so an unflagged tile is what
+    // a non-eligible one actually looks like here.
+    await instance.handleTopSitesOrganicImpressionStats({
+      data: { type: "impression", source: "newtab", position: 1 },
+    });
+
+    let impressions = Glean.topsites.impression.testGetValue();
+    Assert.equal(impressions.length, 2, "Recorded 2 impressions");
+    Assert.equal(
+      impressions[0].extra.is_ad_eligible_position,
+      String(true),
+      "An ad-eligible position should be flagged"
+    );
+    Assert.equal(
+      impressions[1].extra.is_ad_eligible_position,
+      undefined,
+      "An unflagged tile should omit the key"
+    );
+
+    sandbox.restore();
+  }
+);
+
+add_task(
+  async function test_handleTopSitesSponsoredImpressionStats_is_ad_eligible_position() {
+    info(
+      "TelemetryFeed.handleTopSitesSponsoredImpressionStats should report " +
+        "is_ad_eligible_position on the topsites.impression event"
+    );
+
+    let sandbox = sinon.createSandbox();
+    let instance = new TelemetryFeed();
+    Services.fog.testResetFOG();
+
+    const SESSION_ID = "decafc0ffee";
+    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
+
+    await instance.handleTopSitesSponsoredImpressionStats({
+      data: {
+        type: "impression",
+        tile_id: 42,
+        source: "newtab",
+        position: 1,
+        advertiser_name: "adnoid ads",
+        is_ad_eligible_position: true,
+      },
+    });
+
+    let impressions = Glean.topsites.impression.testGetValue();
+    Assert.equal(impressions.length, 1, "Recorded 1 impression");
+    Assert.equal(
+      impressions[0].extra.is_ad_eligible_position,
+      String(true),
+      "A sponsored tile in an ad-eligible position should be flagged"
+    );
+
+    sandbox.restore();
+  }
+);
+
+add_task(
   async function test_handleTopSitesOrganicImpressionStats_record_glean_topsites_click() {
     info(
       "TelemetryFeed.handleTopSitesOrganicImpressionStats should record a " +
@@ -1765,8 +2063,8 @@ add_task(
       source: "newtab",
       position: 0,
       isPinned: false,
-      smartScores: { moo: 1 },
-      smartWeights: { moo: 0 },
+      smart_scores: { moo: 1 },
+      smart_weights: { moo: 0 },
     };
     const SESSION_ID = "decafc0ffee";
     sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
@@ -1787,1746 +2085,3 @@ add_task(
     sandbox.restore();
   }
 );
-
-add_task(
-  async function test_handleTopSitesOrganicImpressionStats_no_recording() {
-    info(
-      "TelemetryFeed.handleTopSitesOrganicImpressionStats should not " +
-        "record events on an unknown session"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-
-    sandbox.stub(instance.sessions, "get").returns(false);
-
-    await instance.handleTopSitesOrganicImpressionStats({});
-    Assert.ok(!Glean.topsites.click.testGetValue(), "Click was not recorded");
-    Assert.ok(
-      !Glean.topsites.impression.testGetValue(),
-      "Impression was not recorded"
-    );
-
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleTopSitesOrganicImpressionStats_no_recording_with_session() {
-    info(
-      "TelemetryFeed.handleTopSitesOrganicImpressionStats should not record " +
-        "events on an unknown impressionStats action"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    await instance.handleTopSitesOrganicImpressionStats({ type: "unknown" });
-    Assert.ok(!Glean.topsites.click.testGetValue(), "Click was not recorded");
-    Assert.ok(
-      !Glean.topsites.impression.testGetValue(),
-      "Impression was not recorded"
-    );
-
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_no_recording_with_session() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent correctly handles " +
-        "action with no `data`"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-
-    let action = actionCreators.DiscoveryStreamUserEvent();
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    instance.handleDiscoveryStreamUserEvent(action);
-    Assert.ok(
-      !Glean.pocket.topicClick.testGetValue(),
-      "Pocket topicClick was not recorded"
-    );
-    Assert.ok(
-      !Glean.pocket.click.testGetValue(),
-      "Pocket click was not recorded"
-    );
-    Assert.ok(
-      !Glean.pocket.save.testGetValue(),
-      "Pocket save was not recorded"
-    );
-
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_click_with_no_value() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent correctly handles " +
-        "CLICK data with no value"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-
-    let action = actionCreators.DiscoveryStreamUserEvent({
-      event: "CLICK",
-      source: "POPULAR_TOPICS",
-    });
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    instance.handleDiscoveryStreamUserEvent(action);
-    let topicClicks = Glean.pocket.topicClick.testGetValue();
-    Assert.equal(topicClicks.length, 1, "Recorded 1 click");
-    Assert.deepEqual(topicClicks[0].extra, {
-      newtab_visit_id: SESSION_ID,
-    });
-
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_non_popular_click_with_no_value() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent correctly handles " +
-        "non-POPULAR_TOPICS CLICK data with no value"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-
-    let action = actionCreators.DiscoveryStreamUserEvent({
-      event: "CLICK",
-      source: "not-POPULAR_TOPICS",
-    });
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    instance.handleDiscoveryStreamUserEvent(action);
-    Assert.ok(
-      !Glean.pocket.topicClick.testGetValue(),
-      "Pocket topicClick was not recorded"
-    );
-    Assert.ok(
-      !Glean.pocket.click.testGetValue(),
-      "Pocket click was not recorded"
-    );
-    Assert.ok(
-      !Glean.pocket.save.testGetValue(),
-      "Pocket save was not recorded"
-    );
-
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_non_popular_click() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent correctly handles " +
-        "CLICK data with non-POPULAR_TOPICS source"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-    const TOPIC = "atopic";
-    let action = actionCreators.DiscoveryStreamUserEvent({
-      event: "CLICK",
-      source: "not-POPULAR_TOPICS",
-      value: {
-        card_type: "topics_widget",
-        topic: TOPIC,
-      },
-    });
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    instance.handleDiscoveryStreamUserEvent(action);
-    let topicClicks = Glean.pocket.topicClick.testGetValue();
-    Assert.equal(topicClicks.length, 1, "Recorded 1 click");
-    Assert.deepEqual(topicClicks[0].extra, {
-      newtab_visit_id: SESSION_ID,
-      topic: TOPIC,
-    });
-
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_without_card_type() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent doesn't instrument " +
-        "a CLICK without a card_type"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-    let action = actionCreators.DiscoveryStreamUserEvent({
-      event: "CLICK",
-      source: "not-POPULAR_TOPICS",
-      value: {
-        card_type: "not spoc, organic, or topics_widget",
-      },
-    });
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    instance.handleDiscoveryStreamUserEvent(action);
-
-    Assert.ok(
-      !Glean.pocket.topicClick.testGetValue(),
-      "Pocket topicClick was not recorded"
-    );
-    Assert.ok(
-      !Glean.pocket.click.testGetValue(),
-      "Pocket click was not recorded"
-    );
-    Assert.ok(
-      !Glean.pocket.save.testGetValue(),
-      "Pocket save was not recorded"
-    );
-
-    sandbox.restore();
-  }
-);
-
-add_task(async function test_handleDiscoveryStreamUserEvent_popular_click() {
-  info(
-    "TelemetryFeed.handleDiscoveryStreamUserEvent instruments a popular " +
-      "topic click"
-  );
-
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-  Services.fog.testResetFOG();
-  const TOPIC = "entertainment";
-  let action = actionCreators.DiscoveryStreamUserEvent({
-    event: "CLICK",
-    source: "POPULAR_TOPICS",
-    value: {
-      card_type: "topics_widget",
-      topic: TOPIC,
-    },
-  });
-
-  const SESSION_ID = "decafc0ffee";
-  sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-  instance.handleDiscoveryStreamUserEvent(action);
-  let topicClicks = Glean.pocket.topicClick.testGetValue();
-  Assert.equal(topicClicks.length, 1, "Recorded 1 click");
-  Assert.deepEqual(topicClicks[0].extra, {
-    newtab_visit_id: SESSION_ID,
-    topic: TOPIC,
-  });
-
-  sandbox.restore();
-});
-
-add_task(async function test_handleDiscoveryStreamUserEvent_tooltip_click() {
-  info(
-    "TelemetryFeed.handleDiscoveryStreamUserEvent instruments a " +
-      "tooltip click"
-  );
-
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-  Services.fog.testResetFOG();
-  const feature = "FEATURE_HIGHLIGHT_DEFAULT";
-  let action = actionCreators.DiscoveryStreamUserEvent({
-    event: "CLICK",
-    source: "FEATURE_HIGHLIGHT",
-    value: {
-      feature,
-    },
-  });
-
-  const SESSION_ID = "decafc0ffee";
-  sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-  instance.handleDiscoveryStreamUserEvent(action);
-  let tooltipClicks = Glean.newtab.tooltipClick.testGetValue();
-  Assert.equal(tooltipClicks.length, 1, "Recorded 1 click");
-  Assert.deepEqual(tooltipClicks[0].extra, {
-    newtab_visit_id: SESSION_ID,
-    feature,
-  });
-
-  sandbox.restore();
-});
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_organic_top_stories_click() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent instruments an organic " +
-        "top stories click"
-    );
-    Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, false);
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-    const ACTION_POSITION = 42;
-    let action = actionCreators.DiscoveryStreamUserEvent({
-      event: "CLICK",
-      action_position: ACTION_POSITION,
-      value: {
-        card_type: "organic",
-        corpus_item_id: "decaf-beef",
-        scheduled_corpus_item_id: "dead-beef",
-        tile_id: 314623757745896,
-      },
-    });
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    instance.handleDiscoveryStreamUserEvent(action);
-
-    let clicks = Glean.pocket.click.testGetValue();
-    Assert.equal(clicks.length, 1, "Recorded 1 click");
-    Assert.deepEqual(clicks[0].extra, {
-      newtab_visit_id: SESSION_ID,
-      is_sponsored: String(false),
-      position: String(ACTION_POSITION),
-      content_redacted: String(true),
-    });
-
-    sandbox.restore();
-    Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-  }
-);
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_private_ping_with_redactions_organic_top_stories_click() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent instruments an organic " +
-        "top stories click with private ping fully enabled"
-    );
-
-    Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, true);
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-    const ACTION_POSITION = 42;
-    let action = actionCreators.DiscoveryStreamUserEvent({
-      event: "CLICK",
-      action_position: ACTION_POSITION,
-      value: {
-        card_type: "organic",
-        corpus_item_id: "decaf-beef",
-        scheduled_corpus_item_id: "dead-beef",
-        tile_id: 314623757745896,
-        content_redacted: true,
-      },
-    });
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-    sandbox.spy(instance.newtabContentPing, "recordEvent");
-
-    instance.handleDiscoveryStreamUserEvent(action);
-
-    let clicks = Glean.pocket.click.testGetValue();
-
-    Assert.equal(clicks.length, 1, "Recorded 1 content click");
-    Assert.equal(clicks.length, 1, "Recorded 1 private click");
-    Assert.deepEqual(clicks[0].extra, {
-      content_redacted: String(true),
-      newtab_visit_id: SESSION_ID,
-      is_sponsored: String(false),
-      position: String(ACTION_POSITION),
-    });
-
-    Assert.ok(
-      instance.newtabContentPing.recordEvent.calledWith(
-        "click",
-        sinon.match({
-          newtab_visit_id: SESSION_ID,
-          is_sponsored: false,
-          position: ACTION_POSITION,
-          corpus_item_id: "decaf-beef",
-          scheduled_corpus_item_id: "dead-beef",
-          tile_id: 314623757745896,
-        })
-      ),
-      "NewTabContentPing passed the expected arguments."
-    );
-
-    sandbox.restore();
-    Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-  }
-);
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_sponsored_top_stories_click() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent instruments a sponsored " +
-        "top stories click"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-    const ACTION_POSITION = 42;
-    const SHIM = "Y29uc2lkZXIgeW91ciBjdXJpb3NpdHkgcmV3YXJkZWQ=";
-    let action = actionCreators.DiscoveryStreamUserEvent({
-      event: "CLICK",
-      action_position: ACTION_POSITION,
-      value: {
-        card_type: "spoc",
-        tile_id: 448685088,
-        shim: SHIM,
-      },
-    });
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    instance.handleDiscoveryStreamUserEvent(action);
-
-    let clicks = Glean.pocket.click.testGetValue();
-    Assert.equal(clicks.length, 1, "Recorded 1 click");
-    Assert.deepEqual(clicks[0].extra, {
-      newtab_visit_id: SESSION_ID,
-      is_sponsored: String(true),
-      position: String(ACTION_POSITION),
-      tile_id: String(448685088),
-      content_redacted: String(true),
-    });
-
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_record_adsClient_click_if_enabled() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent records an adsClient click " +
-        "if enabled"
-    );
-
-    let sandbox = sinon.createSandbox();
-    Services.prefs.setStringPref(PREF_ENDPOINTS, "https://test.reporting.net/");
-    Services.prefs.setBoolPref(PREF_UNIFIED_ADS_SPOCS_ENABLED, true);
-
-    sandbox.stub(AdsClient, "isEnabled").returns(true);
-    const ADS_CLIENT = { recordClick: sinon.fake.resolves() };
-    sandbox.stub(AdsClient, "getClient").returns(ADS_CLIENT);
-    sandbox.stub(AdsClient, "callbackOptions").returns({ ohttp: true });
-
-    let instance = new TelemetryFeed();
-    sandbox.replaceGetter(
-      instance,
-      "SHOW_SPONSORED_STORIES_ENABLED",
-      sinon.fake.returns(true)
-    );
-
-    await instance.onAction({
-      type: actionTypes.PREFS_INITIAL_VALUES,
-    });
-    Assert.ok(AdsClient.isEnabled.calledOnce);
-    Assert.ok(AdsClient.getClient.calledOnce);
-
-    sandbox
-      .stub(instance.sessions, "get")
-      .returns({ session_id: "decafc0ffee" });
-
-    instance.handleDiscoveryStreamUserEvent(
-      actionCreators.DiscoveryStreamUserEvent({
-        event: "CLICK",
-        action_position: 42,
-        value: {
-          card_type: "spoc",
-          shim: "https://test.reporting.net/",
-        },
-      })
-    );
-
-    Assert.ok(AdsClient.callbackOptions.calledOnce);
-    Assert.ok(ADS_CLIENT.recordClick.calledOnce);
-
-    Services.prefs.clearUserPref(PREF_UNIFIED_ADS_SPOCS_ENABLED);
-    Services.prefs.clearUserPref(PREF_ENDPOINTS);
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleReportAdUserEvent_reports_adsClient_ad_if_enabled() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamImpressionStats should report add to adsClient " +
-        "when enabled"
-    );
-
-    let sandbox = sinon.createSandbox();
-    Services.prefs.setStringPref(PREF_ENDPOINTS, "https://test.reporting.net/");
-
-    sandbox.stub(AdsClient, "isEnabled").returns(true);
-    const ADS_CLIENT = { reportAd: sinon.fake.resolves() };
-    sandbox.stub(AdsClient, "getClient").returns(ADS_CLIENT);
-    sandbox.stub(AdsClient, "callbackOptions").returns({ ohttp: true });
-
-    let instance = new TelemetryFeed();
-
-    await instance.onAction({
-      type: actionTypes.PREFS_INITIAL_VALUES,
-    });
-    Assert.ok(AdsClient.isEnabled.calledOnce);
-    Assert.ok(AdsClient.getClient.calledOnce);
-
-    await instance.handleReportAdUserEvent({
-      type: actionTypes.REPORT_AD_SUBMIT,
-      data: {
-        placement_id: "place",
-        position: 42,
-        report_reason: "not_interested",
-        reporting_url: "https://test.reporting.net/",
-      },
-    });
-
-    Assert.ok(AdsClient.callbackOptions.calledOnce);
-    Assert.ok(ADS_CLIENT.reportAd.calledOnce);
-
-    Services.prefs.clearUserPref(PREF_ENDPOINTS);
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleDiscoveryStreamUserEvent_sponsored_top_stories_click_tile_id_redacted() {
-    info(
-      "TelemetryFeed.handleDiscoveryStreamUserEvent redacts the tile_id from " +
-        "the newtab ping for a sponsored top stories click when the " +
-        "redactTileIdForSponsored trainhop config is enabled"
-    );
-
-    Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, true);
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    instance.store = {
-      getState: () => ({
-        Prefs: {
-          values: {
-            trainhopConfig: {
-              newtabPing: { redactTileIdForSponsored: true },
-            },
-          },
-        },
-      }),
-    };
-    Services.fog.testResetFOG();
-    const ACTION_POSITION = 42;
-    const TILE_ID = 448685088;
-    let action = actionCreators.DiscoveryStreamUserEvent({
-      event: "CLICK",
-      action_position: ACTION_POSITION,
-      value: {
-        card_type: "spoc",
-        tile_id: TILE_ID,
-      },
-    });
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-    sandbox.spy(instance.newtabContentPing, "recordEvent");
-
-    instance.handleDiscoveryStreamUserEvent(action);
-
-    let clicks = Glean.pocket.click.testGetValue();
-    Assert.equal(clicks.length, 1, "Recorded 1 click");
-    Assert.deepEqual(
-      clicks[0].extra,
-      {
-        newtab_visit_id: SESSION_ID,
-        is_sponsored: String(true),
-        position: String(ACTION_POSITION),
-        content_redacted: String(true),
-      },
-      "The tile_id should have been redacted from the newtab ping."
-    );
-
-    Assert.ok(
-      instance.newtabContentPing.recordEvent.calledWith(
-        "click",
-        sinon.match({
-          is_sponsored: true,
-          position: ACTION_POSITION,
-          tile_id: TILE_ID,
-        })
-      ),
-      "Redacting the newtab ping should not have mutated the event data handed " +
-        "to the newtab-content ping, which does its own sanitization."
-    );
-
-    sandbox.restore();
-    Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-  }
-);
-
-add_task(
-  async function test_handleAboutSponsoredTopSites_record_showPrivacyClick() {
-    info(
-      "TelemetryFeed.handleAboutSponsoredTopSites should record a Glean " +
-        "topsites.showPrivacyClick event on action"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-
-    let data = {
-      position: 42,
-      advertiser_name: "mozilla",
-      tile_id: 4567,
-    };
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    instance.handleAboutSponsoredTopSites({ data });
-
-    let clicks = Glean.topsites.showPrivacyClick.testGetValue();
-    Assert.equal(clicks.length, 1, "Recorded 1 click");
-    Assert.deepEqual(clicks[0].extra, {
-      advertiser_name: data.advertiser_name,
-      tile_id: String(data.tile_id),
-      newtab_visit_id: SESSION_ID,
-      position: String(data.position),
-    });
-
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleAboutSponsoredTopSites_no_record_showPrivacyClick() {
-    info(
-      "TelemetryFeed.handleAboutSponsoredTopSites should not record a Glean " +
-        "topsites.showPrivacyClick event if there's no session"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-
-    let data = {
-      position: 42,
-      advertiser_name: "mozilla",
-      tile_id: 4567,
-    };
-
-    sandbox.stub(instance.sessions, "get").returns(null);
-
-    instance.handleAboutSponsoredTopSites({ data });
-
-    let clicks = Glean.topsites.showPrivacyClick.testGetValue();
-    Assert.ok(!clicks, "Did not record any clicks");
-
-    sandbox.restore();
-  }
-);
-
-add_task(async function test_handleBlockUrl_no_record_dismisses() {
-  info(
-    "TelemetryFeed.handleBlockUrl shouldn't record events for pocket " +
-      "cards' dismisses"
-  );
-
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-  Services.fog.testResetFOG();
-
-  const SESSION_ID = "decafc0ffee";
-  sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-  let data = [
-    {
-      // Shouldn't record anything for this one
-      is_pocket_card: true,
-      position: 43,
-      tile_id: undefined,
-    },
-  ];
-
-  await instance.handleBlockUrl({ data });
-
-  Assert.ok(
-    !Glean.topsites.dismiss.testGetValue(),
-    "Should not record a dismiss for Pocket cards"
-  );
-
-  sandbox.restore();
-});
-
-add_task(async function test_handleBlockUrl_record_dismiss_on_action() {
-  info(
-    "TelemetryFeed.handleBlockUrl should record a topsites.dismiss event " +
-      "on action"
-  );
-
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-  Services.fog.testResetFOG();
-
-  const SESSION_ID = "decafc0ffee";
-  sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-  let data = [
-    {
-      is_pocket_card: false,
-      position: 42,
-      advertiser_name: "mozilla",
-      tile_id: 4567,
-      isSponsoredTopSite: 1, // for some reason this is an int.
-    },
-  ];
-
-  await instance.handleBlockUrl({ data, source: "TOP_SITES" });
-
-  let dismisses = Glean.topsites.dismiss.testGetValue();
-  Assert.equal(dismisses.length, 1, "Should have recorded 1 dismiss");
-  Assert.deepEqual(dismisses[0].extra, {
-    advertiser_name: data[0].advertiser_name,
-    tile_id: String(data[0].tile_id),
-    newtab_visit_id: SESSION_ID,
-    is_sponsored: String(!!data[0].isSponsoredTopSite),
-    position: String(data[0].position),
-  });
-
-  sandbox.restore();
-});
-
-add_task(
-  async function test_handleBlockUrl_record_dismiss_on_nonsponsored_action() {
-    info(
-      "TelemetryFeed.handleBlockUrl should record a Glean topsites.dismiss " +
-        "event on action on non-sponsored topsite"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    let data = [
-      {
-        is_pocket_card: false,
-        position: 42,
-        tile_id: undefined,
-      },
-    ];
-
-    await instance.handleBlockUrl({ data, source: "TOP_SITES" });
-
-    let dismisses = Glean.topsites.dismiss.testGetValue();
-    Assert.equal(dismisses.length, 1, "Should have recorded 1 dismiss");
-    Assert.deepEqual(dismisses[0].extra, {
-      newtab_visit_id: SESSION_ID,
-      is_sponsored: String(false),
-      position: String(data[0].position),
-    });
-
-    sandbox.restore();
-  }
-);
-
-add_task(async function test_handleBlockUrl_no_record_dismiss_on_no_session() {
-  info(
-    "TelemetryFeed.handleBlockUrl should not record a Glean " +
-      "topsites.dismiss event if there's no session"
-  );
-
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-  Services.fog.testResetFOG();
-
-  sandbox.stub(instance.sessions, "get").returns(null);
-
-  let data = {};
-
-  await instance.handleBlockUrl({ data });
-
-  Assert.ok(
-    !Glean.topsites.dismiss.testGetValue(),
-    "Should not have recorded a dismiss"
-  );
-
-  sandbox.restore();
-});
-
-add_task(function test_randomizeOrganicContentEvent() {
-  info(
-    "TelemetryFeed._randomizeOrganicContentEvent should return true or false" +
-      " based on the given probability"
-  );
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-
-  const computeRec = id => ({
-    corpus_item_id: `item-${id}`,
-    topic: "a",
-    is_sponsored: false,
-    section_id: "section",
-    section_position: 3,
-  });
-  const allRecs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(computeRec);
-  sandbox.stub(instance, "getRecommendationCount").returns(allRecs.length);
-  sandbox.stub(instance, "getAllRecommendations").returns(allRecs);
-  instance._privateRandomContentTelemetryProbablityValues = { epsilon: 30 };
-  let decideStub = sandbox.stub(NewTabContentPing, "decideWithProbability");
-  decideStub.returns(true);
-  let result = instance.randomizeOrganicContentEvent(allRecs[0]);
-  Assert.equal(result, allRecs[0]);
-  Assert.ok(decideStub.calledOnce, "decideWithProbability was called once");
-  const [probUsed] = decideStub.firstCall.args;
-  Assert.greater(probUsed, 0.9); // Epsilon 30 is very high probability
-  Assert.less(probUsed, 1.01);
-
-  // Run again - randomization kicks in
-  decideStub.returns(false);
-  sandbox.stub(NewTabContentPing, "secureRandIntInRange").returns(3);
-  result = instance.randomizeOrganicContentEvent(allRecs[0]);
-  Assert.equal(probUsed, decideStub.lastCall.args[0]);
-  Assert.deepEqual(result, allRecs[3]);
-
-  sandbox.restore();
-});
-
-add_task(async function test_handleSpocPlaceholderDuration_records_metric() {
-  info(
-    "TelemetryFeed.handleSpocPlaceholderDuration should record the " +
-      "spoc_placeholder_duration metric"
-  );
-
-  let instance = new TelemetryFeed();
-  Services.fog.testResetFOG();
-
-  const DURATION_MS = 150;
-  let action = {
-    type: actionTypes.DISCOVERY_STREAM_SPOC_PLACEHOLDER_DURATION,
-    data: { duration: DURATION_MS },
-  };
-
-  instance.handleSpocPlaceholderDuration(action);
-
-  let recordedDuration = Glean.pocket.spocPlaceholderDuration.testGetValue();
-  Assert.ok(recordedDuration, "Metric should be recorded");
-  Assert.equal(recordedDuration.count, 1, "Should have 1 sample");
-  Assert.greaterOrEqual(
-    recordedDuration.sum,
-    DURATION_MS,
-    "Duration should be at least the input value"
-  );
-});
-
-add_task(async function test_handleSpocPlaceholderDuration_ignores_negative() {
-  info(
-    "TelemetryFeed.handleSpocPlaceholderDuration should ignore negative durations"
-  );
-
-  let instance = new TelemetryFeed();
-  Services.fog.testResetFOG();
-
-  let action = {
-    type: actionTypes.DISCOVERY_STREAM_SPOC_PLACEHOLDER_DURATION,
-    data: { duration: -1 },
-  };
-
-  instance.handleSpocPlaceholderDuration(action);
-
-  let recordedDuration = Glean.pocket.spocPlaceholderDuration.testGetValue();
-  Assert.equal(
-    recordedDuration,
-    null,
-    "Metric should not be recorded for negative duration"
-  );
-});
-
-add_task(async function test_handleSpocPlaceholderDuration_ignores_undefined() {
-  info(
-    "TelemetryFeed.handleSpocPlaceholderDuration should ignore undefined durations"
-  );
-
-  let instance = new TelemetryFeed();
-  Services.fog.testResetFOG();
-
-  let action = {
-    type: actionTypes.DISCOVERY_STREAM_SPOC_PLACEHOLDER_DURATION,
-    data: {},
-  };
-
-  instance.handleSpocPlaceholderDuration(action);
-
-  let recordedDuration = Glean.pocket.spocPlaceholderDuration.testGetValue();
-  Assert.equal(
-    recordedDuration,
-    null,
-    "Metric should not be recorded for undefined duration"
-  );
-});
-/**
- * Helper to create a mock store with trainhopConfig
- */
-function createMockStore(
-  trainhopConfig = {},
-  civState = { initialized: false }
-) {
-  return {
-    getState: () => ({
-      Prefs: {
-        values: {
-          trainhopConfig,
-        },
-      },
-      InferredPersonalization: civState,
-    }),
-  };
-}
-
-add_task(async function test_initializePrivacySession_defaults_to_private() {
-  info(
-    "initializeGleanSession should default to PrivateGleanSession " +
-      "when privatePingEnabled is false"
-  );
-
-  Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, false);
-
-  let instance = new TelemetryFeed();
-  instance.store = createMockStore({
-    Prefs: {
-      values: {
-        trainhopConfig: { newtabPrivatePing: { clickOnly: true } },
-      },
-    },
-  });
-
-  instance.initializeGleanSession();
-
-  Assert.equal(
-    instance.gleanSessionType,
-    "private",
-    "Should be PrivateGleanSession when privatePingEnabled is false"
-  );
-
-  Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-});
-
-add_task(
-  async function test_initializePrivacySession_defaults_to_private_no_clickOnly() {
-    info(
-      "initializeGleanSession should default to PrivateGleanSession " +
-        "when clickOnly is false"
-    );
-
-    Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, true);
-
-    let instance = new TelemetryFeed();
-    instance.store = createMockStore({
-      Prefs: {
-        values: {
-          trainhopConfig: { newtabPrivatePing: { clickOnly: false } },
-        },
-      },
-    });
-
-    instance.initializeGleanSession();
-
-    Assert.equal(
-      instance.gleanSessionType,
-      "private",
-      "Should be PrivateGleanSession when clickOnly is false"
-    );
-
-    Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-  }
-);
-
-add_task(
-  async function test_initializePrivacySession_defaults_to_private_sov_enabled() {
-    info(
-      "initializeGleanSession should default to PrivateGleanSession when SOV is enabled"
-    );
-
-    Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, true);
-
-    let instance = new TelemetryFeed();
-    instance.store = {
-      getState: () => ({
-        Prefs: {
-          values: {
-            trainhopConfig: {
-              sov: { enabled: true },
-              newtabPrivatePing: { clickOnly: true },
-            },
-          },
-        },
-      }),
-    };
-
-    instance.initializeGleanSession();
-
-    Assert.equal(
-      instance.gleanSessionType,
-      "private",
-      "Should be PrivateGleanSession when SOV is enabled"
-    );
-
-    Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-  }
-);
-
-add_task(async function test_hasRecordedClicksInCIV_with_click_count() {
-  info("hasRecordedClicksInCIV should return true when click count > 0");
-
-  let instance = new TelemetryFeed();
-  instance.store = createMockStore(
-    {},
-    {
-      initialized: true,
-      inferredInterests: { clicks: 5 },
-    }
-  );
-
-  Assert.equal(
-    instance.hasRecordedClicksInCIV(),
-    true,
-    "Should return true when clicks > 0"
-  );
-});
-
-add_task(async function test_recordOrQueueEvent_queues_in_normal_session() {
-  info("recordOrQueueEvent should queue events in NormalContentSession mode");
-
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-  instance.gleanSessionType = "normal";
-  Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, true);
-
-  let callbackCalled = false;
-  let callback = () => {
-    callbackCalled = true;
-  };
-
-  let recordEventStub = sandbox.stub(instance.newtabContentPing, "recordEvent");
-
-  instance.recordOrQueueEvent(
-    "testEvent",
-    { test: "data" },
-    "session1",
-    callback
-  );
-
-  Assert.ok(
-    !recordEventStub.called,
-    "newtabContentPing.recordEvent should NOT be called"
-  );
-  Assert.ok(!callbackCalled, "callback should NOT be called");
-
-  Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-  sandbox.restore();
-});
-
-add_task(async function test_recordOrQueueEvent_immediate_in_private_session() {
-  info(
-    "recordOrQueueEvent should send events immediately in PrivateContentSession mode"
-  );
-
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-  instance.gleanSessionType = "private";
-  Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, true);
-
-  let callbackCalled = false;
-  let callback = () => {
-    callbackCalled = true;
-  };
-
-  let recordEventStub = sandbox.stub(instance.newtabContentPing, "recordEvent");
-
-  const eventData = { test: "data" };
-  instance.recordOrQueueEvent("testEvent", eventData, "session1", callback);
-
-  Assert.ok(callbackCalled, "callback should be called immediately");
-  Assert.ok(
-    recordEventStub.calledOnce,
-    "newtabContentPing.recordEvent should be called once"
-  );
-  Assert.ok(
-    recordEventStub.calledWith("testEvent", eventData),
-    "recordEvent should be called with correct arguments"
-  );
-
-  Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-  sandbox.restore();
-});
-
-add_task(
-  async function test_recordOrQueueEvent_no_private_ping_when_disabled() {
-    info(
-      "recordOrQueueEvent should not send to newtab-content ping when privatePingEnabled is false"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    instance.gleanSessionType = "private";
-    Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, false);
-
-    let callbackCalled = false;
-    let callback = () => {
-      callbackCalled = true;
-    };
-
-    let recordEventStub = sandbox.stub(
-      instance.newtabContentPing,
-      "recordEvent"
-    );
-
-    instance.recordOrQueueEvent(
-      "testEvent",
-      { test: "data" },
-      "session1",
-      callback
-    );
-
-    Assert.ok(callbackCalled, "callback should still be called");
-    Assert.ok(
-      !recordEventStub.called,
-      "newtabContentPing.recordEvent should NOT be called when pref is false"
-    );
-
-    Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-    sandbox.restore();
-  }
-);
-
-add_task(async function test_endSession_leaves_other_sessions_events_queued() {
-  info(
-    "endSession should drain only its own session's queued events, leaving " +
-      "events belonging to other open sessions in the buffer"
-  );
-  Services.prefs.setBoolPref(PREF_TELEMETRY, true);
-
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-  instance.gleanSessionType = "normal";
-
-  let endingSession = instance.addSession("ending-port");
-  let otherSession = instance.addSession("other-port");
-  endingSession.perf.visibility_event_rcvd_ts = 1000;
-  otherSession.perf.visibility_event_rcvd_ts = 1000;
-
-  let endingRecorded = false;
-  let otherRecorded = false;
-  instance.recordOrQueueEvent(
-    "impression",
-    {},
-    endingSession.session_id,
-    () => {
-      endingRecorded = true;
-    }
-  );
-  instance.recordOrQueueEvent("impression", {}, otherSession.session_id, () => {
-    otherRecorded = true;
-  });
-
-  await instance.endSession("ending-port");
-
-  Assert.ok(endingRecorded, "The ending session's event should be recorded.");
-  Assert.ok(
-    !otherRecorded,
-    "The still-open session's event should stay queued."
-  );
-
-  // The survivor is still drainable by its own session.
-  await instance.endSession("other-port");
-  Assert.ok(
-    otherRecorded,
-    "The other session's event should be recorded when that session ends."
-  );
-
-  Services.prefs.clearUserPref(PREF_TELEMETRY);
-  sandbox.restore();
-  Services.fog.testResetFOG();
-});
-
-add_task(async function test_endSession_never_shown_discards_own_events() {
-  info(
-    "endSession should discard a never-shown session's queued events without " +
-      "recording them, and leave other sessions' events alone"
-  );
-  Services.prefs.setBoolPref(PREF_TELEMETRY, true);
-
-  let sandbox = sinon.createSandbox();
-  let instance = new TelemetryFeed();
-  instance.gleanSessionType = "normal";
-
-  let neverShown = instance.addSession("preloaded-port");
-  let visible = instance.addSession("visible-port");
-  visible.perf.visibility_event_rcvd_ts = 1000;
-
-  let neverShownRecorded = false;
-  let visibleRecorded = false;
-  instance.recordOrQueueEvent("impression", {}, neverShown.session_id, () => {
-    neverShownRecorded = true;
-  });
-  instance.recordOrQueueEvent("impression", {}, visible.session_id, () => {
-    visibleRecorded = true;
-  });
-
-  await instance.endSession("preloaded-port");
-
-  Assert.ok(
-    !neverShownRecorded,
-    "A never-shown session's own events must not be recorded."
-  );
-  Assert.ok(
-    !visibleRecorded,
-    "A never-shown session must not drain the visible session's events."
-  );
-
-  Services.prefs.clearUserPref(PREF_TELEMETRY);
-  sandbox.restore();
-  Services.fog.testResetFOG();
-});
-
-add_task(
-  async function test_handleTopSitesSponsoredImpressionStats_frecency_boosted_queued() {
-    info(
-      "Frecency-boosted topsite events should be queued, not sent immediately"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-    Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, true);
-
-    instance.gleanSessionType = "normal";
-    instance.store = createMockStore({
-      sov: { enabled: true },
-      newtabPrivatePing: { clickOnly: true },
-    });
-
-    sandbox.stub(instance.sessions, "get").returns({ session_id: FAKE_UUID });
-
-    let recordEventStub = sandbox.stub(
-      instance.newtabContentPing,
-      "recordEvent"
-    );
-
-    // Send an impression (should be queued)
-    let impressionData = {
-      type: "impression",
-      tile_id: 42,
-      source: "newtab",
-      position: 1,
-      advertiser: "test advertiser",
-      visible_topsites: 8,
-      frecency_boosted: true,
-    };
-    await instance.handleTopSitesSponsoredImpressionStats({
-      data: impressionData,
-    });
-
-    Assert.equal(
-      recordEventStub.callCount,
-      0,
-      "Impression should be queued, not sent to newtab-content"
-    );
-
-    // Send a click (should also be queued, not trigger transition)
-    let clickData = {
-      type: "click",
-      tile_id: 42,
-      source: "newtab",
-      position: 1,
-      advertiser: "test advertiser",
-      visible_topsites: 8,
-      frecency_boosted: true,
-    };
-    await instance.handleTopSitesSponsoredImpressionStats({ data: clickData });
-
-    Assert.equal(
-      instance.gleanSessionType,
-      "normal",
-      "Topsite clicks should NOT transition to private session"
-    );
-    Assert.equal(
-      recordEventStub.callCount,
-      0,
-      "Click should also be queued, not sent immediately"
-    );
-
-    // Manually transition and verify events are flushed
-    instance.transitionToPrivateSession();
-
-    Assert.equal(
-      recordEventStub.callCount,
-      2,
-      "Both impression and click should be sent after transition"
-    );
-
-    Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_handleTopSitesSponsoredImpressionStats_non_frecency_boosted_content_ping() {
-    info(
-      "Non-frecency-boosted sponsored topsites in SOV mode should go to newtab-content ping"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    Services.fog.testResetFOG();
-    Services.prefs.setBoolPref(PREF_PRIVATE_PING_ENABLED, true);
-
-    instance.gleanSessionType = "private";
-    instance.store = createMockStore({
-      sov: { enabled: true },
-      newtabPrivatePing: { clickOnly: true },
-    });
-
-    const SESSION_ID = "decafc0ffee";
-    sandbox.stub(instance.sessions, "get").returns({ session_id: SESSION_ID });
-
-    let recordEventStub = sandbox.stub(
-      instance.newtabContentPing,
-      "recordEvent"
-    );
-
-    let impressionData = {
-      type: "impression",
-      tile_id: 42,
-      source: "newtab",
-      position: 1,
-      advertiser: "test advertiser",
-      visible_topsites: 8,
-      frecency_boosted: false,
-    };
-    await instance.handleTopSitesSponsoredImpressionStats({
-      data: impressionData,
-    });
-
-    Assert.equal(
-      recordEventStub.callCount,
-      1,
-      "Non-frecency-boosted impression should go to newtab-content ping in private session"
-    );
-
-    Services.prefs.clearUserPref(PREF_PRIVATE_PING_ENABLED);
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_configureContentPing_includes_experiment_when_merino_feed_experiment() {
-    info(
-      "configureContentPing should include experiment name and branch " +
-        "when merino-feed-experiment pref is truthy"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    instance.store = {
-      getState: () => ({
-        Prefs: { values: { trainhopConfig: {} } },
-        DiscoveryStream: { sectionPersonalization: {} },
-        InferredPersonalization: { initialized: false },
-      }),
-    };
-
-    Services.prefs.setBoolPref(PREF_IS_MERINO_FEED_EXPERIMENT, true);
-
-    sandbox
-      .stub(NimbusFeatures.pocketNewtab, "getEnrollmentMetadata")
-      .returns({ slug: "test-experiment", branch: "treatment" });
-    let scheduleStub = sandbox.stub(
-      instance.newtabContentPing,
-      "scheduleSubmission"
-    );
-    sandbox.stub(instance.newtabContentPing, "setMaxEventsPerDay");
-    sandbox.stub(instance.newtabContentPing, "setMaxClickEventsPerDay");
-    sandbox.stub(instance.newtabContentPing, "setMaxClickEventsPerWeek");
-
-    await instance.configureContentPing();
-
-    Assert.ok(scheduleStub.calledOnce, "scheduleSubmission called once");
-    let [metrics] = scheduleStub.firstCall.args;
-    Assert.equal(
-      metrics.experimentName,
-      "test-experiment",
-      "experimentName should be the Nimbus slug"
-    );
-    Assert.equal(
-      metrics.experimentBranch,
-      "treatment",
-      "experimentBranch should be the Nimbus branch"
-    );
-
-    Services.prefs.clearUserPref(PREF_IS_MERINO_FEED_EXPERIMENT);
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_configureContentPing_omits_experiment_when_not_merino_feed_experiment() {
-    info(
-      "configureContentPing should not include experiment name and branch " +
-        "when merino-feed-experiment pref is falsy"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    instance.store = {
-      getState: () => ({
-        Prefs: { values: { trainhopConfig: {} } },
-        DiscoveryStream: { sectionPersonalization: {} },
-        InferredPersonalization: { initialized: false },
-      }),
-    };
-
-    Services.prefs.setBoolPref(PREF_IS_MERINO_FEED_EXPERIMENT, false);
-
-    sandbox
-      .stub(NimbusFeatures.pocketNewtab, "getEnrollmentMetadata")
-      .returns({ slug: "test-experiment", branch: "treatment" });
-    let scheduleStub = sandbox.stub(
-      instance.newtabContentPing,
-      "scheduleSubmission"
-    );
-    sandbox.stub(instance.newtabContentPing, "setMaxEventsPerDay");
-    sandbox.stub(instance.newtabContentPing, "setMaxClickEventsPerDay");
-    sandbox.stub(instance.newtabContentPing, "setMaxClickEventsPerWeek");
-
-    await instance.configureContentPing();
-
-    Assert.ok(scheduleStub.calledOnce, "scheduleSubmission called once");
-    let [metrics] = scheduleStub.firstCall.args;
-    Assert.equal(
-      metrics.experimentName,
-      "",
-      "experimentName should not be the Nimbus slug when pref is falsy"
-    );
-    Assert.equal(
-      metrics.experimentBranch,
-      "",
-      "experimentBranch should not be the Nimbus branch when pref is falsy"
-    );
-
-    Services.prefs.clearUserPref(PREF_IS_MERINO_FEED_EXPERIMENT);
-    sandbox.restore();
-  }
-);
-
-add_task(
-  async function test_configureContentPing_empty_experiment_when_merino_but_no_metadata() {
-    info(
-      "configureContentPing should set empty experiment name and branch " +
-        "when merino-feed-experiment is truthy but no enrollment metadata"
-    );
-
-    let sandbox = sinon.createSandbox();
-    let instance = new TelemetryFeed();
-    instance.store = {
-      getState: () => ({
-        Prefs: { values: { trainhopConfig: {} } },
-        DiscoveryStream: { sectionPersonalization: {} },
-        InferredPersonalization: { initialized: false },
-      }),
-    };
-
-    Services.prefs.setBoolPref(PREF_IS_MERINO_FEED_EXPERIMENT, true);
-
-    sandbox
-      .stub(NimbusFeatures.pocketNewtab, "getEnrollmentMetadata")
-      .returns(null);
-    let scheduleStub = sandbox.stub(
-      instance.newtabContentPing,
-      "scheduleSubmission"
-    );
-    sandbox.stub(instance.newtabContentPing, "setMaxEventsPerDay");
-    sandbox.stub(instance.newtabContentPing, "setMaxClickEventsPerDay");
-    sandbox.stub(instance.newtabContentPing, "setMaxClickEventsPerWeek");
-
-    await instance.configureContentPing();
-
-    Assert.ok(scheduleStub.calledOnce, "scheduleSubmission called once");
-    let [metrics] = scheduleStub.firstCall.args;
-    Assert.equal(
-      metrics.experimentName,
-      "",
-      "experimentName should be empty when no enrollment metadata"
-    );
-    Assert.equal(
-      metrics.experimentBranch,
-      "",
-      "experimentBranch should be empty when no enrollment metadata"
-    );
-
-    Services.prefs.clearUserPref(PREF_IS_MERINO_FEED_EXPERIMENT);
-    sandbox.restore();
-  }
-);
-
-add_task(async function test_recordEnabledWidgets_partial() {
-  info(
-    "recordEnabledWidgets should set widgetsEnabledList with only enabled widget names"
-  );
-  Services.fog.testResetFOG();
-
-  let instance = new TelemetryFeed();
-  instance.store = {
-    getState: () => ({
-      Prefs: {
-        values: {
-          "widgets.enabled": true,
-          "widgets.lists.enabled": true,
-          "widgets.system.lists.enabled": true,
-          "widgets.focusTimer.enabled": false,
-          "widgets.system.focusTimer.enabled": true,
-          "widgets.weather.enabled": true,
-          "widgets.system.weather.enabled": true,
-          "widgets.sportsWidget.enabled": false,
-          "widgets.system.sportsWidget.enabled": true,
-        },
-      },
-    }),
-  };
-
-  instance.recordEnabledWidgets();
-
-  Assert.deepEqual(
-    Glean.newtab.widgetsEnabledList.testGetValue(),
-    ["lists", "weather"],
-    "widgetsEnabledList should contain only enabled widget names"
-  );
-});
-
-add_task(async function test_recordEnabledWidgets_excludes_no_history() {
-  info(
-    "recordEnabledWidgets should drop the privacy widget when the profile records no history"
-  );
-  Services.fog.testResetFOG();
-
-  const values = {
-    "widgets.enabled": true,
-    "widgets.privacy.enabled": true,
-    "widgets.system.privacy.enabled": true,
-    "widgets.lists.enabled": true,
-    "widgets.system.lists.enabled": true,
-  };
-
-  let instance = new TelemetryFeed();
-  instance.store = {
-    getState: () => ({ Prefs: { values } }),
-  };
-
-  instance.recordEnabledWidgets();
-  Assert.deepEqual(
-    Glean.newtab.widgetsEnabledList.testGetValue().sort(),
-    ["lists", "privacy"],
-    "privacy is listed while the profile records history"
-  );
-
-  // Turning history off flips enablement without any widget toggle, so the
-  // PREF_CHANGED for the derived value has to re-record the list (Bug 2063207).
-  values.recordsHistory = false;
-  instance.onAction({
-    type: actionTypes.PREF_CHANGED,
-    data: { name: "recordsHistory", value: false },
-  });
-
-  Assert.deepEqual(
-    Glean.newtab.widgetsEnabledList.testGetValue(),
-    ["lists"],
-    "privacy drops out once the profile records no history"
-  );
-});
-
-add_task(async function test_recordEnabledWidgets_trainhop() {
-  info(
-    "recordEnabledWidgets should count a widget enabled via trainhopConfig when the system pref is off"
-  );
-  Services.fog.testResetFOG();
-
-  let instance = new TelemetryFeed();
-  instance.store = {
-    getState: () => ({
-      Prefs: {
-        values: {
-          "widgets.enabled": true,
-          "widgets.lists.enabled": true,
-          "widgets.system.lists.enabled": false,
-          trainhopConfig: { widgets: { listsEnabled: true } },
-        },
-      },
-    }),
-  };
-
-  instance.recordEnabledWidgets();
-
-  Assert.deepEqual(
-    Glean.newtab.widgetsEnabledList.testGetValue(),
-    ["lists"],
-    "widgetsEnabledList should include widgets gated on by trainhopConfig"
-  );
-});
-
-add_task(async function test_recordEnabledWidgets_container_disabled() {
-  info(
-    "recordEnabledWidgets should return an empty list when the widgets container is off"
-  );
-  Services.fog.testResetFOG();
-
-  let instance = new TelemetryFeed();
-  instance.store = {
-    getState: () => ({
-      Prefs: {
-        values: {
-          "widgets.enabled": false,
-          "widgets.lists.enabled": true,
-          "widgets.system.lists.enabled": true,
-        },
-      },
-    }),
-  };
-
-  instance.recordEnabledWidgets();
-
-  Assert.deepEqual(
-    Glean.newtab.widgetsEnabledList.testGetValue(),
-    [],
-    "widgetsEnabledList should be empty when widgets.enabled is false"
-  );
-});
-
-add_task(async function test_recordEnabledWidgets_none_enabled() {
-  info(
-    "recordEnabledWidgets should set an empty list when no widgets are enabled"
-  );
-  Services.fog.testResetFOG();
-
-  let instance = new TelemetryFeed();
-  instance.store = {
-    getState: () => ({
-      Prefs: {
-        values: {
-          "widgets.lists.enabled": false,
-          "widgets.focusTimer.enabled": false,
-          "widgets.weather.enabled": false,
-          "widgets.sportsWidget.enabled": false,
-        },
-      },
-    }),
-  };
-
-  instance.recordEnabledWidgets();
-
-  Assert.deepEqual(
-    Glean.newtab.widgetsEnabledList.testGetValue(),
-    [],
-    "widgetsEnabledList should be empty when no widgets are enabled"
-  );
-});
-
-add_task(async function test_recordPageLayoutVariant_default() {
-  info("recordPageLayoutVariant should report the default layout name");
-  Services.fog.testResetFOG();
-
-  let instance = new TelemetryFeed();
-  instance.store = { getState: () => ({ Prefs: { values: {} } }) };
-
-  instance.recordPageLayoutVariant();
-
-  Assert.equal(
-    Glean.newtab.pageLayoutVariant.testGetValue(),
-    "nova-full-width",
-    "pageLayoutVariant should be the default name rather than an empty string"
-  );
-});
-
-add_task(async function test_recordPageLayoutVariant_pref() {
-  info("recordPageLayoutVariant should report the variant set by pref");
-  Services.fog.testResetFOG();
-
-  let instance = new TelemetryFeed();
-  instance.store = {
-    getState: () => ({
-      Prefs: { values: { "pageLayouts.variant": "side-by-side-content-lead" } },
-    }),
-  };
-
-  instance.recordPageLayoutVariant();
-
-  Assert.equal(
-    Glean.newtab.pageLayoutVariant.testGetValue(),
-    "side-by-side-content-lead",
-    "pageLayoutVariant should be the pref value"
-  );
-});
-
-add_task(async function test_recordPageLayoutVariant_trainhop() {
-  info(
-    "recordPageLayoutVariant should report a variant that only trainhopConfig carries"
-  );
-  Services.fog.testResetFOG();
-
-  let instance = new TelemetryFeed();
-  instance.store = {
-    getState: () => ({
-      Prefs: {
-        values: {
-          "pageLayouts.variant": "nova-full-width",
-          trainhopConfig: {
-            pageLayouts: { variant: "side-by-side-widgets-lead" },
-          },
-        },
-      },
-    }),
-  };
-
-  instance.recordPageLayoutVariant();
-
-  Assert.equal(
-    Glean.newtab.pageLayoutVariant.testGetValue(),
-    "side-by-side-widgets-lead",
-    "pageLayoutVariant should follow trainhopConfig over the pref"
-  );
-});
-
-add_task(async function test_onAction_NEW_TAB_SCROLL_records_scroll_metric() {
-  Services.fog.testResetFOG();
-  let instance = new TelemetryFeed();
-  instance.onAction({ type: actionTypes.NEW_TAB_SCROLL });
-  Assert.equal(
-    Glean.newtab.scroll.testGetValue(),
-    true,
-    "newtab.scroll should be true after NEW_TAB_SCROLL action"
-  );
-});

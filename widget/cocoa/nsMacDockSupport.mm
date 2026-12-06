@@ -21,6 +21,34 @@
 
 NS_IMPL_ISUPPORTS(nsMacDockSupport, nsIMacDockSupport, nsITaskbarProgress)
 
+@interface MOZDockTileView : NSImageView
+@end
+
+@implementation MOZDockTileView
+
+- (instancetype)initWithFrame:(NSRect)aFrame {
+  self = [super initWithFrame:aFrame];
+  if (self) {
+    self.imageScaling = NSImageScaleAxesIndependently;
+    self.image = [NSWorkspace.sharedWorkspace
+        iconForFile:NSBundle.mainBundle.bundlePath];
+  }
+  return self;
+}
+
+- (void)setNeedsDisplay:(BOOL)aNeedsDisplay {
+  [super setNeedsDisplay:aNeedsDisplay];
+  if (aNeedsDisplay && NSApp.dockTile.contentView == self) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (NSApp.dockTile.contentView == self) {
+        [NSApp.dockTile display];
+      }
+    });
+  }
+}
+
+@end
+
 // This view is used in the dock tile when we're downloading a file.
 // It draws a progress bar that looks similar to the native progress bar on
 // 10.12. This style of progress bar is not animated, unlike the pre-10.10
@@ -215,24 +243,15 @@ nsMacDockSupport::SetProgressState(nsTaskbarProgressState aState,
 void nsMacDockSupport::BuildDockTile() {
   if (!mDockTileWrapperView) {
     // Create the following NSView hierarchy:
-    // * mDockTileWrapperView (NSView)
-    //    * imageView (NSImageView) <- has the application icon
+    // * mDockTileWrapperView (MOZDockTileView) <- has the application icon
     //    * mDockBadgeView (NSImageView) <- has the dock badge
     //    * mProgressDockOverlayView (MOZProgressDockOverlayView) <- draws the
     //    progress bar
 
     mDockTileWrapperView =
-        [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 32, 32)];
+        [[MOZDockTileView alloc] initWithFrame:NSMakeRect(0, 0, 32, 32)];
     mDockTileWrapperView.autoresizingMask =
         NSViewWidthSizable | NSViewHeightSizable;
-
-    NSImageView* imageView =
-        [[NSImageView alloc] initWithFrame:[mDockTileWrapperView bounds]];
-    imageView.image = [NSImage imageNamed:@"NSApplicationIcon"];
-    imageView.imageScaling = NSImageScaleAxesIndependently;
-    imageView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [mDockTileWrapperView addSubview:imageView];
-    [imageView release];
 
     mDockBadgeView =
         [[NSImageView alloc] initWithFrame:NSMakeRect(19.5, 19.5, 12, 12)];
@@ -511,9 +530,8 @@ nsresult nsMacDockSupport::EnsureAppIsPinnedToDock(
   NS_OBJC_END_TRY_BLOCK_RETURN(NS_ERROR_FAILURE);
 }
 
-nsresult nsMacDockSupport::LaunchAppBundle(
-    nsIFile* aAppBundle, const nsTArray<nsString>& aArgs,
-    nsIAppBundleLaunchOptions* aLaunchOptions) {
+nsresult nsMacDockSupport::LaunchAppBundle(nsIFile* aAppBundle,
+                                           const nsTArray<nsString>& aArgs) {
   NS_OBJC_BEGIN_TRY_BLOCK_RETURN;
 
   nsString bundlePath;
@@ -532,13 +550,7 @@ nsresult nsMacDockSupport::LaunchAppBundle(
   [config setArguments:arguments];
   [config setCreatesNewApplicationInstance:YES];
   [config setEnvironment:[[NSProcessInfo processInfo] environment]];
-
-  if (aLaunchOptions) {
-    bool val = false;
-    if (NS_SUCCEEDED(aLaunchOptions->GetAddsToRecentItems(&val))) {
-      [config setAddsToRecentItems:val];
-    }
-  }
+  [config setAddsToRecentItems:NO];
 
   [[NSWorkspace sharedWorkspace]
       openApplicationAtURL:[NSURL fileURLWithPath:launchPath]

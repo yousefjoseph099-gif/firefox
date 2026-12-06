@@ -277,35 +277,17 @@ static TimeStamp EnsurePaintIsScheduled(Document& aDoc) {
   return rd->MostRecentRefresh();
 }
 
-void Animation::RemovedNamedTimelineReferenceFromJS(const nsAtom* aName) {
-  if (!AsCSSAnimation()) {
-    MOZ_ASSERT_UNREACHABLE("How?");
-    return;
-  }
-  auto* animationManager = [&]() -> nsAnimationManager* {
-    auto* doc = GetRenderedDocument();
-    if (!doc) {
-      return nullptr;
-    }
-    auto* presContext = doc->GetPresContext();
-    if (!presContext) {
-      return nullptr;
-    }
-    return presContext->AnimationManager();
-  }();
-  if (!animationManager) {
-    return;
-  }
-  animationManager->RemoveNamedTimelineAnimation(aName, AsCSSAnimation());
-}
-
 void Animation::SetTimelineFromJS(AnimationTimeline* aTimeline) {
   PropertiesWillSetFromJS(CSSAnimationProperties::Timeline);
   // Can't refer to timeline by name from JS side.
   const auto prevTimelineName = GetTimelineName();
   SetTimeline(aTimeline, {}, FromJS::Yes);
   if (prevTimelineName.mName) {
-    RemovedNamedTimelineReferenceFromJS(prevTimelineName.mName);
+    // Only CSS animations are tracked by name in nsAnimationManager. Other
+    // animations get the name from the timeline they share with one.
+    if (auto* cssAnimation = AsCSSAnimation()) {
+      cssAnimation->RemovedNamedTimelineReference(prevTimelineName.mName);
+    }
   }
 }
 
@@ -336,6 +318,8 @@ bool Animation::SetTimelineNoUpdate(AnimationTimeline* aTimeline,
     // Timeline still didn't update, so...
     return false;
   }
+
+  AutoMutationBatchForAnimation mb(*this);
 
   // 3. Let previous play state be animation’s play state.
   const AnimationPlayState previousPlayState = PlayState();
@@ -448,7 +432,7 @@ bool Animation::SetTimelineNoUpdate(AnimationTimeline* aTimeline,
           mStartTime.IsNull()) {
         // If we don't have the start time aligned, and no valid (normalized)
         // time.
-        return Some(TimeDuration::FromMilliseconds(0.0));
+        return Some(TimeDuration::Zero());
       }
 
       if (previousProgress.IsNull()) {
@@ -478,9 +462,10 @@ bool Animation::SetTimelineNoUpdate(AnimationTimeline* aTimeline,
   // with the did seek flag set to false, and the synchronously notify flag set
   // to false.
   UpdateTiming(SeekFlag::NoSeek, SyncNotifyFlag::Async);
+  if (IsRelevant()) {
+    MutationObservers::NotifyAnimationChanged(this);
+  }
 
-  // FIXME: Bug 1799071: Check if we need to add
-  // MutationObservers::NotifyAnimationChanged(this) here.
   return true;
 }
 
@@ -495,12 +480,8 @@ void Animation::SetTimelineRangeNoUpdate(AnimationRange&& aRange,
     return;
   }
 
-  // TODO: Bug 2006262. We may have to rewrite this when adding the attribute:
-  // https://drafts.csswg.org/web-animations-2/#dom-animation-rangestart
-  // https://drafts.csswg.org/web-animations-2/#dom-animation-rangeend
-  //
-  // For now, this is not exposed and is set during initialization of the CSS
-  // Animations.
+  AutoMutationBatchForAnimation mb(*this);
+
   const auto overridden = PropertiesOverridenByJS();
   const auto startOverridden =
       aFromJS == FromJS::No &&
@@ -522,6 +503,10 @@ void Animation::SetTimelineRangeNoUpdate(AnimationRange&& aRange,
   if (mEffect) {
     mEffect->UpdateNormalizedTiming();
     MaybeUpdateKeyframeComputedOffsets();
+  }
+
+  if (IsRelevant()) {
+    MutationObservers::NotifyAnimationChanged(this);
   }
 }
 
@@ -664,8 +649,9 @@ Nullable<double> Animation::GetOverallProgress() const {
   return result;
 }
 
-// https://drafts.csswg.org/web-animations/#set-the-playback-rate
+// https://drafts.csswg.org/web-animations-1/#set-the-playback-rate
 void Animation::SetPlaybackRate(double aPlaybackRate) {
+  // 1. Clear any pending playback rate on animation.
   mPendingPlaybackRate.reset();
 
   if (aPlaybackRate == mPlaybackRate) {
@@ -674,10 +660,37 @@ void Animation::SetPlaybackRate(double aPlaybackRate) {
 
   AutoMutationBatchForAnimation mb(*this);
 
-  Nullable<TimeDuration> previousTime = GetCurrentTimeAsDuration();
+  // 2. Let previous time be the value of the current time of animation before
+  // changing the playback rate.
+  const Nullable<TimeDuration> previousTime = GetCurrentTimeAsDuration();
+
+  // 3. Let previous playback rate be the current effective playback rate of
+  // animation.
+  const double previousPlaybackRate = CurrentOrPendingPlaybackRate();
+
+  // 4. Set the playback rate to new playback rate.
   mPlaybackRate = aPlaybackRate;
-  if (!HasFiniteTimeline() && !previousTime.IsNull()) {
+
+  // 5. Perform the steps corresponding to the first matching condition from the
+  //    following, if any:
+  if (mTimeline && mTimeline->IsMonotonicallyIncreasing() &&
+      !previousTime.IsNull()) {
+    // If animation is associated with a monotonically increasing timeline and
+    // the previous time is resolved,
+    // Set the current time of animation to previous time.
     SetCurrentTime(previousTime.Value());
+  } else if (mTimeline && !mTimeline->IsMonotonicallyIncreasing() &&
+             !mStartTime.IsNull() && EffectEnd() != TimeDuration::Forever() &&
+             ((previousPlaybackRate < 0.0 && aPlaybackRate >= 0.0) ||
+              (previousPlaybackRate >= 0.0 && aPlaybackRate < 0.0))) {
+    // If animation is associated with a non-null timeline that is not
+    // monotonically increasing, the start time of animation is resolved,
+    // associated effect end is not infinity, and either:
+    // - the previous playback rate < 0 and the new playback rate ≥ 0, or
+    // - the previous playback rate ≥ 0 and the new playback rate < 0,
+    // Set animation’s start time to the result of evaluating
+    // "associated effect end − start time" for animation.
+    mStartTime.SetValue(TimeDuration(EffectEnd()) - mStartTime.Value());
   }
 
   // In the case where GetCurrentTimeAsDuration() returns the same result before
@@ -949,7 +962,7 @@ void Animation::Play(ErrorResult& aRv, LimitBehavior aLimitBehavior) {
   PostUpdate();
 }
 
-// https://drafts.csswg.org/web-animations/#reverse-an-animation
+// https://drafts.csswg.org/web-animations-1/#reverse-an-animation
 void Animation::Reverse(ErrorResult& aRv) {
   if (!mTimeline) {
     return aRv.ThrowInvalidStateError(
@@ -960,15 +973,17 @@ void Animation::Reverse(ErrorResult& aRv) {
         "Can't reverse an animation associated with an inactive timeline");
   }
 
-  double effectivePlaybackRate = mPendingPlaybackRate.valueOr(mPlaybackRate);
-
-  if (effectivePlaybackRate == 0.0) {
-    return;
-  }
+  const double effectivePlaybackRate = CurrentOrPendingPlaybackRate();
 
   Maybe<double> originalPendingPlaybackRate = mPendingPlaybackRate;
 
-  mPendingPlaybackRate = Some(-effectivePlaybackRate);
+  // We still call Play() even if the playback rate is 0 to make sure we update
+  // the animation synchronously (e.g. start time / hold time).
+  // Also, per spec, we do have to call Play() even if the playback rate is 0.
+  // Note: If playback rate is 0, we have to preserve it, i.e. we don't set the
+  // playback rate to -0.
+  mPendingPlaybackRate =
+      Some(effectivePlaybackRate == 0 ? 0 : -effectivePlaybackRate);
 
   Play(aRv, LimitBehavior::AutoRewind);
 
@@ -1201,6 +1216,12 @@ static void RangeBoundaryToTimelineRangeValue(
   }
   // else: a bare <length-percentage>, so rangeName is left null.
 
+  // If CSS Typed OM is disabled, we are not able to set the CSSNumericValue,
+  // i.e. TimelineRangeOffset.offset below, so return early.
+  if (!StaticPrefs::layout_css_typed_om_enabled()) {
+    return;
+  }
+
   // Serialize the computed offset and re-parse it into a CSSNumericValue so
   // percentages, absolute lengths and calc() (including length/percentage
   // mixes) all round-trip. The text came from the style system, so parsing it
@@ -1394,6 +1415,24 @@ TimeStamp Animation::ElapsedTimeToTimeStamp(
     const StickyTimeDuration& aElapsedTime) const {
   TimeDuration delay =
       mEffect ? mEffect->NormalizedTiming().Delay() : TimeDuration();
+  if (MOZ_UNLIKELY((delay == -TimeDuration::Forever() &&
+                    aElapsedTime == TimeDuration::Forever()) ||
+                   (delay == TimeDuration::Forever() &&
+                    aElapsedTime == -TimeDuration::Forever()))) {
+    // It's possible to have a negative infinite delay, e.g. using an extreme
+    // small value like -1e18s, or use calc() like
+    // `animation-delay: calc(-infinity * 1s)`. Also, it's possible to have a
+    // positive infinite |aElaspedTime| by specifying the infinite iteration
+    // count or the infinite duration. In these cases, we may try to calculate
+    // "inf + -inf", which results in an unexpected behavior, so here we just
+    // return the current timeline time to avoid breaking the sorting of events
+    // (this is the same as the cancel event to make sure we sort cancel first).
+    // Note: The return TimeStamp of this function is used as
+    // AnimationEventInfo::mScheduledEventTimeStamp for event sorting, and we
+    // also use GetTimelineCurrentTimeAsTimeStamp() for some events. It should
+    // be fine to use it as the fallback way.
+    return GetTimelineCurrentTimeAsTimeStamp();
+  }
   return AnimationTimeToTimeStamp(aElapsedTime + delay);
 }
 
@@ -1617,14 +1656,18 @@ int32_t Animation::CompareCompositeOrder(
   // 2. CSS Animations sort next
   {
     auto asCSSAnimationForSorting =
-        [](const Animation& anim) -> const CSSAnimation* {
+        [](const Animation& anim,
+           const Maybe<EventContext>& aContext) -> const CSSAnimation* {
       const CSSAnimation* animation = anim.AsCSSAnimation();
-      return animation && animation->IsTiedToMarkup() ? animation : nullptr;
+      return animation && (aContext || animation->IsTiedToMarkup()) ? animation
+                                                                    : nullptr;
     };
-    auto thisAnimation = asCSSAnimationForSorting(*this);
-    auto otherAnimation = asCSSAnimationForSorting(aOther);
+    const auto* const thisAnimation = asCSSAnimationForSorting(*this, aContext);
+    const auto* const otherAnimation =
+        asCSSAnimationForSorting(aOther, aOtherContext);
     if (thisAnimation && otherAnimation) {
-      return thisAnimation->CompareCompositeOrder(*otherAnimation, aCache);
+      return thisAnimation->CompareCompositeOrder(aContext, *otherAnimation,
+                                                  aOtherContext, aCache);
     }
     if (thisAnimation || otherAnimation) {
       return thisAnimation ? -1 : 1;
@@ -2154,51 +2197,43 @@ void Animation::ResetPendingTasks() {
   }
 }
 
-// https://drafts.csswg.org/web-animations-2/#at-progress-timeline-boundary
-/* static*/ Animation::ProgressTimelinePosition
-Animation::AtProgressTimelineBoundary(
-    const Nullable<TimeDuration>& aTimelineDuration,
-    const Nullable<TimeDuration>& aCurrentTime,
-    const TimeDuration& aEffectStartTime, const double aPlaybackRate) {
-  // Based on changed defined in: https://github.com/w3c/csswg-drafts/pull/6702
-  // 1.  If any of the following conditions are true:
-  //     * the associated animation's timeline is not a progress-based timeline,
-  //     or
-  //     * the associated animation's timeline duration is unresolved or zero,
-  //     or
-  //     * the animation's playback rate is zero
-  //     return false
-  // Note: We can detect a progress-based timeline by relying on the fact that
-  // monotonic timelines (i.e. non-progress-based timelines) have an unresolved
-  // timeline duration.
-  if (aTimelineDuration.IsNull() || aTimelineDuration.Value().IsZero() ||
-      aPlaybackRate == 0.0) {
+// https://drafts.csswg.org/web-animations-2/#at-timeline-boundary
+/* static*/ Animation::ProgressTimelinePosition Animation::AtTimelineBoundary(
+    const Nullable<TimeDuration>& aTimelineTime,
+    const TimeDuration& aMinimumTimelineTime,
+    const TimeDuration& aMaximumTimelineTime) {
+  const auto timelineTime =
+      aTimelineTime.IsNull() ? TimeDuration{} : aTimelineTime.Value();
+  if (AnimationUtils::IsWithinAnimationTimeTolerance(timelineTime,
+                                                     aMinimumTimelineTime) ||
+      AnimationUtils::IsWithinAnimationTimeTolerance(timelineTime,
+                                                     aMaximumTimelineTime)) {
+    return ProgressTimelinePosition::Boundary;
+  }
+
+  return ProgressTimelinePosition::NotBoundary;
+}
+
+Animation::ProgressTimelinePosition Animation::AtTimelineBoundary() const {
+  if (!mTimeline || !mTimeline->IsScrollTimeline() ||
+      mTimeline->IsUnresolvedTimeline()) {
+    // Null or unresolved timelines have no start and end time to speak of.
+    // Document timelines technically have range of [-Infinity, Infinity],
+    // making them effectively never be at boundaries.
+    // https://drafts.csswg.org/web-animations-2/#minimum-timeline-time
+    // https://drafts.csswg.org/web-animations-2/#maximum-timeline-time
     return ProgressTimelinePosition::NotBoundary;
   }
 
-  // 2.  Let effective start time be the animation's start time if resolved, or
-  // zero otherwise.
-  const TimeDuration& effectiveStartTime = aEffectStartTime;
+  const auto timelineRange =
+      mTimeline->AsScrollTimeline()->IntervalForAttachmentRange(mTimelineRange);
 
-  // 3.  Let effective timeline time be (animation's current time / animation's
-  // playback rate) + effective start time.
-  // Note: we use zero if the current time is unresolved. See the spec issue:
-  // https://github.com/w3c/csswg-drafts/issues/7458
-  const TimeDuration effectiveTimelineTime =
-      (aCurrentTime.IsNull()
-           ? TimeDuration()
-           : aCurrentTime.Value().MultDouble(1.0 / aPlaybackRate)) +
-      effectiveStartTime;
-
-  // 4.  Let effective timeline progress be (effective timeline time / timeline
-  // duration)
-  // 5.  If effective timeline progress is 0 or 1, return true,
-  // We avoid the division here but it is effectively the same as 4 & 5 above.
-  return effectiveTimelineTime.IsZero() ||
-                 (AnimationUtils::IsWithinAnimationTimeTolerance(
-                     effectiveTimelineTime, aTimelineDuration.Value()))
-             ? ProgressTimelinePosition::Boundary
-             : ProgressTimelinePosition::NotBoundary;
+  return AtTimelineBoundary(
+      mTimeline->GetCurrentTimeAsDuration(),
+      TimeDuration::FromMilliseconds(timelineRange.first *
+                                     PROGRESS_TIMELINE_DURATION_MILLISEC),
+      TimeDuration::FromMilliseconds(timelineRange.second *
+                                     PROGRESS_TIMELINE_DURATION_MILLISEC));
 }
 
 void Animation::UpdateNormalizedTimingForTimelineDataChange() {

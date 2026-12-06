@@ -388,7 +388,7 @@ nsresult BasePrincipal::WriteJSONProperties(JSONWriter& aWriter) {
   return NS_OK;
 }
 
-nsresult BasePrincipal::WriteJSONInnerProperties(JSONWriter& aWriter) {
+nsresult BasePrincipal::WriteJSONInnerProperties(JSONWriter& /*aWriter*/) {
   return NS_OK;
 }
 
@@ -733,6 +733,25 @@ BasePrincipal::IsSameOrigin(nsIURI* aURI, bool* aRes) {
     return NS_OK;
   }
   *aRes = nsScriptSecurityManager::SecurityCompareURIs(prinURI, aURI);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+BasePrincipal::IsSameSite(nsIURI* aURI, bool* aRes) {
+  *aRes = false;
+  if (!aURI || !IsContentPrincipal()) {
+    return NS_OK;
+  }
+  RefPtr<BasePrincipal> other =
+      CreateContentPrincipal(aURI, OriginAttributesRef());
+  nsAutoCString site;
+  nsAutoCString otherSite;
+  if (!other || !other->IsContentPrincipal() ||
+      NS_FAILED(GetSiteOriginNoSuffix(site)) ||
+      NS_FAILED(other->GetSiteOriginNoSuffix(otherSite))) {
+    return NS_OK;
+  }
+  *aRes = site == otherSite;
   return NS_OK;
 }
 
@@ -1143,6 +1162,30 @@ BasePrincipal::GetIsLoopbackHost(bool* aRes) {
 }
 
 NS_IMETHODIMP
+BasePrincipal::GetIsSecureContextAllowlistedHost(bool* aRes) {
+  AssertIsOnMainThread();
+  *aRes = false;
+
+  // The allowlist only applies to network schemes, matching
+  // nsMixedContentBlocker::IsPotentiallyTrustworthyOrigin. An https principal
+  // is trustworthy on its own merits and must not be treated as allowlisted.
+  nsAutoCString scheme;
+  if (NS_FAILED(GetScheme(scheme)) ||
+      (!scheme.EqualsLiteral("http") && !scheme.EqualsLiteral("ws"))) {
+    return NS_OK;
+  }
+
+  nsAutoCString host;
+  // Swallow potential failure as this method is infallible.
+  if (NS_FAILED(GetHost(host))) {
+    return NS_OK;
+  }
+
+  *aRes = nsMixedContentBlocker::IsPotentiallyTrustworthyAllowlistedHost(host);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
 BasePrincipal::GetAboutModuleFlags(uint32_t* flags) {
   AssertIsOnMainThread();
   *flags = 0;
@@ -1397,7 +1440,9 @@ bool BasePrincipal::AddonAllowsLoad(nsIURI* aURI,
     return As<ExpandedPrincipal>()->AddonAllowsLoad(aURI, aExplicit);
   }
   if (auto policy = AddonPolicyCore()) {
-    return policy->CanAccessURI(aURI, aExplicit);
+    return policy->CanAccessURI(
+        aURI, extensions::ACCESS_OWN_EXTENSION |
+                  (aExplicit ? extensions::ACCESS_REQUIRE_EXPLICIT_DOMAIN : 0));
   }
   return false;
 }
@@ -1607,7 +1652,7 @@ NS_INTERFACE_MAP_BEGIN(BasePrincipal::Deserializer)
 NS_INTERFACE_MAP_END
 
 NS_IMETHODIMP
-BasePrincipal::Deserializer::Write(nsIObjectOutputStream* aStream) {
+BasePrincipal::Deserializer::Write(nsIObjectOutputStream* /*aStream*/) {
   // Read is used still for legacy principals
   MOZ_RELEASE_ASSERT(false, "Old style serialization is removed");
   return NS_OK;

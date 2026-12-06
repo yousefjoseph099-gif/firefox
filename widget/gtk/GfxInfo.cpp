@@ -22,6 +22,7 @@
 #include "mozilla/SSE.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/StaticPrefs_gfx.h"
+#include "mozilla/StaticPrefs_layers.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/XREAppData.h"
 #include "mozilla/gfx/Logging.h"
@@ -38,6 +39,7 @@
 #include "prenv.h"
 
 #ifdef MOZ_WAYLAND
+#  include "DMABufFormats.h"
 #  include "nsWaylandDisplay.h"
 #endif
 
@@ -1145,13 +1147,14 @@ const nsTArray<RefPtr<GfxDriverInfo>>& GfxInfo::GetGfxDriverInfo() {
     ////////////////////////////////////
     // FEATURE_MESA_THREADING
 
-    // Bug 1852794 - Disable old nouveau drivers.
+    // Bug 1852794 - Disable old nouveau drivers (<= 23.2.1.0).
+    // Bug 2055560 - Disable on all nouveau drivers (== 25.2.8.0).
     APPEND_TO_DRIVER_BLOCKLIST_EXT(
         OperatingSystem::Linux, ScreenSizeStatus::All, BatteryStatus::All,
         WindowProtocol::All, DriverVendor::MesaNouveau, DeviceFamily::All,
         nsIGfxInfo::FEATURE_MESA_THREADING, nsIGfxInfo::FEATURE_BLOCKED_DEVICE,
-        DRIVER_LESS_THAN_OR_EQUAL, V(23, 2, 1, 0),
-        "FEATURE_FAILURE_MESA_THREADING_OLD_NOUVEAU", "Mesa 23.2.1.0");
+        DRIVER_COMPARISON_IGNORED, V(0, 0, 0, 0),
+        "FEATURE_FAILURE_MESA_THREADING_BUG_2055560", "");
 
     ////////////////////////////////////
     // FEATURE_WEBGL_USE_HARDWARE
@@ -1274,6 +1277,17 @@ const nsTArray<RefPtr<GfxDriverInfo>>& GfxInfo::GetGfxDriverInfo() {
         "");
 #endif
 
+    // Bug 2076178: Mutter imports NV12/P010 chroma as GR88/GR1616, which
+    // NVIDIA EGL rejects. Use WebRender's RGB fallback until this is fixed.
+    // Lift this block for fixed Mutter versions once they can be identified.
+    APPEND_TO_DRIVER_BLOCKLIST_EXT(
+        OperatingSystem::Linux, ScreenSizeStatus::All, BatteryStatus::All,
+        WindowProtocol::Wayland, DriverVendor::NonMesaAll,
+        DeviceFamily::NvidiaAll,
+        nsIGfxInfo::FEATURE_DMABUF_YUV_DIRECT_COMPOSITION,
+        nsIGfxInfo::FEATURE_BLOCKED_DEVICE, DRIVER_COMPARISON_IGNORED,
+        V(0, 0, 0, 0), "FEATURE_FAILURE_BUG_2076178", "");
+
     ////////////////////////////////////
     // FEATURE_HARDWARE_VIDEO_DECODING
     APPEND_TO_DRIVER_BLOCKLIST_EXT(
@@ -1350,32 +1364,23 @@ const nsTArray<RefPtr<GfxDriverInfo>>& GfxInfo::GetGfxDriverInfo() {
         V(0, 0, 0, 0), "FEATURE_VIDEO_DECODING_VULKAN_DISABLED", "");
 
     ////////////////////////////////////
-    // FEATURE_VIDEO_HDR & FEATURE_WEBRENDER_COMPOSITOR
-
-    // Disable when Wayland compositor support is missing or it's disabled by
-    // pref, mirror gfxPlatform::UseHDR() logic.
-    // We do that because:
-    // 1) we need to enable HDR early to use WEBRENDER_COMPOSITOR
-    // 2) advertise HDR/WEBRENDER_COMPOSITOR at about:support
-    bool hdrEnabled = false;
-#ifdef MOZ_WAYLAND
-    hdrEnabled = GdkIsWaylandDisplay() &&
-                 ((WaylandDisplayGet()->IsHDREnabled() &&
-                   WaylandDisplayGet()->GetFractionalScaleManager() &&
-                   StaticPrefs::gfx_color_management_hdr()) ||
-                  StaticPrefs::gfx_color_management_hdr_force_enabled());
-#endif
-    if (!hdrEnabled) {
+    // FEATURE_VIDEO_HDR
+    if (!StaticPrefs::gfx_color_management_hdr()) {
       APPEND_TO_DRIVER_BLOCKLIST(OperatingSystem::Linux, DeviceFamily::All,
                                  nsIGfxInfo::FEATURE_VIDEO_HDR,
                                  nsIGfxInfo::FEATURE_BLOCKED_DEVICE,
                                  DRIVER_COMPARISON_IGNORED, V(0, 0, 0, 0),
                                  "FEATURE_VIDEO_HDR_DISABLED", "");
-      APPEND_TO_DRIVER_BLOCKLIST(
-          OperatingSystem::Linux, DeviceFamily::All,
-          nsIGfxInfo::FEATURE_WEBRENDER_COMPOSITOR,
-          nsIGfxInfo::FEATURE_BLOCKED_DEVICE, DRIVER_COMPARISON_IGNORED,
-          V(0, 0, 0, 0), "FEATURE_FAILURE_WEBRENDER_COMPOSITOR_DISABLED", "");
+    }
+
+    ////////////////////////////////////
+    // FEATURE_GPU_PROCESS
+    if (!StaticPrefs::layers_gpu_process_enabled_AtStartup()) {
+      APPEND_TO_DRIVER_BLOCKLIST(OperatingSystem::Linux, DeviceFamily::All,
+                                 nsIGfxInfo::FEATURE_GPU_PROCESS,
+                                 nsIGfxInfo::FEATURE_BLOCKED_DEVICE,
+                                 DRIVER_COMPARISON_IGNORED, V(0, 0, 0, 0),
+                                 "FEATURE_GPU_PROCESS_DISABLED", "");
     }
 
     ////////////////////////////////////
@@ -1401,8 +1406,8 @@ const nsTArray<RefPtr<GfxDriverInfo>>& GfxInfo::GetGfxDriverInfo() {
         OperatingSystem::Linux, ScreenSizeStatus::All, BatteryStatus::All,
         WindowProtocol::All, DriverVendor::MesaAll, DeviceFamily::All,
         nsIGfxInfo::FEATURE_WEBGPU, nsIGfxInfo::FEATURE_BLOCKED_DRIVER_VERSION,
-        DRIVER_LESS_THAN, V(25, 0, 4, 0),
-        "FEATURE_FAILURE_WEBGPU_MESA_BUG_1979007", "Mesa 25.0.4");
+        DRIVER_LESS_THAN, V(26, 0, 1, 0), "FEATURE_FAILURE_WEBGPU_OLD_MESA",
+        "Mesa 26.0.1");
 
     ////////////////////////////////////
 
@@ -1655,11 +1660,6 @@ GfxInfo::GetDWriteVersion(nsAString& aDwriteVersion) {
 
 NS_IMETHODIMP GfxInfo::GetHasBattery(bool* aHasBattery) {
   return NS_ERROR_NOT_IMPLEMENTED;
-}
-
-NS_IMETHODIMP
-GfxInfo::GetEmbeddedInFirefoxReality(bool* aEmbeddedInFirefoxReality) {
-  return NS_ERROR_FAILURE;
 }
 
 NS_IMETHODIMP

@@ -8,7 +8,7 @@ const { AppConstants } = ChromeUtils.importESModule(
   "resource://gre/modules/AppConstants.sys.mjs"
 );
 const { ctypes } = ChromeUtils.importESModule(
-  "resource://gre/modules/ctypes.sys.mjs"
+  "moz-src:///toolkit/components/ctypes/ctypes.sys.mjs"
 );
 const { FileUtils } = ChromeUtils.importESModule(
   "resource://gre/modules/FileUtils.sys.mjs"
@@ -27,7 +27,7 @@ const { XPCOMUtils } = ChromeUtils.importESModule(
 );
 
 const { X509 } = ChromeUtils.importESModule(
-  "resource://gre/modules/psm/X509.sys.mjs"
+  "moz-src:///security/manager/ssl/X509.sys.mjs"
 );
 
 const gIsDebugBuild = Cc["@mozilla.org/xpcom/debug;1"].getService(
@@ -64,6 +64,7 @@ const SEC_ERROR_EXPIRED_ISSUER_CERTIFICATE = SEC_ERROR_BASE + 30;
 const SEC_ERROR_CA_CERT_INVALID = SEC_ERROR_BASE + 36;
 const SEC_ERROR_UNKNOWN_CRITICAL_EXTENSION = SEC_ERROR_BASE + 41;
 const SEC_ERROR_PKCS7_BAD_SIGNATURE = SEC_ERROR_BASE + 47;
+const SEC_ERROR_UNSUPPORTED_KEYALG = SEC_ERROR_BASE + 48;
 const SEC_ERROR_INADEQUATE_KEY_USAGE = SEC_ERROR_BASE + 90;
 const SEC_ERROR_INADEQUATE_CERT_TYPE = SEC_ERROR_BASE + 91;
 const SEC_ERROR_CERT_NOT_IN_NAME_SPACE = SEC_ERROR_BASE + 112;
@@ -103,6 +104,8 @@ const MOZILLA_PKIX_ERROR_NOT_YET_VALID_CERTIFICATE =
   MOZILLA_PKIX_ERROR_BASE + 5;
 const MOZILLA_PKIX_ERROR_NOT_YET_VALID_ISSUER_CERTIFICATE =
   MOZILLA_PKIX_ERROR_BASE + 6;
+const MOZILLA_PKIX_ERROR_SIGNATURE_ALGORITHM_MISMATCH =
+  MOZILLA_PKIX_ERROR_BASE + 7;
 const MOZILLA_PKIX_ERROR_OCSP_RESPONSE_FOR_CERT_MISSING =
   MOZILLA_PKIX_ERROR_BASE + 8;
 const MOZILLA_PKIX_ERROR_REQUIRED_TLS_FEATURE_MISSING =
@@ -607,8 +610,6 @@ async function asyncConnectTo(
   /* optional */ aOriginAttributes = undefined,
   /* optional */ aEchConfig = undefined
 ) {
-  const REMOTE_PORT = 8443;
-
   function Connection(host) {
     this.host = host;
     this.thread = Services.tm.currentThread;
@@ -619,7 +620,7 @@ async function asyncConnectTo(
     this.transport = sts.createTransport(
       ["ssl"],
       host,
-      REMOTE_PORT,
+      gTLSServerPort,
       null,
       null
     );
@@ -741,6 +742,22 @@ function _getBinaryUtil(binaryUtilName) {
   return utilBin;
 }
 
+// The test servers and GenerateOCSPResponse create an NSS database in the
+// certificate directory they are given, so give them a per-test copy.
+function getCertDirCopy(certsPath) {
+  let certDir = do_get_file(certsPath);
+  let copy = do_get_tempdir();
+  copy.append(certDir.leafName);
+  // The server, GenerateOCSPResponse and certutil calls of a test share a copy.
+  if (!copy.exists()) {
+    certDir.copyTo(copy.parent, null);
+  }
+  return copy;
+}
+
+// The port of the server started by asyncStartTLSTestServer.
+var gTLSServerPort;
+
 async function asyncStartTLSTestServer(
   serverBinName,
   certsPath,
@@ -754,21 +771,21 @@ async function asyncStartTLSTestServer(
     addCertFromFile(certdb, `${certsPath}/test-ca.pem`, "CTu,u,u");
   }
 
-  const CALLBACK_PORT = 8444;
-
   let greBinDir = Services.dirsvc.get("GreBinD", Ci.nsIFile);
   Services.env.set("DYLD_LIBRARY_PATH", greBinDir.path);
   // TODO(bug 1107794): Android libraries are in /data/local/xpcb, but "GreBinD"
   // does not return this path on Android, so hard code it here.
   Services.env.set("LD_LIBRARY_PATH", greBinDir.path + ":/data/local/xpcb");
   Services.env.set("MOZ_TLS_SERVER_DEBUG_LEVEL", "3");
-  Services.env.set("MOZ_TLS_SERVER_CALLBACK_PORT", CALLBACK_PORT);
 
   let httpServer = new HttpServer();
   let serverReady = new Promise(resolve => {
     httpServer.registerPathHandler(
       "/",
       function handleServerCallback(aRequest, aResponse) {
+        gTLSServerPort = parseInt(
+          new URLSearchParams(aRequest.queryString).get("port")
+        );
         aResponse.setStatusLine(aRequest.httpVersion, 200, "OK");
         aResponse.setHeader("Content-Type", "text/plain");
         let responseBody = "OK!";
@@ -778,15 +795,17 @@ async function asyncStartTLSTestServer(
         });
       }
     );
-    httpServer.start(CALLBACK_PORT);
+    httpServer.start(-1);
   });
+  Services.env.set(
+    "MOZ_TLS_SERVER_CALLBACK_PORT",
+    httpServer.identity.primaryPort
+  );
 
   let serverBin = _getBinaryUtil(serverBinName);
   let process = Cc["@mozilla.org/process/util;1"].createInstance(Ci.nsIProcess);
   process.init(serverBin);
-  let certDir = Services.dirsvc.get("CurWorkD", Ci.nsIFile);
-  certDir.append(`${certsPath}`);
-  Assert.ok(certDir.exists(), `certificate folder (${certsPath}) should exist`);
+  let certDir = getCertDirCopy(certsPath);
   // Using "sql:" causes the SQL DB to be used so we can run tests on Android.
   process.run(false, ["sql:" + certDir.path, Services.appinfo.processID], 2);
 
@@ -804,14 +823,16 @@ async function asyncStartTLSTestServer(
 function generateOCSPResponses(ocspRespArray, nssDBlocation) {
   let utilBinName = "GenerateOCSPResponse";
   let ocspGenBin = _getBinaryUtil(utilBinName);
+  let nssDBDir = getCertDirCopy(nssDBlocation);
   let retArray = [];
 
   for (let i = 0; i < ocspRespArray.length; i++) {
     let argArray = [];
-    let ocspFilepre = do_get_file(i.toString() + ".ocsp", true);
-    let filename = ocspFilepre.path;
+    let ocspFile = do_get_tempdir();
+    ocspFile.append(i.toString() + ".ocsp");
+    let filename = ocspFile.path;
     // Using "sql:" causes the SQL DB to be used so we can run tests on Android.
-    argArray.push("sql:" + nssDBlocation);
+    argArray.push("sql:" + nssDBDir.path);
     argArray.push(ocspRespArray[i][0]); // ocsRespType;
     argArray.push(ocspRespArray[i][1]); // nick;
     argArray.push(ocspRespArray[i][2]); // extranickname
@@ -825,32 +846,85 @@ function generateOCSPResponses(ocspRespArray, nssDBlocation) {
     process.init(ocspGenBin);
     process.run(true, argArray, argArray.length);
     Assert.equal(0, process.exitValue, "Process exit value should be 0");
-    let ocspFile = do_get_file(i.toString() + ".ocsp", false);
     retArray.push(readFile(ocspFile));
     ocspFile.remove(false);
   }
   return retArray;
 }
 
-// Starts and returns an http responder that will cause a test failure if it is
-// queried. The server identities are given by a non-empty array
+// The test certificates' AIA names port 8888 (http://localhost:8888/,
+// http://www.example.com:8888/). The servers answering there listen on a port
+// the OS picks, so that tests using them can run in parallel, and a proxy
+// filter sends the requests for port 8888 to the port of the one started last.
+const OCSP_PORT = 8888;
+let gOCSPPortFilter = null;
+
+// Sends the http requests for port 8888 to the given local port.
+function routeOCSPPortTo(port) {
+  let pps = Cc["@mozilla.org/network/protocol-proxy-service;1"].getService(
+    Ci.nsIProtocolProxyService
+  );
+  if (!gOCSPPortFilter) {
+    gOCSPPortFilter = {
+      proxyInfo: null,
+      applyFilter(uri, defaultProxyInfo, callback) {
+        callback.onProxyFilterResult(
+          uri.schemeIs("http") && uri.port == OCSP_PORT
+            ? this.proxyInfo
+            : defaultProxyInfo
+        );
+      },
+    };
+    pps.registerFilter(gOCSPPortFilter, 0);
+    // Without this, the proxy service never proxies requests to localhost.
+    Services.prefs.setBoolPref("network.proxy.allow_hijacking_localhost", true);
+    registerCleanupFunction(() => {
+      pps.unregisterFilter(gOCSPPortFilter);
+      Services.prefs.clearUserPref("network.proxy.allow_hijacking_localhost");
+    });
+  }
+  gOCSPPortFilter.proxyInfo = pps.newProxyInfo(
+    "http",
+    "127.0.0.1",
+    port,
+    "",
+    "",
+    0,
+    4096,
+    null
+  );
+}
+
+// Starts httpServer on a port the OS picks, for the given hosts. The server
+// doesn't listen on port 8888, but behaves (from the point of view of xpcshell)
+// as if it's listening on port 8888: its identity names that port, and the
+// proxy filter of routeOCSPPortTo sends the requests for it to the server.
+function startHttpServerOnOCSPPort(httpServer, hosts = ["localhost"]) {
+  httpServer.start(-1);
+  routeOCSPPortTo(httpServer.identity.primaryPort);
+  httpServer.identity.setPrimary("http", hosts[0], OCSP_PORT);
+  for (let host of [...hosts.slice(1), "localhost", "127.0.0.1"]) {
+    httpServer.identity.add("http", host, OCSP_PORT);
+  }
+}
+
+// Starts and returns an http responder that behaves (from the point of view of
+// xpcshell) as if it's listening on port 8888, and will cause a test failure if
+// it is queried. The server identities are given by a non-empty array
 // serverIdentities.
-function getFailingHttpServer(serverPort, serverIdentities) {
+function getFailingHttpServer(serverIdentities) {
   let httpServer = new HttpServer();
   httpServer.registerPrefixHandler("/", function () {
     Assert.ok(false, "HTTP responder should not have been queried");
   });
-  httpServer.identity.setPrimary("http", serverIdentities.shift(), serverPort);
-  serverIdentities.forEach(function (identity) {
-    httpServer.identity.add("http", identity, serverPort);
-  });
-  httpServer.start(serverPort);
+  startHttpServerOnOCSPPort(httpServer, serverIdentities);
   return httpServer;
 }
 
-// Starts an http OCSP responder that serves good OCSP responses and
-// returns an object with a method stop that should be called to stop
-// the http server.
+// Starts an http OCSP responder that behaves (from the point of view of
+// xpcshell) as if it's listening on port 8888, serves good OCSP responses and
+// returns an object with a method stop that should be called to stop the http
+// server.
 // NB: Because generating OCSP responses inside the HTTP request
 // handler can cause timeouts, the expected responses are pre-generated
 // all at once before starting the server. This means that their producedAt
@@ -858,7 +932,6 @@ function getFailingHttpServer(serverPort, serverIdentities) {
 // perhaps calling startOCSPResponder twice (at different times) will be
 // necessary.
 //
-// serverPort is the port of the http OCSP responder
 // identity is the http hostname that will answer the OCSP requests
 // nssDBLocation is the location of the NSS database from where the OCSP
 //   responses will be generated (assumes appropiate keys are present)
@@ -872,7 +945,6 @@ function getFailingHttpServer(serverPort, serverIdentities) {
 // responseHeaderPairs is an optional array of HTTP header (name, value) pairs
 //   to set in each response.
 function startOCSPResponder(
-  serverPort,
   identity,
   nssDBLocation,
   expectedCertNames,
@@ -937,8 +1009,7 @@ function startOCSPResponder(
       aResponse.write(ocspResponses.shift());
     }
   );
-  httpServer.identity.setPrimary("http", identity, serverPort);
-  httpServer.start(serverPort);
+  startHttpServerOnOCSPPort(httpServer, [identity]);
   return {
     stop(callback) {
       // make sure we consumed each expected response
@@ -990,7 +1061,13 @@ function add_cert_override(aHost, aSecurityInfo) {
   let certOverrideService = Cc[
     "@mozilla.org/security/certoverride;1"
   ].getService(Ci.nsICertOverrideService);
-  certOverrideService.rememberValidityOverride(aHost, 8443, {}, cert, true);
+  certOverrideService.rememberValidityOverride(
+    aHost,
+    gTLSServerPort,
+    {},
+    cert,
+    true
+  );
 }
 
 // Given a host and an expected error code, tests that an initial connection to
@@ -1012,6 +1089,23 @@ function add_cert_override_test(aHost, aExpectedError) {
   });
 }
 
+// The asynchronous version of `add_cert_override_test`. Preferred for new
+// code or for substantial changes to existing tests.
+async function certOverrideTest(aHost, aExpectedError) {
+  await asyncConnectTo(
+    aHost,
+    aExpectedError,
+    add_cert_override.bind(this, aHost)
+  );
+  await asyncConnectTo(aHost, PRErrorCodeSuccess, aSecurityInfo => {
+    Assert.ok(
+      aSecurityInfo.securityState &
+        Ci.nsIWebProgressListener.STATE_CERT_USER_OVERRIDDEN,
+      "Cert override flag should be set on the security state"
+    );
+  });
+}
+
 // Helper function for add_prevented_cert_override_test. This is much like
 // add_cert_override except it may not be the case that the connection has an
 // SecInfo set on it. In this case, the error was not overridable anyway, so
@@ -1022,7 +1116,13 @@ function attempt_adding_cert_override(aHost, aSecurityInfo) {
     let certOverrideService = Cc[
       "@mozilla.org/security/certoverride;1"
     ].getService(Ci.nsICertOverrideService);
-    certOverrideService.rememberValidityOverride(aHost, 8443, {}, cert, true);
+    certOverrideService.rememberValidityOverride(
+      aHost,
+      gTLSServerPort,
+      {},
+      cert,
+      true
+    );
   }
 }
 
@@ -1040,6 +1140,17 @@ function add_prevented_cert_override_test(aHost, aExpectedError) {
     attempt_adding_cert_override.bind(this, aHost)
   );
   add_connection_test(aHost, aExpectedError);
+}
+
+// The asynchronous version of `add_prevented_cert_override_test`. Preferred
+// for new code or for substantial changes to existing tests.
+async function preventedCertOverrideTest(aHost, aExpectedError) {
+  await asyncConnectTo(
+    aHost,
+    aExpectedError,
+    attempt_adding_cert_override.bind(this, aHost)
+  );
+  await asyncConnectTo(aHost, aExpectedError);
 }
 
 // Helper for asyncTestCertificateUsages.
@@ -1342,7 +1453,7 @@ const CT_MODE_DISABLE = 0;
 const CT_MODE_COLLECT_TELEMETRY = 1;
 const CT_MODE_ENFORCE = 2;
 
-// Helper function for add_ct_test. Returns a function that checks that the
+// Helper function for ctTest. Returns a function that checks that the
 // nsITransportSecurityInfo of the connection has the expected CT and resumed
 // statuses.
 function expectCT(expectedCTValue, expectedResumed) {
@@ -1360,27 +1471,25 @@ function expectCT(expectedCTValue, expectedResumed) {
   };
 }
 
-// Helper function to add a certificate transparency test. The connection is
+// Helper function to run a certificate transparency test. The connection is
 // expected to succeed with the given CT status (see nsITransportSecurityInfo).
 // Additionally, if an additional connection is made, it is expected that TLS
 // resumption is used and that the CT status is the same with the resumed
 // connection.
-function add_ct_test(host, expectedCTValue, expectConnectionSuccess) {
-  add_connection_test(
+async function ctTest(host, expectedCTValue, expectConnectionSuccess) {
+  await asyncConnectTo(
     host,
     expectConnectionSuccess
       ? PRErrorCodeSuccess
       : MOZILLA_PKIX_ERROR_INSUFFICIENT_CERTIFICATE_TRANSPARENCY,
-    null,
     expectCT(expectedCTValue, false)
   );
   // Test that session resumption results in the same expected CT status for
   // successful connections.
   if (expectConnectionSuccess) {
-    add_connection_test(
+    await asyncConnectTo(
       host,
       PRErrorCodeSuccess,
-      null,
       expectCT(expectedCTValue, true)
     );
   }
@@ -1467,4 +1576,24 @@ function installWindowWatcherForProtectedAuth(prompt) {
   });
 
   return windowWatcher;
+}
+
+async function commonFindCertBy(propertyName, value) {
+  let certDB = Cc["@mozilla.org/security/x509certdb;1"].getService(
+    Ci.nsIX509CertDB
+  );
+  for (let cert of await certDB.getCerts()) {
+    if (cert[propertyName] == value) {
+      return cert;
+    }
+  }
+  return null;
+}
+
+async function findCertByCommonName(commonName) {
+  return commonFindCertBy("commonName", commonName);
+}
+
+async function findCertByEmailAddress(emailAddress) {
+  return commonFindCertBy("emailAddress", emailAddress);
 }

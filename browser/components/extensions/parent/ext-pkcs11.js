@@ -6,7 +6,7 @@
 
 ChromeUtils.defineESModuleGetters(this, {
   NativeManifests: "resource://gre/modules/NativeManifests.sys.mjs",
-  ctypes: "resource://gre/modules/ctypes.sys.mjs",
+  ctypes: "moz-src:///toolkit/components/ctypes/ctypes.sys.mjs",
 });
 
 XPCOMUtils.defineLazyServiceGetter(
@@ -66,8 +66,7 @@ this.pkcs11 = class extends ExtensionAPI {
         }
         if (
           manifestLib !== ctypes.libraryName("nssckbi") &&
-          manifestLib !== ctypes.libraryName("osclientcerts") &&
-          manifestLib !== ctypes.libraryName("ipcclientcerts")
+          manifestLib !== ctypes.libraryName("osclientcerts")
         ) {
           return hostInfo.manifest;
         }

@@ -17,10 +17,7 @@
 #include "mozilla/gfx/gfxVars.h"
 #include "nsGtkUtils.h"
 #include "nsWindow.h"
-#ifdef MOZ_LOGGING
-#  include "EncoderConfig.h"
-#endif
-
+#include "nsWindowWayland.h"
 #undef LOG
 #ifdef MOZ_LOGGING
 #  include "Units.h"
@@ -438,7 +435,7 @@ bool WaylandSurface::MapLocked(const WaylandSurfaceLock& aProofOfLock,
     mParentSurface = aParentWLSurface;
   } else {
     MOZ_DIAGNOSTIC_ASSERT(!mParentSurface, "Already mapped?");
-    mParent = aParentWaylandSurfaceLock->GetWaylandSurface();
+    mParent = aParentWaylandSurfaceLock->GetSurface();
     LOGWAYLAND(" parent WaylandSurface [%p]", mParent.get());
     MOZ_DIAGNOSTIC_ASSERT(mParent->IsMapped(), "Parent surface is not mapped?");
     mParentSurface = mParent->mSurface.get();
@@ -638,13 +635,13 @@ void WaylandSurface::CommitLocked(const WaylandSurfaceLock& aProofOfLock,
   Commit((WaylandSurfaceLock*)&aProofOfLock, aForceCommit, aForceDisplayFlush);
 }
 
-void WaylandSurface::MoveLocked(const WaylandSurfaceLock& aProofOfLock,
+bool WaylandSurface::MoveLocked(const WaylandSurfaceLock& aProofOfLock,
                                 DesktopIntPoint aPosition) {
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
   MOZ_DIAGNOSTIC_ASSERT(mIsMapped);
 
   if (mSubsurfacePosition == aPosition) {
-    return;
+    return false;
   }
 
   MOZ_DIAGNOSTIC_ASSERT(mSubsurface);
@@ -653,6 +650,7 @@ void WaylandSurface::MoveLocked(const WaylandSurfaceLock& aProofOfLock,
   mSubsurfacePosition = aPosition;
   wl_subsurface_set_position(mSubsurface.get(), aPosition.x, aPosition.y);
   mSurfaceNeedsCommit = true;
+  return true;
 }
 
 // Route input to parent wl_surface owned by Gtk+ so we get input
@@ -1003,7 +1001,7 @@ void WaylandSurface::SetCeiledScaleLocked(
   if (mScaleType == ScaleType::Ceiled) {
     mScreenScale = aScreenCeiledScale;
     LOGWAYLAND("WaylandSurface::SetCeiledScaleLocked() scale %f",
-               (double)mScreenScale);
+               mScreenScale.load());
   }
 }
 
@@ -1075,11 +1073,11 @@ void WaylandSurface::SetViewPortSourceRectLocked(
     mViewportSourceRect = DesktopRect(-1, -1, -1, -1);
   }
 
-  wp_viewport_set_source(mViewport.get(),
-                         wl_fixed_from_double(mViewportSourceRect.x),
-                         wl_fixed_from_double(mViewportSourceRect.y),
-                         wl_fixed_from_double(mViewportSourceRect.width),
-                         wl_fixed_from_double(mViewportSourceRect.height));
+  const wl_fixed_t x = wl_fixed_from_double(mViewportSourceRect.x);
+  const wl_fixed_t y = wl_fixed_from_double(mViewportSourceRect.y);
+  const wl_fixed_t xMost = wl_fixed_from_double(mViewportSourceRect.XMost());
+  const wl_fixed_t yMost = wl_fixed_from_double(mViewportSourceRect.YMost());
+  wp_viewport_set_source(mViewport.get(), x, y, xMost - x, yMost - y);
   mSurfaceNeedsCommit = true;
 }
 
@@ -1178,18 +1176,23 @@ bool WaylandSurface::RemoveOpaqueSurfaceHandlerLocked(
 }
 
 LayoutDeviceIntSize WaylandSurface::GetScaledSize(
-    const DesktopIntSize& aSize) const {
-  DesktopIntRect rect(
-      gUseStableRounding ? mSubsurfacePosition : DesktopIntPoint(), aSize);
-
+    const WaylandSurfaceLock& aProofOfLock, const DesktopIntSize& aSize) const {
+  // Root surface (this) is only a placeholder and we attach all visible
+  // surfaces to it. With a native later compositor there's only one
+  // wl_subsurface attached to (0,0) so don't use root surface
+  // position.
+  DesktopIntRect rect(!mIsRootSurface && nsWindowWayland::UseStableRounding()
+                          ? mSubsurfacePosition
+                          : DesktopIntPoint(),
+                      aSize);
   auto scaledRect =
       LayoutDeviceIntRect::Round(rect * DesktopToLayoutDeviceScale(GetScale()));
 
   LOGVERBOSE(
-      "WaylandSurface::GetScaledSize() pos [%d, %d] size [%d x %d] scale %f "
-      "scaled [%d x %d]",
-      (int)mSubsurfacePosition.x, (int)mSubsurfacePosition.y, aSize.width,
-      aSize.height, GetScale(), scaledRect.width, scaledRect.height);
+      "WaylandSurface::GetScaledSize() stable %d pos [%d, %d] size [%d x %d] "
+      "scale %f scaled [%d x %d]",
+      nsWindowWayland::UseStableRounding(), (int)rect.x, (int)rect.y,
+      rect.width, rect.height, GetScale(), scaledRect.width, scaledRect.height);
   return scaledRect.Size();
 }
 
@@ -1200,7 +1203,7 @@ wl_egl_window* WaylandSurface::GetEGLWindow(DesktopIntSize aSize) {
   MOZ_DIAGNOSTIC_ASSERT(mSurface.get(), "Missing wl_surface!");
 
   mSize = aSize;
-  auto scaledSize = GetScaledSize(aSize);
+  auto scaledSize = GetScaledSize(lock, aSize);
 
   if (!mEGLWindow) {
     mEGLWindow = wl_egl_window_create(mSurface.get(), scaledSize.width,
@@ -1225,7 +1228,7 @@ void WaylandSurface::SetSize(DesktopIntSize aSize) {
   WaylandSurfaceLock lock(this);
 
   mSize = aSize;
-  auto scaledSize = GetScaledSize(aSize);
+  auto scaledSize = GetScaledSize(lock, aSize);
 
   LOGVERBOSE(
       "WaylandSurface::SetSize() size [%d x %d] "
@@ -1239,7 +1242,7 @@ void WaylandSurface::ApplyEGLWindowSize(LayoutDeviceIntSize aEGLWindowSize) {
   WaylandSurfaceLock lock(this, /* aSkipCommit */ true);
 
   auto scale = GetScale();
-  auto surfaceSize = GetScaledSize(mSize);
+  auto surfaceSize = GetScaledSize(lock, mSize);
   bool sizeMatches = aEGLWindowSize == surfaceSize;
 
   LOGWAYLAND(
@@ -1344,13 +1347,13 @@ bool WaylandSurface::IsBufferAttached(WaylandBuffer* aBuffer) {
          mBufferAttached;
 }
 
-bool WaylandSurface::AttachLocked(const WaylandSurfaceLock& aSurfaceLock,
-                                  RefPtr<WaylandBuffer> aBuffer) {
+BufferTransaction* WaylandSurface::AttachLocked(
+    const WaylandSurfaceLock& aSurfaceLock, RefPtr<WaylandBuffer> aBuffer) {
   MOZ_DIAGNOSTIC_ASSERT(&aSurfaceLock == mSurfaceLock);
 
   auto scale = GetScale();
   LayoutDeviceIntSize bufferSize = aBuffer->GetSize();
-  auto surfaceSize = GetScaledSize(mSize);
+  auto surfaceSize = GetScaledSize(aSurfaceLock, mSize);
   bool sizeMatches = bufferSize.width == surfaceSize.width &&
                      bufferSize.height == surfaceSize.height;
   LOGWAYLAND(
@@ -1374,7 +1377,7 @@ bool WaylandSurface::AttachLocked(const WaylandSurfaceLock& aSurfaceLock,
 
   auto* transaction = GetNextTransactionLocked(aSurfaceLock, aBuffer);
   if (!transaction) {
-    return false;
+    return nullptr;
   }
 
   wl_surface_attach(mSurface.get(),
@@ -1382,7 +1385,7 @@ bool WaylandSurface::AttachLocked(const WaylandSurfaceLock& aSurfaceLock,
   mLatestAttachedBuffer = reinterpret_cast<uintptr_t>(aBuffer.get());
   mSurfaceNeedsCommit = true;
   mBufferAttached = true;
-  return true;
+  return transaction;
 }
 
 void WaylandSurface::RemoveAttachedBufferLocked(
@@ -1401,12 +1404,12 @@ void WaylandSurface::RemoveAttachedBufferLocked(
 void WaylandSurface::PlaceAboveLocked(const WaylandSurfaceLock& aProofOfLock,
                                       WaylandSurfaceLock& aLowerSurfaceLock) {
   LOGVERBOSE("WaylandSurface::PlaceAboveLocked() aLowerSurface [%p]",
-             aLowerSurfaceLock.GetWaylandSurface());
+             aLowerSurfaceLock.GetSurface());
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
   MOZ_DIAGNOSTIC_ASSERT(mSubsurface);
 
   // WaylandSurface is reffed by WaylandSurfaceLock
-  WaylandSurface* lowerSurface = aLowerSurfaceLock.GetWaylandSurface();
+  WaylandSurface* lowerSurface = aLowerSurfaceLock.GetSurface();
 
   // lowerSurface has to be sibling or child of this
   MOZ_DIAGNOSTIC_ASSERT(lowerSurface->mParent == mParent ||
@@ -1463,7 +1466,7 @@ double WaylandSurface::GetScale() const {
     if (LOG_ENABLED_VERBOSE() && lastLoggedScale != mScreenScale) {
       lastLoggedScale = mScreenScale;
       LOGVERBOSE("WaylandSurface::GetScale() fractional scale %f",
-                 (double)mScreenScale);
+                 mScreenScale.load());
     }
 #endif
     return mScreenScale;
@@ -1519,154 +1522,19 @@ static const struct wp_image_description_v1_listener
         WaylandSurface::ImageDescriptionReady,
 };
 
-bool WaylandSurface::EnableColorManagementLocked(
-    const WaylandSurfaceLock& aProofOfLock, gfx::YUVColorSpace aColorSpace,
-    gfx::TransferFunction aTransferFunction,
-    const mozilla::gfx::HDRMetadata& aHDRMetadata) {
-  MOZ_DIAGNOSTIC_ASSERT(mIsMapped);
-  MOZ_DIAGNOSTIC_ASSERT(!mColorSurface);
-
-  auto* colorManager = WaylandDisplayGet()->GetColorManager();
-  if (!colorManager || !WaylandDisplayGet()->IsHDREnabled()) {
-    return false;
-  }
-
-  LOGWAYLAND("WaylandSurface::EnableColorManagementLocked()");
-
-  mColorSurface = WUniquePtr<wp_color_management_surface_v1>(
-      wp_color_manager_v1_get_surface(colorManager, mSurface.get()));
-
-  auto* params = wp_color_manager_v1_create_parametric_creator(colorManager);
-  switch (aColorSpace) {
-    case gfx::YUVColorSpace::BT2020:
-      wp_image_description_creator_params_v1_set_primaries_named(
-          params, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
-      break;
-    case gfx::YUVColorSpace::BT709:
-      wp_image_description_creator_params_v1_set_primaries_named(
-          params, WP_COLOR_MANAGER_V1_PRIMARIES_SRGB);
-      break;
-    case gfx::YUVColorSpace::BT601:
-      // Hopefully if this os actually BT601_625 then it was turned into BT709
-      // already by this point...
-      wp_image_description_creator_params_v1_set_primaries_named(
-          params, WP_COLOR_MANAGER_V1_PRIMARIES_NTSC);
-      break;
-    case gfx::YUVColorSpace::Identity:
-      wp_image_description_creator_params_v1_set_primaries_named(
-          params, WP_COLOR_MANAGER_V1_PRIMARIES_SRGB);
-      break;
-  }
-
-  uint32_t requiredTF = 0;
-  switch (aTransferFunction) {
-    case gfx::TransferFunction::PQ:
-      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ;
-      break;
-    case gfx::TransferFunction::HLG:
-      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG;
-      break;
-    case gfx::TransferFunction::BT709:
-      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886;
-      break;
-    case gfx::TransferFunction::SRGB:
-      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB;
-      break;
-    case gfx::TransferFunction::LINEAR:
-      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR;
-      break;
-  }
-
-  if (requiredTF == 0 || !WaylandDisplayGet()->IsTFSupported(requiredTF)) {
-    LOGWAYLAND("Transfer function %u isn't supported.", requiredTF);
-
-    wp_image_description_creator_params_v1_destroy(params);
-    mColorSurface = nullptr;
-
-    return false;
-  }
-
-  wp_image_description_creator_params_v1_set_tf_named(params, requiredTF);
-
-  if (aTransferFunction == gfx::TransferFunction::PQ) {
-    if (aHDRMetadata.mContentLightLevel.isSome()) {
-      LOGWAYLAND(
-          "aHDRMetadata.mContentLightLevel -> MaxCLL=%u cd/m^2, MaxFALL=%u "
-          "cd/m^2",
-          aHDRMetadata.mContentLightLevel->maxContentLightLevel,
-          aHDRMetadata.mContentLightLevel->maxFrameAverageLightLevel);
-
-      SetContentLightLevel(params, aHDRMetadata.mContentLightLevel.value());
-    }
-    if (aHDRMetadata.mSmpte2086.isSome()) {
-      LOGWAYLAND(
-          "aHDRMetadata.mSmpte2086 -> Primaries: R(%f, %f) G(%f, %f) B(%f, %f) "
-          "W(%f, %f)",
-          aHDRMetadata.mSmpte2086->displayPrimaryRed.x,
-          aHDRMetadata.mSmpte2086->displayPrimaryRed.y,
-          aHDRMetadata.mSmpte2086->displayPrimaryGreen.x,
-          aHDRMetadata.mSmpte2086->displayPrimaryGreen.y,
-          aHDRMetadata.mSmpte2086->displayPrimaryBlue.x,
-          aHDRMetadata.mSmpte2086->displayPrimaryBlue.y,
-          aHDRMetadata.mSmpte2086->whitePoint.x,
-          aHDRMetadata.mSmpte2086->whitePoint.y);
-      LOGWAYLAND(
-          "aHDRMetadata.mSmpte2086 -> minLuminance=%f cd/m^2, maxLuminance=%f "
-          "cd/m^2",
-          aHDRMetadata.mSmpte2086->minLuminance,
-          aHDRMetadata.mSmpte2086->maxLuminance);
-
-      if (WaylandDisplayGet()->IsSetMDCVSupported()) {
-        SetMasteringDisplayColorVolume(params, aHDRMetadata.mSmpte2086.value());
-      } else {
-        LOGWAYLAND("SetMDCV feature not supported.");
-      }
-    }
-  }
-
-  mImageDescription = WUniquePtr<wp_image_description_v1>(
-      wp_image_description_creator_params_v1_create(params));
-  // wp_image_description_creator_params_v1_create() consumes params
-  params = nullptr;
-
-  // AddRef this to keep it live until callback
-  AddRef();
-  wp_image_description_v1_add_listener(mImageDescription.get(),
-                                       &image_description_listener, this);
-
-  return true;
-}
-
-static int YUVColorSpaceToWLColorCoeficients(
-    mozilla::gfx::YUVColorSpace aColorSpace) {
-  switch (aColorSpace) {
-    case gfx::YUVColorSpace::BT601:
-      return WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601;
-    case gfx::YUVColorSpace::BT709:
-      return WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709;
-    case gfx::YUVColorSpace::BT2020:
-      return WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020;
-    default:
-      MOZ_DIAGNOSTIC_CRASH("Unsupported YUV color space!");
-      return 0;
-  }
-}
-
 void WaylandSurface::SetColorRepresentationLocked(
-    const WaylandSurfaceLock& aProofOfLock,
-    mozilla::gfx::YUVColorSpace aColorSpace, bool aFullRange,
-    uint32_t aWPChromaLocation) {
+    const WaylandSurfaceLock& aProofOfLock, int aWLColorCoeficients,
+    bool aFullRange, uint32_t aWPChromaLocation) {
   auto* colorRepresentation =
       WaylandDisplayGet()->GetColorRepresentationManager();
   if (!colorRepresentation) {
     return;
   }
-
   LOGWAYLAND(
-      "WaylandSurface::SetColorRepresentationLocked() colorspace %s full "
-      "range "
-      "%d",
-      YUVColorSpaceToString(aColorSpace), aFullRange);
+      "WaylandSurface::SetColorRepresentationLocked() color coefficients %s "
+      "full range %d aWPChromaLocation %d",
+      BufferSurface::GetWLColorCoeficientsName(aWLColorCoeficients), aFullRange,
+      aWPChromaLocation);
 
   MOZ_DIAGNOSTIC_ASSERT(!mColorRepresentationSurface);
   mColorRepresentationSurface = WUniquePtr<wp_color_representation_surface_v1>(
@@ -1676,12 +1544,10 @@ void WaylandSurface::SetColorRepresentationLocked(
     wp_color_representation_surface_v1_set_chroma_location(
         mColorRepresentationSurface.get(), aWPChromaLocation);
   }
-  if (auto coefficients = YUVColorSpaceToWLColorCoeficients(aColorSpace)) {
-    if (auto range =
-            WaylandDisplayGet()->GetColorRange(coefficients, aFullRange)) {
-      wp_color_representation_surface_v1_set_coefficients_and_range(
-          mColorRepresentationSurface.get(), coefficients, range);
-    }
+  if (auto range =
+          WaylandDisplayGet()->GetColorRange(aWLColorCoeficients, aFullRange)) {
+    wp_color_representation_surface_v1_set_coefficients_and_range(
+        mColorRepresentationSurface.get(), aWLColorCoeficients, range);
   }
 }
 
@@ -1689,17 +1555,67 @@ void WaylandSurface::AssertCurrentThreadOwnsMutex() {
   mMutex.AssertCurrentThreadOwns();
 }
 
-void WaylandSurface::SetContentLightLevel(
-    wp_image_description_creator_params_v1* aParams,
-    const mozilla::gfx::ContentLightLevel& aContentLightLevel) {
-  uint16_t maxCLL = aContentLightLevel.maxContentLightLevel;
-  uint16_t maxFALL = aContentLightLevel.maxFrameAverageLightLevel;
+void WaylandSurface::SetColorManagementLocked(
+    const WaylandSurfaceLock& aProofOfLock, wp_color_manager_v1* aColorManager,
+    wp_image_description_creator_params_v1* aParams) {
+  MOZ_DIAGNOSTIC_ASSERT(mIsMapped);
+  MOZ_DIAGNOSTIC_ASSERT(!mColorSurface);
 
-  wp_image_description_creator_params_v1_set_max_cll(aParams, maxCLL);
-  wp_image_description_creator_params_v1_set_max_fall(aParams, maxFALL);
+  LOGWAYLAND("WaylandSurface::SetColorManagementLocked()");
+
+  mColorSurface = WUniquePtr<wp_color_management_surface_v1>(
+      wp_color_manager_v1_get_surface(aColorManager, mSurface.get()));
+
+  mImageDescription = WUniquePtr<wp_image_description_v1>(
+      wp_image_description_creator_params_v1_create(aParams));
+
+  // AddRef this to keep it live until callback
+  AddRef();
+  wp_image_description_v1_add_listener(mImageDescription.get(),
+                                       &image_description_listener, this);
 }
 
-void WaylandSurface::SetMasteringDisplayColorVolume(
+bool WaylandSurface::SetContentLightLevel(
+    wp_image_description_creator_params_v1* aParams,
+    const mozilla::gfx::ContentLightLevel& aContentLightLevel,
+    float aMinLuminance, float aMaxLuminance) {
+  uint16_t minLuminance = static_cast<uint16_t>(
+      std::clamp<long>(std::lround(aMinLuminance), 0, 65535));
+  uint16_t maxLuminance = static_cast<uint16_t>(
+      std::clamp<long>(std::lround(aMaxLuminance), 0, 65535));
+
+  uint16_t maxCLL =
+      std::min(aContentLightLevel.maxContentLightLevel, maxLuminance);
+  uint16_t maxFALL =
+      std::min(aContentLightLevel.maxFrameAverageLightLevel, maxCLL);
+
+  bool isMaxCLLapplied = false;
+  if (maxCLL > minLuminance) {
+    // maxCLL can't be 0 from here
+    wp_image_description_creator_params_v1_set_max_cll(aParams, maxCLL);
+    isMaxCLLapplied = true;
+  } else {
+    LOGS(
+        "WaylandSurface::SetContentLightLevel - maxCLL parameter "
+        "[MaxCLL=%u, minLum=%f, maxLum=%f], skipping.",
+        aContentLightLevel.maxContentLightLevel, aMinLuminance, aMaxLuminance);
+  }
+
+  if (maxFALL > minLuminance) {
+    // maxFALL can't be 0 from here
+    wp_image_description_creator_params_v1_set_max_fall(aParams, maxFALL);
+  } else {
+    LOGS(
+        "WaylandSurface::SetContentLightLevel - maxFALL parameter "
+        "[MaxFALL=%u, minLum=%f, maxLum=%f], skipping.",
+        aContentLightLevel.maxFrameAverageLightLevel, aMinLuminance,
+        aMaxLuminance);
+  }
+
+  return isMaxCLLapplied;
+}
+
+bool WaylandSurface::SetMasteringDisplayColorVolume(
     wp_image_description_creator_params_v1* aParams,
     const mozilla::gfx::Smpte2086Metadata& aSmpte2086) {
   // MDCV
@@ -1724,15 +1640,166 @@ void WaylandSurface::SetMasteringDisplayColorVolume(
       std::lround(std::clamp(aSmpte2086.whitePoint.y, 0.0f, 1.0f) * 1000000.0f);
 
   // Luminance
-  uint32_t minLuminance =
-      std::lround(std::max(0.0f, aSmpte2086.minLuminance) * 10000.0f);
-  uint32_t maxLuminance = std::lround(std::max(0.0f, aSmpte2086.maxLuminance));
+  float mdcvMinLumClamped =
+      std::min(std::max(0.0f, aSmpte2086.minLuminance), 10000.0f);
+  float mdcvMaxLumClamped =
+      std::min(std::max(0.0f, aSmpte2086.maxLuminance), 10000.0f);
 
-  wp_image_description_creator_params_v1_set_mastering_display_primaries(
-      aParams, r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y);
+  uint32_t minLuminance = std::lround(mdcvMinLumClamped * 10000.0f);
+  uint32_t maxLuminance = std::lround(mdcvMaxLumClamped);
 
-  wp_image_description_creator_params_v1_set_mastering_luminance(
-      aParams, minLuminance, maxLuminance);
+  const uint64_t maxScaled = static_cast<uint64_t>(maxLuminance) * 10000ULL;
+
+  if (minLuminance < maxScaled) {
+    wp_image_description_creator_params_v1_set_mastering_display_primaries(
+        aParams, r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y);
+
+    wp_image_description_creator_params_v1_set_mastering_luminance(
+        aParams, minLuminance, maxLuminance);
+    return true;
+  }
+
+  LOGS(
+      "WaylandSurface::SetMasteringDisplayColorVolume - Invalid mastering, "
+      "skipping. "
+      "Luminance parameters [raw min=%f cd/m^2, raw max=%f cd/m^2 | "
+      "scaled min=%u (10^-4 cd/m^2), max=%u cd/m^2].",
+      aSmpte2086.minLuminance, aSmpte2086.maxLuminance, minLuminance,
+      maxLuminance);
+
+  return false;
+}
+
+bool WaylandSurface::SetPrimaries(
+    wp_image_description_creator_params_v1* aParams,
+    mozilla::gfx::YUVColorSpace aColorSpace) {
+  uint32_t requiredPrimaries = 0;
+
+  switch (aColorSpace) {
+    case gfx::YUVColorSpace::BT2020:
+      requiredPrimaries = WP_COLOR_MANAGER_V1_PRIMARIES_BT2020;
+      break;
+    case gfx::YUVColorSpace::BT709:
+      requiredPrimaries = WP_COLOR_MANAGER_V1_PRIMARIES_SRGB;
+      break;
+    case gfx::YUVColorSpace::BT601:
+      // Hopefully if this is actually BT601_625 then it was turned into BT709
+      // already by this point...
+      requiredPrimaries = WP_COLOR_MANAGER_V1_PRIMARIES_NTSC;
+      break;
+    case gfx::YUVColorSpace::Identity:
+      requiredPrimaries = WP_COLOR_MANAGER_V1_PRIMARIES_SRGB;
+      break;
+  }
+
+  if (requiredPrimaries == 0 ||
+      !WaylandDisplayGet()->IsPrimariesSupported(requiredPrimaries)) {
+    return false;
+  }
+
+  wp_image_description_creator_params_v1_set_primaries_named(aParams,
+                                                             requiredPrimaries);
+
+  return true;
+}
+
+bool WaylandSurface::SetTransferFunction(
+    wp_image_description_creator_params_v1* aParams,
+    gfx::TransferFunction aTransferFunction) {
+  uint32_t requiredTF = 0;
+  switch (aTransferFunction) {
+    case gfx::TransferFunction::PQ:
+      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ;
+      break;
+    case gfx::TransferFunction::HLG:
+      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG;
+      break;
+    case gfx::TransferFunction::BT709:
+      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886;
+      break;
+    case gfx::TransferFunction::SRGB:
+      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB;
+      break;
+    case gfx::TransferFunction::LINEAR:
+      requiredTF = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR;
+      break;
+  }
+
+  if (requiredTF == 0 || !WaylandDisplayGet()->IsTFSupported(requiredTF)) {
+    return false;
+  }
+
+  wp_image_description_creator_params_v1_set_tf_named(aParams, requiredTF);
+
+  return true;
+}
+
+void WaylandSurface::SetHDRMetadata(
+    wp_image_description_creator_params_v1* aParams,
+    gfx::TransferFunction aTransferFunction,
+    const mozilla::gfx::HDRMetadata& aHDRMetadata) {
+  if (aTransferFunction == gfx::TransferFunction::PQ) {
+    // default min and max luminance floor for color management protocol
+    float minLuminance = 0.005f;
+    float maxLuminance = 10000.0f;
+
+    bool hasMDCV = aHDRMetadata.mSmpte2086.isSome();
+    bool hasCLL = aHDRMetadata.mContentLightLevel.isSome();
+
+    if (hasMDCV) {
+      LOGWAYLAND(
+          "aHDRMetadata.mSmpte2086 -> Primaries: R(%f, %f) G(%f, %f) "
+          "B(%f, %f) W(%f, %f)",
+          aHDRMetadata.mSmpte2086->displayPrimaryRed.x,
+          aHDRMetadata.mSmpte2086->displayPrimaryRed.y,
+          aHDRMetadata.mSmpte2086->displayPrimaryGreen.x,
+          aHDRMetadata.mSmpte2086->displayPrimaryGreen.y,
+          aHDRMetadata.mSmpte2086->displayPrimaryBlue.x,
+          aHDRMetadata.mSmpte2086->displayPrimaryBlue.y,
+          aHDRMetadata.mSmpte2086->whitePoint.x,
+          aHDRMetadata.mSmpte2086->whitePoint.y);
+      LOGWAYLAND(
+          "aHDRMetadata.mSmpte2086 -> minLuminance=%f cd/m^2, "
+          "maxLuminance=%f cd/m^2",
+          aHDRMetadata.mSmpte2086->minLuminance,
+          aHDRMetadata.mSmpte2086->maxLuminance);
+
+      if (WaylandDisplayGet()->IsSetMDCVSupported()) {
+        // hasMDCV is false if the MDCV data aren't applied
+        hasMDCV = SetMasteringDisplayColorVolume(
+            aParams, aHDRMetadata.mSmpte2086.value());
+
+        if (hasMDCV) {
+          minLuminance = std::min(
+              std::max(0.0f, aHDRMetadata.mSmpte2086->minLuminance), 10000.0f);
+          maxLuminance = std::min(
+              std::max(0.0f, aHDRMetadata.mSmpte2086->maxLuminance), 10000.0f);
+        }
+      } else {
+        hasMDCV = false;
+        LOGWAYLAND("SetMDCV feature not supported.");
+      }
+    }
+    if (hasCLL) {
+      LOGWAYLAND(
+          "aHDRMetadata.mContentLightLevel -> MaxCLL=%u cd/m^2, MaxFALL=%u "
+          "cd/m^2",
+          aHDRMetadata.mContentLightLevel->maxContentLightLevel,
+          aHDRMetadata.mContentLightLevel->maxFrameAverageLightLevel);
+
+      // hasCLL is false if maxCLL isn't applied
+      hasCLL =
+          SetContentLightLevel(aParams, aHDRMetadata.mContentLightLevel.value(),
+                               minLuminance, maxLuminance);
+    }
+    if (!hasMDCV && !hasCLL) {
+      // setting maxCLL to 1000 for compositor that uses 10000 nits by defaut
+      // without metadatas
+      uint16_t maxCLL = 1000;
+      LOGWAYLAND("HDR w/o metadata -> MaxCLL=%u cd/m^2", maxCLL);
+      wp_image_description_creator_params_v1_set_max_cll(aParams, maxCLL);
+    }
+  }
 }
 
 }  // namespace mozilla::widget

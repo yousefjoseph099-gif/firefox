@@ -28,6 +28,10 @@ import { TopSiteImpressionWrapper } from "./TopSiteImpressionWrapper";
 import { connect } from "react-redux";
 
 const NEWTAB_SOURCE = "newtab";
+const PREF_OHTTP_UNIFIED_ADS = "unifiedAds.ohttp.enabled";
+const PREF_OHTTP_UNIFIED_ADS_TILE_IMAGES =
+  "unifiedAds.tiles.ohttpImages.enabled";
+const PREF_REPORT_TILE_ADS_ENABLED = "discoverystream.reportAds.tiles.enabled";
 
 // Tilt so the lifted drag ghost reads as "picked up" (counter-clockwise).
 const DRAG_GHOST_ROTATION_DEG = -7.5;
@@ -201,6 +205,24 @@ export class TopSiteLink extends React.PureComponent {
     return colorArray[index];
   }
 
+  /**
+   * The favicon URL to render. Sponsored tiles are loaded over OHTTP
+   * through the moz-cached-ohttp protocol when enabled.
+   *
+   * @returns {string|undefined} The favicon URL.
+   */
+  getFaviconURL() {
+    const { link, ohttpSponsoredImagesEnabled } = this.props;
+    if (
+      isSponsored(link) &&
+      ohttpSponsoredImagesEnabled &&
+      link.favicon?.startsWith("https:")
+    ) {
+      return `moz-cached-ohttp://newtab-image/?url=${encodeURIComponent(link.favicon)}`;
+    }
+    return link.favicon;
+  }
+
   calculateStyle() {
     const { defaultStyle, link } = this.props;
 
@@ -241,11 +263,11 @@ export class TopSiteLink extends React.PureComponent {
       imageClassName = "top-site-icon rich-icon";
       imageStyle = {
         backgroundColor: link.backgroundColor,
-        backgroundImage: `url(${tippyTopIcon || link.favicon})`,
+        backgroundImage: `url(${tippyTopIcon || this.getFaviconURL()})`,
       };
     } else if (faviconSize >= MIN_SMALL_FAVICON_SIZE) {
       showSmallFavicon = true;
-      smallFaviconStyle = { backgroundImage: `url(${link.favicon})` };
+      smallFaviconStyle = { backgroundImage: `url(${this.getFaviconURL()})` };
     } else {
       selectedColor = this.generateColor();
       imageClassName = "";
@@ -311,7 +333,7 @@ export class TopSiteLink extends React.PureComponent {
               id: link.id,
               pos: link.pos,
               shim: link.shim && link.shim.impression,
-              advertiser: title.toLocaleLowerCase(),
+              advertiser_name: title.toLocaleLowerCase(),
             },
           ]}
           dispatch={this.props.dispatch}
@@ -327,11 +349,12 @@ export class TopSiteLink extends React.PureComponent {
             position: this.props.index,
             tile_id: link.sponsored_tile_id || -1,
             reporting_url: link.sponsored_impression_url,
-            advertiser: title.toLocaleLowerCase(),
+            advertiser_name: title.toLocaleLowerCase(),
             source: NEWTAB_SOURCE,
             visible_topsites: visibleTopSites,
             frecency_boosted: link.type === "frecency-boost",
             attribution: link.attribution,
+            is_ad_eligible_position: link.is_ad_eligible_position,
           }}
           // For testing.
           IntersectionObserver={this.props.IntersectionObserver}
@@ -350,8 +373,9 @@ export class TopSiteLink extends React.PureComponent {
             isPinned: this.props.link.isPinned,
             guid: this.props.link.guid,
             visible_topsites: visibleTopSites,
-            smartScores: this.props.link.scores,
-            smartWeights: this.props.link.weights,
+            smart_scores: this.props.link.scores,
+            smart_weights: this.props.link.weights,
+            is_ad_eligible_position: this.props.link.is_ad_eligible_position,
           }}
           // For testing.
           IntersectionObserver={this.props.IntersectionObserver}
@@ -381,7 +405,7 @@ export class TopSiteLink extends React.PureComponent {
       >
         <div className="top-site-inner">
           {/* We don't yet support an accessible drag-and-drop implementation, see Bug 1552005 */}
-          {/* eslint-disable-next-line jsx-a11y/anchor-is-valid */}
+          {/* eslint-disable-next-line jsx-a11y-x/anchor-is-valid */}
           <a
             className="top-site-button"
             href={link.searchTopSite ? undefined : link.url}
@@ -601,6 +625,9 @@ export class TopSite extends React.PureComponent {
           data: Object.assign(this.props.link, {
             event: { altKey, button, ctrlKey, metaKey, shiftKey },
             is_sponsored: !!this.props.link.sponsored_tile_id,
+            dwell_label: isSponsored(this.props.link)
+              ? "topsite_sponsored"
+              : "topsite_organic",
           }),
         })
       );
@@ -647,7 +674,7 @@ export class TopSite extends React.PureComponent {
               type: "click",
               position: this.props.link.pos,
               tile_id: this.props.link.id,
-              advertiser: title.toLocaleLowerCase(),
+              advertiser_name: title.toLocaleLowerCase(),
               source: NEWTAB_SOURCE,
               attribution: this.props.link.attribution,
             },
@@ -664,7 +691,7 @@ export class TopSite extends React.PureComponent {
               position: this.props.index,
               tile_id: this.props.link.sponsored_tile_id || -1,
               reporting_url: this.props.link.sponsored_click_url,
-              advertiser: title.toLocaleLowerCase(),
+              advertiser_name: title.toLocaleLowerCase(),
               source: NEWTAB_SOURCE,
               visible_topsites: this.props.visibleTopSites,
               frecency_boosted: this.props.link.type === "frecency-boost",
@@ -684,20 +711,8 @@ export class TopSite extends React.PureComponent {
               isPinned: this.props.link.isPinned,
               guid: this.props.link.guid,
               visible_topsites: this.props.visibleTopSites,
-              smartScores: this.props.link.scores,
-              smartWeights: this.props.link.weights,
-            },
-          })
-        );
-      }
-
-      if (this.props.link.sendAttributionRequest) {
-        this.props.dispatch(
-          ac.OnlyToMain({
-            type: at.PARTNER_LINK_ATTRIBUTION,
-            data: {
-              targetURL: this.props.link.url,
-              source: "newtab",
+              smart_scores: this.props.link.scores,
+              smart_weights: this.props.link.weights,
             },
           })
         );
@@ -734,6 +749,15 @@ export class TopSite extends React.PureComponent {
       menuOptions = TOP_SITES_SPOC_CONTEXT_MENU_OPTIONS;
     } else {
       menuOptions = TOP_SITES_CONTEXT_MENU_OPTIONS;
+    }
+    if (
+      props.reportTileAdsEnabled &&
+      isSponsored(link) &&
+      (link.sponsored_report_url || link.shim?.report)
+    ) {
+      menuOptions = menuOptions.flatMap(option =>
+        option === "BlockUrl" ? [option, "ReportTileAd"] : [option]
+      );
     }
 
     const menuId = `topsite-context-menu-${props.index}`;
@@ -785,7 +809,11 @@ export class TopSite extends React.PureComponent {
             onClick={this.onMenuButtonClick}
             onKeyDown={this.onMenuButtonKeyDown}
           />
-          <panel-list id={menuId} ref={this.panelListRef}>
+          <panel-list
+            className="panel-list-no-icons"
+            id={menuId}
+            ref={this.panelListRef}
+          >
             <PanelListItems options={options} />
           </panel-list>
         </div>
@@ -1026,6 +1054,14 @@ export class _TopSiteList extends React.PureComponent {
         this.props.Prefs.values.isPrivateBrowsingEnabled,
       platform: this.props.Prefs.values.platform,
       privacyInfoUrl: this.props.Prefs.values["privacyInfo.url"],
+      reportTileAdsEnabled:
+        this.props.Prefs.values[PREF_REPORT_TILE_ADS_ENABLED],
+      ohttpSponsoredImagesEnabled: !!(
+        this.props.Prefs.values[PREF_OHTTP_UNIFIED_ADS] &&
+        (this.props.Prefs.values[PREF_OHTTP_UNIFIED_ADS_TILE_IMAGES] ||
+          this.props.Prefs.values.trainhopConfig?.ohttpSponsoredTileImages
+            ?.enabled)
+      ),
     };
     const { decorations } = this.props;
     // We assign a key to each placeholder slot. We need it to be independent

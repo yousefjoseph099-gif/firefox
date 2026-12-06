@@ -128,6 +128,9 @@ class RootActor extends Actor {
     this.traits = {
       networkMonitor: true,
       resources: supportedResources,
+      // @backward-compat { version 163 } Clients use legacy await mapping
+      // with older servers that do not advertise wrapped result support.
+      supportsWrappedAwaitResult: true,
       // @backward-compat { version 84 } Expose the pref value to the client.
       // Services.prefs is undefined in xpcshell tests.
       workerConsoleApiMessagesDispatchedToMainThread: Services.prefs
@@ -135,13 +138,13 @@ class RootActor extends Actor {
             "dom.worker.console.dispatch_events_to_main_thread"
           )
         : true,
-      // @backward-compat { version 155 } Process Descriptor's `getWatcher()`
+      // @backward-compat { version 164 } Process Descriptor's `getWatcher()`
       // supports a new 'enableWindowGlobalThreadActors' flag to enable
       // the WindowGlobal's thread actors when debugging the whole browser.
       // This was actually changed in 137, but we support it for VSCode until
       // ESR 140 is the only ESR available.
       //
-      // ESR 115 EOL is currently planned for September 15 2026. Do not remove
+      // ESR 115 EOL is currently planned for March 2027. Do not remove
       // this trait before that date AND make sure the extension has been
       // updated (https://github.com/firefox-devtools/vscode-firefox-debug/issues/391).
       // Contact Holger Benl (hbenl) for topics related to the extension.

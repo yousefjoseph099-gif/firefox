@@ -17,6 +17,9 @@ const DISMISS_ONE_COMMAND = "dismiss-one";
 // The command that dismisses all results of a particular type.
 const DISMISS_ALL_COMMAND = "dismiss-all";
 
+// The command that removes a result without acknowledging the dismissal.
+const REMOVE_COMMAND = "remove";
+
 // The name of this command must be one that's recognized as not ending the
 // urlbar session. See `isSessionOngoing` comments for details.
 const FEEDBACK_COMMAND = "show_less_frequently";
@@ -215,6 +218,74 @@ add_task(async function acknowledgeDismissal_hideRowLabel() {
   });
 });
 
+// Dismissing the only result leaves the acknowledgment tip as the only row, and
+// dismissing the tip in turn closes the view.
+add_task(async function acknowledgeDismissal_lastResult() {
+  await promiseLoneResultPopup();
+
+  let promiseRemoved = UrlbarTestUtils.promiseControllerNotification(
+    window,
+    "onQueryResultRemoved"
+  );
+  await UrlbarTestUtils.openResultMenuAndClickItem(
+    window,
+    DISMISS_ONE_COMMAND,
+    {
+      resultIndex: 0,
+      openByMouse: true,
+    }
+  );
+  await promiseRemoved;
+
+  Assert.ok(gURLBar.view.isOpen, "The view stays open for the tip");
+  Assert.equal(UrlbarTestUtils.getResultCount(window), 1, "One row remains");
+  let details = await UrlbarTestUtils.getDetailsOfResultAt(window, 0);
+  Assert.equal(
+    details.result.payload.type,
+    "dismissalAcknowledgment",
+    "The remaining row is the acknowledgment tip"
+  );
+
+  let gotItButton = UrlbarTestUtils.getButtonForResultIndex(window, "0", 0);
+  await UrlbarTestUtils.promisePopupClose(window, () =>
+    EventUtils.synthesizeMouseAtCenter(gotItButton, {}, window)
+  );
+  Assert.ok(!gURLBar.hasAttribute("popover-open"), "The popover is gone");
+  Assert.ok(gURLBar.focused, "The input keeps focus");
+});
+
+// Removing the only result without an acknowledgment closes the view.
+add_task(async function remove_lastResult() {
+  await promiseLoneResultPopup();
+
+  await UrlbarTestUtils.promisePopupClose(window, () =>
+    UrlbarTestUtils.openResultMenuAndClickItem(window, REMOVE_COMMAND, {
+      resultIndex: 0,
+      openByMouse: true,
+    })
+  );
+  Assert.ok(!gURLBar.hasAttribute("popover-open"), "The popover is gone");
+  Assert.ok(gURLBar.focused, "The input keeps focus");
+});
+
+// Opens the view with the test result as its only row, by making the test
+// provider suppress every other provider for that query.
+async function promiseLoneResultPopup() {
+  gTestProvider.results[0] = makeResult({
+    isSuggestedIndexRelativeToGroup: false,
+  });
+  gTestProvider.priority = 1;
+  await UrlbarTestUtils.promiseAutocompleteResultPopup({
+    window,
+    value: "test",
+  });
+  Assert.equal(
+    UrlbarTestUtils.getResultCount(window),
+    1,
+    "The test result is the only row"
+  );
+}
+
 /**
  * Does a dismissal test:
  *
@@ -327,9 +398,7 @@ async function doDismissTest({
   );
   Assert.equal(
     details.displayed.title,
-    command == DISMISS_ONE_COMMAND
-      ? "Thanks for your feedback. You won’t see this suggestion again."
-      : "Thanks for your feedback. You won’t see these suggestions anymore.",
+    "Thanks for your feedback",
     "Tip text should be correct for the dismiss type"
   );
   Assert.ok(
@@ -415,19 +484,25 @@ class TestProvider extends UrlbarTestUtils.TestProvider {
       {
         name: FEEDBACK_COMMAND,
         l10n: {
-          id: "urlbar-result-menu-report-inaccurate-location2",
+          id: "urlbar-result-menu-show-less-frequently3",
         },
       },
       {
         name: DISMISS_ONE_COMMAND,
         l10n: {
-          id: "firefox-suggest-command-not-interested2",
+          id: "urlbar-result-menu-dismiss-suggestion2",
         },
       },
       {
         name: DISMISS_ALL_COMMAND,
         l10n: {
-          id: "firefox-suggest-command-not-interested2",
+          id: "urlbar-result-menu-dont-show-weather-suggestions3",
+        },
+      },
+      {
+        name: REMOVE_COMMAND,
+        l10n: {
+          id: "urlbar-result-menu-remove-from-history2",
         },
       },
     ];
@@ -446,21 +521,16 @@ class TestProvider extends UrlbarTestUtils.TestProvider {
 
       switch (selType) {
         case FEEDBACK_COMMAND:
-          controller.view.acknowledgeFeedback(details.result);
+          controller.view.acknowledgeFeedback(details.result.id);
           break;
         case DISMISS_ONE_COMMAND:
-          controller.removeResult(details.result, {
-            acknowledgeDismissalL10n: {
-              id: "firefox-suggest-dismissal-acknowledgment-one",
-            },
-          });
-          break;
         case DISMISS_ALL_COMMAND:
           controller.removeResult(details.result, {
-            acknowledgeDismissalL10n: {
-              id: "urlbar-result-dismissal-acknowledgment-all",
-            },
+            acknowledgeDismissal: true,
           });
+          break;
+        case REMOVE_COMMAND:
+          controller.removeResult(details.result);
           break;
       }
     }

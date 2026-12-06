@@ -14,10 +14,13 @@ const { sinon } = ChromeUtils.importESModule(
   "resource://testing-common/Sinon.sys.mjs"
 );
 const { InternalTestingProfileMigrator } = ChromeUtils.importESModule(
-  "resource:///modules/InternalTestingProfileMigrator.sys.mjs"
+  "moz-src:///browser/components/migration/InternalTestingProfileMigrator.sys.mjs"
 );
 const { TelemetryTestUtils } = ChromeUtils.importESModule(
   "resource://testing-common/TelemetryTestUtils.sys.mjs"
+);
+const { ChromeMigrationUtils } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/migration/ChromeMigrationUtils.sys.mjs"
 );
 
 const DIALOG_URL =
@@ -185,6 +188,8 @@ async function waitForTestMigration(
     history: EXPECTED_QUANTITY,
     logins: EXPECTED_QUANTITY,
     cards: EXPECTED_QUANTITY,
+    extensions: EXPECTED_QUANTITY,
+    formdata: EXPECTED_QUANTITY,
   });
 
   sandbox
@@ -560,3 +565,28 @@ function getEntrypointHistogramIndex(entrypoint) {
     }
   }
 }
+
+const migrationMockAddonRepository = () => {
+  return {
+    async getMappedAddons() {
+      return Promise.resolve({
+        addons: [],
+        matchedIDs: [],
+        unmatchedIDs: [],
+      });
+    },
+  };
+};
+
+/**
+ * Make sure to set a fake addon repository so we don't attempt to connect to
+ * non-local address
+ */
+add_setup(function setup() {
+  ChromeMigrationUtils._addonRepository = migrationMockAddonRepository();
+
+  registerCleanupFunction(() => {
+    // Clear the add-on repository override.
+    ChromeMigrationUtils._addonRepository = null;
+  });
+});

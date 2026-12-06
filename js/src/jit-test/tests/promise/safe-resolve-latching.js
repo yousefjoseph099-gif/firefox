@@ -1,5 +1,3 @@
-// |jit-test| skip-if: getBuildConfiguration("release_or_beta")
-//
 // JS::SafeResolve latches the promise's resolving functions on return, so any
 // subsequent resolve/reject (including a second SafeResolve) is a silent
 // no-op. The promise also stays pending through the deferral window.
@@ -26,7 +24,9 @@
   const {promise, resolve, reject} = Promise.withResolvers();
 
   const thenable = {
-    then(onFulfilled) { onFulfilled("from-thenable"); },
+    get then() {
+      return onFulfilled => onFulfilled("from-thenable");
+    },
   };
 
   safeResolvePromise(promise, thenable);
@@ -75,7 +75,7 @@
 // callbacks are NOT fired before drainJobQueue().
 {
   const {promise} = Promise.withResolvers();
-  const thenable = {then(r) { r("eventually"); }};
+  const thenable = {get then() { return r => r("eventually"); }};
 
   let fired = false;
   promise.then(() => { fired = true; });

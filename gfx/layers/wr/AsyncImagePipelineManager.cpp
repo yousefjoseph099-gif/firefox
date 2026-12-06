@@ -73,6 +73,8 @@ void AsyncImagePipelineManager::Destroy() {
   MOZ_ASSERT(!mDestroyed);
   mApi = nullptr;
   mPipelineTexturesHolders.Clear();
+  mRemovedPipelineTexturesHolders.clear();
+  mAbandonedPipelineTexturesHolders.Clear();
   mDestroyed = true;
 }
 
@@ -88,56 +90,107 @@ wr::ExternalImageId AsyncImagePipelineManager::GetNextExternalImageId() {
 }
 
 void AsyncImagePipelineManager::SetWillGenerateFrame() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
   mWillGenerateFrame = true;
 }
 
 bool AsyncImagePipelineManager::GetAndResetWillGenerateFrame() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
   bool ret = mWillGenerateFrame;
   mWillGenerateFrame = false;
   return ret;
 }
 
-void AsyncImagePipelineManager::AddPipeline(const wr::PipelineId& aPipelineId,
-                                            WebRenderBridgeParent* aWrBridge) {
+AsyncImagePipelineManager::PipelineRegistration
+AsyncImagePipelineManager::AddPipeline(const wr::PipelineId& aPipelineId,
+                                       WebRenderBridgeParent* aWrBridge) {
+  PipelineRegistration registration;
   if (mDestroyed) {
-    return;
+    return registration;
   }
 
-  mPipelineTexturesHolders.WithEntryHandle(
-      wr::AsUint64(aPipelineId), [&](auto&& holder) {
-        if (holder) {
-          // This could happen during tab move between different windows.
-          // Previously removed holder could be still alive for waiting
-          // destroyed.
-          MOZ_ASSERT(holder.Data()->mDestroyedEpoch.isSome());
-          holder.Data()->mDestroyedEpoch = Nothing();  // Revive holder
-          holder.Data()->mWrBridge = aWrBridge;
-          return;
-        }
+  uint64_t id = wr::AsUint64(aPipelineId);
+  if (auto entry = mPipelineTexturesHolders.Lookup(id)) {
+    // Callers check that aPipelineId is not live.
+    MOZ_ASSERT_UNREACHABLE("Pipeline id is already live");
+    gfxCriticalNote << "AddPipeline with a live pipeline id";
+    mAbandonedPipelineTexturesHolders.AppendElement(std::move(entry.Data()));
+    entry.Remove();
+  }
 
-        holder.Insert(MakeUnique<PipelineTexturesHolder>())->mWrBridge =
-            aWrBridge;
-      });
+  // A tab moving between windows can come back to this manager before the
+  // removal of its previous registration is reported.
+  for (const auto& removed : mRemovedPipelineTexturesHolders) {
+    if (removed.first == id && removed.second->mDestroyedEpoch &&
+        registration.mMinEpoch < *removed.second->mDestroyedEpoch) {
+      registration.mMinEpoch = *removed.second->mDestroyedEpoch;
+    }
+  }
+
+  registration.mGeneration = mNextPipelineGeneration++;
+  auto holder = std::make_unique<PipelineTexturesHolder>();
+  holder->mGeneration = registration.mGeneration;
+  holder->mWrBridge = aWrBridge;
+  mPipelineTexturesHolders.InsertOrUpdate(id, std::move(holder));
+  return registration;
 }
 
 void AsyncImagePipelineManager::RemovePipeline(
-    const wr::PipelineId& aPipelineId, const wr::Epoch& aEpoch) {
+    const wr::PipelineId& aPipelineId, uint64_t aGeneration,
+    const wr::Epoch& aEpoch) {
   if (mDestroyed) {
     return;
   }
 
-  PipelineTexturesHolder* holder =
-      mPipelineTexturesHolders.Get(wr::AsUint64(aPipelineId));
-  MOZ_ASSERT(holder);
-  if (!holder) {
+  uint64_t id = wr::AsUint64(aPipelineId);
+  auto entry = mPipelineTexturesHolders.Lookup(id);
+  if (!entry || entry.Data()->mGeneration != aGeneration) {
+    MOZ_ASSERT_UNREACHABLE("Removing a pipeline that is not live");
     return;
   }
+
+  UniquePtr<PipelineTexturesHolder> holder = std::move(entry.Data());
+  entry.Remove();
   holder->mWrBridge = nullptr;
   holder->mDestroyedEpoch = Some(aEpoch);
+  mRemovedPipelineTexturesHolders.emplace_back(id, std::move(holder));
+}
+
+bool AsyncImagePipelineManager::HasPipeline(
+    const wr::PipelineId& aPipelineId) const {
+  uint64_t id = wr::AsUint64(aPipelineId);
+  if (mPipelineTexturesHolders.Contains(id)) {
+    return true;
+  }
+  for (const auto& removed : mRemovedPipelineTexturesHolders) {
+    if (removed.first == id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+AsyncImagePipelineManager::PipelineTexturesHolder*
+AsyncImagePipelineManager::FindHolder(const wr::PipelineId& aPipelineId,
+                                      uint64_t aGeneration) {
+  uint64_t id = wr::AsUint64(aPipelineId);
+  PipelineTexturesHolder* live = mPipelineTexturesHolders.Get(id);
+  if (live && live->mGeneration == aGeneration) {
+    return live;
+  }
+  for (const auto& removed : mRemovedPipelineTexturesHolders) {
+    if (removed.first == id && removed.second->mGeneration == aGeneration) {
+      return removed.second.get();
+    }
+  }
+  for (const auto& abandoned : mAbandonedPipelineTexturesHolders) {
+    if (abandoned->mGeneration == aGeneration) {
+      return abandoned.get();
+    }
+  }
+  return nullptr;
 }
 
 WebRenderBridgeParent* AsyncImagePipelineManager::GetWrBridge(
@@ -151,12 +204,7 @@ WebRenderBridgeParent* AsyncImagePipelineManager::GetWrBridge(
   if (!holder) {
     return nullptr;
   }
-  if (holder->mWrBridge) {
-    MOZ_ASSERT(holder->mDestroyedEpoch.isNothing());
-    return holder->mWrBridge;
-  }
-
-  return nullptr;
+  return holder->mWrBridge;
 }
 
 void AsyncImagePipelineManager::AddAsyncImagePipeline(
@@ -168,10 +216,13 @@ void AsyncImagePipelineManager::AddAsyncImagePipeline(
   uint64_t id = wr::AsUint64(aPipelineId);
 
   MOZ_ASSERT(!mAsyncImagePipelines.Contains(id));
-  auto holder = MakeUnique<AsyncImagePipeline>(
+  auto holder = std::make_unique<AsyncImagePipeline>(
       aPipelineId, mApi->GetCapabilities().mBackendType, aImageHost);
+  // Async image pipelines take their epochs from GetNextImageEpoch, which
+  // only increases, so mMinEpoch is not needed.
+  holder->mPipelineGeneration =
+      AddPipeline(aPipelineId, /* aWrBridge */ nullptr).mGeneration;
   mAsyncImagePipelines.InsertOrUpdate(id, std::move(holder));
-  AddPipeline(aPipelineId, /* aWrBridge */ nullptr);
 }
 
 void AsyncImagePipelineManager::RemoveAsyncImagePipeline(
@@ -195,8 +246,9 @@ void AsyncImagePipelineManager::RemoveAsyncImagePipeline(
     for (wr::ImageKey key : holder->mKeys) {
       aTxn.DeleteImage(key);
     }
+    uint64_t generation = holder->mPipelineGeneration;
     entry.Remove();
-    RemovePipeline(aPipelineId, epoch);
+    RemovePipeline(aPipelineId, generation, epoch);
   }
 }
 
@@ -368,6 +420,20 @@ AsyncImagePipelineManager::UpdateWithoutExternalImage(
   return Some(aOp);
 }
 
+bool AsyncImagePipelineManager::WaitForPendingRemoteTextures() {
+  if (mDestroyed) {
+    return false;
+  }
+
+  bool waited = false;
+  for (const auto& entry : mAsyncImagePipelines) {
+    if (WebRenderImageHost* host = entry.GetData()->mImageHost) {
+      waited |= host->WaitForPendingRemoteTexture();
+    }
+  }
+  return waited;
+}
+
 void AsyncImagePipelineManager::ApplyAsyncImagesOfImageBridge(
     wr::TransactionBuilder& aSceneBuilderTxn,
     wr::TransactionBuilder& aFastTxn) {
@@ -403,7 +469,7 @@ void AsyncImagePipelineManager::ApplyAsyncImagesOfImageBridge(
   // Update each of them if needed.
   for (const auto& entry : mAsyncImagePipelines) {
     wr::PipelineId pipelineId = wr::AsPipelineId(entry.GetKey());
-    AsyncImagePipeline* pipeline = entry.GetWeak();
+    AsyncImagePipeline* pipeline = entry.GetRawPtr();
 
 #ifdef XP_WIN
     if (isChanged) {
@@ -446,7 +512,8 @@ void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
     // It is for making epoch update consistent.
     aSceneBuilderTxn.UpdateEpoch(aPipelineId, aEpoch);
     if (aPipeline->mCurrentTexture) {
-      HoldExternalImage(aPipelineId, aEpoch, aPipeline->mCurrentTexture);
+      HoldExternalImage(aPipelineId, aPipeline->mPipelineGeneration, aEpoch,
+                        aPipeline->mCurrentTexture);
     }
     return;
   }
@@ -467,20 +534,17 @@ void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
       float(aPipeline->mCurrentTexture->GetSize().width),
       float(aPipeline->mCurrentTexture->GetSize().height)};
   computedTransform.rotation = aPipeline->mRotation;
-  params.computed_transform = &computedTransform;
 
-  Maybe<wr::WrSpatialId> referenceFrameId =
-      aPipeline->mDLBuilder.PushStackingContext(
-          params, wr::ToLayoutRect(aPipeline->mScBounds),
-          // This is fine to do unconditionally because we only push images
-          // here.
-          wr::RasterSpace::Screen());
+  wr::WrSpatialId referenceFrameId = aPipeline->mDLBuilder.DefineComputedFrame(
+      wr::ToLayoutPoint(aPipeline->mScBounds.TopLeft()), computedTransform);
+  aPipeline->mDLBuilder.PushStackingContext(
+      params,
+      // This is fine to do unconditionally because we only push images
+      // here.
+      wr::RasterSpace::Screen(), Some(referenceFrameId));
 
   Maybe<wr::SpaceAndClipChainHelper> spaceAndClipChainHelper;
-  if (referenceFrameId) {
-    spaceAndClipChainHelper.emplace(aPipeline->mDLBuilder,
-                                    referenceFrameId.ref());
-  }
+  spaceAndClipChainHelper.emplace(aPipeline->mDLBuilder, referenceFrameId);
 
   if (aPipeline->mCurrentTexture && !keys.IsEmpty()) {
     LayoutDeviceRect rect(0, 0, aPipeline->mCurrentTexture->GetSize().width,
@@ -504,7 +568,8 @@ void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
       aPipeline->mCurrentTexture->PushDisplayItems(
           aPipeline->mDLBuilder, wr::ToLayoutRect(rect), wr::ToLayoutRect(rect),
           aPipeline->mFilter, range_keys, flags);
-      HoldExternalImage(aPipelineId, aEpoch, aPipeline->mCurrentTexture);
+      HoldExternalImage(aPipelineId, aPipeline->mPipelineGeneration, aEpoch,
+                        aPipeline->mCurrentTexture);
     } else {
       MOZ_ASSERT(keys.Length() == 1);
       aPipeline->mDLBuilder.PushImage(wr::ToLayoutRect(rect),
@@ -514,13 +579,14 @@ void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
   }
 
   spaceAndClipChainHelper.reset();
-  aPipeline->mDLBuilder.PopStackingContext(referenceFrameId.isSome());
+  aPipeline->mDLBuilder.PopStackingContext();
 
   wr::BuiltDisplayList dl;
   aPipeline->mDLBuilder.End(dl);
 
   aSceneBuilderTxn.SetDisplayList(aEpoch, mIdNamespace, aPipelineId, dl.dl_desc,
-                                  dl.dl_items, dl.dl_spatial_tree);
+                                  dl.dl_items, dl.dl_spatial_tree,
+                                  dl.dl_interner_delta);
 }
 
 void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
@@ -615,19 +681,18 @@ void AsyncImagePipelineManager::SetEmptyDisplayList(
   wr::BuiltDisplayList dl;
   builder.End(dl);
   txn.SetDisplayList(epoch, mIdNamespace, aPipelineId, dl.dl_desc, dl.dl_items,
-                     dl.dl_spatial_tree);
+                     dl.dl_spatial_tree, dl.dl_interner_delta);
 }
 
 void AsyncImagePipelineManager::HoldExternalImage(
-    const wr::PipelineId& aPipelineId, const wr::Epoch& aEpoch,
-    TextureHost* aTexture) {
+    const wr::PipelineId& aPipelineId, uint64_t aGeneration,
+    const wr::Epoch& aEpoch, TextureHost* aTexture) {
   if (mDestroyed) {
     return;
   }
   MOZ_ASSERT(aTexture);
 
-  PipelineTexturesHolder* holder =
-      mPipelineTexturesHolders.Get(wr::AsUint64(aPipelineId));
+  PipelineTexturesHolder* holder = FindHolder(aPipelineId, aGeneration);
   MOZ_ASSERT(holder);
   if (!holder) {
     return;
@@ -635,7 +700,7 @@ void AsyncImagePipelineManager::HoldExternalImage(
   if (aTexture->NeedsDeferredDeletion()) {
     // Hold WebRenderTextureHost until rendering completed.
     holder->mTextureHostsUntilRenderCompleted.emplace_back(
-        MakeUnique<ForwardingTextureHost>(aEpoch, aTexture));
+        std::make_unique<ForwardingTextureHost>(aEpoch, aTexture));
   } else {
     // Hold WebRenderTextureHost until submitted for rendering.
     holder->mTextureHostsUntilRenderSubmitted.emplace_back(aEpoch, aTexture);
@@ -643,15 +708,14 @@ void AsyncImagePipelineManager::HoldExternalImage(
 }
 
 void AsyncImagePipelineManager::HoldExternalImage(
-    const wr::PipelineId& aPipelineId, const wr::Epoch& aEpoch,
-    const wr::ExternalImageId& aImageId) {
+    const wr::PipelineId& aPipelineId, uint64_t aGeneration,
+    const wr::Epoch& aEpoch, const wr::ExternalImageId& aImageId) {
   if (mDestroyed) {
     SharedSurfacesParent::Release(aImageId);
     return;
   }
 
-  PipelineTexturesHolder* holder =
-      mPipelineTexturesHolders.Get(wr::AsUint64(aPipelineId));
+  PipelineTexturesHolder* holder = FindHolder(aPipelineId, aGeneration);
   MOZ_ASSERT(holder);
   if (!holder) {
     SharedSurfacesParent::Release(aImageId);
@@ -659,14 +723,14 @@ void AsyncImagePipelineManager::HoldExternalImage(
   }
 
   holder->mExternalImages.emplace_back(
-      MakeUnique<ForwardingExternalImage>(aEpoch, aImageId));
+      std::make_unique<ForwardingExternalImage>(aEpoch, aImageId));
 }
 
 void AsyncImagePipelineManager::NotifyPipelinesUpdated(
     RefPtr<const wr::WebRenderPipelineInfo> aInfo,
     wr::RenderedFrameId aLatestFrameId,
-    wr::RenderedFrameId aLastCompletedFrameId, RefPtr<Fence>&& aFence) {
-  MOZ_ASSERT(wr::RenderThread::IsInRenderThread());
+    wr::RenderedFrameId aLastCompletedFrameId, RefPtr<Fence>&& aReadFence) {
+  MOZ_RELEASE_ASSERT(wr::RenderThread::IsInRenderThread());
   MOZ_ASSERT(mLastCompletedFrameId <= aLastCompletedFrameId.mId);
   MOZ_ASSERT(aLatestFrameId.IsValid());
 
@@ -680,7 +744,7 @@ void AsyncImagePipelineManager::NotifyPipelinesUpdated(
     // Move the pending updates into the submitted ones.
     mRenderSubmittedUpdates.emplace_back(
         aLatestFrameId,
-        WebRenderPipelineInfoHolder(std::move(aInfo), std::move(aFence)));
+        WebRenderPipelineInfoHolder(std::move(aInfo), std::move(aReadFence)));
   }
 
   // Queue a runnable on the compositor thread to process the updates.
@@ -691,7 +755,7 @@ void AsyncImagePipelineManager::NotifyPipelinesUpdated(
 }
 
 void AsyncImagePipelineManager::ProcessPipelineUpdates() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
   if (mDestroyed) {
     return;
@@ -712,7 +776,7 @@ void AsyncImagePipelineManager::ProcessPipelineUpdates() {
     auto& holder = update.second;
     const auto& info = holder.mInfo->Raw();
 
-    mReadFence = std::move(holder.mFence);
+    mReadFence = std::move(holder.mReadFence);
 
     for (auto& epoch : info.epochs) {
       ProcessPipelineRendered(epoch.pipeline_id, epoch.epoch, update.first);
@@ -799,27 +863,25 @@ void AsyncImagePipelineManager::ProcessPipelineRemoved(
   if (mDestroyed) {
     return;
   }
-  if (auto entry = mPipelineTexturesHolders.Lookup(
-          wr::AsUint64(aRemovedPipeline.pipeline_id))) {
-    const auto& holder = entry.Data();
-    if (holder->mDestroyedEpoch.isSome()) {
-      if (!holder->mTextureHostsUntilRenderCompleted.empty()) {
-        // Move all TextureHosts that must be held until render completed to
-        // mTexturesInUseByGPU paired with aRenderedFrameId.
-        mTexturesInUseByGPU.emplace_back(
-            aRenderedFrameId,
-            std::move(holder->mTextureHostsUntilRenderCompleted));
-      }
-
-      // Remove Pipeline releasing all remaining TextureHosts and external
-      // images.
-      entry.Remove();
-    }
-
-    // If mDestroyedEpoch contains nothing it means we reused the same pipeline
-    // id (probably because we moved the tab to another window). In this case we
-    // need to keep the holder.
+  uint64_t id = wr::AsUint64(aRemovedPipeline.pipeline_id);
+  auto removed =
+      std::find_if(mRemovedPipelineTexturesHolders.begin(),
+                   mRemovedPipelineTexturesHolders.end(),
+                   [id](const auto& aEntry) { return aEntry.first == id; });
+  if (removed == mRemovedPipelineTexturesHolders.end()) {
+    return;
   }
+
+  const auto& holder = removed->second;
+  if (!holder->mTextureHostsUntilRenderCompleted.empty()) {
+    // Move all TextureHosts that must be held until render completed to
+    // mTexturesInUseByGPU paired with aRenderedFrameId.
+    mTexturesInUseByGPU.emplace_back(
+        aRenderedFrameId, std::move(holder->mTextureHostsUntilRenderCompleted));
+  }
+
+  // Release all remaining TextureHosts and external images.
+  mRemovedPipelineTexturesHolders.erase(removed);
 }
 
 void AsyncImagePipelineManager::CheckForTextureHostsNotUsedByGPU() {
@@ -841,8 +903,8 @@ wr::Epoch AsyncImagePipelineManager::GetNextImageEpoch() {
 
 AsyncImagePipelineManager::WebRenderPipelineInfoHolder::
     WebRenderPipelineInfoHolder(RefPtr<const wr::WebRenderPipelineInfo>&& aInfo,
-                                RefPtr<Fence>&& aFence)
-    : mInfo(aInfo), mFence(std::move(aFence)) {}
+                                RefPtr<Fence>&& aReadFence)
+    : mInfo(aInfo), mReadFence(std::move(aReadFence)) {}
 
 AsyncImagePipelineManager::WebRenderPipelineInfoHolder::
     ~WebRenderPipelineInfoHolder() = default;

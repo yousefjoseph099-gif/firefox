@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+/// <reference path="./moz-button-group.tagmap.d.ts" />
+
 import { html } from "chrome://global/content/vendor/lit.all.mjs";
 import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
 
@@ -15,9 +17,8 @@ export const PLATFORM_WINDOWS = "win";
  * on a primary button that does not have primary styling to set its position.
  *
  * @tagname moz-button-group
- * @property {string} platform - The detected platform, set automatically.
  */
-export default class MozButtonGroup extends MozLitElement {
+export class MozButtonGroup extends MozLitElement {
   static queries = {
     defaultSlotEl: "slot:not([name])",
     primarySlotEl: "slot[name=primary]",
@@ -29,19 +30,26 @@ export default class MozButtonGroup extends MozLitElement {
 
   constructor() {
     super();
-    this.#detectPlatform();
+
+    /**
+     * The detected platform, set automatically.
+     *
+     * @type {string}
+     */
+    this.platform = this.#detectPlatform();
   }
 
   #detectPlatform() {
     if (typeof AppConstants !== "undefined") {
-      this.platform = AppConstants.platform;
-    } else if (navigator.platform.includes("Linux")) {
-      this.platform = PLATFORM_LINUX;
-    } else if (navigator.platform.includes("Mac")) {
-      this.platform = PLATFORM_MACOS;
-    } else {
-      this.platform = PLATFORM_WINDOWS;
+      return AppConstants.platform;
     }
+    if (navigator.platform.includes("Linux")) {
+      return PLATFORM_LINUX;
+    }
+    if (navigator.platform.includes("Mac")) {
+      return PLATFORM_MACOS;
+    }
+    return PLATFORM_WINDOWS;
   }
 
   onSlotchange() {

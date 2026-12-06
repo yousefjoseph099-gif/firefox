@@ -6,7 +6,7 @@ package org.mozilla.fenix.wallpapers
 
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.util.Size
 import androidx.annotation.VisibleForTesting
 import java.io.File
 import java.util.Date
@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import mozilla.components.concept.fetch.Client
+import mozilla.components.support.ktx.android.graphics.toSampledBitmap
 import org.mozilla.fenix.components.AppStore
 import org.mozilla.fenix.components.appstate.AppAction
 import org.mozilla.fenix.utils.Settings
@@ -27,6 +28,7 @@ import org.mozilla.fenix.utils.Settings
  * @param client Handles downloading wallpapers and their metadata.
  * @param storageRootDirectory The top level app-local storage directory.
  * @param currentLocale The locale currently being used on the device.
+ * @param getDisplaySize Returns the current size of the display, in pixels, that a full screen wallpaper has to cover.
  */
 class WallpapersUseCases(
     settings: Settings,
@@ -35,6 +37,7 @@ class WallpapersUseCases(
     client: Client,
     storageRootDirectory: File,
     currentLocale: String,
+    private val getDisplaySize: () -> Size,
 ) {
     private val downloader = WallpaperDownloader(storageRootDirectory, client)
     private val fileManager = WallpaperFileManager(storageRootDirectory)
@@ -47,18 +50,11 @@ class WallpapersUseCases(
     // in the app's lifetime to ensure that any potential long-running tasks can complete quickly.
     val initialize: InitializeWallpapersUseCase by lazy {
         val metadataFetcher = WallpaperMetadataFetcher(client)
-        val migrationHelper =
-            LegacyWallpaperMigration(
-                storageRootDirectory = storageRootDirectory,
-                settings = settings,
-                selectWallpaper::invoke,
-            )
         DefaultInitializeWallpaperUseCase(
             appStore = appStore,
             downloader = downloader,
             fileManager = fileManager,
             metadataFetcher = metadataFetcher,
-            migrationHelper = migrationHelper,
             settings = settings,
             currentLocale = currentLocale,
         )
@@ -66,7 +62,7 @@ class WallpapersUseCases(
 
     // Use case for loading specific wallpaper bitmaps.
     val loadBitmap: LoadBitmapUseCase by lazy {
-        DefaultLoadBitmapUseCase(getFilesDir = { filesDir })
+        DefaultLoadBitmapUseCase(getFilesDir = { filesDir }, getDisplaySize = getDisplaySize)
     }
 
     val loadThumbnail: LoadThumbnailUseCase by lazy {
@@ -104,31 +100,17 @@ class WallpapersUseCases(
         suspend operator fun invoke()
     }
 
-    @Suppress("LongParameterList")
     @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
     internal class DefaultInitializeWallpaperUseCase(
         private val appStore: AppStore,
         private val downloader: WallpaperDownloader,
         private val fileManager: WallpaperFileManager,
         private val metadataFetcher: WallpaperMetadataFetcher,
-        private val migrationHelper: LegacyWallpaperMigration,
         private val settings: Settings,
         private val currentLocale: String,
     ) : InitializeWallpapersUseCase {
         override suspend fun invoke() {
-            val currentWallpaperName =
-                if (settings.shouldMigrateLegacyWallpaper) {
-                    val migratedWallpaperName = migrationHelper.migrateLegacyWallpaper(settings.currentWallpaperName)
-                    settings.currentWallpaperName = migratedWallpaperName
-                    settings.shouldMigrateLegacyWallpaper = false
-                    migratedWallpaperName
-                } else {
-                    settings.currentWallpaperName
-                }
-
-            if (settings.shouldMigrateLegacyWallpaperCardColors) {
-                migrationHelper.migrateExpiredWallpaperCardColors()
-            }
+            val currentWallpaperName = settings.currentWallpaperName
 
             val possibleWallpapers =
                 metadataFetcher.downloadWallpaperList().filter {
@@ -138,7 +120,7 @@ class WallpapersUseCases(
                 possibleWallpapers.find { it.name == currentWallpaperName }
                     ?: fileManager.lookupExpiredWallpaper(settings)
                     ?: Wallpaper.getCurrentWallpaperFromSettings(settings)
-                    ?: Wallpaper.Default
+                    ?: Wallpaper.Solid
 
             // Dispatching this early will make it accessible to the home screen ASAP. This may have
             // been dispatched by FetchCurrentWallpaperUseCase, but this could include additional metadata.
@@ -158,16 +140,11 @@ class WallpapersUseCases(
             appStore.dispatch(AppAction.WallpaperAction.UpdateAvailableWallpapers(defaultIncluded))
         }
 
-        private val defaultWallpapers: List<Wallpaper> =
-            if (settings.enableHomepageEdgeToEdgeBackgroundFeature) {
-                listOf(Wallpaper.EdgeToEdge, Wallpaper.Default)
-            } else {
-                listOf(Wallpaper.Default)
-            }
+        private val defaultWallpapers: List<Wallpaper> = listOf(Wallpaper.Gradient, Wallpaper.Solid)
 
         private fun Wallpaper.isExpired(): Boolean =
             when (this) {
-                Wallpaper.Default -> false
+                Wallpaper.Solid -> false
                 else -> {
                     val expired = this.collection.endDate?.let { Date().after(it) } ?: false
                     expired && this.name != settings.currentWallpaperName
@@ -190,7 +167,10 @@ class WallpapersUseCases(
     }
 
     @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
-    internal class DefaultLoadBitmapUseCase(private val getFilesDir: suspend () -> File) : LoadBitmapUseCase {
+    internal class DefaultLoadBitmapUseCase(
+        private val getFilesDir: suspend () -> File,
+        private val getDisplaySize: () -> Size,
+    ) : LoadBitmapUseCase {
         override suspend fun invoke(wallpaper: Wallpaper, orientation: Int): Bitmap? =
             loadWallpaperFromDisk(wallpaper, orientation)
 
@@ -203,7 +183,8 @@ class WallpapersUseCases(
                 val path = wallpaper.getLocalPathFromContext(orientation)
                 withContext(Dispatchers.IO) {
                     val file = File(getFilesDir(), path)
-                    BitmapFactory.decodeStream(file.inputStream())
+                    val target = getDisplaySize().orientedTo(orientation)
+                    file.toSampledBitmap(targetWidth = target.width, targetHeight = target.height)
                 }
             } catch (e: CancellationException) {
                 // CancellationException must not be swallowed: if the coroutine was canceled while loading,
@@ -213,6 +194,22 @@ class WallpapersUseCases(
             } catch (_: Exception) {
                 null
             }
+
+        /**
+         * Returns this size with its longer edge assigned to match [orientation]. The asset that gets loaded is chosen
+         * from [orientation], but the display metrics are the device's current ones, so the two can disagree in split
+         * screen or mid-rotation. Without this the target would be transposed relative to the image and no subsampling
+         * would happen.
+         */
+        private fun Size.orientedTo(orientation: Int): Size {
+            val longEdge = maxOf(width, height)
+            val shortEdge = minOf(width, height)
+            return if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                Size(longEdge, shortEdge)
+            } else {
+                Size(shortEdge, longEdge)
+            }
+        }
 
         /**
          * Get the expected local path on disk for a wallpaper. This will differ depending on orientation and app theme.
@@ -234,22 +231,24 @@ class WallpapersUseCases(
          * Load the bitmap for a [wallpaper] thumbnail, if available.
          *
          * @param wallpaper The wallpaper to load a thumbnail for.
+         * @param targetSize The size, in pixels, the thumbnail is drawn at, which it is subsampled towards.
          */
-        suspend operator fun invoke(wallpaper: Wallpaper): Bitmap?
+        suspend operator fun invoke(wallpaper: Wallpaper, targetSize: Size): Bitmap?
     }
 
     @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
     internal class DefaultLoadThumbnailUseCase(private val filesDir: File) : LoadThumbnailUseCase {
-        override suspend fun invoke(wallpaper: Wallpaper): Bitmap? =
-            withContext(Dispatchers.IO) {
-                Result.runCatching {
-                        val path = Wallpaper.getLocalPath(wallpaper.name, Wallpaper.ImageType.Thumbnail)
-                        withContext(Dispatchers.IO) {
-                            val file = File(filesDir, path)
-                            BitmapFactory.decodeStream(file.inputStream())
-                        }
-                    }
-                    .getOrNull()
+        override suspend fun invoke(wallpaper: Wallpaper, targetSize: Size): Bitmap? =
+            try {
+                withContext(Dispatchers.IO) {
+                    val path = Wallpaper.getLocalPath(wallpaper.name, Wallpaper.ImageType.Thumbnail)
+                    val file = File(filesDir, path)
+                    file.toSampledBitmap(targetWidth = targetSize.width, targetHeight = targetSize.height)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
     }
 

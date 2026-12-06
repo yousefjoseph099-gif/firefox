@@ -18,11 +18,6 @@ from marionette_harness import MarionetteTestCase
 # of them before landing the test.
 known_errors = [
     {
-        # Disabling Shield because app.normandy.api_url is not set.
-        # (Marionette-only error, bug 1826314)
-        "message": "app.normandy.api_url is not set",
-    },
-    {
         # From Remote settings, because it's intercepted by our test
         # infrastructure which serves text/plain rather than JSON.
         # Even if we fixed that we'd probably see a different error,
@@ -87,7 +82,7 @@ class TestNoErrorsNewProfile(MarionetteTestCase):
         self.marionette.execute_async_script(
             """
             let resolve = arguments[0];
-            let { BrowserInitState } = ChromeUtils.importESModule("resource:///modules/BrowserGlue.sys.mjs");
+            let { BrowserInitState } = ChromeUtils.importESModule("moz-src:///browser/components/BrowserGlue.sys.mjs");
             let promises = [
               BrowserInitState.startupIdleTaskPromise,
               gBrowserInit.idleTasksFinished.promise,

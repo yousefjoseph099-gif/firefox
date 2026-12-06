@@ -6,14 +6,15 @@ UNIFIED_SOURCES += [
     "TestAclAceRange.cpp",
     "TestJumpListBuilder.cpp",
     "TestNativePointerLock.cpp",
+    "TestTaskbarConcealer.cpp",
     "TestWinDND.cpp",
     "TestWindowGfx.cpp",
     "TestWinUtils.cpp",
+    "TestWorkspaceID.cpp",
 ]
 
 LOCAL_INCLUDES += [
     "/caps",
-    "/gfx/cairo/cairo/src",
     "/image",
     "/netwerk/base",
     "/widget",

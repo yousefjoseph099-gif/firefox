@@ -41,7 +41,6 @@
 #include "mozilla/ipc/BackgroundChild.h"
 #include "mozilla/ipc/IPCStreamUtils.h"
 #include "mozilla/ipc/PBackgroundChild.h"
-#include "mozilla/ipc/PBackgroundSharedTypes.h"
 #include "mozilla/net/CookieJarSettings.h"
 #include "nsDOMString.h"
 #include "nsIClassifiedChannel.h"
@@ -285,7 +284,7 @@ class WorkerFetchResolver final : public FetchDriverObserver {
     return mFetchObserver;
   }
 
-  void OnResponseAvailableInternal(
+  MOZ_CAN_RUN_SCRIPT void OnResponseAvailableInternal(
       SafeRefPtr<InternalResponse> aResponse) override;
 
   void OnResponseEnd(FetchDriverObserver::EndReason aReason,
@@ -360,7 +359,7 @@ class MainThreadFetchResolver final : public FetchDriverObserver {
         mSignalImpl(aSignalImpl),
         mMozErrors(aMozErrors) {}
 
-  void OnResponseAvailableInternal(
+  MOZ_CAN_RUN_SCRIPT void OnResponseAvailableInternal(
       SafeRefPtr<InternalResponse> aResponse) override;
 
   void SetLoadGroup(nsILoadGroup* aLoadGroup) { mLoadGroup = aLoadGroup; }
@@ -513,12 +512,11 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
   if (aInput.IsRequest()) {
     RefPtr<Request> inputReq = &aInput.GetAsRequest();
     SafeRefPtr<InternalRequest> inputInReq = inputReq->GetInternalRequest();
-    if (inputInReq->GetInterceptionTriggeringPrincipalInfo()) {
+    if (inputInReq->GetInterceptionTriggeringPrincipal()) {
       internalRequest->SetInterceptionContentPolicyType(
           inputInReq->InterceptionContentPolicyType());
-      internalRequest->SetInterceptionTriggeringPrincipalInfo(
-          MakeUnique<mozilla::ipc::PrincipalInfo>(
-              *(inputInReq->GetInterceptionTriggeringPrincipalInfo().get())));
+      internalRequest->SetInterceptionTriggeringPrincipal(
+          inputInReq->GetInterceptionTriggeringPrincipal());
       if (!inputInReq->InterceptionRedirectChain().IsEmpty()) {
         internalRequest->SetInterceptionRedirectChain(
             inputInReq->InterceptionRedirectChain());
@@ -534,8 +532,19 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
     // Already aborted signal rejects immediately.
     JS::Rooted<JS::Value> reason(cx);
     signalImpl->GetReason(cx, &reason);
+    request->CancelBody(cx, IgnoredErrorResult(), reason);
     p->MaybeReject(reason);
     return p.forget();
+  }
+
+  nsCOMPtr<nsIInputStream> requestBody;
+  internalRequest->GetBody(getter_AddRefs(requestBody));
+  if (requestBody) {
+    request->SetBodyUsed(cx, aRv);
+    if (aRv.Failed()) {
+      return nullptr;
+    }
+    request->FollowBodySignal();
   }
 
   JS::Realm* realm = JS::GetCurrentRealmOrNull(cx);
@@ -655,16 +664,10 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
         mozilla::ipc::BackgroundChild::GetOrCreateForCurrentThread();
     (void)NS_WARN_IF(!backgroundChild->SendPFetchConstructor(actor));
 
-    FetchOpArgs ipcArgs;
-
-    ipcArgs.request() = IPCInternalRequest();
-    internalRequest->ToIPCInternalRequest(&(ipcArgs.request()),
-                                          backgroundChild);
-
-    ipcArgs.clientInfo() = clientInfo.ref().ToIPC();
     nsCOMPtr<nsPIDOMWindowInner> window = do_QueryInterface(aGlobal);
     nsCOMPtr<Document> doc;
     nsIPrincipal* principal;
+    bool isThirdPartyContext = false;
     // we don't check if we this request is invoked from a tracking script
     // we might add this capability in future.
     // See Bug 1892406
@@ -680,14 +683,11 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
 
       ThirdPartyUtil* thirdPartyUtil = ThirdPartyUtil::GetInstance();
       if (!thirdPartyUtil) {
+        aRv.Throw(NS_ERROR_FAILURE);
         return nullptr;
       }
-      if (thirdPartyUtil) {
-        bool thirdParty = false;
-        (void)thirdPartyUtil->IsThirdPartyWindow(window->GetOuterWindow(),
-                                                 nullptr, &thirdParty);
-        ipcArgs.isThirdPartyContext() = thirdParty;
-      }
+      (void)thirdPartyUtil->IsThirdPartyWindow(window->GetOuterWindow(),
+                                               nullptr, &isThirdPartyContext);
     } else {
       principal = aGlobal->PrincipalOrNull();
       if (NS_WARN_IF(!principal)) {
@@ -700,22 +700,27 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
       }
     }
 
+    Maybe<net::CookieJarSettingsArgs> cookieJarSettingsArgs;
     if (cookieJarSettings) {
       net::CookieJarSettingsArgs csArgs;
       net::CookieJarSettings::Cast(cookieJarSettings)->Serialize(csArgs);
-      ipcArgs.cookieJarSettings() = Some(csArgs);
+      cookieJarSettingsArgs = Some(csArgs);
     }
 
-    nsresult rv = PrincipalToPrincipalInfo(principal, &ipcArgs.principalInfo());
-    NS_ENSURE_SUCCESS(rv, nullptr);
-
-    ipcArgs.hasCSPEventListener() = false;
-    ipcArgs.isWorkerRequest() = false;
-
+    uint64_t associatedBrowsingContextID = 0;
     if (window && window->GetBrowsingContext()) {
-      ipcArgs.associatedBrowsingContextID() =
-          window->GetBrowsingContext()->Id();
+      associatedBrowsingContextID = window->GetBrowsingContext()->Id();
     }
+
+    FetchOpArgs ipcArgs(
+        IPCInternalRequest(), WrapNotNull(principal), /* workerScript */ ""_ns,
+        clientInfo.ref().ToIPC(), /* controller */ Nothing(),
+        std::move(cookieJarSettingsArgs), /* needOnDataAvailable */ false,
+        /* hasCSPEventListener */ false, associatedBrowsingContextID,
+        isThirdPartyContext, /* isWorkerRequest */ false,
+        /* isOn3PCBExceptionList */ false);
+    internalRequest->ToIPCInternalRequest(&(ipcArgs.request()),
+                                          backgroundChild);
 
     UniquePtr<SerializedStackHolder> stack = GetCurrentStackForNetMonitor(cx);
     if (stack) {
@@ -771,44 +776,38 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
           mozilla::ipc::BackgroundChild::GetOrCreateForCurrentThread();
       (void)NS_WARN_IF(!backgroundChild->SendPFetchConstructor(actor));
 
-      FetchOpArgs ipcArgs;
-      ipcArgs.request() = IPCInternalRequest();
+      nsAutoCString workerScript;
+      if (worker->GetBaseURI()) {
+        worker->GetBaseURI()->GetAsciiSpec(workerScript);
+      }
+      Maybe<IPCServiceWorkerDescriptor> controller;
+      if (worker->GlobalScope()->GetController().isSome()) {
+        controller = Some(worker->GlobalScope()->GetController().ref().ToIPC());
+      }
+      Maybe<net::CookieJarSettingsArgs> cookieJarSettingsArgs;
+      if (worker->CookieJarSettings()) {
+        cookieJarSettingsArgs = Some(worker->CookieJarSettingsArgs());
+      }
+      bool hasCSPEventListener = !!worker->CSPEventListener();
+      if (hasCSPEventListener) {
+        actor->SetCSPEventListener(worker->CSPEventListener());
+      }
+
+      FetchOpArgs ipcArgs(
+          IPCInternalRequest(), WrapNotNull(worker->GetPrincipal()),
+          std::move(workerScript), clientInfo.ref().ToIPC(),
+          std::move(controller), std::move(cookieJarSettingsArgs),
+          /* needOnDataAvailable */ false, hasCSPEventListener,
+          worker->AssociatedBrowsingContextID(), worker->IsThirdPartyContext(),
+          /* isWorkerRequest */ true, worker->IsOn3PCBExceptionList());
       internalRequest->ToIPCInternalRequest(&(ipcArgs.request()),
                                             backgroundChild);
-
-      ipcArgs.principalInfo() = worker->GetPrincipalInfo();
-      ipcArgs.clientInfo() = clientInfo.ref().ToIPC();
-      if (worker->GetBaseURI()) {
-        worker->GetBaseURI()->GetAsciiSpec(ipcArgs.workerScript());
-      }
-      if (worker->GlobalScope()->GetController().isSome()) {
-        ipcArgs.controller() =
-            Some(worker->GlobalScope()->GetController().ref().ToIPC());
-      }
-      if (worker->CookieJarSettings()) {
-        ipcArgs.cookieJarSettings() = Some(worker->CookieJarSettingsArgs());
-      }
-      if (worker->CSPEventListener()) {
-        ipcArgs.hasCSPEventListener() = true;
-        actor->SetCSPEventListener(worker->CSPEventListener());
-      } else {
-        ipcArgs.hasCSPEventListener() = false;
-      }
-
-      ipcArgs.associatedBrowsingContextID() =
-          worker->AssociatedBrowsingContextID();
 
       if (worker->IsWatchedByDevTools()) {
         UniquePtr<SerializedStackHolder> stack;
         stack = GetCurrentStackForNetMonitor(cx);
         actor->SetOriginStack(std::move(stack));
       }
-
-      ipcArgs.isThirdPartyContext() = worker->IsThirdPartyContext();
-
-      ipcArgs.isOn3PCBExceptionList() = worker->IsOn3PCBExceptionList();
-
-      ipcArgs.isWorkerRequest() = true;
 
       actor->DoFetchOp(ipcArgs);
 
@@ -874,7 +873,7 @@ void MainThreadFetchResolver::OnResponseAvailableInternal(
     // used by the password manager as a hint to observe DOM mutations.
     // Call this prior to setting state to Complete so we can set up the
     // observer before mutations occurs.
-    Document* doc = inner ? inner->GetExtantDoc() : nullptr;
+    const RefPtr<Document> doc = inner ? inner->GetExtantDoc() : nullptr;
     if (doc) {
       doc->NotifyFetchOrXHRSuccess();
     }
@@ -1179,6 +1178,12 @@ nsresult ExtractByteStreamFromBody(const fetch::OwningBodyInit& aBodyInit,
                                    nsCString& aContentTypeWithCharset,
                                    uint64_t& aContentLength) {
   MOZ_ASSERT(aStream);
+  MOZ_ASSERT(!aBodyInit.IsReadableStream(),
+             "ReadableStream bodies should be handled before calling "
+             "ExtractByteStreamFromBody");
+  if (aBodyInit.IsReadableStream()) {
+    return NS_ERROR_INVALID_ARG;
+  }
   nsAutoCString charset;
   aContentTypeWithCharset.SetIsVoid(true);
 
@@ -1232,62 +1237,12 @@ nsresult ExtractByteStreamFromBody(const fetch::BodyInit& aBodyInit,
                                    uint64_t& aContentLength) {
   MOZ_ASSERT(aStream);
   MOZ_ASSERT(!*aStream);
-
-  nsAutoCString charset;
-  aContentTypeWithCharset.SetIsVoid(true);
-
-  if (aBodyInit.IsArrayBuffer()) {
-    BodyExtractor<const ArrayBuffer> body(&aBodyInit.GetAsArrayBuffer());
-    return body.GetAsStream(aStream, &aContentLength, aContentTypeWithCharset,
-                            charset);
+  MOZ_ASSERT(!aBodyInit.IsReadableStream(),
+             "ReadableStream bodies should be handled before calling "
+             "ExtractByteStreamFromBody");
+  if (aBodyInit.IsReadableStream()) {
+    return NS_ERROR_INVALID_ARG;
   }
-
-  if (aBodyInit.IsArrayBufferView()) {
-    BodyExtractor<const ArrayBufferView> body(
-        &aBodyInit.GetAsArrayBufferView());
-    return body.GetAsStream(aStream, &aContentLength, aContentTypeWithCharset,
-                            charset);
-  }
-
-  if (aBodyInit.IsBlob()) {
-    BodyExtractor<const Blob> body(&aBodyInit.GetAsBlob());
-    return body.GetAsStream(aStream, &aContentLength, aContentTypeWithCharset,
-                            charset);
-  }
-
-  if (aBodyInit.IsFormData()) {
-    BodyExtractor<const FormData> body(&aBodyInit.GetAsFormData());
-    return body.GetAsStream(aStream, &aContentLength, aContentTypeWithCharset,
-                            charset);
-  }
-
-  if (aBodyInit.IsUSVString()) {
-    BodyExtractor<const nsAString> body(&aBodyInit.GetAsUSVString());
-    return body.GetAsStream(aStream, &aContentLength, aContentTypeWithCharset,
-                            charset);
-  }
-
-  if (aBodyInit.IsURLSearchParams()) {
-    BodyExtractor<const URLSearchParams> body(
-        &aBodyInit.GetAsURLSearchParams());
-    return body.GetAsStream(aStream, &aContentLength, aContentTypeWithCharset,
-                            charset);
-  }
-
-  MOZ_ASSERT_UNREACHABLE("Should never reach here");
-  return NS_ERROR_FAILURE;
-}
-
-nsresult ExtractByteStreamFromBody(const fetch::ResponseBodyInit& aBodyInit,
-                                   nsIInputStream** aStream,
-                                   nsCString& aContentTypeWithCharset,
-                                   uint64_t& aContentLength) {
-  MOZ_ASSERT(aStream);
-  MOZ_ASSERT(!*aStream);
-
-  // ReadableStreams should be handled by
-  // BodyExtractorReadableStream::GetAsStream.
-  MOZ_ASSERT(!aBodyInit.IsReadableStream());
 
   nsAutoCString charset;
   aContentTypeWithCharset.SetIsVoid(true);
@@ -1391,6 +1346,54 @@ template bool FetchBody<Request>::BodyUsed() const;
 template bool FetchBody<Response>::BodyUsed() const;
 
 template <class Derived>
+bool FetchBody<Derived>::IsBodyUnusable() const {
+  if (BodyUsed()) {
+    return true;
+  }
+  return mReadableStreamBody && mReadableStreamBody->Locked();
+}
+
+template bool FetchBody<Request>::IsBodyUnusable() const;
+
+template bool FetchBody<Response>::IsBodyUnusable() const;
+
+template <class Derived>
+void FetchBody<Derived>::CancelBody(JSContext* aCx, ErrorResult& aRv,
+                                    JS::Handle<JS::Value> aReason) {
+  MOZ_ASSERT(aCx);
+  MOZ_ASSERT(mGlobal->SerialEventTarget()->IsOnCurrentThread());
+
+  if (mReadableStreamBody) {
+    // Only a locked stream cannot be cancelled; a disturbed one still can.
+    if (!mReadableStreamBody->Locked()) {
+      RefPtr<ReadableStream> body = mReadableStreamBody;
+      // The returned promise only reports the cancel's completion, which
+      // nothing here waits on.
+      RefPtr<Promise> cancelPromise = body->Cancel(aCx, aReason, aRv);
+      if (cancelPromise) {
+        MOZ_ALWAYS_TRUE(cancelPromise->SetAnyPromiseIsHandled());
+      }
+    }
+  } else {
+    nsCOMPtr<nsIInputStream> stream;
+    DerivedClass()->GetBody(getter_AddRefs(stream));
+    if (stream) {
+      stream->Close();
+    }
+  }
+
+  // The body is spent even if the underlying source's cancel algorithm threw,
+  // so a failure reported through aRv still leaves it unusable.
+  mBodyUsed = true;
+}
+
+template void FetchBody<Request>::CancelBody(JSContext* aCx, ErrorResult& aRv,
+                                             JS::Handle<JS::Value> aReason);
+
+template void FetchBody<Response>::CancelBody(JSContext* aCx, ErrorResult& aRv,
+                                              JS::Handle<JS::Value> aReason);
+
+template <class Derived>
 void FetchBody<Derived>::SetBodyUsed(JSContext* aCx, ErrorResult& aRv) {
   MOZ_ASSERT(aCx);
   MOZ_ASSERT(mGlobal->SerialEventTarget()->IsOnCurrentThread());
@@ -1408,7 +1411,9 @@ void FetchBody<Derived>::SetBodyUsed(JSContext* aCx, ErrorResult& aRv) {
     if (mFetchStreamReader) {
       // Having FetchStreamReader means there's no nsIInputStream underlying it
       MOZ_ASSERT(!mReadableStreamBody->MaybeGetInputStreamIfUnread());
-      mFetchStreamReader->StartConsuming(aCx, mReadableStreamBody, aRv);
+      if (!mFetchStreamReader->IsConsuming()) {
+        mFetchStreamReader->StartConsuming(aCx, mReadableStreamBody, aRv);
+      }
       return;
     }
     // We should have nsIInputStream at this point as long as it's still
@@ -1447,7 +1452,7 @@ already_AddRefed<Promise> FetchBody<Derived>::ConsumeBody(
     return promise.forget();
   }
 
-  if (BodyUsed()) {
+  if (IsBodyUnusable()) {
     aRv.ThrowTypeError<MSG_FETCH_BODY_CONSUMED_ERROR>();
     return nullptr;
   }
@@ -1468,10 +1473,9 @@ already_AddRefed<Promise> FetchBody<Derived>::ConsumeBody(
   nsCOMPtr<nsIInputStream> bodyStream;
   DerivedClass()->GetBody(getter_AddRefs(bodyStream));
   if (!bodyStream) {
-    RefPtr<EmptyBody> emptyBody =
-        EmptyBody::Create(DerivedClass()->GetParentObject(),
-                          DerivedClass()->GetPrincipalInfo().get(), signalImpl,
-                          mimeType, mixedCaseMimeType, aRv);
+    RefPtr<EmptyBody> emptyBody = EmptyBody::Create(
+        DerivedClass()->GetParentObject(), DerivedClass()->GetPrincipal(),
+        signalImpl, mimeType, mixedCaseMimeType, aRv);
     if (NS_WARN_IF(aRv.Failed())) {
       return nullptr;
     }
@@ -1488,18 +1492,12 @@ already_AddRefed<Promise> FetchBody<Derived>::ConsumeBody(
 
   MutableBlobStorage::MutableBlobStorageType blobStorageType =
       MutableBlobStorage::eOnlyInMemory;
-  const mozilla::UniquePtr<mozilla::ipc::PrincipalInfo>& principalInfo =
-      DerivedClass()->GetPrincipalInfo();
   // We support temporary file for blobs only if the principal is known and
   // it's system or content not in private Browsing.
-  if (principalInfo &&
-      (principalInfo->type() ==
-           mozilla::ipc::PrincipalInfo::TSystemPrincipalInfo ||
-       (principalInfo->type() ==
-            mozilla::ipc::PrincipalInfo::TContentPrincipalInfo &&
-        !principalInfo->get_ContentPrincipalInfo()
-             .attrs()
-             .IsPrivateBrowsing()))) {
+  nsIPrincipal* principal = DerivedClass()->GetPrincipal();
+  if (principal && (principal->IsSystemPrincipal() ||
+                    (principal->GetIsContentPrincipal() &&
+                     !principal->GetIsInPrivateBrowsing()))) {
     blobStorageType = MutableBlobStorage::eCouldBeInTemporaryFile;
   }
 
@@ -1621,7 +1619,8 @@ void FetchBody<Derived>::SetReadableStreamBody(JSContext* aCx,
   MOZ_ASSERT(aBody);
   mReadableStreamBody = aBody;
 
-  RefPtr<AbortSignalImpl> signalImpl = DerivedClass()->GetSignalImpl();
+  RefPtr<AbortSignalImpl> signalImpl =
+      DerivedClass()->GetSignalImplToConsumeBody();
   if (!signalImpl) {
     return;
   }
@@ -1681,7 +1680,8 @@ already_AddRefed<ReadableStream> FetchBody<Derived>::GetBody(JSContext* aCx,
     }
   }
 
-  RefPtr<AbortSignalImpl> signalImpl = DerivedClass()->GetSignalImpl();
+  RefPtr<AbortSignalImpl> signalImpl =
+      DerivedClass()->GetSignalImplToConsumeBody();
   if (signalImpl) {
     if (signalImpl->Aborted()) {
       AbortStream(aCx, body, signalImpl, aRv);
@@ -1709,6 +1709,12 @@ void FetchBody<Derived>::LockStream(JSContext* aCx, ReadableStream* aStream,
   RefPtr<ReadableStreamDefaultReader> reader = aStream->GetReader(aRv);
   if (aRv.Failed()) {
     return;
+  }
+
+  // The consumer of the body now owns the native input stream and may read
+  // and close it off this thread, so the locked stream must not close it.
+  if (aStream->State() == ReadableStream::ReaderState::Readable) {
+    aStream->SetInputStreamIfUnread(nullptr);
   }
 }
 
@@ -1835,27 +1841,23 @@ NS_IMPL_CYCLE_COLLECTION_TRACE_END
 NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(EmptyBody)
 NS_INTERFACE_MAP_END_INHERITING(FetchBody<EmptyBody>)
 
-EmptyBody::EmptyBody(nsIGlobalObject* aGlobal,
-                     mozilla::ipc::PrincipalInfo* aPrincipalInfo,
+EmptyBody::EmptyBody(nsIGlobalObject* aGlobal, nsIPrincipal* aPrincipal,
                      AbortSignalImpl* aAbortSignalImpl,
                      const nsACString& aMimeType,
                      const nsACString& aMixedCaseMimeType,
                      already_AddRefed<nsIInputStream> aBodyStream)
     : FetchBody<EmptyBody>(aGlobal),
+      mPrincipal(aPrincipal),
       mAbortSignalImpl(aAbortSignalImpl),
       mMimeType(aMimeType),
       mMixedCaseMimeType(aMixedCaseMimeType),
-      mBodyStream(std::move(aBodyStream)) {
-  if (aPrincipalInfo) {
-    mPrincipalInfo = MakeUnique<mozilla::ipc::PrincipalInfo>(*aPrincipalInfo);
-  }
-}
+      mBodyStream(std::move(aBodyStream)) {}
 
 EmptyBody::~EmptyBody() = default;
 
 /* static */
 already_AddRefed<EmptyBody> EmptyBody::Create(
-    nsIGlobalObject* aGlobal, mozilla::ipc::PrincipalInfo* aPrincipalInfo,
+    nsIGlobalObject* aGlobal, nsIPrincipal* aPrincipal,
     AbortSignalImpl* aAbortSignalImpl, const nsACString& aMimeType,
     const nsACString& aMixedCaseMimeType, ErrorResult& aRv) {
   nsCOMPtr<nsIInputStream> bodyStream;
@@ -1865,7 +1867,7 @@ already_AddRefed<EmptyBody> EmptyBody::Create(
   }
 
   RefPtr<EmptyBody> emptyBody =
-      new EmptyBody(aGlobal, aPrincipalInfo, aAbortSignalImpl, aMimeType,
+      new EmptyBody(aGlobal, aPrincipal, aAbortSignalImpl, aMimeType,
                     aMixedCaseMimeType, bodyStream.forget());
   return emptyBody.forget();
 }

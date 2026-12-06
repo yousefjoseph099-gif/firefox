@@ -7,12 +7,26 @@
 const { logTest } = require("./utils/profiling");
 
 const EAGERNESS_LEVELS = ["immediate", "eager", "moderate", "conservative"];
-const SOURCES = ["document", "list"];
+const SOURCES = ["document", "list", "none"];
 
-// Drive the click so each eagerness level gets a fair chance to fire and
-// complete its prefetch before navigation. `dwellMs` is the settle/hold
-// window, sized to clear the target page's server stall.
-async function navigateWithPrefetch(commands, eagerness, selector, dwellMs) {
+async function moveToInstantly(commands, selector) {
+  const element = await commands.element.getByCss(selector);
+  const actions = commands.action.getActions();
+  await actions.move({ origin: element, duration: 0 }).perform();
+  await actions.clear();
+}
+
+// Drive the click so each eagerness level gets a fair chance to fire its
+// prefetch before navigation. `dwellMs` is the settle/hold window: sized to
+// clear the target page's server stall, or to land inside it for the
+// in-flight subtest.
+async function navigateWithPrefetch(
+  commands,
+  eagerness,
+  selector,
+  dwellMs,
+  log
+) {
   switch (eagerness) {
     case "immediate":
       // Prefetch starts at parse time; just let it finish, then click.
@@ -22,8 +36,13 @@ async function navigateWithPrefetch(commands, eagerness, selector, dwellMs) {
     case "eager":
     case "moderate":
       // Both fire on hover (eager sooner); sustain the hover, then click.
-      await commands.mouse.moveTo.bySelector(selector);
+      // Zero-duration move: Marionette interpolates the default 100 ms move
+      // in steps and only enters the link at the end, while chromedriver
+      // jumps straight to it, which would skew when the hover timer starts.
+      await moveToInstantly(commands, selector);
+      log("hover done");
       await commands.wait.byTime(dwellMs);
+      log("click issued");
       await commands.mouse.singleClick.bySelector(selector);
       break;
     case "conservative":
@@ -66,27 +85,44 @@ module.exports = logTest(
           `expected one of ${SOURCES.join(", ")}`
       );
     }
+    const body = context.options.browsertime.body || "";
     // Covers each level's trigger latency plus the 500 ms backend stall.
     const dwellMs = Number(context.options.browsertime.dwell_ms ?? 1000);
 
     context.log.info(
       `speculation-rules-prefetch: button=${buttonId}, source=${source}, ` +
-        `eagerness=${eagerness}, dwell_ms=${dwellMs}`
+        `eagerness=${eagerness}, body=${body}, dwell_ms=${dwellMs}`
     );
 
     await commands.navigate(
-      `${serverUrl}/landing.html?eagerness=${eagerness}&source=${source}`
+      `${serverUrl}/landing.html?eagerness=${eagerness}&source=${source}&body=${body}`
     );
     await commands.wait.byTime(250);
 
     await commands.measure.start();
-    await navigateWithPrefetch(commands, eagerness, `#${buttonId}`, dwellMs);
+    // Wall-clock stamps, so they line up with the demo server's request log.
+    const stamp = what =>
+      context.log.info(
+        `speculation-rules-prefetch: ${what} at ` +
+          `${Math.round(performance.timeOrigin + performance.now())}`
+      );
+    stamp("trigger");
+    await navigateWithPrefetch(
+      commands,
+      eagerness,
+      `#${buttonId}`,
+      dwellMs,
+      stamp
+    );
+    stamp("clicked");
     await commands.wait.byTime(2500);
     await commands.measure.stop();
 
     const navInfo = await commands.js.run(`
       const nav = performance.getEntriesByType('navigation')[0];
+      const fcp = performance.getEntriesByName('first-contentful-paint')[0];
       return nav ? {
+        fcp: fcp ? fcp.startTime : null,
         deliveryType: nav.deliveryType || "",
         type: nav.type,
         duration: nav.duration,
@@ -111,6 +147,7 @@ module.exports = logTest(
         delivery_type: navInfo.deliveryType,
         navigation_duration: navInfo.duration,
         response_start: navInfo.responseStart,
+        fcp: navInfo.fcp,
       },
     });
 

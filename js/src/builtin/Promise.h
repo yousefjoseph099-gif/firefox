@@ -64,6 +64,13 @@ enum class PromiseHandler : uint32_t {
   AsyncGeneratorYieldReturnAwaitedFulfilled,
   AsyncGeneratorYieldReturnAwaitedRejected,
 
+  // https://tc39.es/ecma262/#sec-yield (step 2)
+  //
+  // The Await in AsyncGeneratorYield(? Await(value)) for JSOp::AwaitThenYield.
+  // The fulfilled handler performs AsyncGeneratorYield.
+  AsyncGeneratorYieldAwaitedFulfilled,
+  AsyncGeneratorYieldAwaitedRejected,
+
   // AsyncFromSyncIteratorContinuation ( result, promiseCapability )
   // https://tc39.es/ecma262/#sec-asyncfromsynciteratorcontinuation
   //
@@ -110,6 +117,10 @@ extern bool Promise_static_resolve(JSContext* cx, unsigned argc, JS::Value* vp);
  */
 [[nodiscard]] JSObject* GetWaitForAllPromise(JSContext* cx,
                                              JS::HandleObjectVector promises);
+
+// https://tc39.es/proposal-defer-import-eval/#sec-safe-perform-promise-all
+[[nodiscard]] JSObject* SafePerformPromiseAll(JSContext* cx,
+                                              JS::HandleObjectVector promises);
 
 /**
  * Enqueues resolve/reject reactions in the given Promise's reactions lists
@@ -198,10 +209,21 @@ enum class UnhandledRejectionBehavior { Ignore, Report };
 // If the await operation can be skipped and the resolution value for `val` can
 // be acquired, stored the resolved value to `resolved` and `true` to
 // `*canSkip`.  Otherwise, stores `false` to `*canSkip`.
-[[nodiscard]] bool CanSkipAwait(JSContext* cx, JS::Handle<JS::Value> val,
-                                bool* canSkip);
-[[nodiscard]] bool ExtractAwaitValue(JSContext* cx, JS::Handle<JS::Value> val,
-                                     JS::MutableHandle<JS::Value> resolved);
+//
+// The FromOp variants are called from JSOp::CanSkipAwait and
+// JSOp::MaybeExtractAwaitValue. The AfterSuspend variants are called by the
+// runtime after the async generator has been suspended.
+[[nodiscard]] bool CanSkipAwaitFromOp(JSContext* cx, JS::Handle<JS::Value> val,
+                                      bool* canSkip);
+[[nodiscard]] bool CanSkipAwaitAfterSuspend(JSContext* cx,
+                                            JS::Handle<JS::Value> val,
+                                            bool* canSkip);
+[[nodiscard]] bool ExtractAwaitValueFromOp(
+    JSContext* cx, JS::Handle<JS::Value> val,
+    JS::MutableHandle<JS::Value> resolved);
+[[nodiscard]] bool ExtractAwaitValueAfterSuspend(
+    JSContext* cx, JS::Handle<JS::Value> val,
+    JS::MutableHandle<JS::Value> resolved);
 
 bool AsyncFromSyncIteratorMethod(JSContext* cx, JS::CallArgs& args,
                                  CompletionKind completionKind);
@@ -269,14 +291,13 @@ struct PromiseReactionRecordBuilder {
     JS::Handle<JS::Value> reason,
     JS::Handle<SavedFrame*> unwrappedRejectionStack = nullptr);
 
-#ifdef NIGHTLY_BUILD
 // Implements the SafePromiseResolve abstract operation from the
 // https://tc39.es/proposal-thenable-curtailment/
 // See the function definition in Promise.cpp for the observable contract.
 [[nodiscard]] bool SafeResolvePromise(JSContext* cx,
                                       JS::Handle<PromiseObject*> promise,
-                                      JS::Handle<JS::Value> resolution);
-#endif  // NIGHTLY_BUILD
+                                      JS::Handle<JS::Value> resolution,
+                                      bool* deferred);
 
 [[nodiscard]] bool InternalAsyncGeneratorAwait(
     JSContext* cx, JS::Handle<AsyncGeneratorObject*> generator,

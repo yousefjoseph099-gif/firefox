@@ -8,6 +8,7 @@
 #include "mozilla/dom/ClientIPCTypes.h"
 #include "mozilla/dom/LoadedOriginSet.h"
 #include "mozilla/dom/ProcessIsolation.h"
+#include "mozilla/dom/RemoteType.h"
 #include "mozilla/ipc/PBackgroundSharedTypes.h"
 #include "mozilla/net/MozURL.h"
 
@@ -16,6 +17,13 @@ namespace mozilla::dom {
 using mozilla::ipc::ContentPrincipalInfo;
 using mozilla::ipc::PrincipalInfo;
 using mozilla::net::MozURL;
+
+Maybe<IPCClientInfo&> ValidateClientInfo(Tainted<IPCClientInfo>& aClientInfo,
+                                         LoadedOriginSet* aLoadedOrigins) {
+  return aClientInfo.ValidateRef([&](const IPCClientInfo& aInfo) {
+    return ClientIsValidPrincipalInfo(aInfo.principalInfo(), aLoadedOrigins);
+  });
+}
 
 bool ClientIsValidPrincipalInfo(const PrincipalInfo& aPrincipalInfo,
                                 LoadedOriginSet* aLoadedOrigins) {

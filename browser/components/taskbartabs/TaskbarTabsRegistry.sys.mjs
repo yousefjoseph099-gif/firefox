@@ -13,7 +13,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
 
 ChromeUtils.defineLazyGetter(lazy, "logConsole", () => {
   return console.createInstance({
-    prefix: "TaskbarTabs",
+    logModule: "TaskbarTabs",
     maxLogLevel: "Warn",
   });
 });
@@ -227,13 +227,28 @@ export class TaskbarTabsRegistry {
       };
     }
 
+    let startUrl;
+    if (manifest.start_url) {
+      startUrl = manifest.start_url;
+    } else if (aUrl.schemeIs("moz-extension")) {
+      // For extensions, the prePath will give an index of files in the
+      // extension. Since this isn't useful, and it isn't easy to get to the
+      // original page, remove the query/ref but preserve everything else.
+      startUrl = aUrl.mutate().setQuery("").setRef("").finalize().spec;
+    } else {
+      // For non-extensions, it should be easy enough for the user to navigate
+      // to the page they wanted. Without a manifest, we assume this is the
+      // homepage of the web app.
+      startUrl = aUrl.prePath;
+    }
+
     let id = Services.uuid.generateUUID().toString().slice(1, -1);
     let taskbarTab = new TaskbarTab({
       id,
       scopes: [scope],
       userContextId: aUserContextId,
-      name: manifest.name ?? generateName(aUrl),
-      startUrl: manifest.start_url ?? aUrl.prePath,
+      name: manifest.name || manifest.short_name || generateName(aUrl),
+      startUrl,
     });
     this.#taskbarTabs.push(taskbarTab);
 
@@ -336,19 +351,12 @@ export class TaskbarTabsRegistry {
    * Retrieves the Taskbar Tab matching the ID.
    *
    * @param {string} aId - The ID of the Taskbar Tab.
-   * @returns {TaskbarTab} The matching Taskbar Tab.
-   * @throws {Error} If `aId` is not a valid Taskbar Tab ID.
+   * @returns {?TaskbarTab} The matching Taskbar Tab, or null if none match.
    */
   getTaskbarTab(aId) {
-    const tt = this.#taskbarTabs.find(aTaskbarTab => {
-      return aTaskbarTab.id === aId;
-    });
-    if (!tt) {
-      lazy.logConsole.error(`Taskbar Tab Id ${aId} not found.`);
-      throw new Error(`Taskbar Tab Id ${aId} is invalid.`);
-    }
-
-    return tt;
+    return (
+      this.#taskbarTabs.find(aTaskbarTab => aTaskbarTab.id === aId) ?? null
+    );
   }
 
   /**
@@ -506,7 +514,7 @@ export class TaskbarTabsRegistryStorage {
  * @returns {object} aStored exactly.
  */
 function migrateStoredTaskbarTab(aStored) {
-  if (typeof aStored.name !== "string") {
+  if (typeof aStored.name !== "string" || !aStored.name.trim()) {
     try {
       aStored.name = generateName(Services.io.newURI(aStored.startUrl));
     } catch (e) {
@@ -523,7 +531,10 @@ function migrateStoredTaskbarTab(aStored) {
  * @param {nsIURI} aUri - The URI to derive the name from.
  * @returns {string} A name suitable for user facing UI.
  */
-function generateName(aUri) {
+export function generateName(aUri) {
+  // The spec is never empty, unlike the host of e.g. a file: URI.
+  const fallback = aUri.host || aUri.spec;
+
   // https://www.subdomain.example.co.uk/test
 
   // ["www", "subdomain", "example", "co", "uk"]
@@ -534,9 +545,15 @@ function generateName(aUri) {
     hostParts.shift();
   }
 
-  let suffixDomainCount = Services.eTLD
-    .getKnownPublicSuffix(aUri)
-    .split(".").length;
+  let suffixDomainCount;
+  try {
+    suffixDomainCount = Services.eTLD
+      .getKnownPublicSuffix(aUri)
+      .split(".").length;
+  } catch (e) {
+    // e.g. IP addresses don't have a public suffix.
+    return fallback;
+  }
 
   // ["subdomain", "example"]
   hostParts.splice(-suffixDomainCount);
@@ -549,5 +566,6 @@ function generateName(aUri) {
     // "Example Subdomain"
     .join(" ");
 
-  return name;
+  // Single-label hosts like "localhost" are entirely a public suffix.
+  return name || fallback;
 }

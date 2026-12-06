@@ -14,6 +14,7 @@
 #include "mozilla/dom/ServiceWorkerManager.h"
 #include "mozilla/dom/ServiceWorkerUtils.h"
 #include "mozilla/ipc/PBackgroundSharedTypes.h"
+#include "nsNetUtil.h"
 #include "xpcprivate.h"
 
 namespace mozilla::dom::notification {
@@ -21,6 +22,23 @@ namespace mozilla::dom::notification {
 nsresult RespondOnClick(nsIPrincipal* aPrincipal, const nsAString& aScope,
                         const IPCNotification& aNotification,
                         const nsAString& aActionName) {
+  if (StaticPrefs::dom_webnotifications_navigate_enabled()) {
+    nsIURI* navigate = nullptr;
+    if (aActionName.IsEmpty()) {
+      navigate = aNotification.options().navigate();
+    } else {
+      for (const IPCNotificationAction& action :
+           aNotification.options().actions()) {
+        if (action.name() == aActionName) {
+          navigate = action.navigate();
+          break;
+        }
+      }
+    }
+    if (navigate) {
+      return OpenWindowFor(aPrincipal, navigate);
+    }
+  }
   RefPtr<ServiceWorkerManager> swm = ServiceWorkerManager::GetInstance();
   if (!swm) {
     return NS_ERROR_FAILURE;
@@ -40,15 +58,9 @@ nsresult RespondOnClick(nsIPrincipal* aPrincipal, const nsAString& aScope,
   return NS_OK;
 }
 
-nsresult OpenWindowFor(nsIPrincipal* aPrincipal) {
-  nsAutoCString origin;
-  MOZ_TRY(aPrincipal->GetOriginNoSuffix(origin));
-
-  if (!StringBeginsWith(origin, "https://"_ns)) {
+nsresult OpenWindowFor(nsIPrincipal* aPrincipal, nsIURI* aURI) {
+  if (!aPrincipal->GetIsOriginPotentiallyTrustworthy()) {
     // We expect only secure context origins for web notifications.
-    // (Simple https check is sufficient for this case, as we do not expect
-    // chrome script nor webextensions to hit this path as they are expected to
-    // use different APIs that do not involve service workers.)
     return NS_ERROR_INVALID_ARG;
   }
 
@@ -56,8 +68,21 @@ nsresult OpenWindowFor(nsIPrincipal* aPrincipal) {
   mozilla::ipc::PrincipalInfo info{};
   MOZ_TRY(PrincipalToPrincipalInfo(aPrincipal, &info));
 
-  (void)ClientOpenWindow(nullptr,
-                         ClientOpenWindowArgs(info, Nothing(), ""_ns, origin));
+  nsAutoCString origin;
+  MOZ_TRY(aPrincipal->GetOriginNoSuffix(origin));
+  nsCOMPtr<nsIURI> baseURI;
+  MOZ_TRY(NS_NewURI(getter_AddRefs(baseURI), origin));
+  nsCOMPtr<nsIURI> uri = aURI ? aURI : baseURI.get();
+
+  NS_DispatchToCurrentThread(NS_NewRunnableFunction(
+      "OpenWindowFor",
+      [info = std::move(info), uri = std::move(uri),
+       baseURI = std::move(baseURI)]() MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
+        (void)ClientOpenWindow(
+            nullptr,
+            ClientOpenWindowArgs(info, Nothing(), WrapNotNull(uri.get()),
+                                 WrapNotNull(baseURI.get())));
+      }));
   return NS_OK;
 }
 

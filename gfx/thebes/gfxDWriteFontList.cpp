@@ -9,8 +9,10 @@
 #include "gfxDWriteCommon.h"
 #include "gfxDWriteFonts.h"
 #include "gfxRect.h"
+#include "harfbuzz/hb-ot.h"
 #include "harfbuzz/hb.h"
 #include "mozilla/EndianUtils.h"
+#include "mozilla/FileUtils.h"
 #include "mozilla/FontPropertyTypes.h"
 #include "mozilla/LookAndFeel.h"
 #include "mozilla/MemoryReporting.h"
@@ -19,8 +21,8 @@
 #include "mozilla/Sprintf.h"
 #include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/Utf16.h"
-#include "mozilla/WindowsProcessMitigations.h"
 #include "mozilla/dom/Document.h"
+#include "mozilla/gfx/FontPathSet.h"
 #include "mozilla/gfx/Logging.h"
 #include "mozilla/glean/GfxMetrics.h"
 #include "mozilla/intl/OSPreferences.h"
@@ -244,9 +246,8 @@ void gfxDWriteFontFamily::FindStyleVariationsLocked(
     mFaceNamesInitialized = true;
   }
 
-  if (!mAvailableFonts.Length()) {
-    NS_WARNING("Family with no font faces in it.");
-  }
+  NS_WARNING_ASSERTION(mAvailableFonts.Length(),
+                       "Family with no font faces in it.");
 
   if (mIsBadUnderlineFamily) {
     SetBadUnderlineFonts();
@@ -388,61 +389,22 @@ gfxFontEntry* gfxDWriteFontEntry::Clone() const {
 gfxDWriteFontEntry::~gfxDWriteFontEntry() {
   auto* cache = mFontTableCache.exchange(nullptr);
   delete cache;
-}
-
-static bool UsingArabicOrHebrewScriptSystemLocale() {
-  LANGID langid = PRIMARYLANGID(::GetSystemDefaultLangID());
-  switch (langid) {
-    case LANG_ARABIC:
-    case LANG_DARI:
-    case LANG_PASHTO:
-    case LANG_PERSIAN:
-    case LANG_SINDHI:
-    case LANG_UIGHUR:
-    case LANG_URDU:
-    case LANG_HEBREW:
-      return true;
-    default:
-      return false;
+#if MOZ_FONTATIONS
+  if (mFragmentContext) {
+    mFontFileStream->ReleaseFileFragment(mFragmentContext);
   }
+#endif
 }
 
 nsresult gfxDWriteFontEntry::CopyFontTable(uint32_t aTableTag,
                                            nsTArray<uint8_t>& aBuffer) {
-  gfxDWriteFontList* pFontList = gfxDWriteFontList::PlatformFontList();
-  const uint32_t tagBE = NativeEndian::swapToBigEndian(aTableTag);
-
-  // Don't use GDI table loading for symbol fonts or for
-  // italic fonts in Arabic-script system locales because of
-  // potential cmap discrepancies, see bug 629386.
-  // Ditto for Hebrew, bug 837498.
-  if (mFont && mMayUseGDIAccess && pFontList->UseGDIFontTableAccess() &&
-      !(!IsUpright() && UsingArabicOrHebrewScriptSystemLocale()) &&
-      !mFont->IsSymbolFont()) {
-    LOGFONTW logfont = {0};
-    if (InitLogFont(mFont, &logfont)) {
-      AutoDC dc;
-      AutoSelectFont font(dc.GetDC(), &logfont);
-      if (font.IsValid()) {
-        uint32_t tableSize = ::GetFontData(dc.GetDC(), tagBE, 0, nullptr, 0);
-        if (tableSize != GDI_ERROR) {
-          if (aBuffer.SetLength(tableSize, fallible)) {
-            ::GetFontData(dc.GetDC(), tagBE, 0, aBuffer.Elements(),
-                          aBuffer.Length());
-            return NS_OK;
-          }
-          return NS_ERROR_OUT_OF_MEMORY;
-        }
-      }
-    }
-  }
-
   RefPtr<IDWriteFontFace> fontFace;
   nsresult rv = CreateFontFace(getter_AddRefs(fontFace));
   if (NS_FAILED(rv)) {
     return rv;
   }
 
+  const uint32_t tagBE = NativeEndian::swapToBigEndian(aTableTag);
   uint8_t* tableData;
   uint32_t len;
   void* tableContext = nullptr;
@@ -494,10 +456,22 @@ static void DestroyBlobFunc(void* aUserData) {
 }
 
 hb_blob_t* gfxDWriteFontEntry::GetFontTableInternal(uint32_t aTag) {
-  // try to avoid potentially expensive DWrite call if we haven't actually
+  if (mAvar2Polyfilled && (aTag == TRUETYPE_TAG('a', 'v', 'a', 'r') ||
+                           aTag == TRUETYPE_TAG('f', 'v', 'a', 'r'))) {
+    MOZ_ASSERT(mUserFontData && mUserFontData->mFontData);
+    // Use the original tables for HarfBuzz and axis enumeration.
+    return gfxFontUtils::GetTableFromFontData(mUserFontData->mFontData->Data(),
+                                              aTag);
+  }
+  // Try to avoid potentially expensive DWrite call if we haven't actually
   // created the font face yet, by using the gfxFontEntry method that will
-  // use CopyFontTable and then cache the data
-  if (!mFontFace) {
+  // use CopyFontTable and then cache the data.
+  RefPtr<IDWriteFontFace> fontFace;
+  {
+    AutoReadLock lock(mLock);
+    fontFace = mFontFace;
+  }
+  if (!fontFace) {
     return gfxFontEntry::GetFontTableInternal(aTag);
   }
 
@@ -505,10 +479,10 @@ hb_blob_t* gfxDWriteFontEntry::GetFontTableInternal(uint32_t aTag) {
   UINT32 size;
   void* context;
   BOOL exists;
-  HRESULT hr = mFontFace->TryGetFontTable(NativeEndian::swapToBigEndian(aTag),
-                                          &data, &size, &context, &exists);
+  HRESULT hr = fontFace->TryGetFontTable(NativeEndian::swapToBigEndian(aTag),
+                                         &data, &size, &context, &exists);
   if (SUCCEEDED(hr) && exists) {
-    FontTableRec* ftr = new FontTableRec(mFontFace, context);
+    FontTableRec* ftr = new FontTableRec(fontFace, context);
     return hb_blob_create(static_cast<const char*>(data), size,
                           HB_MEMORY_MODE_READONLY, ftr, DestroyBlobFunc);
   }
@@ -615,17 +589,26 @@ bool gfxDWriteFontEntry::HasVariationsInternal() {
     return mHasVariations;
   }
 
-  if (!mFontFace) {
-    // CreateFontFace will initialize the mFontFace field, and also
-    // mFontFace5 if available on the current DWrite version.
-    RefPtr<IDWriteFontFace> fontFace;
-    if (NS_FAILED(CreateFontFace(getter_AddRefs(fontFace)))) {
+  {
+    AutoReadLock lock(mLock);
+    if (mFontFace) {
+      if (mFontFace5) {
+        mHasVariations = mFontFace5->HasVariations();
+      }
       return mHasVariations;
     }
   }
-  if (mFontFace5) {
-    mHasVariations = mFontFace5->HasVariations();
+
+  // CreateFontFace will initialize the mFontFace field, and also
+  // mFontFace5 if available on the current DWrite version.
+  RefPtr<IDWriteFontFace> fontFace;
+  if (NS_SUCCEEDED(CreateFontFace(getter_AddRefs(fontFace)))) {
+    AutoReadLock lock(mLock);
+    if (mFontFace5) {
+      mHasVariations = mFontFace5->HasVariations();
+    }
   }
+
   return mHasVariations;
 }
 
@@ -634,12 +617,21 @@ void gfxDWriteFontEntry::GetVariationAxesInternal(
   if (!HasVariations()) {
     return;
   }
+  if (mAvar2Polyfilled) {
+    // The IDWriteFontResource has the axes of the polyfill font, which are all
+    // -16384..0..16384. Read the axes from the original fvar table.
+    gfxFontUtils::GetVariationData(this, &aAxes, nullptr);
+    return;
+  }
   // HasVariations() will have ensured the mFontFace5 interface is available;
   // so we can get an IDWriteFontResource and ask it for the axis info.
   RefPtr<IDWriteFontResource> resource;
-  HRESULT hr = mFontFace5->GetFontResource(getter_AddRefs(resource));
-  if (FAILED(hr) || !resource) {
-    return;
+  {
+    AutoReadLock lock(mLock);
+    HRESULT hr = mFontFace5->GetFontResource(getter_AddRefs(resource));
+    if (FAILED(hr) || !resource) {
+      return;
+    }
   }
 
   uint32_t count = resource->GetFontAxisCount();
@@ -682,6 +674,89 @@ void gfxDWriteFontEntry::GetVariationInstancesInternal(
   gfxFontUtils::GetVariationData(this, nullptr, &aInstances);
 }
 
+#if MOZ_FONTATIONS
+void gfxDWriteFontEntry::InitSkrifaFontFace() {
+  RefPtr<IDWriteFontFace> face = mFontFace;
+  if (!face) {
+    if (!mFont || FAILED(mFont->CreateFontFace(getter_AddRefs(face)))) {
+      return;
+    }
+  }
+  uint32_t count = 0;
+  if (FAILED(face->GetFiles(&count, nullptr)) || count != 1) {
+    return;
+  }
+  RefPtr<IDWriteFontFile> file;
+  if (FAILED(face->GetFiles(&count, getter_AddRefs(file))) || count != 1) {
+    return;
+  }
+  const void* key = nullptr;
+  uint32_t keySize = 0;
+  if (FAILED(file->GetReferenceKey(&key, &keySize))) {
+    return;
+  }
+  RefPtr<IDWriteFontFileLoader> loader;
+  if (FAILED(file->GetLoader(getter_AddRefs(loader)))) {
+    return;
+  }
+  RefPtr<IDWriteLocalFontFileLoader> local;
+  loader->QueryInterface(__uuidof(IDWriteLocalFontFileLoader),
+                         (void**)getter_AddRefs(local));
+  while (local) {
+    // We have a local file path; attempt to memmap it. If this fails, |break|
+    // to fall back to stream access.
+    uint32_t length = 0;
+    if (FAILED(local->GetFilePathLengthFromKey(key, keySize, &length))) {
+      break;
+    }
+    nsAutoString path;
+    path.SetLength(length);
+    if (FAILED(local->GetFilePathFromKey(
+            key, keySize, (WCHAR*)path.BeginWriting(), length + 1))) {
+      break;
+    }
+    AutoFDClose fd(PR_Open(NS_ConvertUTF16toUTF8(path).get(), PR_RDONLY, 0));
+    MemoryMappedFile mappedFile = MemoryMappedFile::Open(fd.get());
+    if (!mappedFile.IsValid()) {
+      break;
+    }
+    const Span<const uint8_t> span = mappedFile.AsSpan();
+    if (auto* skf = skrifa_font_new_from_index(span.data(), span.size(),
+                                               face->GetIndex())) {
+      SetSkrifaFont(skf, std::move(mappedFile));
+    }
+    return;
+  }
+  // No local file, or failed to open/mmap it. Get a reference to the entire
+  // font data.
+  RefPtr<IDWriteFontFileStream> stream;
+  if (FAILED(
+          loader->CreateStreamFromKey(key, keySize, getter_AddRefs(stream)))) {
+    return;
+  }
+  uint64_t fileSize;
+  if (FAILED(stream->GetFileSize(&fileSize)) || !fileSize ||
+      fileSize > std::numeric_limits<size_t>::max()) {
+    return;
+  }
+  const void* data = nullptr;
+  void* fragmentContext = nullptr;
+  if (FAILED(stream->ReadFileFragment(&data, 0, fileSize, &fragmentContext))) {
+    return;
+  }
+  if (data) {
+    if (auto* skf = skrifa_font_new_from_index(
+            static_cast<const uint8_t*>(data), fileSize, face->GetIndex())) {
+      if (SetSkrifaFont(skf)) {
+        // Hold a reference to the stream, so that the data remains live.
+        mFontFileStream = stream;
+        mFragmentContext = fragmentContext;
+      }
+    }
+  }
+}
+#endif
+
 gfxFont* gfxDWriteFontEntry::CreateFontInstance(
     const gfxFontStyle* aFontStyle) {
   // We use the DirectWrite bold simulation for installed fonts, but NOT for
@@ -703,12 +778,11 @@ gfxFont* gfxDWriteFontEntry::CreateFontInstance(
   }
   DWRITE_FONT_SIMULATIONS sims =
       useBoldSim ? DWRITE_FONT_SIMULATIONS_BOLD : DWRITE_FONT_SIMULATIONS_NONE;
-  ThreadSafeWeakPtr<UnscaledFontDWrite>& unscaledFontPtr =
-      useBoldSim ? mUnscaledFontBold : mUnscaledFont;
   RefPtr<UnscaledFontDWrite> unscaledFont;
   {
     AutoReadLock lock(mLock);
-    unscaledFont = RefPtr<UnscaledFontDWrite>(unscaledFontPtr);
+    unscaledFont = RefPtr<UnscaledFontDWrite>(useBoldSim ? mUnscaledFontBold
+                                                         : mUnscaledFont);
   }
   if (!unscaledFont) {
     RefPtr<IDWriteFontFace> fontFace;
@@ -723,7 +797,11 @@ gfxFont* gfxDWriteFontEntry::CreateFontInstance(
     // a descriptor to represent the font for various transport use-cases.
     unscaledFont =
         new UnscaledFontDWrite(fontFace, !mIsDataUserFont ? mFont : nullptr);
-    unscaledFontPtr = unscaledFont;
+    if (useBoldSim) {
+      mUnscaledFontBold = unscaledFont;
+    } else {
+      mUnscaledFont = unscaledFont;
+    }
   }
   RefPtr<IDWriteFontFace> fontFace;
   if (HasVariations()) {
@@ -743,6 +821,37 @@ gfxFont* gfxDWriteFontEntry::CreateFontInstance(
   return new gfxDWriteFont(unscaledFont, this, aFontStyle, fontFace);
 }
 
+// Resolve user-space variation settings to DWRITE_FONT_AXIS_VALUEs with
+// normalized 2.14 coordinates in fvar axis order, applying the avar table (any
+// version) of the original font in aFontData.
+static void GetAvar2AxisValues(const FontData* aFontData,
+                               const nsTArray<gfxFontVariation>& aVariations,
+                               nsTArray<DWRITE_FONT_AXIS_VALUE>& aValues) {
+  gfxFontUtils::AutoHBBlob blob(hb_blob_create(
+      reinterpret_cast<const char*>(aFontData->Data()), aFontData->Length(),
+      HB_MEMORY_MODE_READONLY, nullptr, nullptr));
+  gfxFontEntry::AutoHBFace face(hb_face_create(blob, 0));
+  nsTArray<int> coords;
+  gfxFontUtils::ComputeAvar2NormalizedCoords(face, aVariations, coords);
+  unsigned int count = coords.Length();
+  AutoTArray<hb_ot_var_axis_info_t, 4> axes;
+  axes.SetLength(count);
+  unsigned int n = count;
+  hb_ot_var_get_axis_infos(face, 0, &n, axes.Elements());
+  if (!count || n != count) {
+    NS_WARNING("failed to get avar v2 normalized coordinates");
+    return;
+  }
+  for (unsigned int i = 0; i < count; i++) {
+    uint32_t t = axes[i].tag;
+    DWRITE_FONT_AXIS_VALUE value = {
+        DWRITE_MAKE_FONT_AXIS_TAG((t >> 24) & 0xff, (t >> 16) & 0xff,
+                                  (t >> 8) & 0xff, t & 0xff),
+        float(coords[i])};
+    aValues.AppendElement(value);
+  }
+}
+
 nsresult gfxDWriteFontEntry::CreateFontFace(
     IDWriteFontFace** aFontFace, const gfxFontStyle* aFontStyle,
     DWRITE_FONT_SIMULATIONS aSimulations,
@@ -753,6 +862,30 @@ nsresult gfxDWriteFontEntry::CreateFontFace(
     return DWRITE_MAKE_FONT_AXIS_TAG((aTag >> 24) & 0xff, (aTag >> 16) & 0xff,
                                      (aTag >> 8) & 0xff, aTag & 0xff);
   };
+
+  // Must read this *before* taking the write lock.
+  bool hasVariations = HasVariations();
+
+  auto getAxisValues = [&](const nsTArray<gfxFontVariation>& aSettings,
+                           nsTArray<DWRITE_FONT_AXIS_VALUE>& aValues) {
+    if (mAvar2Polyfilled) {
+      MOZ_ASSERT(mUserFontData && mUserFontData->mFontData);
+      GetAvar2AxisValues(mUserFontData->mFontData, aSettings, aValues);
+      return;
+    }
+    for (const auto& v : aSettings) {
+      DWRITE_FONT_AXIS_VALUE axisValue = {makeDWriteAxisTag(v.tag), v.value};
+      aValues.AppendElement(axisValue);
+    }
+  };
+
+  // Copy variation settings to DWrite's type.
+  AutoTArray<DWRITE_FONT_AXIS_VALUE, 4> axisValues;
+  if (aVariations) {
+    getAxisValues(*aVariations, axisValues);
+  }
+
+  AutoWriteLock lock(mLock);
 
   MOZ_SEH_TRY {
     // initialize mFontFace if this hasn't been done before
@@ -784,11 +917,7 @@ nsresult gfxDWriteFontEntry::CreateFontFace(
           HRESULT hr = mFontFace5->GetFontResource(getter_AddRefs(resource));
           if (SUCCEEDED(hr) && resource) {
             AutoTArray<DWRITE_FONT_AXIS_VALUE, 4> fontAxisValues;
-            for (const auto& v : mVariationSettings) {
-              DWRITE_FONT_AXIS_VALUE axisValue = {makeDWriteAxisTag(v.mTag),
-                                                  v.mValue};
-              fontAxisValues.AppendElement(axisValue);
-            }
+            getAxisValues(mVariationSettings, fontAxisValues);
             resource->CreateFontFace(
                 mFontFace->GetSimulations(), fontAxisValues.Elements(),
                 fontAxisValues.Length(), getter_AddRefs(mFontFace5));
@@ -804,24 +933,13 @@ nsresult gfxDWriteFontEntry::CreateFontFace(
 
     // If the IDWriteFontFace5 interface is available, we can try using
     // IDWriteFontResource to create a new modified face.
-    if (mFontFace5 && (HasVariations() || needSimulations)) {
+    if (mFontFace5 && (hasVariations || needSimulations)) {
       RefPtr<IDWriteFontResource> resource;
       HRESULT hr = mFontFace5->GetFontResource(getter_AddRefs(resource));
       if (SUCCEEDED(hr) && resource) {
-        AutoTArray<DWRITE_FONT_AXIS_VALUE, 4> fontAxisValues;
-
-        // Copy variation settings to DWrite's type.
-        if (aVariations) {
-          for (const auto& v : *aVariations) {
-            DWRITE_FONT_AXIS_VALUE axisValue = {makeDWriteAxisTag(v.mTag),
-                                                v.mValue};
-            fontAxisValues.AppendElement(axisValue);
-          }
-        }
-
         IDWriteFontFace5* ff5;
-        resource->CreateFontFace(aSimulations, fontAxisValues.Elements(),
-                                 fontAxisValues.Length(), &ff5);
+        resource->CreateFontFace(aSimulations, axisValues.Elements(),
+                                 axisValues.Length(), &ff5);
         if (ff5) {
           *aFontFace = ff5;
           return NS_OK;
@@ -866,19 +984,6 @@ nsresult gfxDWriteFontEntry::CreateFontFace(
   }
   (*aFontFace)->AddRef();
   return NS_OK;
-}
-
-bool gfxDWriteFontEntry::InitLogFont(IDWriteFont* aFont, LOGFONTW* aLogFont) {
-  HRESULT hr;
-
-  BOOL isInSystemCollection;
-  IDWriteGdiInterop* gdi =
-      gfxDWriteFontList::PlatformFontList()->GetGDIInterop();
-  hr = gdi->ConvertFontToLOGFONT(aFont, aLogFont, &isInSystemCollection);
-  // If the font is not in the system collection, GDI will be unable to
-  // select it and load its tables, so we return false here to indicate
-  // failure, and let CopyFontTable fall back to DWrite native methods.
-  return (SUCCEEDED(hr) && isInSystemCollection);
 }
 
 bool gfxDWriteFontEntry::IsCJKFont() {
@@ -930,8 +1035,10 @@ void gfxDWriteFontEntry::AddSizeOfIncludingThis(MallocSizeOf aMallocSizeOf,
 size_t gfxDWriteFontEntry::ComputedSizeOfExcludingThis(
     mozilla::MallocSizeOf aMallocSizeOf) {
   size_t result = gfxFontEntry::ComputedSizeOfExcludingThis(aMallocSizeOf);
-  if (mFontFileStream) {
-    result += mFontFileStream->SizeOfExcludingThis(aMallocSizeOf);
+  if (mFontFileStream && mIsDataUserFont) {
+    auto* stream =
+        reinterpret_cast<gfxDWriteFontFileStream*>(mFontFileStream.get());
+    result += stream->SizeOfExcludingThis(aMallocSizeOf);
   }
   return result;
 }
@@ -1002,22 +1109,36 @@ already_AddRefed<gfxFontEntry> gfxDWriteFontList::MakePlatformFont(
     const nsACString& aFontName, WeightRange aWeightForEntry,
     WidthRange aWidthForEntry, SlantStyleRange aStyleForEntry,
     FontData* aFontData) {
+  // DirectWrite does not apply avar v2 mappings. If the font has an avar v2
+  // table, rasterize from the polyfill font. The original avar and fvar
+  // tables are used for all other purposes. See GetFontTableInternal.
+  RefPtr<FontData> fontData = aFontData;
+  bool avar2Polyfilled = false;
+  if (!gfxPlatform::HasNativeAvar2Support() &&
+      gfxFontUtils::FontHasAvar2(aFontData->Data())) {
+    if (RefPtr<FontData> transformed = gfxFontUtils::BuildAvar2PolyfillFont(
+            aFontData->Data(), aFontData->Length())) {
+      fontData = std::move(transformed);
+      avar2Polyfilled = true;
+    }
+  }
+
   RefPtr<gfxDWriteFontFileStream> fontFileStream;
   RefPtr<IDWriteFontFile> fontFile;
-  // This will create a gfxDWriteFontFileStream that wraps aFontData and
+  // This will create a gfxDWriteFontFileStream that wraps the font data and
   // retains a reference to it as long as required.
   HRESULT hr = gfxDWriteFontFileLoader::CreateCustomFontFile(
-      aFontData, getter_AddRefs(fontFile), getter_AddRefs(fontFileStream));
+      fontData, getter_AddRefs(fontFile), getter_AddRefs(fontFileStream));
 
-  NS_ASSERTION(SUCCEEDED(hr), "Failed to create font file reference");
   if (FAILED(hr)) {
+    NS_ERROR("Failed to create font file reference");
     return nullptr;
   }
 
   nsAutoCString uniqueName;
   nsresult rv = gfxFontUtils::MakeUniqueUserFontName(uniqueName);
-  NS_ASSERTION(NS_SUCCEEDED(rv), "Failed to make unique user font name");
   if (NS_FAILED(rv)) {
+    NS_ERROR("Failed to make unique user font name");
     return nullptr;
   }
 
@@ -1028,29 +1149,24 @@ already_AddRefed<gfxFontEntry> gfxDWriteFontList::MakePlatformFont(
   RefPtr entry = MakeRefPtr<gfxDWriteFontEntry>(uniqueName, fontFile,
                                                 fontFileStream, aWeightForEntry,
                                                 aWidthForEntry, aStyleForEntry);
+  entry->mAvar2Polyfilled = avar2Polyfilled;
 
   hr = fontFile->Analyze(&isSupported, &fileType, &entry->mFaceType, &numFaces);
-  NS_ASSERTION(SUCCEEDED(hr), "IDWriteFontFile::Analyze failed");
   if (FAILED(hr)) {
+    NS_ERROR("IDWriteFontFile::Analyze failed");
     return nullptr;
   }
-  NS_ASSERTION(isSupported, "Unsupported font file");
   if (!isSupported) {
+    NS_ERROR("Unsupported font file");
     return nullptr;
   }
-  NS_ASSERTION(numFaces == 1, "Font file does not contain exactly 1 face");
   if (numFaces != 1) {
     // We don't know how to deal with 0 faces either.
+    NS_ERROR("Font file does not contain exactly 1 face");
     return nullptr;
   }
 
   return entry.forget();
-}
-
-bool gfxDWriteFontList::UseGDIFontTableAccess() const {
-  // Using GDI font table access for DWrite is controlled by a pref, but also we
-  // must be able to make win32k calls.
-  return mGDIFontTableAccess && !IsWin32kLockedDown();
 }
 
 static void GetPostScriptNameFromNameTable(IDWriteFontFace* aFace,
@@ -1596,15 +1712,9 @@ void gfxDWriteFontList::ReadFaceNamesForFamily(
   }
 }
 
-enum DWriteInitError {
-  errGDIInterop = 1,
-  errSystemFontCollection = 2,
-  errNoFonts = 3
-};
+enum DWriteInitError { errSystemFontCollection = 2, errNoFonts = 3 };
 
 void gfxDWriteFontList::InitSharedFontListForPlatform() {
-  mGDIFontTableAccess = Preferences::GetBool(
-      "gfx.font_rendering.directwrite.use_gdi_table_loading", false);
   mForceGDIClassicMaxFontSize = Preferences::GetInt(
       "gfx.font_rendering.cleartype_params.force_gdi_classic_max_size",
       mForceGDIClassicMaxFontSize);
@@ -1613,28 +1723,25 @@ void gfxDWriteFontList::InitSharedFontListForPlatform() {
   mHardcodedSubstitutions.Clear();
   mNonExistingFonts.Clear();
 
-  RefPtr<IDWriteFactory> factory = Factory::EnsureDWriteFactory();
-  HRESULT hr = factory->GetGdiInterop(getter_AddRefs(mGDIInterop));
-  if (FAILED(hr)) {
-    glean::fontlist::dwritefont_init_problem.AccumulateSingleSample(
-        uint32_t(errGDIInterop));
-    delete mSharedFontList.exchange(nullptr);
-    return;
-  }
-
   mSystemFonts = Factory::GetDWriteSystemFonts(true);
-  NS_ASSERTION(mSystemFonts != nullptr, "GetSystemFontCollection failed!");
   if (!mSystemFonts) {
+    NS_ERROR("GetSystemFontCollection failed!");
     glean::fontlist::dwritefont_init_problem.AccumulateSingleSample(
         uint32_t(errSystemFontCollection));
     delete mSharedFontList.exchange(nullptr);
     return;
   }
+
+  // Rebuild the font path set from the new system font collection, before child
+  // processes can learn about any new fonts.
+  FontPathSet::RebuildFrom(mSystemFonts);
+
 #ifdef MOZ_BUNDLED_FONTS
   // We activate bundled fonts if the pref is > 0 (on) or < 0 (auto), only an
   // explicit value of 0 (off) will disable them.
   TimeStamp start1 = TimeStamp::Now();
   if (StaticPrefs::gfx_bundled_fonts_activate_AtStartup() != 0) {
+    RefPtr<IDWriteFactory> factory = Factory::EnsureDWriteFactory();
     mBundledFonts = CreateBundledFontsCollection(factory);
   }
   TimeStamp end1 = TimeStamp::Now();
@@ -1678,8 +1785,8 @@ void gfxDWriteFontList::InitSharedFontListForPlatform() {
 }
 
 nsresult gfxDWriteFontList::InitFontListForPlatform() {
-  LARGE_INTEGER frequency;           // ticks per second
-  LARGE_INTEGER t1, t2, t3, t4, t5;  // ticks
+  LARGE_INTEGER frequency;       // ticks per second
+  LARGE_INTEGER t1, t2, t3, t4;  // ticks
   double elapsedTime, upTime;
   char nowTime[256], nowDate[256];
 
@@ -1692,33 +1799,21 @@ nsresult gfxDWriteFontList::InitFontListForPlatform() {
   QueryPerformanceFrequency(&frequency);
   QueryPerformanceCounter(&t1);  // start
 
-  HRESULT hr;
-  mGDIFontTableAccess = Preferences::GetBool(
-      "gfx.font_rendering.directwrite.use_gdi_table_loading", false);
-
   mFontSubstitutes.Clear();
   mHardcodedSubstitutes.Clear();
   mNonExistingFonts.Clear();
 
-  RefPtr<IDWriteFactory> factory = Factory::GetDWriteFactory();
-
-  hr = factory->GetGdiInterop(getter_AddRefs(mGDIInterop));
-  if (FAILED(hr)) {
-    glean::fontlist::dwritefont_init_problem.AccumulateSingleSample(
-        uint32_t(errGDIInterop));
-    return NS_ERROR_FAILURE;
-  }
-
-  QueryPerformanceCounter(&t2);  // base-class/interop initialization
-
   mSystemFonts = Factory::GetDWriteSystemFonts(true);
-  NS_ASSERTION(mSystemFonts != nullptr, "GetSystemFontCollection failed!");
-
   if (!mSystemFonts) {
+    NS_ERROR("GetSystemFontCollection failed!");
     glean::fontlist::dwritefont_init_problem.AccumulateSingleSample(
         uint32_t(errSystemFontCollection));
     return NS_ERROR_FAILURE;
   }
+
+  // Rebuild the font path set from the new system font collection, before child
+  // processes can learn about any new fonts.
+  FontPathSet::RebuildFrom(mSystemFonts);
 
 #ifdef MOZ_BUNDLED_FONTS
   // Get bundled fonts before the system collection, so that in the case of
@@ -1728,6 +1823,7 @@ nsresult gfxDWriteFontList::InitFontListForPlatform() {
   // explicit value of 0 (off) will disable them.
   if (StaticPrefs::gfx_bundled_fonts_activate_AtStartup() != 0) {
     auto timerId = glean::fontlist::bundledfonts_activate.Start();
+    RefPtr<IDWriteFactory> factory = Factory::EnsureDWriteFactory();
     mBundledFonts = CreateBundledFontsCollection(factory);
     if (mBundledFonts) {
       GetFontsFromCollection(mBundledFonts);
@@ -1736,22 +1832,21 @@ nsresult gfxDWriteFontList::InitFontListForPlatform() {
         std::move(timerId));
   }
 #endif
+
+  QueryPerformanceCounter(&t2);  // system font collection
+
   const uint32_t kBundledCount = mFontFamilies.Count();
 
-  QueryPerformanceCounter(&t3);  // system font collection
-
   GetFontsFromCollection(mSystemFonts);
-
-  // if no fonts found, something is out of whack, bail and use GDI backend
-  NS_ASSERTION(mFontFamilies.Count() > kBundledCount,
-               "no fonts found in the system fontlist -- holy crap batman!");
   if (mFontFamilies.Count() == kBundledCount) {
+    // If no fonts are found, something is out of whack, so bail.
+    NS_ERROR("no fonts found in the system fontlist -- holy crap batman!");
     glean::fontlist::dwritefont_init_problem.AccumulateSingleSample(
         uint32_t(errNoFonts));
     return NS_ERROR_FAILURE;
   }
 
-  QueryPerformanceCounter(&t4);  // iterate over system fonts
+  QueryPerformanceCounter(&t3);  // iterate over system fonts
 
   mOtherFamilyNamesInitialized = true;
   GetFontSubstitutes();
@@ -1842,7 +1937,7 @@ nsresult gfxDWriteFontList::InitFontListForPlatform() {
 
   GetPrefsAndStartLoader();
 
-  QueryPerformanceCounter(&t5);  // misc initialization
+  QueryPerformanceCounter(&t4);  // misc initialization
 
   if (LOG_FONTINIT_ENABLED()) {
     // determine dwrite version
@@ -1854,34 +1949,28 @@ nsresult gfxDWriteFontList::InitFontListForPlatform() {
                   NS_ConvertUTF16toUTF8(dwriteVers).get()));
   }
 
-  elapsedTime = (t5.QuadPart - t1.QuadPart) * 1000.0 / frequency.QuadPart;
+  elapsedTime = (t4.QuadPart - t1.QuadPart) * 1000.0 / frequency.QuadPart;
   glean::fontlist::dwritefont_delayedinit_total.AccumulateRawDuration(
       TimeDuration::FromMilliseconds(elapsedTime));
   glean::fontlist::dwritefont_delayedinit_count.AccumulateSingleSample(
       mSystemFonts->GetFontFamilyCount());
-  LOG_FONTINIT((
-      "(fontinit) Total time in InitFontList:    %9.3f ms (families: %d, %s)\n",
-      elapsedTime, mSystemFonts->GetFontFamilyCount(),
-      (mGDIFontTableAccess ? "gdi table access" : "dwrite table access")));
+  LOG_FONTINIT(
+      ("(fontinit) Total time in InitFontList:  %9.3f ms (families: %d)\n",
+       elapsedTime, mSystemFonts->GetFontFamilyCount()));
 
   elapsedTime = (t2.QuadPart - t1.QuadPart) * 1000.0 / frequency.QuadPart;
-  LOG_FONTINIT(
-      ("(fontinit)  --- base/interop obj initialization init: %9.3f ms\n",
-       elapsedTime));
-
-  elapsedTime = (t3.QuadPart - t2.QuadPart) * 1000.0 / frequency.QuadPart;
   glean::fontlist::dwritefont_delayedinit_collect.AccumulateRawDuration(
       TimeDuration::FromMilliseconds(elapsedTime));
   LOG_FONTINIT(
-      ("(fontinit)  --- GetSystemFontCollection:  %9.3f ms\n", elapsedTime));
+      ("(fontinit) --- GetSystemFontCollection: %9.3f ms\n", elapsedTime));
+
+  elapsedTime = (t3.QuadPart - t2.QuadPart) * 1000.0 / frequency.QuadPart;
+  LOG_FONTINIT(
+      ("(fontinit) --- iterate over families:   %9.3f ms\n", elapsedTime));
 
   elapsedTime = (t4.QuadPart - t3.QuadPart) * 1000.0 / frequency.QuadPart;
   LOG_FONTINIT(
-      ("(fontinit)  --- iterate over families:    %9.3f ms\n", elapsedTime));
-
-  elapsedTime = (t5.QuadPart - t4.QuadPart) * 1000.0 / frequency.QuadPart;
-  LOG_FONTINIT(
-      ("(fontinit)  --- misc initialization:    %9.3f ms\n", elapsedTime));
+      ("(fontinit) --- misc initialization:     %9.3f ms\n", elapsedTime));
 
   return NS_OK;
 }
@@ -2054,12 +2143,12 @@ void gfxDWriteFontList::AddSubstitute(const nsCString& aSubstituteName,
     }
     if (SharedFontList()->FindFamily(aActualFontName,
                                      /*aPrimaryNameOnly*/ true)) {
-      substitutions.InsertOrUpdate(aSubstituteName,
-                                   MakeUnique<nsCString>(aActualFontName));
+      substitutions.InsertOrUpdate(
+          aSubstituteName, std::make_unique<nsCString>(aActualFontName));
     } else if (substitutions.Get(aActualFontName)) {
       substitutions.InsertOrUpdate(
           aSubstituteName,
-          MakeUnique<nsCString>(*substitutions.Get(aActualFontName)));
+          std::make_unique<nsCString>(*substitutions.Get(aActualFontName)));
     } else {
       mNonExistingFonts.AppendElement(aSubstituteName);
     }
@@ -2092,8 +2181,7 @@ static const FontSubstitution sDirectWriteSubs[] = {
     {"Script", "Mistral"}};
 
 void gfxDWriteFontList::GetDirectWriteSubstitutes() {
-  for (uint32_t i = 0; i < std::size(sDirectWriteSubs); ++i) {
-    const FontSubstitution& sub(sDirectWriteSubs[i]);
+  for (const auto& sub : sDirectWriteSubs) {
     nsAutoCString substituteName(sub.aliasName);
     BuildKeyNameFromFontName(substituteName);
     if (SharedFontList()) {
@@ -2111,10 +2199,10 @@ void gfxDWriteFontList::GetDirectWriteSubstitutes() {
       BuildKeyNameFromFontName(actualFontName);
       if (SharedFontList()->FindFamily(actualFontName,
                                        /*aPrimaryNameOnly*/ true)) {
-        mSubstitutions.InsertOrUpdate(substituteName,
-                                      MakeUnique<nsCString>(actualFontName));
+        mSubstitutions.InsertOrUpdate(
+            substituteName, std::make_unique<nsCString>(actualFontName));
         mHardcodedSubstitutions.InsertOrUpdate(
-            substituteName, MakeUnique<nsCString>(actualFontName));
+            substituteName, std::make_unique<nsCString>(actualFontName));
       } else {
         mNonExistingFonts.AppendElement(substituteName);
       }
@@ -2611,15 +2699,16 @@ class BundledFontFileEnumerator : public IDWriteFontFileEnumerator {
  public:
   BundledFontFileEnumerator(IDWriteFactory* aFactory, nsIFile* aFontDir);
 
+  BundledFontFileEnumerator() = delete;
+  BundledFontFileEnumerator(const BundledFontFileEnumerator&) = delete;
+  BundledFontFileEnumerator& operator=(const BundledFontFileEnumerator&) =
+      delete;
+
   IFACEMETHODIMP MoveNext(BOOL* hasCurrentFile);
 
   IFACEMETHODIMP GetCurrentFontFile(IDWriteFontFile** fontFile);
 
  private:
-  BundledFontFileEnumerator() = delete;
-  BundledFontFileEnumerator(const BundledFontFileEnumerator&) = delete;
-  BundledFontFileEnumerator& operator=(const BundledFontFileEnumerator&) =
-      delete;
   virtual ~BundledFontFileEnumerator() = default;
 
   RefPtr<IDWriteFactory> mFactory;
@@ -2671,14 +2760,15 @@ class BundledFontLoader : public IDWriteFontCollectionLoader {
  public:
   BundledFontLoader() = default;
 
+  BundledFontLoader(const BundledFontLoader&) = delete;
+  BundledFontLoader& operator=(const BundledFontLoader&) = delete;
+
   IFACEMETHODIMP CreateEnumeratorFromKey(
       IDWriteFactory* aFactory, const void* aCollectionKey,
       UINT32 aCollectionKeySize,
       IDWriteFontFileEnumerator** aFontFileEnumerator);
 
  private:
-  BundledFontLoader(const BundledFontLoader&) = delete;
-  BundledFontLoader& operator=(const BundledFontLoader&) = delete;
   virtual ~BundledFontLoader() = default;
 };
 

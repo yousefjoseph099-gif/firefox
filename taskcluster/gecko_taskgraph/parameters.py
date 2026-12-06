@@ -51,6 +51,7 @@ class TryTaskConfig(Schema, kw_only=True):
     pernosco: Optional[bool] = None
     priority: Optional[Literal["lowest", "very-low", "low"]] = None
     rebuild: Optional[Union[int, dict[str, int]]] = None
+    repeat_tests: Optional[int] = None
     tasks_regex: Optional[TasksRegex] = None
     use_artifact_builds: Optional[bool] = None
     # Mapping of worker alias to worker pools to use for those aliases.
@@ -82,6 +83,7 @@ class GeckoParametersSchema(Schema, kw_only=True, rename=None):
     release_partner_build_number: int
     release_type: str
     release_product: Optional[str]
+    shipping: bool
     test_manifest_loader: str
     try_mode: Optional[str]
     try_task_config: TryTaskConfig
@@ -137,6 +139,7 @@ def get_defaults(repo_root=None):
         # This refers to the upstream repo rather than the local checkout, so
         # should be hardcoded to 'hg' even with git-cinnabar.
         "repository_type": "hg",
+        "shipping": False,
         "test_manifest_loader": "default",
         "try_mode": None,
         "try_task_config": {},

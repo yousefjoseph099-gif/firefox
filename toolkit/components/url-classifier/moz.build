@@ -13,6 +13,7 @@ XPIDL_SOURCES += [
     "nsIUrlClassifierHashCompleter.idl",
     "nsIUrlClassifierInfo.idl",
     "nsIUrlClassifierPrefixSet.idl",
+    "nsIUrlClassifierRealTimeKeyService.idl",
     "nsIUrlClassifierRemoteSettingsService.idl",
     "nsIUrlClassifierStreamUpdater.idl",
     "nsIUrlClassifierTestUtils.idl",
@@ -56,12 +57,16 @@ SOURCES += [
     "HashStore.cpp",
 ]
 
-EXTRA_JS_MODULES += [
+MOZ_SRC_FILES += [
     "SafeBrowsing.sys.mjs",
     "UrlClassifierHashCompleter.sys.mjs",
     "UrlClassifierLib.sys.mjs",
     "UrlClassifierListManager.sys.mjs",
     "UrlClassifierRemoteSettingsService.sys.mjs",
+]
+
+MOZ_SRC_FILES += [
+    "UrlClassifierRealTimeKeyService.sys.mjs",
 ]
 
 XPCOM_MANIFESTS += [
@@ -98,9 +103,25 @@ if CONFIG["CC_TYPE"] == "gcc":
         "-Wno-maybe-uninitialized",
     ]
 
-SPHINX_TREES["url-classifier"] = "docs"
-
-with Files("docs/**"):
-    SCHEDULES.exclusive = ["docs"]
-
 include("/ipc/chromium/chromium-config.mozbuild")
+
+LICENSED_UNDER += ["chromium"]
+LICENSED_UNDER["chromium"].paths = [
+    "chromium",
+]
+
+SOURCE_HEADERS += [
+    "ChunkSet.h",
+    "Classifier.h",
+    "HashStore.h",
+    "nsCheckSummedOutputStream.h",
+    "nsUrlClassifierDBService.h",
+    "nsUrlClassifierInfo.h",
+    "nsUrlClassifierProxies.h",
+    "nsUrlClassifierStreamUpdater.h",
+    "nsUrlClassifierTestUtils.h",
+    "nsUrlClassifierUtils.h",
+    "ProtocolParser.h",
+    "RiceDeltaDecoder.h",
+    "UrlClassifierTelemetryUtils.h",
+]

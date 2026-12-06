@@ -14,7 +14,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -74,6 +73,7 @@
 namespace webrtc {
 namespace {
 
+using ::testing::AllOf;
 using ::testing::Bool;
 using ::testing::Combine;
 using ::testing::Contains;
@@ -531,7 +531,7 @@ constexpr char kAudioTrack3[] = "audio_3";
 
 const char* kMediaProtocols[] = {"RTP/AVP", "RTP/SAVP", "RTP/AVPF",
                                  "RTP/SAVPF"};
-const char* kMediaProtocolsDtls[] = {"TCP/TLS/RTP/SAVPF", "TCP/TLS/RTP/SAVP",
+const char* kMediaProtocolsDtls[] = {"TCP/DTLS/RTP/SAVPF", "TCP/DTLS/RTP/SAVP",
                                      "UDP/TLS/RTP/SAVPF", "UDP/TLS/RTP/SAVP"};
 
 // These constants are used to make the code using "AddMediaDescriptionOptions"
@@ -752,15 +752,11 @@ class MediaSessionDescriptionFactoryTest : public testing::Test {
         codec_lookup_helper_1_(env_.field_trials()),
         codec_lookup_helper_2_(env_.field_trials()),
         f1_(env_,
-            nullptr,
-            false,
             &ssrc_generator1,
             &tdf1_,
             &sctp_factory_1_,
             &codec_lookup_helper_1_),
         f2_(env_,
-            nullptr,
-            false,
             &ssrc_generator2,
             &tdf2_,
             &sctp_factory_2_,
@@ -1039,8 +1035,8 @@ TEST_F(MediaSessionDescriptionFactoryTest, TestCreateAudioOffer) {
 }
 
 // With the RRTR field trial enabled (default), an offer enables non-sender
-// RTT on the negotiated description. The wire-format translation (rtcp-xr and
-// the legacy rtcp-fb rrtr) is covered in webrtc_sdp_unittest.
+// RTT on the negotiated description. Serialization to a=rtcp-xr:rcvr-rtt is
+// covered in webrtc_sdp_unittest.
 TEST_F(MediaSessionDescriptionFactoryTest,
        CreateAudioOfferEnablesReceiveNonSenderRtt) {
   std::unique_ptr<SessionDescription> offer =
@@ -4849,6 +4845,66 @@ TEST_F(MediaSessionDescriptionFactoryTest, AnswerSframeIsPerMediaSection) {
   EXPECT_FALSE(answer->contents()[1].media_description()->sframe_enabled());
 }
 
+TEST_F(MediaSessionDescriptionFactoryTest, AudioOfferWithSframeDoesNotHaveRed) {
+  MediaSessionOptions opts = CreateAudioMediaSession();
+  std::unique_ptr<SessionDescription> offer_without_sframe =
+      f1_.CreateOfferOrError(opts, nullptr).MoveValue();
+  ASSERT_THAT(offer_without_sframe, NotNull());
+  ASSERT_THAT(
+      GetFirstAudioContentDescription(offer_without_sframe.get())->codecs(),
+      Contains(Field(&Codec::name, "red")));
+
+  opts.media_description_options[0].sframe_enabled = true;
+  std::unique_ptr<SessionDescription> offer =
+      f1_.CreateOfferOrError(opts, nullptr).MoveValue();
+
+  ASSERT_THAT(offer, NotNull());
+  EXPECT_THAT(GetFirstAudioContentDescription(offer.get())->codecs(),
+              AllOf(Contains(Field(&Codec::name, "opus")),
+                    Not(Contains(Field(&Codec::name, "red")))));
+}
+
+TEST_F(MediaSessionDescriptionFactoryTest,
+       AudioAnswerWithSframeDoesNotHaveRed) {
+  codec_lookup_helper_2_.SetAudioCodecs(kAudioCodecs1);
+  std::unique_ptr<SessionDescription> offer =
+      f1_.CreateOfferOrError(CreateAudioMediaSession(), nullptr).MoveValue();
+  ASSERT_THAT(offer, NotNull());
+  // An offer from another endpoint may have both Sframe and RED.
+  offer->GetContentDescriptionByName(kAudioMid)->set_sframe_enabled(true);
+  MediaSessionOptions answer_opts = CreateAudioMediaSession();
+  answer_opts.media_description_options[0].sframe_enabled = true;
+
+  std::unique_ptr<SessionDescription> answer =
+      f2_.CreateAnswerOrError(offer.get(), answer_opts, nullptr).MoveValue();
+
+  ASSERT_THAT(answer, NotNull());
+  const MediaContentDescription* acd =
+      GetFirstAudioContentDescription(answer.get());
+  EXPECT_TRUE(acd->sframe_enabled());
+  EXPECT_THAT(acd->codecs(), AllOf(Contains(Field(&Codec::name, "opus")),
+                                   Not(Contains(Field(&Codec::name, "red")))));
+}
+
+TEST_F(MediaSessionDescriptionFactoryTest,
+       AudioAnswerHasRedWhenSframeIsNotNegotiated) {
+  codec_lookup_helper_2_.SetAudioCodecs(kAudioCodecs1);
+  std::unique_ptr<SessionDescription> offer =
+      f1_.CreateOfferOrError(CreateAudioMediaSession(), nullptr).MoveValue();
+  ASSERT_THAT(offer, NotNull());
+  MediaSessionOptions answer_opts = CreateAudioMediaSession();
+  answer_opts.media_description_options[0].sframe_enabled = true;
+
+  std::unique_ptr<SessionDescription> answer =
+      f2_.CreateAnswerOrError(offer.get(), answer_opts, nullptr).MoveValue();
+
+  ASSERT_THAT(answer, NotNull());
+  const MediaContentDescription* acd =
+      GetFirstAudioContentDescription(answer.get());
+  EXPECT_FALSE(acd->sframe_enabled());
+  EXPECT_THAT(acd->codecs(), Contains(Field(&Codec::name, "red")));
+}
+
 #ifdef RTC_ENABLE_H265
 // Test verifying that negotiating codecs with the same tx-mode retains the
 // tx-mode value.
@@ -5188,15 +5244,11 @@ class MediaProtocolTest : public testing::TestWithParam<const char*> {
         codec_lookup_helper_1_(env_.field_trials()),
         codec_lookup_helper_2_(env_.field_trials()),
         f1_(env_,
-            nullptr,
-            false,
             &ssrc_generator1,
             &tdf1_,
             &sctp_factory_1_,
             &codec_lookup_helper_1_),
         f2_(env_,
-            nullptr,
-            false,
             &ssrc_generator2,
             &tdf2_,
             &sctp_factory_2_,
@@ -5265,8 +5317,8 @@ void TestAudioCodecsOffer(RtpTransceiverDirection direction) {
   UniqueRandomIdGenerator ssrc_generator;
   CodecLookupHelperForTesting codec_lookup_helper(env.field_trials());
   FakeSctpTransportFactory sctpf;
-  MediaSessionDescriptionFactory sf(env, nullptr, false, &ssrc_generator, &tdf,
-                                    &sctpf, &codec_lookup_helper);
+  MediaSessionDescriptionFactory sf(env, &ssrc_generator, &tdf, &sctpf,
+                                    &codec_lookup_helper);
   const std::vector<Codec> send_codecs(kAudioCodecs1.begin(),
                                        kAudioCodecs1.end());
   const std::vector<Codec> recv_codecs(kAudioCodecs2.begin(),
@@ -5379,13 +5431,13 @@ void TestAudioCodecsAnswer(RtpTransceiverDirection offer_direction,
       std::unique_ptr<SSLIdentity>(new FakeSSLIdentity("answer_id"))));
   UniqueRandomIdGenerator ssrc_generator1, ssrc_generator2;
   CodecLookupHelperForTesting offer_codec_lookup_helper(env.field_trials());
-  MediaSessionDescriptionFactory offer_factory(
-      env, nullptr, false, &ssrc_generator1, &offer_tdf, &offer_sctpf,
-      &offer_codec_lookup_helper);
+  MediaSessionDescriptionFactory offer_factory(env, &ssrc_generator1,
+                                               &offer_tdf, &offer_sctpf,
+                                               &offer_codec_lookup_helper);
   CodecLookupHelperForTesting answer_codec_lookup_helper(env.field_trials());
-  MediaSessionDescriptionFactory answer_factory(
-      env, nullptr, false, &ssrc_generator2, &answer_tdf, &answer_sctpf,
-      &answer_codec_lookup_helper);
+  MediaSessionDescriptionFactory answer_factory(env, &ssrc_generator2,
+                                                &answer_tdf, &answer_sctpf,
+                                                &answer_codec_lookup_helper);
 
   offer_codec_lookup_helper.SetAudioCodecs(
       VectorFromIndices(kOfferAnswerCodecs, kOfferSendCodecs),
@@ -5531,15 +5583,11 @@ class VideoCodecsOfferH265LevelIdTest : public testing::Test {
         tdf_offerer_(env_.field_trials()),
         tdf_answerer_(env_.field_trials()),
         sf_offerer_(env_,
-                    nullptr,
-                    false,
                     &ssrc_generator_offerer_,
                     &tdf_offerer_,
                     &sctpf_offerer_,
                     &codec_lookup_helper_offerer_),
         sf_answerer_(env_,
-                     nullptr,
-                     false,
                      &ssrc_generator_answerer_,
                      &tdf_answerer_,
                      &sctpf_answerer_,

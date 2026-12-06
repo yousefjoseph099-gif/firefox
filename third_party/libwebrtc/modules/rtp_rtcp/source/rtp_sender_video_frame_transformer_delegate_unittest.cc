@@ -24,6 +24,8 @@
 #include "api/frame_transformer_interface.h"
 #include "api/make_ref_counted.h"
 #include "api/scoped_refptr.h"
+#include "api/task_queue/task_queue_base.h"
+#include "api/task_queue/task_queue_factory.h"
 #include "api/test/mock_frame_transformer.h"
 #include "api/test/mock_transformable_video_frame.h"
 #include "api/transport/rtp/dependency_descriptor.h"
@@ -46,6 +48,7 @@ namespace {
 
 using ::testing::_;
 using ::testing::ElementsAreArray;
+using ::testing::InSequence;
 using ::testing::NiceMock;
 using ::testing::Return;
 using ::testing::SaveArg;
@@ -58,6 +61,19 @@ class MockRTPVideoFrameSenderInterface : public RTPVideoFrameSenderInterface {
               (int payload_type,
                VideoCodecType codec_type,
                uint32_t rtp_timestamp,
+               Timestamp capture_time,
+               std::span<const uint8_t> payload,
+               size_t encoder_output_size,
+               RTPVideoHeader video_header,
+               TimeDelta expected_retransmission_time,
+               std::vector<uint32_t> csrcs),
+              (override));
+
+  MOCK_METHOD(bool,
+              SendVideoFrame,
+              (int payload_type,
+               VideoCodecType codec_type,
+               RtpTimestampInfo rtp_timestamp_info,
                Timestamp capture_time,
                std::span<const uint8_t> payload,
                size_t encoder_output_size,
@@ -184,7 +200,7 @@ TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
   EXPECT_STRCASEEQ("video/VP8", frame->GetMimeType().c_str());
 
   Event event;
-  EXPECT_CALL(test_sender_, SendVideo).WillOnce(WithoutArgs([&] {
+  EXPECT_CALL(test_sender_, SendVideoFrame).WillOnce(WithoutArgs([&] {
     event.Set();
     return true;
   }));
@@ -192,6 +208,33 @@ TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
   callback->OnTransformedFrame(std::move(frame));
 
   event.Wait(TimeDelta::Seconds(1));
+}
+
+TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
+       OnTransformedFrameSendsVideoOnSendQueue) {
+  std::unique_ptr<TaskQueueBase, TaskQueueDeleter> send_queue =
+      time_controller_.GetTaskQueueFactory()->CreateTaskQueue(
+          "send_queue", TaskQueueFactory::Priority::kNormal);
+  auto delegate = make_ref_counted<RTPSenderVideoFrameTransformerDelegate>(
+      &test_sender_, frame_transformer_,
+      /*ssrc=*/1111, /*rid=*/"rid", send_queue.get());
+
+  scoped_refptr<TransformedFrameCallback> callback;
+  EXPECT_CALL(*frame_transformer_, RegisterTransformedFrameSinkCallback)
+      .WillOnce(SaveArg<0>(&callback));
+  delegate->Init();
+  ASSERT_TRUE(callback);
+
+  std::unique_ptr<TransformableFrameInterface> frame =
+      GetTransformableFrame(delegate);
+  ASSERT_TRUE(frame);
+
+  EXPECT_CALL(test_sender_, SendVideoFrame).WillOnce(WithoutArgs([&] {
+    EXPECT_TRUE(send_queue->IsCurrent());
+    return true;
+  }));
+  callback->OnTransformedFrame(std::move(frame));
+  time_controller_.AdvanceTime(TimeDelta::Zero());
 }
 
 TEST_F(RtpSenderVideoFrameTransformerDelegateTest, CloneSenderVideoFrame) {
@@ -288,7 +331,7 @@ TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
       time_controller_.CreateTaskQueueFactory().get());
 
   const uint8_t payload_type = 1;
-  const uint32_t timestamp = 2;
+  const RtpTimestampInfo timestamp = RtpTimestampWithOffset{2};
   const std::vector<uint32_t> frame_csrcs = {123, 456, 789};
   const std::array<uint8_t, 3> buffer = {3, 2, 1};
 
@@ -305,8 +348,7 @@ TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
   ON_CALL(*mock_receiver_frame, GetPayloadType)
       .WillByDefault(Return(payload_type));
   ON_CALL(*mock_receiver_frame, GetRtpTimestampInfo)
-      .WillByDefault(
-          Return(RtpTimestampInfo{RtpTimestampWithOffset{timestamp}}));
+      .WillByDefault(Return(timestamp));
 
   scoped_refptr<TransformedFrameCallback> callback;
   EXPECT_CALL(*frame_transformer_, RegisterTransformedFrameSinkCallback)
@@ -315,12 +357,13 @@ TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
   ASSERT_TRUE(callback);
 
   Event event;
-  EXPECT_CALL(test_sender_,
-              SendVideo(payload_type, kVideoCodecVP8, timestamp,
-                        /*capture_time=*/Timestamp::MinusInfinity(),
-                        ElementsAreArray(buffer), _, _,
-                        /*expected_retransmission_time=*/TimeDelta::Millis(10),
-                        frame_csrcs))
+  EXPECT_CALL(
+      test_sender_,
+      SendVideoFrame(payload_type, kVideoCodecVP8, timestamp,
+                     /*capture_time=*/Timestamp::MinusInfinity(),
+                     ElementsAreArray(buffer), _, _,
+                     /*expected_retransmission_time=*/TimeDelta::Millis(10),
+                     frame_csrcs))
       .WillOnce(WithoutArgs([&] {
         event.Set();
         return true;
@@ -372,7 +415,7 @@ TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
   EXPECT_CALL(*frame_transformer_, Transform).Times(0);
   // Will pass the frame straight to the reciever.
   EXPECT_CALL(test_sender_,
-              SendVideo(_, _, _, _, _, _, _, _, ElementsAreArray(csrcs)));
+              SendVideoFrame(_, _, _, _, _, _, _, _, ElementsAreArray(csrcs)));
 
   EncodedImage encoded_image;
   encoded_image.SetEncodedData(EncodedImageBuffer::Create(1));
@@ -380,6 +423,73 @@ TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
       /*payload_type=*/1, VideoCodecType::kVideoCodecVP8, /*rtp_timestamp=*/2,
       encoded_image, RTPVideoHeader(),
       /*expected_retransmission_time=*/TimeDelta::Millis(10), csrcs);
+}
+
+TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
+       StopShortCircuitingResumesTransform) {
+  auto delegate = make_ref_counted<RTPSenderVideoFrameTransformerDelegate>(
+      &test_sender_, frame_transformer_,
+      /*ssrc=*/1111, /*rid=*/"rid",
+      time_controller_.CreateTaskQueueFactory().get());
+  EXPECT_CALL(*frame_transformer_,
+              RegisterTransformedFrameSinkCallback(_, 1111));
+  delegate->Init();
+
+  InSequence s;
+  // While short circuiting, the frame is passed straight to the sender.
+  EXPECT_CALL(test_sender_, SendVideoFrame);
+  // Once short circuiting stops, the frame is passed to the transformer again.
+  EXPECT_CALL(*frame_transformer_, Transform);
+
+  EncodedImage encoded_image;
+  encoded_image.SetEncodedData(EncodedImageBuffer::Create(1));
+  delegate->StartShortCircuiting();
+  delegate->TransformFrame(
+      /*payload_type=*/1, VideoCodecType::kVideoCodecVP8, /*rtp_timestamp=*/2,
+      encoded_image, RTPVideoHeader(),
+      /*expected_retransmission_time=*/TimeDelta::Millis(10));
+
+  delegate->StopShortCircuiting();
+  delegate->TransformFrame(
+      /*payload_type=*/1, VideoCodecType::kVideoCodecVP8, /*rtp_timestamp=*/3,
+      encoded_image, RTPVideoHeader(),
+      /*expected_retransmission_time=*/TimeDelta::Millis(10));
+}
+
+TEST_F(RtpSenderVideoFrameTransformerDelegateTest, CreateSenderVideoFrame) {
+  const uint8_t payload_data[] = {1, 2, 3};
+  std::vector<uint32_t> csrcs = {1, 2};
+  RTPVideoHeader video_header;
+  video_header.codec = VideoCodecType::kVideoCodecVP8;
+  RTPVideoHeaderVP8 vp8;
+  vp8.InitRTPVideoHeaderVP8();
+  video_header.video_type_header = vp8;
+
+  auto encoded_image_buffer =
+      EncodedImageBuffer::Create(payload_data, sizeof(payload_data));
+  EncodedImage encoded_image;
+  encoded_image.SetEncodedData(std::move(encoded_image_buffer));
+  encoded_image.set_frame_type(VideoFrameType::kVideoFrameKey);
+  encoded_image.capture_time_ms_ = 123;
+  encoded_image.SetPresentationTimestamp(Timestamp::Micros(7890));
+
+  auto frame = CreateSenderVideoFrame(
+      encoded_image, video_header, /*payload_type=*/99,
+      VideoCodecType::kVideoCodecVP8, RtpTimestampWithOffset{456}, csrcs);
+
+  ASSERT_TRUE(frame);
+  EXPECT_TRUE(frame->IsKeyFrame());
+  EXPECT_EQ(frame->CaptureTime(), Timestamp::Millis(123));
+  EXPECT_THAT(frame->GetData(), ElementsAreArray(payload_data));
+  EXPECT_EQ(frame->GetPayloadType(), 99);
+  EXPECT_EQ(frame->GetSsrc(), 0u);
+  EXPECT_THAT(frame->Metadata().GetCsrcs(), ElementsAreArray(csrcs));
+  EXPECT_EQ(frame->Rid(), "");
+  EXPECT_EQ(frame->GetPresentationTimestamp(), Timestamp::Micros(7890));
+  auto rtp_timestamp_info = frame->GetRtpTimestampInfo();
+  ASSERT_TRUE(
+      std::holds_alternative<RtpTimestampWithOffset>(rtp_timestamp_info));
+  EXPECT_EQ(std::get<RtpTimestampWithOffset>(rtp_timestamp_info), 456u);
 }
 
 }  // namespace

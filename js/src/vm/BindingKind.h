@@ -27,8 +27,11 @@ enum class BindingKind : uint8_t {
   NamedLambdaCallee,
 
   // ClassBodyScope bindings that aren't bindings in the spec, but are put into
-  // a scope as an implementation detail: `.privateBrand`,
-  // `.staticInitializers`, private names, and private accessor functions.
+  // a scope as an implementation detail: `.privateBrand`, `.fieldKeys`, private
+  // names, and private accessor functions.
+  //
+  // Like PrivateMethod bindings, these are only written when they're
+  // initialized.
   Synthetic,
 
   // ClassBodyScope binding that stores the function object for a non-static
@@ -85,13 +88,7 @@ class BindingLocation {
     return BindingLocation(Kind::NamedLambdaCallee, UINT32_MAX);
   }
 
-  bool operator==(const BindingLocation& other) const {
-    return kind_ == other.kind_ && slot_ == other.slot_;
-  }
-
-  bool operator!=(const BindingLocation& other) const {
-    return !operator==(other);
-  }
+  bool operator==(const BindingLocation& other) const = default;
 
   Kind kind() const { return kind_; }
 

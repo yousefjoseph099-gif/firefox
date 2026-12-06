@@ -19,8 +19,10 @@
 #include <vector>
 
 #include "common_audio/signal_processing/dot_product_with_scale.h"
+#include "common_audio/signal_processing/downsample_fast.h"
 #include "common_audio/signal_processing/include/signal_processing_library.h"
 #include "common_audio/signal_processing/include/spl_inl.h"
+#include "common_audio/signal_processing/min_max_operations.h"
 #include "modules/audio_coding/neteq/audio_multi_vector.h"
 #include "modules/audio_coding/neteq/cross_correlation.h"
 #include "modules/audio_coding/neteq/dsp_helper.h"
@@ -187,7 +189,7 @@ size_t Merge::GetExpandedSignal(size_t* old_length, size_t* expand_period) {
     // This is the truncated length.
   }
   // This assert should always be true thanks to the if statement above.
-  RTC_DCHECK_GE(210 * kMaxSampleRate / 8000, *old_length);
+  RTC_DCHECK_LE(*old_length, 210 * kMaxSampleRate / 8000);
 
   AudioMultiVector expanded_temp(num_channels_);
   expand_->Process(&expanded_temp);

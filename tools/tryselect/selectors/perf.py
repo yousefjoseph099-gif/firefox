@@ -7,8 +7,6 @@ import itertools
 import json
 import os
 import pathlib
-import shutil
-import subprocess
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 
@@ -18,7 +16,13 @@ from mozbuild.base import MozbuildObject
 from mozversioncontrol import get_repository_object
 
 from ..lando import get_lando_instance_id
-from ..push import generate_try_task_config, push_to_try
+from ..push import (
+    generate_try_task_config,
+    get_treeherder_repo,
+    get_try_remote,
+    push_to_try,
+    should_push_to_vcs,
+)
 from ..util.fzf import (
     FZF_NOT_FOUND,
     build_base_cmd,
@@ -49,13 +53,14 @@ PREVIEW_SCRIPT = pathlib.Path(
 
 PERFCOMPARE_BASE_URL = (
     "https://perf.compare/compare-results?"
-    "baseRev=%s&newRev=%s&baseRepo=try&newRepo=try&framework=%s"
+    "baseRev=%s&newRev=%s&baseRepo=%s&newRepo=%s&framework=%s"
 )
 PERFCOMPARE_BASE_URL_LANDO = (
     "https://perf.compare/compare-lando-results?"
     "landoInstance=%s&baseLando=%s&newLando=%s&baseRepo=try&newRepo=try&framework=%s"
 )
-TREEHERDER_TRY_BASE_URL = "https://treeherder.mozilla.org/jobs?repo=try&revision=%s"
+PERFCOMPARE_REPOS = {"try", "firefox-dev"}
+TREEHERDER_BASE_URL = "https://treeherder.mozilla.org/jobs?repo=%s&revision=%s"
 TREEHERDER_TRY_LANDO_BASE_URL = (
     "https://treeherder.mozilla.org/jobs?repo=try&landoInstance=%s&landoCommitID=%s"
 )
@@ -63,19 +68,12 @@ TREEHERDER_ALERT_TASKS_URL = (
     "https://treeherder.mozilla.org/api/performance/alertsummary-tasks/?id=%s"
 )
 
-# Prevent users from running more than 300 tests at once. It's possible, but
-# it's more likely that a query is broken and is selecting far too much.
+# Prevent users from running more than this many tests at once. It's possible,
+# but it's more likely that a query is broken and is selecting far too much.
 MAX_PERF_TASKS = 600
 
 # Name of the base category with no variants applied to it
 BASE_CATEGORY_NAME = "base"
-
-# Add environment variable for firefox-android integration.
-# This will let us find the APK to upload automatically. However,
-# the following option will need to be supplied:
-#       --browsertime-upload-apk firefox-android
-# OR    --mozperftest-upload-apk firefox-android
-MOZ_FIREFOX_ANDROID_APK_OUTPUT = os.getenv("MOZ_FIREFOX_ANDROID_APK_OUTPUT", None)
 
 
 class InvalidCategoryException(Exception):
@@ -87,8 +85,8 @@ class InvalidCategoryException(Exception):
     pass
 
 
-class APKNotFound(Exception):
-    """Raised when a user-supplied path to an APK is invalid."""
+class UnsupportedRepoException(Exception):
+    """Thrown when pushing to a repo that perf.compare doesn't support."""
 
     pass
 
@@ -101,7 +99,7 @@ class InvalidRegressionDetectorQuery(Exception):
 
 class PerfParser(CompareParser):
     name = "perf"
-    common_groups = ["push"]
+    common_groups = ["push", "preset"]
     task_configs = [
         "artifact",
         "browsertime",
@@ -111,7 +109,9 @@ class PerfParser(CompareParser):
         "extensions",
         "gecko-profile",
         "path",
+        "pushdate",
         "rebuild",
+        "worker-overrides",
     ]
 
     provider = ClassificationProvider()
@@ -192,6 +192,17 @@ class PerfParser(CompareParser):
             },
         ],
         [
+            ["--worker-override-new-only"],
+            {
+                "action": "append",
+                "default": [],
+                "metavar": "WORKER_OVERRIDE",
+                "help": "Like --worker-override, but only for the new revision. The "
+                "base revision runs on the default worker pool. The argument should "
+                "be `<alias>=<worker-pool>`. Can be specified multiple times.",
+            },
+        ],
+        [
             ["-q", "--query"],
             {
                 "action": "append",
@@ -199,36 +210,6 @@ class PerfParser(CompareParser):
                 "help": "Query to run in either the perf-category selector, "
                 "or the fuzzy selector if --show-all/--full is provided. "
                 "Specifying multiple times schedules the union of computed tasks.",
-            },
-        ],
-        [
-            # Bug 1866047 - Remove once monorepo changes are complete
-            ["--browsertime-upload-apk"],
-            {
-                "type": str,
-                "default": None,
-                "help": "Path to an APK to upload. Note that this "
-                "will replace the APK installed in all Android Performance "
-                "tests. If the Activity, Binary Path, or Intents required "
-                "change at all relative to the existing GeckoView, and Fenix "
-                "tasks, then you will need to make fixes in the associated "
-                "taskcluster files (e.g. taskcluster/kinds/browsertime/mobile.yml). "
-                "Alternatively, set MOZ_FIREFOX_ANDROID_APK_OUTPUT to a path to "
-                "an APK, and then run the command with --browsertime-upload-apk "
-                "firefox-android. This option will only copy the APK for browsertime, see "
-                "--mozperftest-upload-apk to upload APKs for startup tests.",
-            },
-        ],
-        [
-            # Bug 1866047 - Remove once monorepo changes are complete
-            ["--mozperftest-upload-apk"],
-            {
-                "type": str,
-                "default": None,
-                "help": "See --browsertime-upload-apk. This option does the same "
-                "thing except it's for mozperftest tests such as the startup ones. "
-                "Note that those tests only exist through --show-all/--full as they "
-                "aren't contained in any existing categories.",
             },
         ],
         [
@@ -355,6 +336,12 @@ class PerfParser(CompareParser):
         ],
     ]
 
+    def validate(self, args):
+        super().validate(args)
+        args.worker_overrides = (
+            args.worker_overrides or []
+        ) + args.worker_override_new_only
+
     def get_tasks(base_cmd, queries, query_arg=None, candidate_tasks=None):
         query_args = query_arg if isinstance(query_arg, list) else [query_arg]
 
@@ -381,7 +368,7 @@ class PerfParser(CompareParser):
         for category, category_info in perf_categories.items():
             if category not in selected_categories:
                 continue
-            print("Gathering tasks for %s category" % category)
+            print(f"Gathering tasks for {category} category")
 
             category_tasks = set()
             for suite in PerfParser.suites:
@@ -391,9 +378,7 @@ class PerfParser(CompareParser):
 
                 category_suite_tasks = set()
                 if suite_queries:
-                    print(
-                        "Executing %s queries: %s" % (suite, ", ".join(suite_queries))
-                    )
+                    print(f"Executing {suite} queries: {', '.join(suite_queries)}")
 
                     for perf_query in suite_queries:
                         if not category_suite_tasks:
@@ -408,7 +393,7 @@ class PerfParser(CompareParser):
                             )
 
                         if len(category_suite_tasks) == 0:
-                            print("Failed to find any tasks for query: %s" % perf_query)
+                            print(f"Failed to find any tasks for query: {perf_query}")
                             break
 
                     if category_suite_tasks:
@@ -418,12 +403,12 @@ class PerfParser(CompareParser):
                 category_tasks = set(category_info["tasks"]) & all_tg_tasks
                 if category_tasks != set(category_info["tasks"]):
                     print(
-                        "Some expected tasks could not be found: %s"
-                        % ", ".join(category_info["tasks"] - category_tasks)
+                        "Some expected tasks could not be found: "
+                        + ", ".join(category_info["tasks"] - category_tasks)
                     )
 
             if not category_tasks:
-                print("Could not find any tasks for category %s" % category)
+                print(f"Could not find any tasks for category {category}")
             else:
                 # Add the new tasks to the currently selected ones
                 selected_tasks |= category_tasks
@@ -916,7 +901,7 @@ class PerfParser(CompareParser):
                 # If this app has no restriction flag, it means we should select it
                 # as much as possible and not negate it. However, if specific apps were requested,
                 # we should allow the negation to proceed since a `negation` field
-                # was provided (checked above), assuming this app was requested.
+                # was provided (checked above), unless this app was requested.
                 requested_apps = kwargs.get("requested_apps", [])
                 if requested_apps and app.value in requested_apps:
                     # Apps were requested, and this was is included
@@ -994,14 +979,26 @@ class PerfParser(CompareParser):
 
         return max(set.intersection(*map(__substrings, tasks)), key=len)
 
-    def set_categories_for_test(full_task_graph_path, tests):
-        """Parses the full task-graph to find all tasks that run this test.
+    def filter_tasks_by_worker_type(full_task_set_path, tasks, worker_types):
+        """Returns the tasks whose worker type is in worker_types."""
+        with full_task_set_path.open() as f:
+            full_task_set = json.load(f)
+        return [
+            task
+            for task in tasks
+            if full_task_set.get(task, {}).get("task", {}).get("workerType")
+            in worker_types
+        ]
 
-        Returns a new category for the test to replace our existing ones.
+    def set_categories_for_test(full_task_set_path, tests):
+        """Parses the full task set to find all tasks that run this test.
+
+        Replaces the existing categories with one category per test, and
+        returns the set of task labels that run any of the tests.
         """
         print("Searching for requested tests in the generated tasks...")
-        with full_task_graph_path.open() as f:
-            full_task_graph = json.load(f)
+        with full_task_set_path.open() as f:
+            full_task_set = json.load(f)
 
         all_tasks = set()
         categories = {}
@@ -1009,7 +1006,7 @@ class PerfParser(CompareParser):
             tasks = set()
             found_suite = ""
 
-            for task_label, task_info in full_task_graph.items():
+            for task_label, task_info in full_task_set.items():
                 cmds = task_info.get("task", {}).get("payload", {}).get("command", [])
                 for suite, suite_info in PerfParser.suites.items():
                     if suite_info["task-specifier"] not in task_label:
@@ -1079,7 +1076,7 @@ class PerfParser(CompareParser):
 
         :param selected_tasks list: The list of tasks selected by the user
         :param base_commit str: The base commit to search
-        :return: a tuple (base_revision_treeherder, date) if found, else (None, None))
+        :return: the cached base_revision_treeherder if found, else None
         """
         today = datetime.now()
         expired_date = (today - timedelta(weeks=2)).strftime("%Y-%m-%d")
@@ -1119,6 +1116,7 @@ class PerfParser(CompareParser):
                 # mechanism to avoid mixing them up
                 if (
                     push.get("lando", False) == (not push_to_vcs)
+                    and push.get("repo", "try") == PerfParser.push_info.repo
                     and set(selected_tasks) <= set(push["tasks"])
                     and push.get("lando_instance", "")
                     == PerfParser.determine_lando_instance(push_to_vcs)
@@ -1132,7 +1130,7 @@ class PerfParser(CompareParser):
 
         :param selected_tasks list: The list of tasks selected by the user
         :param base_commit str: The base commit to save
-        :param base_revision_treeherder str: The base revision of treeherder to save
+        :param push_to_vcs bool: True if the pushes bypass Lando.
         :return: None
         """
         today = datetime.now().strftime("%Y-%m-%d")
@@ -1145,6 +1143,7 @@ class PerfParser(CompareParser):
                 else PerfParser.push_info.base_revision
             ),
             "lando": not push_to_vcs,
+            "repo": PerfParser.push_info.repo,
             "lando_instance": (
                 PerfParser.push_info.lando_instance if not push_to_vcs else ""
             ),
@@ -1162,24 +1161,12 @@ class PerfParser(CompareParser):
         with cache_file.open(mode="w") as f:
             json.dump(cache_data, f, indent=4)
 
-    def found_android_tasks(selected_tasks):
-        """
-        Check if any of the selected tasks are android.
-
-        :param selected_tasks list: List of tasks selected.
-        :return bool: True if android tasks were found, False otherwise.
-        """
-        return any("android" in task for task in selected_tasks)
-
-    def setup_try_config(try_config_params, extra_args, selected_tasks):
+    def setup_try_config(try_config_params, extra_args):
         """
         Setup the try config for a push.
 
         :param try_config_params dict: The current try config to be modified.
         :param extra_args list: A list of extra options to add to the tasks being run.
-        :param selected_tasks list: List of tasks selected. Used for determining if android
-            tasks are selected to disable artifact mode.
-        :param base_revision_treeherder str: The base revision of treeherder to save
         :return: None
         """
         if try_config_params is None:
@@ -1202,18 +1189,31 @@ class PerfParser(CompareParser):
                 PerfParser.push_info.base_lando_commit_id
                 or PerfParser.push_info.base_revision
             )
-        if PerfParser.found_android_tasks(selected_tasks) and try_config.get(
-            "use-artifact-builds", False
-        ):
-            # XXX: Fix artifact mode on android (no bug)
-            try_config["use-artifact-builds"] = False
-            print("Disabling artifact mode due to android task selection")
 
-            if try_config.get("disable-pgo", False):
-                print(
-                    "WARNING: PGO builds are disabled as artifact mode is "
-                    "enabled by default from your mozconfig."
-                )
+    def get_base_push_info(push_to_vcs):
+        """
+        Get the base push info to add to the commit message so we can link to
+        perfcompare from treeherder.
+
+        :param push_to_vcs bool: True if the pushes bypass Lando.
+        :return str: The lines to add, empty if we can't find a base push.
+        """
+        push_info = PerfParser.push_info
+        if push_to_vcs:
+            if not push_info.base_revision:
+                return ""
+            base = f"Perf base revision={push_info.base_revision}"
+        else:
+            if not push_info.base_lando_commit_id:
+                return ""
+            lando_instance = (
+                push_info.lando_instance
+                or PerfParser.determine_lando_instance(push_to_vcs)
+            )
+            base = (
+                f"Perf base lando job={lando_instance}/{push_info.base_lando_commit_id}"
+            )
+        return f"\n\n{base}\nPerf framework={push_info.framework}"
 
     def get_majority_framework(selected_tasks):
         suite_counts = {suite: 0 for suite in PerfParser.suites.keys()}
@@ -1244,6 +1244,7 @@ class PerfParser(CompareParser):
         alert_summary_id,
         push_to_vcs,
         metrics,
+        worker_override_new_only=None,
     ):
         """Perf-specific push to try method.
 
@@ -1278,6 +1279,12 @@ class PerfParser(CompareParser):
         if comparator_klass.__name__ != "BasePerfComparator":
             base_comparator = False
 
+        worker_overrides = (
+            (try_config_params or {}).get("try_task_config", {}).get("worker-overrides")
+        )
+        use_cache = base_comparator and not worker_overrides
+        base_run_flag = None
+
         try:
             # redirect_stdout allows us to feed each line into
             # a processor that we can use to catch the revision
@@ -1287,9 +1294,9 @@ class PerfParser(CompareParser):
             # Push the base revision first. This lets the new revision appear
             # first in the Treeherder view, and it also lets us enhance the new
             # revision with information about the base run.
-            if base_comparator:
-                # Don't cache the base revision when a custom comparison is being performed
-                # since the base revision is now unique and not general to all pushes
+            # Don't cache the base revision when a custom comparison is being performed
+            # or workers are overridden, since the base revision is then unique
+            if use_cache:
                 if not push_to_vcs:
                     PerfParser.push_info.base_lando_commit_id = (
                         PerfParser.check_cached_revision(
@@ -1312,10 +1319,14 @@ class PerfParser(CompareParser):
                 # we run the tests with through the PERF_FLAGS environment variable.
                 base_extra_args = list(extra_args)
                 base_try_config_params = copy.deepcopy(try_config_params)
+                if worker_override_new_only:
+                    base_task_config = base_try_config_params["try_task_config"]
+                    for override in worker_override_new_only:
+                        base_task_config["worker-overrides"].pop(override.split("=")[0])
+                    if not base_task_config["worker-overrides"]:
+                        del base_task_config["worker-overrides"]
                 comparator_obj.setup_base_revision(base_extra_args)
-                PerfParser.setup_try_config(
-                    base_try_config_params, base_extra_args, selected_tasks
-                )
+                PerfParser.setup_try_config(base_try_config_params, base_extra_args)
 
                 # When pushing to lando, capturing the log can trigger failures
                 # if the user has not logged in yet
@@ -1332,6 +1343,7 @@ class PerfParser(CompareParser):
                         ),
                         stage_changes=False,
                         dry_run=dry_run,
+                        write_task_config=False,
                         closed_tree=False,
                         allow_log_capture=True,
                         push_to_vcs=False,
@@ -1349,7 +1361,7 @@ class PerfParser(CompareParser):
                     PerfParser.push_info.base_lando_commit_id = lando_commit_id
                 else:
                     with redirect_stdout(log_processor):
-                        push_to_try(
+                        push_data = push_to_try(
                             "perf-again",
                             f"{base_commit_message}",
                             metrics,
@@ -1358,14 +1370,17 @@ class PerfParser(CompareParser):
                             ),
                             stage_changes=False,
                             dry_run=dry_run,
+                            write_task_config=False,
                             closed_tree=False,
                             allow_log_capture=True,
                             push_to_vcs=True,
                         )
 
-                    PerfParser.push_info.base_revision = log_processor.revision
+                    PerfParser.push_info.base_revision = (push_data or {}).get(
+                        "revision"
+                    ) or log_processor.revision
 
-                if base_comparator:
+                if use_cache:
                     PerfParser.save_revision_treeherder(
                         selected_tasks, compare_commit, push_to_vcs
                     )
@@ -1374,11 +1389,9 @@ class PerfParser(CompareParser):
 
             new_extra_args = list(extra_args)
             comparator_obj.setup_new_revision(new_extra_args)
-            PerfParser.setup_try_config(
-                try_config_params,
-                new_extra_args,
-                selected_tasks,
-            )
+            PerfParser.setup_try_config(try_config_params, new_extra_args)
+            if not single_run:
+                new_commit_message += PerfParser.get_base_push_info(push_to_vcs)
 
             if not push_to_vcs:
                 push_data = push_to_try(
@@ -1391,6 +1404,7 @@ class PerfParser(CompareParser):
                     ),
                     stage_changes=False,
                     dry_run=dry_run,
+                    write_task_config=False,
                     closed_tree=False,
                     allow_log_capture=True,
                     push_to_vcs=False,
@@ -1407,7 +1421,7 @@ class PerfParser(CompareParser):
                 PerfParser.push_info.new_lando_commit_id = lando_commit_id
             else:
                 with redirect_stdout(log_processor):
-                    push_to_try(
+                    push_data = push_to_try(
                         "perf",
                         f"{new_commit_message}",
                         metrics,
@@ -1417,12 +1431,15 @@ class PerfParser(CompareParser):
                         ),
                         stage_changes=False,
                         dry_run=dry_run,
+                        write_task_config=False,
                         closed_tree=False,
                         allow_log_capture=True,
                         push_to_vcs=True,
                     )
 
-                PerfParser.push_info.new_revision = log_processor.revision
+                PerfParser.push_info.new_revision = (push_data or {}).get(
+                    "revision"
+                ) or log_processor.revision
 
         finally:
             comparator_obj.teardown()
@@ -1498,6 +1515,7 @@ class PerfParser(CompareParser):
         rebuild=1,
         clear_cache=False,
         push_to_vcs=False,
+        full_task_graph=True,
         **kwargs,
     ):
         # Setup fzf
@@ -1514,21 +1532,32 @@ class PerfParser(CompareParser):
         all_tasks, cache_dir = setup_tasks_for_fzf(
             not dry_run,
             parameters,
-            full=True,
+            full=full_task_graph,
             disable_target_task_filter=False,
         )
         base_cmd = build_base_cmd(
             fzf,
             preview_script=PREVIEW_SCRIPT,
         )
-        full_task_graph = pathlib.Path(cache_dir, "full_task_graph")
+        full_task_set = pathlib.Path(cache_dir, "full_task_set")
 
         if kwargs.get("tests"):
             all_tasks = PerfParser.set_categories_for_test(
-                full_task_graph, kwargs.get("tests")
+                full_task_set, kwargs.get("tests")
             )
             if not all_tasks:
                 print("Could not find any tasks for the requested tests")
+                return
+
+        worker_types = (
+            (try_config_params or {}).get("try_task_config", {}).get("worker-types")
+        )
+        if worker_types:
+            all_tasks = PerfParser.filter_tasks_by_worker_type(
+                full_task_set, all_tasks, worker_types
+            )
+            if not all_tasks:
+                print(f"Could not find any tasks running on workers: {worker_types}")
                 return
 
         # Perform the selection, then push to try and return the revisions
@@ -1605,6 +1634,7 @@ class PerfParser(CompareParser):
             alert_summary_id,
             push_to_vcs,
             kwargs.get("metrics"),
+            kwargs.get("worker_override_new_only"),
         )
 
     def run_category_checks():
@@ -1641,73 +1671,6 @@ class PerfParser(CompareParser):
 
         return True
 
-    def setup_apk_upload(framework, apk_upload_path):
-        """Setup the APK for uploading to test on try.
-
-        There are two ways of performing the upload:
-            (1) Passing a path to an APK with:
-                --browsertime-upload-apk <PATH/FILE.APK>
-                --mozperftest-upload-apk <PATH/FILE.APK>
-            (2) Setting MOZ_FIREFOX_ANDROID_APK_OUTPUT to a path that will
-                always point to an APK (<PATH/FILE.APK>) that we can upload.
-
-        The file is always copied to testing/raptor/raptor/user_upload.apk to
-        integrate with minimal changes for simpler cases when using raptor-browsertime.
-
-        For mozperftest, the APK is always uploaded here for the same reasons:
-        python/mozperftest/mozperftest/user_upload.apk
-        """
-        frameworks_to_locations = {
-            "browsertime": pathlib.Path(
-                build.topsrcdir, "testing", "raptor", "raptor", "user_upload.apk"
-            ),
-            "mozperftest": pathlib.Path(
-                build.topsrcdir,
-                "python",
-                "mozperftest",
-                "mozperftest",
-                "user_upload.apk",
-            ),
-        }
-
-        print("Setting up custom APK upload")
-        if apk_upload_path in ("firefox-android"):
-            apk_upload_path = MOZ_FIREFOX_ANDROID_APK_OUTPUT
-            if apk_upload_path is None:
-                raise APKNotFound(
-                    "MOZ_FIREFOX_ANDROID_APK_OUTPUT is not defined. It should "
-                    "point to an APK to upload."
-                )
-            apk_upload_path = pathlib.Path(apk_upload_path)
-            if not apk_upload_path.exists() or apk_upload_path.is_dir():
-                raise APKNotFound(
-                    "MOZ_FIREFOX_ANDROID_APK_OUTPUT needs to point to an APK."
-                )
-        else:
-            apk_upload_path = pathlib.Path(apk_upload_path)
-            if not apk_upload_path.exists():
-                raise APKNotFound(f"Path does not exist: {str(apk_upload_path)}")
-
-        print("\nCopying file in-tree for upload...")
-        shutil.copyfile(
-            str(apk_upload_path),
-            frameworks_to_locations[framework],
-        )
-
-        hg_cmd = ["hg", "add", str(frameworks_to_locations[framework])]
-        print(
-            f"\nRunning the following hg command (RAM warnings are expected):\n"
-            f" {hg_cmd}"
-        )
-        subprocess.check_output(hg_cmd)
-        print(
-            "\nAPK is setup for uploading. Please commit the changes, "
-            "and re-run this command. \nEnsure you "
-            "select the correct tasks (fenix, geckoview) or use "
-            "--show-all/--full for mozperftest task selection. \nFor Fenix, ensure "
-            "you also provide the --fenix flag."
-        )
-
     def build_category_description(base_cmd, categories):
         descriptions = {}
 
@@ -1732,22 +1695,20 @@ class PerfParser(CompareParser):
 
 
 def run(**kwargs):
-    if (
-        kwargs.get("browsertime_upload_apk") is not None
-        or kwargs.get("mozperftest_upload_apk") is not None
-    ):
-        framework = "browsertime"
-        upload_apk = kwargs.get("browsertime_upload_apk")
-        if upload_apk is None:
-            framework = "mozperftest"
-            upload_apk = kwargs.get("mozperftest_upload_apk")
-
-        PerfParser.setup_apk_upload(framework, upload_apk)
-        return
-
     # Make sure the categories are following
     # the rules we've setup
     PerfParser.run_category_checks()
+
+    remote = get_try_remote(not kwargs.get("dry_run", False))
+    kwargs["push_to_vcs"] = kwargs.get("push_to_vcs") or should_push_to_vcs(remote)
+    if kwargs["push_to_vcs"] and remote:
+        PerfParser.push_info.repo = get_treeherder_repo(remote)
+        if PerfParser.push_info.repo not in PERFCOMPARE_REPOS:
+            raise UnsupportedRepoException(
+                f"perf.compare doesn't support pushes to {remote}, use one of: "
+                f"{', '.join(sorted(PERFCOMPARE_REPOS))}"
+            )
+
     PerfParser.check_cached_revision([])
     PerfParser.run(
         profile=kwargs
@@ -1766,6 +1727,7 @@ def run(**kwargs):
 
     # Provide link to perfherder for comparisons now
     if not kwargs.get("single_run", False) and not kwargs.get("dry_run", False):
+        repo = PerfParser.push_info.repo
         perfcompare_url = (
             PERFCOMPARE_BASE_URL % PerfParser.push_info.get_perfcompare_settings()
         )
@@ -1785,9 +1747,13 @@ def run(**kwargs):
         print("*          2 commits/try-runs were created...         *")
         print("*******************************************************")
 
-        original_try_url = TREEHERDER_TRY_BASE_URL % PerfParser.push_info.base_revision
-        local_change_try_url = (
-            TREEHERDER_TRY_BASE_URL % PerfParser.push_info.new_revision
+        original_try_url = TREEHERDER_BASE_URL % (
+            repo,
+            PerfParser.push_info.base_revision,
+        )
+        local_change_try_url = TREEHERDER_BASE_URL % (
+            repo,
+            PerfParser.push_info.new_revision,
         )
         if not kwargs.get("push_to_vcs"):
             original_try_url = TREEHERDER_TRY_LANDO_BASE_URL % (

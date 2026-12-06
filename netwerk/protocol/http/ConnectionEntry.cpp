@@ -47,7 +47,7 @@ ConnectionEntry::ConnectionEntry(nsHttpConnectionInfo* ci,
   mConnectionAttemptPool = new ConnectionAttemptPool(this);
 }
 
-bool ConnectionEntry::HasActiveH3Connection() const {
+bool ConnectionEntry::HasUsableH3Connection() const {
   for (const auto& conn : mActiveConns) {
     // An unusable h3 connection lingering in mActiveConns must not hold the
     // single-H3-per-entry slot: GetH2orH3ActiveConn won't dispatch onto it, so
@@ -61,7 +61,12 @@ bool ConnectionEntry::HasActiveH3Connection() const {
     }
   }
 
-  return mConnectionAttemptPool->UnconnectedUDPConnsLength() > 0;
+  return false;
+}
+
+bool ConnectionEntry::HasActiveH3Connection() const {
+  return HasUsableH3Connection() ||
+         mConnectionAttemptPool->UnconnectedUDPConnsLength() > 0;
 }
 
 bool ConnectionEntry::AvailableForDispatchNow() {
@@ -78,8 +83,8 @@ void ConnectionEntry::RemoveConnectionAttempt(ConnectionAttempt* sock,
   mConnectionAttemptPool->RemoveConnectionAttempt(sock, abandon);
 }
 
-void ConnectionEntry::CloseAllConnectionAttempts() {
-  mConnectionAttemptPool->CloseAllConnectionAttempts();
+void ConnectionEntry::CloseAllConnectionAttempts(HttpConnectionBase* aExcept) {
+  mConnectionAttemptPool->CloseAllConnectionAttempts(aExcept);
 }
 
 void ConnectionEntry::DisallowHttp2() {
@@ -620,9 +625,19 @@ void ConnectionEntry::RemoveExtendedCONNECTConns(HttpConnectionBase* conn) {
 }
 
 void ConnectionEntry::MakeAllDontReuseExcept(HttpConnectionBase* conn) {
+  RefPtr<HttpConnectionUDP> connUDP = do_QueryObject(conn);
   for (uint32_t index = 0; index < mActiveConns.Length(); ++index) {
     HttpConnectionBase* otherConn = mActiveConns[index];
     if (otherConn != conn) {
+      // Through an HTTP/3 proxy, the UDP connections of this entry are proxy
+      // connections and the TCP ones are tunnels over them, so one kind
+      // doesn't replace the other.
+      if (IsHttp3ProxyConnection()) {
+        RefPtr<HttpConnectionUDP> otherUDP = do_QueryObject(otherConn);
+        if (!connUDP != !otherUDP) {
+          continue;
+        }
+      }
       LOG(
           ("ConnectionEntry::MakeAllDontReuseExcept shutting down old "
            "connection (%p) "
@@ -640,7 +655,9 @@ void ConnectionEntry::MakeAllDontReuseExcept(HttpConnectionBase* conn) {
   // Skip for fallback entries: their DnsAndConnectSockets are for
   // FallbackTransactions whose real transactions are in the H3 entry.
   if (!mConnInfo->GetFallbackConnection()) {
-    CloseAllConnectionAttempts();
+    // Spare the attempt that produced conn; cancelling it would close the
+    // very connection this call is making room for.
+    CloseAllConnectionAttempts(conn);
   }
 }
 
@@ -855,6 +872,12 @@ uint32_t ConnectionEntry::TimeoutTick() {
     if (conn) {
       uint32_t connNextTimeout = conn->ReadTimeoutTick(tickTime);
       timeoutTickNext = std::min(timeoutTickNext, connNextTimeout);
+      continue;
+    }
+    RefPtr<HttpConnectionUDP> udpConn = do_QueryObject(mActiveConns[index]);
+    if (udpConn) {
+      uint32_t nextTickInSeconds = udpConn->ReadTimeoutTick();
+      timeoutTickNext = std::min(timeoutTickNext, nextTickInSeconds);
     }
   }
 
@@ -1017,7 +1040,7 @@ void ConnectionEntry::MaybeUpdateEchConfig(nsHttpConnectionInfo* aConnInfo) {
   LOG(("ConnectionEntry::MaybeUpdateEchConfig [ci=%s]\n",
        mConnInfo->HashKey().get()));
 
-  mConnInfo->SetEchConfig(echConfig);
+  mConnInfo = mConnInfo->Mutate().SetEchConfig(echConfig).Finalize();
 
   // If echConfig is changed, we should close all DnsAndConnectSockets and idle
   // connections. This is to make sure the new echConfig will be used for the
@@ -1088,7 +1111,7 @@ bool ConnectionEntry::MaybeProcessCoalescingKeys(
          "Established New Coalescing Key # %d for host "
          "%s [%s] hash:%" PRIu32,
          i, mConnInfo->Origin(), newKey.get(), hash));
-    mCoalescingKeys.AppendElement(hash);
+    mCoalescingKeys.AppendElement(CoalescingKey{hash, newKey});
   }
   return true;
 }
@@ -1166,7 +1189,7 @@ ConnectionEntry::GetServerCertHashes() {
   return mServerCertHashes;
 }
 
-const HashNumber& ConnectionEntry::OriginFrameHashKey() {
+const CoalescingKey& ConnectionEntry::OriginFrameHashKey() {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
   if (mOriginFrameHashKey.isNothing()) {
     mOriginFrameHashKey.emplace(nsHttpConnectionInfo::BuildOriginFrameHashKey(

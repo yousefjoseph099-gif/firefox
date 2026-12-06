@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 
+#include "absl/strings/string_view.h"
 #include "api/video/video_codec_constants.h"
 #include "api/video/video_codec_type.h"
 #include "api/video_codecs/scalability_mode.h"
@@ -28,15 +29,6 @@ namespace webrtc {
 
 // The VideoCodec class represents an old defacto-apis, which we're migrating
 // away from slowly.
-
-// Video codec
-enum class VideoCodecComplexity {
-  kComplexityLow = -1,
-  kComplexityNormal = 0,
-  kComplexityHigh = 1,
-  kComplexityHigher = 2,
-  kComplexityMax = 3
-};
 
 // VP8 specific
 struct VideoCodecVP8 {
@@ -109,7 +101,7 @@ struct VideoCodecAV1 {
 
 // Translates from name of codec to codec type and vice versa.
 RTC_EXPORT const char* CodecTypeToPayloadString(VideoCodecType type);
-RTC_EXPORT VideoCodecType PayloadStringToCodecType(const std::string& name);
+RTC_EXPORT VideoCodecType PayloadStringToCodecType(absl::string_view name);
 
 union VideoCodecUnion {
   VideoCodecVP8 VP8;

@@ -10,6 +10,7 @@
 /* globals require, __dirname, global, Buffer, process, setTimeout */
 
 var {
+  ADB: TRRADB,
   NodeHTTP2Server: TRRNodeHttp2Server,
   NodeServer: TRRNodeServer,
   NodeHTTPServer: TRRNodeHttpServer,
@@ -24,11 +25,6 @@ const { AppConstants: TRRAppConstants } = ChromeUtils.importESModule(
 function trr_test_setup() {
   dump("start!\n");
 
-  let h2Port = Services.env.get("MOZHTTP2_PORT");
-  Assert.notEqual(h2Port, null);
-  Assert.notEqual(h2Port, "");
-
-  // Set to allow the cert presented by our H2 server
   do_get_profile();
 
   Services.prefs.setBoolPref("network.http.http2.enabled", true);
@@ -60,8 +56,6 @@ function trr_test_setup() {
 
   // We intentionally don't set the TRR mode. Each test should set it
   // after setup in the first test.
-
-  return h2Port;
 }
 
 /// Clears the prefs that we're likely to set while testing TRR code
@@ -277,10 +271,29 @@ function answerHandler(req, resp) {
   processRequest(req, resp);
 }
 
+/// RFC 8484 section 4.1: POST requests must use the application/dns-message
+/// content type. Responds with 415 and returns true if the request doesn't.
+function rejectInvalidDoHPost(req, resp) {
+  let method =
+    req.method || req.headers[global.http2.constants.HTTP2_HEADER_METHOD];
+  if (
+    method == "POST" &&
+    req.headers["content-type"] != "application/dns-message"
+  ) {
+    resp.writeHead(415);
+    resp.end("Unsupported Media Type");
+    return true;
+  }
+  return false;
+}
+
 /// This is the default handler for /dns-query
 /// It implements basic functionality for parsing the DoH packet, then
 /// queries global.dns_query_answers for available answers for the DNS query.
 function trrQueryHandler(req, resp) {
+  if (rejectInvalidDoHPost(req, resp)) {
+    return;
+  }
   let requestBody = Buffer.from("");
   let method =
     req.method || req.headers[global.http2.constants.HTTP2_HEADER_METHOD];
@@ -394,6 +407,9 @@ function trrQueryHandler(req, resp) {
 }
 
 function dohHandler(req, res) {
+  if (rejectInvalidDoHPost(req, res)) {
+    return;
+  }
   let u = global.url.parse(req.url, true);
 
   function handleAuth() {
@@ -840,6 +856,9 @@ function dohHandler(req, res) {
 }
 
 function cnameHandler(req, res) {
+  if (rejectInvalidDoHPost(req, res)) {
+    return;
+  }
   // asking for cname.example.com
 
   function createCNameContent(payload) {
@@ -978,8 +997,9 @@ class TRRServer extends TRRNodeHttp2Server {
   /// Starts the server
   /// @port - default 0
   ///    when provided, will attempt to listen on that port.
-  async start(port = 0) {
-    await super.start(port);
+  /// @hostnames - optional array of hostnames to generate a certificate for
+  async start(port = 0, hostnames) {
+    await super.start(port, hostnames);
     await this.execute(`( () => {
       // key: string "name/type"
       // value: array [answer1, answer2]
@@ -1071,6 +1091,7 @@ class TRRServer extends TRRNodeHttp2Server {
     });
 
     await this.execute(getRequestCount);
+    await this.execute(rejectInvalidDoHPost);
     await this.execute(`global.serverPort = ${this.port()}`);
   }
 
@@ -1128,6 +1149,7 @@ class PlainHttpTRRServer extends TRRNodeHttpServer {
     await this.registerPathHandler("/dns-query", trrQueryHandler);
 
     await this.execute(getRequestCount);
+    await this.execute(rejectInvalidDoHPost);
     await this.execute(`global.serverPort = ${this.port()}`);
   }
 
@@ -1172,10 +1194,7 @@ class TRRProxyCode {
     this.setupProxy();
     global.endServerPort = endServerPort;
 
-    await global.proxy.listen(0);
-
-    let serverPort = global.proxy.address().port;
-    return serverPort;
+    return ADB.listenAndForwardPort(global.proxy, 0); // eslint-disable-line no-undef
   }
 
   static closeProxy() {
@@ -1248,6 +1267,7 @@ class TRRProxy {
     info("TRRProxy start!");
     this.processId = await TRRNodeServer.fork();
     info("processid=" + this.processId);
+    await this.execute(TRRADB);
     await this.execute(TRRProxyCode);
     this.port = await this.execute(`TRRProxyCode.startServer(${port})`);
     Assert.notEqual(this.port, null);

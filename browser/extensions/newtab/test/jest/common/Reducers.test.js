@@ -16,11 +16,58 @@ const {
   Search,
   WebNotifications,
   ExternalComponents,
-  SportsWidget,
   PictureOfTheDay,
+  FramedWidgets,
+  ExtensionWidgetAbout,
 } = reducers;
 
 describe("Reducers", () => {
+  describe("FramedWidgets", () => {
+    it("replaces the state on FRAMED_WIDGETS_UPDATE", () => {
+      const data = { travel: { url: "https://a.example/" } };
+      expect(
+        FramedWidgets(undefined, { type: at.FRAMED_WIDGETS_UPDATE, data })
+      ).toEqual(data);
+    });
+
+    it("marks only the widget given by FRAMED_WIDGET_UNAVAILABLE", () => {
+      const state = {
+        travel: { url: "https://a.example/" },
+        crossword: { url: "https://b.example/" },
+      };
+      expect(
+        FramedWidgets(state, {
+          type: at.FRAMED_WIDGET_UNAVAILABLE,
+          data: { id: "travel" },
+        })
+      ).toEqual({
+        travel: { unavailable: true },
+        crossword: { url: "https://b.example/" },
+      });
+    });
+  });
+
+  describe("ExtensionWidgetAbout", () => {
+    it("starts empty", () => {
+      expect(ExtensionWidgetAbout(undefined, { type: "OTHER" })).toBeNull();
+    });
+
+    it("stores the response", () => {
+      const data = {
+        requestId: "r1",
+        description: "A tally",
+        installDate: 1000,
+        updateDate: 2000,
+      };
+      expect(
+        ExtensionWidgetAbout(null, {
+          type: at.WIDGETS_EXTENSIONS_ABOUT_RESPONSE,
+          data,
+        })
+      ).toEqual(data);
+    });
+  });
+
   describe("App", () => {
     it("should return the initial state", () => {
       const nextState = App(undefined, { type: "FOO" });
@@ -44,6 +91,27 @@ describe("Reducers", () => {
       });
 
       expect(nextState.customizePanelWallpaperCategory).toBe("firefox");
+    });
+    it("should store the open source on SHOW_PERSONALIZE", () => {
+      const nextState = App(undefined, {
+        type: at.SHOW_PERSONALIZE,
+        data: { source: "promo_card" },
+      });
+
+      expect(nextState.customizePanelSource).toBe("promo_card");
+    });
+    it("should store no source when SHOW_PERSONALIZE has none", () => {
+      const nextState = App(undefined, { type: at.SHOW_PERSONALIZE });
+
+      expect(nextState.customizePanelSource).toBeNull();
+    });
+    it("should clear the open source on HIDE_PERSONALIZE", () => {
+      const nextState = App(
+        { customizeMenuVisible: true, customizePanelSource: "promo_card" },
+        { type: at.HIDE_PERSONALIZE }
+      );
+
+      expect(nextState.customizePanelSource).toBeNull();
     });
     it("should clear customize panel state on HIDE_PERSONALIZE", () => {
       const nextState = App(
@@ -292,7 +360,7 @@ describe("Reducers", () => {
     it("should set sov positions and state", () => {
       const positions = [
         { position: 0, assignedPartner: "amp" },
-        { position: 1, assignedPartner: "moz-sales" },
+        { position: 1, assignedPartner: "frec-boost" },
       ];
       const nextState = TopSites(undefined, {
         type: at.SOV_UPDATED,
@@ -1173,6 +1241,45 @@ describe("Reducers", () => {
           .bookmarkTitle
       ).toBeUndefined();
     });
+    it("should store sponsored tile fields with REPORT_AD_OPEN", () => {
+      const state = DiscoveryStream(undefined, {
+        type: at.REPORT_AD_OPEN,
+        data: {
+          block_key: "block-key-1",
+          card_type: "spoc",
+          isSponsoredTopSite: 2,
+          url: "https://sponsor.example.com",
+        },
+      });
+      expect(state.report).toMatchObject({
+        block_key: "block-key-1",
+        isSponsoredTopSite: 2,
+        visible: true,
+      });
+    });
+    it("should clear sponsored tile fields from a previous ad report", () => {
+      let state = DiscoveryStream(undefined, {
+        type: at.REPORT_AD_OPEN,
+        data: { block_key: "block-key-1", isSponsoredTopSite: 2 },
+      });
+      state = DiscoveryStream(state, {
+        type: at.REPORT_AD_OPEN,
+        data: { card_type: "spoc", url: "https://spoc.example.com" },
+      });
+      expect(state.report.block_key).toBeUndefined();
+      expect(state.report.isSponsoredTopSite).toBeUndefined();
+
+      state = DiscoveryStream(state, {
+        type: at.REPORT_AD_OPEN,
+        data: { block_key: "block-key-1", isSponsoredTopSite: 2 },
+      });
+      state = DiscoveryStream(state, {
+        type: at.REPORT_CONTENT_OPEN,
+        data: { card_type: "organic", url: "https://story.example.com" },
+      });
+      expect(state.report.block_key).toBeUndefined();
+      expect(state.report.isSponsoredTopSite).toBeUndefined();
+    });
   });
   describe("Search", () => {
     it("should return INITIAL_STATE by default", () => {
@@ -1285,376 +1392,6 @@ describe("Reducers", () => {
 
       const prev = INITIAL_STATE.PictureOfTheDay;
       expect(PictureOfTheDay(prev, { type: "SOME_OTHER_ACTION" })).toBe(prev);
-    });
-  });
-
-  describe("SportsWidget", () => {
-    const baseMatches = {
-      previous: [],
-      current: [
-        { global_event_id: 1, status_type: "live", home_score: 0 },
-        { global_event_id: 2, status_type: "live", home_score: 1 },
-      ],
-      next: [],
-    };
-    const stateWithMatches = () => ({
-      ...INITIAL_STATE.SportsWidget,
-      data: { teams: [], matches: { ...baseMatches } },
-    });
-
-    it("WIDGETS_SPORTS_LIVE_UPDATE writes the incoming array to data.live", () => {
-      const liveEvents = [
-        { global_event_id: 1, home_score: 2 },
-        { global_event_id: 99, home_score: 0 },
-      ];
-      const next = SportsWidget(stateWithMatches(), {
-        type: at.WIDGETS_SPORTS_LIVE_UPDATE,
-        data: { live: liveEvents, lastLiveUpdated: 12345 },
-      });
-      expect(next.data.live).toEqual(liveEvents);
-    });
-
-    it("WIDGETS_SPORTS_LIVE_UPDATE replaces data.live wholesale on each update", () => {
-      // /wcs/live returns the canonical set of in-progress games each tick,
-      // so the reducer simply overwrites; no merge against the prior set.
-      const prev = {
-        ...stateWithMatches(),
-        data: {
-          ...stateWithMatches().data,
-          live: [{ global_event_id: 1, home_score: 0 }],
-        },
-      };
-      const next = SportsWidget(prev, {
-        type: at.WIDGETS_SPORTS_LIVE_UPDATE,
-        data: {
-          live: [{ global_event_id: 2, home_score: 5 }],
-          lastLiveUpdated: 12345,
-        },
-      });
-      expect(next.data.live).toEqual([{ global_event_id: 2, home_score: 5 }]);
-    });
-
-    it("WIDGETS_SPORTS_LIVE_UPDATE records lastLiveUpdated at SportsWidget root", () => {
-      const next = SportsWidget(stateWithMatches(), {
-        type: at.WIDGETS_SPORTS_LIVE_UPDATE,
-        data: { live: [], lastLiveUpdated: 999_000 },
-      });
-      expect(next.lastLiveUpdated).toBe(999_000);
-    });
-
-    it("WIDGETS_SPORTS_LIVE_UPDATE lastLiveUpdated survives WIDGETS_SPORTS_WIDGET_SET", () => {
-      // Regression: the timestamp used to live under data.matches and was wiped
-      // by every post-match resync.
-      const afterLive = SportsWidget(stateWithMatches(), {
-        type: at.WIDGETS_SPORTS_LIVE_UPDATE,
-        data: { live: [], lastLiveUpdated: 12345 },
-      });
-      const afterResync = SportsWidget(afterLive, {
-        type: at.WIDGETS_SPORTS_WIDGET_SET,
-        data: { teams: [], matches: { previous: [], current: [], next: [] } },
-      });
-      expect(afterResync.lastLiveUpdated).toBe(12345);
-    });
-
-    it("WIDGETS_SPORTS_LIVE_UPDATE preserves data.matches", () => {
-      const next = SportsWidget(stateWithMatches(), {
-        type: at.WIDGETS_SPORTS_LIVE_UPDATE,
-        data: {
-          live: [{ global_event_id: 1, home_score: 0 }],
-          lastLiveUpdated: 12345,
-        },
-      });
-      expect(next.data.matches).toEqual(baseMatches);
-    });
-
-    it("WIDGETS_SPORTS_LIVE_UPDATE preserves other SportsWidget fields", () => {
-      const prev = {
-        ...stateWithMatches(),
-        widgetState: "sports-intro",
-        selectedTeams: ["ENG"],
-      };
-      const next = SportsWidget(prev, {
-        type: at.WIDGETS_SPORTS_LIVE_UPDATE,
-        data: { live: [], lastLiveUpdated: 1 },
-      });
-      expect(next.widgetState).toBe("sports-intro");
-      expect(next.selectedTeams).toEqual(["ENG"]);
-    });
-
-    it("WIDGETS_SPORTS_SET_CELEBRATIONS replaces the celebrations map", () => {
-      const celebrations = {
-        endedAt: { 7: 12345 },
-        celebrated: [3, 5],
-      };
-      const next = SportsWidget(stateWithMatches(), {
-        type: at.WIDGETS_SPORTS_SET_CELEBRATIONS,
-        data: celebrations,
-      });
-      expect(next.celebrations).toEqual(celebrations);
-    });
-
-    it("WIDGETS_SPORTS_SET_CELEBRATIONS preserves other SportsWidget fields", () => {
-      const prev = {
-        ...stateWithMatches(),
-        widgetState: "sports-matches",
-        selectedTeams: ["ENG"],
-      };
-      const next = SportsWidget(prev, {
-        type: at.WIDGETS_SPORTS_SET_CELEBRATIONS,
-        data: { endedAt: {}, celebrated: [1] },
-      });
-      expect(next.widgetState).toBe("sports-matches");
-      expect(next.selectedTeams).toEqual(["ENG"]);
-      expect(next.data.matches).toEqual(baseMatches);
-    });
-
-    describe("WIDGETS_SPORTS_WATCH_LIVE", () => {
-      const watchLiveData = {
-        your_region: [{ product_name: "SBS", entitlement: "Free", url: "u" }],
-        other_regions: [],
-      };
-
-      it("WIDGETS_SPORTS_WATCH_LIVE_SET stores the payload and marks it loaded", () => {
-        const next = SportsWidget(INITIAL_STATE.SportsWidget, {
-          type: at.WIDGETS_SPORTS_WATCH_LIVE_SET,
-          data: watchLiveData,
-        });
-        expect(next.watchLive).toEqual({
-          loaded: true,
-          data: watchLiveData,
-        });
-      });
-
-      it("WIDGETS_SPORTS_WATCH_LIVE_REQUEST shows the loading state when nothing is cached", () => {
-        const next = SportsWidget(INITIAL_STATE.SportsWidget, {
-          type: at.WIDGETS_SPORTS_WATCH_LIVE_REQUEST,
-        });
-        expect(next.watchLive).toEqual({ loaded: false, data: null });
-      });
-
-      it("WIDGETS_SPORTS_WATCH_LIVE_REQUEST preserves a previously-fetched payload", () => {
-        // The button is gated on this data; a re-request (modal refresh) must
-        // not drop it and hide the entry point mid-session.
-        const loaded = SportsWidget(INITIAL_STATE.SportsWidget, {
-          type: at.WIDGETS_SPORTS_WATCH_LIVE_SET,
-          data: watchLiveData,
-        });
-        const next = SportsWidget(loaded, {
-          type: at.WIDGETS_SPORTS_WATCH_LIVE_REQUEST,
-        });
-        expect(next.watchLive).toEqual({
-          loaded: true,
-          data: watchLiveData,
-        });
-      });
-    });
-
-    describe("WIDGETS_SPORTS_SET_LOAD_MORE", () => {
-      const matchA = {
-        global_event_id: 101,
-        home_team: { key: "ENG" },
-        away_team: { key: "FRA" },
-        date: "2026-06-22T18:00:00Z",
-      };
-      const matchB = {
-        global_event_id: 102,
-        home_team: { key: "ESP" },
-        away_team: { key: "POR" },
-        date: "2026-06-23T18:00:00Z",
-      };
-
-      it("merges partial load-more flags into the upcoming slot", () => {
-        const next = SportsWidget(stateWithMatches(), {
-          type: at.WIDGETS_SPORTS_SET_LOAD_MORE,
-          data: { direction: "upcoming", loading: true },
-        });
-        expect(next.loadMore.upcoming).toEqual({
-          loading: true,
-          exhausted: false,
-          lastFetchedDate: null,
-        });
-        // Results slot is unchanged.
-        expect(next.loadMore.results).toEqual(
-          INITIAL_STATE.SportsWidget.loadMore.results
-        );
-      });
-
-      it("merges partial load-more flags into the results slot", () => {
-        const next = SportsWidget(stateWithMatches(), {
-          type: at.WIDGETS_SPORTS_SET_LOAD_MORE,
-          data: { direction: "results", exhausted: true },
-        });
-        expect(next.loadMore.results).toEqual({
-          loading: false,
-          exhausted: true,
-          lastFetchedDate: null,
-        });
-        // Upcoming slot is unchanged.
-        expect(next.loadMore.upcoming).toEqual(
-          INITIAL_STATE.SportsWidget.loadMore.upcoming
-        );
-      });
-
-      it("appends upcoming matches to data.matches.next", () => {
-        const next = SportsWidget(stateWithMatches(), {
-          type: at.WIDGETS_SPORTS_SET_LOAD_MORE,
-          data: {
-            direction: "upcoming",
-            matches: [matchA, matchB],
-            loading: false,
-            lastFetchedDate: "2026-06-21",
-            exhausted: false,
-          },
-        });
-        expect(next.data.matches.next).toEqual([matchA, matchB]);
-        expect(next.loadMore.upcoming.lastFetchedDate).toBe("2026-06-21");
-        expect(next.loadMore.upcoming.loading).toBe(false);
-      });
-
-      it("appends results matches to data.matches.previous", () => {
-        const next = SportsWidget(stateWithMatches(), {
-          type: at.WIDGETS_SPORTS_SET_LOAD_MORE,
-          data: {
-            direction: "results",
-            matches: [matchA, matchB],
-            loading: false,
-            lastFetchedDate: "2026-05-26",
-            exhausted: false,
-          },
-        });
-        expect(next.data.matches.previous).toEqual([matchA, matchB]);
-        expect(next.loadMore.results.lastFetchedDate).toBe("2026-05-26");
-      });
-
-      it("dedupes upcoming appends against existing next[]", () => {
-        const prev = {
-          ...stateWithMatches(),
-          data: {
-            teams: [],
-            matches: { previous: [], current: [], next: [matchA] },
-          },
-        };
-        const next = SportsWidget(prev, {
-          type: at.WIDGETS_SPORTS_SET_LOAD_MORE,
-          data: { direction: "upcoming", matches: [matchA, matchB] },
-        });
-        expect(next.data.matches.next).toEqual([matchA, matchB]);
-      });
-
-      it("dedupes results appends against existing previous[]", () => {
-        const prev = {
-          ...stateWithMatches(),
-          data: {
-            teams: [],
-            matches: { previous: [matchA], current: [], next: [] },
-          },
-        };
-        const next = SportsWidget(prev, {
-          type: at.WIDGETS_SPORTS_SET_LOAD_MORE,
-          data: { direction: "results", matches: [matchA, matchB] },
-        });
-        expect(next.data.matches.previous).toEqual([matchA, matchB]);
-      });
-
-      it("dedupes by composite key when global_event_id is missing", () => {
-        const tbdMatch = {
-          home_team: { key: "TBD-1" },
-          away_team: { key: "TBD-2" },
-          date: "2026-07-04T18:00:00Z",
-        };
-        const prev = {
-          ...stateWithMatches(),
-          data: {
-            teams: [],
-            matches: { previous: [], current: [], next: [tbdMatch] },
-          },
-        };
-        const next = SportsWidget(prev, {
-          type: at.WIDGETS_SPORTS_SET_LOAD_MORE,
-          data: { direction: "upcoming", matches: [tbdMatch, matchA] },
-        });
-        expect(next.data.matches.next).toEqual([tbdMatch, matchA]);
-      });
-
-      it("leaves existing matches alone when no new matches are provided", () => {
-        const next = SportsWidget(stateWithMatches(), {
-          type: at.WIDGETS_SPORTS_SET_LOAD_MORE,
-          data: { direction: "upcoming", loading: false, exhausted: true },
-        });
-        expect(next.data.matches).toEqual(baseMatches);
-        expect(next.loadMore.upcoming.exhausted).toBe(true);
-      });
-
-      it("ignores actions with an unknown direction", () => {
-        const prev = stateWithMatches();
-        const next = SportsWidget(prev, {
-          type: at.WIDGETS_SPORTS_SET_LOAD_MORE,
-          data: { direction: "sideways", loading: true },
-        });
-        // Unknown directions are a no-op — return the prior state untouched.
-        expect(next).toBe(prev);
-      });
-    });
-
-    it("WIDGETS_SPORTS_WIDGET_SET resets both load-more slots", () => {
-      const prev = {
-        ...stateWithMatches(),
-        loadMore: {
-          upcoming: {
-            loading: false,
-            exhausted: true,
-            lastFetchedDate: "2026-06-21",
-          },
-          results: {
-            loading: true,
-            exhausted: false,
-            lastFetchedDate: "2026-05-26",
-          },
-        },
-      };
-      const next = SportsWidget(prev, {
-        type: at.WIDGETS_SPORTS_WIDGET_SET,
-        data: { teams: [], matches: { previous: [], current: [], next: [] } },
-      });
-      expect(next.loadMore).toEqual(INITIAL_STATE.SportsWidget.loadMore);
-    });
-  });
-
-  describe("Stocks", () => {
-    it("WIDGETS_STOCKS_UPDATE replaces tickers and sets lastUpdated", () => {
-      const action = {
-        type: at.WIDGETS_STOCKS_UPDATE,
-        data: {
-          tickers: [{ ticker: "SPY", name: "SPDR S&P 500 ETF Trust" }],
-          lastUpdated: 1700000000000,
-        },
-      };
-      const nextState = reducers.Stocks(undefined, action);
-      expect(nextState.tickers).toEqual(action.data.tickers);
-      expect(nextState.lastUpdated).toBe(1700000000000);
-    });
-
-    it("returns previous state for unrelated actions", () => {
-      const prev = { tickers: [{ ticker: "DIA" }], lastUpdated: 1 };
-      expect(reducers.Stocks(prev, { type: "SOME_OTHER_ACTION" })).toBe(prev);
-    });
-
-    it("WIDGETS_STOCKS_UPDATE stores the error flag", () => {
-      const action = {
-        type: at.WIDGETS_STOCKS_UPDATE,
-        data: { tickers: [], lastUpdated: 1700000000000, error: true },
-      };
-      const nextState = reducers.Stocks(undefined, action);
-      expect(nextState.error).toBe(true);
-    });
-
-    it("WIDGETS_STOCKS_UPDATE defaults error to false when omitted", () => {
-      const action = {
-        type: at.WIDGETS_STOCKS_UPDATE,
-        data: { tickers: [], lastUpdated: 1 },
-      };
-      const nextState = reducers.Stocks(undefined, action);
-      expect(nextState.error).toBe(false);
     });
   });
 

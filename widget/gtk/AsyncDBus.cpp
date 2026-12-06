@@ -67,27 +67,29 @@ RefPtr<DBusCallPromise> DBusProxyCall(GDBusProxy* aProxy, const char* aMethod,
 static void ProxyCallWithUnixFDListCallback(GObject* aSourceObject,
                                             GAsyncResult* aResult,
                                             gpointer aUserData) {
-  RefPtr<DBusCallPromise::Private> promise =
-      dont_AddRef(static_cast<DBusCallPromise::Private*>(aUserData));
+  RefPtr<DBusCallFDListPromise::Private> promise =
+      dont_AddRef(static_cast<DBusCallFDListPromise::Private*>(aUserData));
   GUniquePtr<GError> error;
-  GUnixFDList** aFDList = nullptr;
+  RefPtr<GUnixFDList> fdList;
   RefPtr<GVariant> result =
       dont_AddRef(g_dbus_proxy_call_with_unix_fd_list_finish(
-          G_DBUS_PROXY(aSourceObject), aFDList, aResult,
+          G_DBUS_PROXY(aSourceObject), getter_AddRefs(fdList), aResult,
           getter_Transfers(error)));
   if (result) {
-    promise->Resolve(std::move(result), __func__);
+    auto pair = std::make_pair<RefPtr<GVariant>, RefPtr<GUnixFDList>>(
+        std::move(result), std::move(fdList));
+    promise->Resolve(std::move(pair), __func__);
   } else {
     promise->Reject(std::move(error), __func__);
   }
   nsAppShell::DBusConnectionCheck();
 }
 
-RefPtr<DBusCallPromise> DBusProxyCallWithUnixFDList(
+RefPtr<DBusCallFDListPromise> DBusProxyCallWithUnixFDList(
     GDBusProxy* aProxy, const char* aMethod, GVariant* aArgs,
     GDBusCallFlags aFlags, gint aTimeout, GUnixFDList* aFDList,
     GCancellable* aCancellable) {
-  auto promise = MakeRefPtr<DBusCallPromise::Private>(__func__);
+  auto promise = MakeRefPtr<DBusCallFDListPromise::Private>(__func__);
   nsAppShell::DBusConnectionCheck();
   g_dbus_proxy_call_with_unix_fd_list(
       aProxy, aMethod, aArgs, aFlags, aTimeout, aFDList, aCancellable,
@@ -117,14 +119,29 @@ void MakePortalRequestToken(const nsCString& aType, nsACString& aToken) {
 //   provided with the handle_token key in the options vardict.
 //
 // https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html#org-freedesktop-portal-request
-void GetPortalRequestPath(GDBusProxy* aProxy, const nsCString& aRequestToken,
-                          nsACString& aOutPath) {
+//
+// The session paths have the same form, with "session" in place of "request",
+// and TOKEN from the session_handle_token key:
+//
+// https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Session.html
+static void GetPortalPath(GDBusProxy* aProxy, const char* aKind,
+                          const nsCString& aToken, nsACString& aOutPath) {
   aOutPath.Truncate();
   GDBusConnection* connection = g_dbus_proxy_get_connection(aProxy);
   nsAutoCString senderName(g_dbus_connection_get_unique_name(connection));
   senderName.ReplaceChar('.', '_');
-  aOutPath.AppendPrintf("/org/freedesktop/portal/desktop/request/%s/%s",
-                        senderName.get() + 1, aRequestToken.get());
+  aOutPath.AppendPrintf("/org/freedesktop/portal/desktop/%s/%s/%s", aKind,
+                        senderName.get() + 1, aToken.get());
+}
+
+void GetPortalRequestPath(GDBusProxy* aProxy, const nsCString& aRequestToken,
+                          nsACString& aOutPath) {
+  GetPortalPath(aProxy, "request", aRequestToken, aOutPath);
+}
+
+void GetPortalSessionPath(GDBusProxy* aProxy, const nsCString& aSessionToken,
+                          nsACString& aOutPath) {
+  GetPortalPath(aProxy, "session", aSessionToken, aOutPath);
 }
 
 struct PortalResponseData {
@@ -157,7 +174,7 @@ struct PortalResponseData {
 guint OnDBusPortalResponse(GDBusProxy* aProxy, const nsCString& aRequestToken,
                            PortalResponseListener aCallback) {
   nsAppShell::DBusConnectionCheck();
-  auto boxedData = MakeUnique<PortalResponseData>(std::move(aCallback));
+  auto boxedData = std::make_unique<PortalResponseData>(std::move(aCallback));
 
   nsAutoCString requestPath;
   GetPortalRequestPath(aProxy, aRequestToken, requestPath);

@@ -14,6 +14,7 @@
 #include "ASpdySession.h"
 #include "NSSErrorsService.h"
 #include "TLSTransportLayer.h"
+#include "TunnelSetupTransaction.h"
 #include "mozilla/ChaosMode.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/glean/NetwerkMetrics.h"
@@ -27,6 +28,7 @@
 #include "nsHttpResponseHead.h"
 #include "nsIClassOfService.h"
 #include "nsIOService.h"
+#include "nsISocketProvider.h"
 #include "nsISocketTransport.h"
 #include "nsISupportsPriority.h"
 #include "nsITLSSocketControl.h"
@@ -129,7 +131,8 @@ nsresult nsHttpConnection::Init(
   mConnInfo = info;
   MOZ_ASSERT(mConnInfo);
 
-  mLastWriteTime = mLastReadTime = PR_IntervalNow();
+  mLastReadTime = PR_IntervalNow();
+  mLastWriteTime = TimeStamp::Now();
   mRtt = rtt;
   mMaxHangTime = PR_SecondsToInterval(maxHangTime);
 
@@ -365,7 +368,13 @@ void nsHttpConnection::StartSpdy(nsITLSSocketControl* sslControl,
   nsresult rv = NS_OK;
   bool spdyProxy = mConnInfo->UsingHttpsProxy() && mConnInfo->UsingConnect() &&
                    !mHasTLSTransportLayer;
-  if (spdyProxy) {
+  // For Happy Eyeballs, leave the wildcard conversion and transaction handling
+  // to HappyEyeballsConnectionAttempt (see MaybeDispatchOuterProxyConn).
+  bool isHE = mTransaction && mTransaction->IsHappyEyeballsTransaction();
+  // TODO: this is the legacy H2 outer-proxy path. Remove it (and the !isHE
+  // split below) once Happy Eyeballs establishes the outer proxy connection by
+  // default (network.http.happy_eyeballs_proxy_enabled).
+  if (spdyProxy && !isHE) {
     RefPtr<nsHttpConnectionInfo> wildCardProxyCi;
     rv = mConnInfo->CreateWildCard(getter_AddRefs(wildCardProxyCi));
     MOZ_ASSERT(NS_SUCCEEDED(rv));
@@ -376,7 +385,17 @@ void nsHttpConnection::StartSpdy(nsITLSSocketControl* sslControl,
   }
 
   if (!mDid0RTTSpdy && mTransaction) {
-    if (spdyProxy) {
+    if (spdyProxy && isHE) {
+      // Don't reset (NET_RESET would look like a connection failure to HE) or
+      // add the speculative transaction to the session (asserts without a
+      // CONNECT response); hand the connection to the spdy session and succeed.
+      mSpdySession->SetConnection(mTransaction->Connection());
+      mTransaction->SetConnection(nullptr);
+      mTransaction->DoNotRemoveAltSvc();
+      mTransaction->InvokeCallback();
+      mTransaction->Close(NS_OK);
+      mTransaction = nullptr;
+    } else if (spdyProxy) {
       if (NS_FAILED(status)) {
         // proxy upgrade needs Restartable for transaction reset
         // note that using NonSticky here won't work because it breaks
@@ -546,17 +565,12 @@ nsresult nsHttpConnection::Activate(nsAHttpTransaction* trans, uint32_t caps,
     if (mTlsHandshaker->NPNComplete()) {
       mExperienced = true;
     }
-    if (mBootstrappedTimingsSet) {
-      mBootstrappedTimingsSet = false;
-      nsHttpTransaction* hTrans = trans->QueryHttpTransaction();
-      if (hTrans) {
-        hTrans->BootstrapTimings(mBootstrappedTimings);
-        SetUrgentStartPreferred(hTrans->GetClassOfService().Flags() &
-                                nsIClassOfService::UrgentStart);
-      }
+    if (nsHttpTransaction* hTrans = trans->QueryHttpTransaction()) {
+      SetUrgentStartPreferred(hTrans->GetClassOfService().Flags() &
+                              nsIClassOfService::UrgentStart);
     }
-    mBootstrappedTimings = TimingStruct();
   }
+  HandOffConnectPhase(trans);
 
   if (caps & NS_HTTP_LARGE_KEEPALIVE) {
     mDefaultTimeoutFactor = StaticPrefs::network_http_largeKeepaliveFactor();
@@ -578,7 +592,8 @@ nsresult nsHttpConnection::Activate(nsAHttpTransaction* trans, uint32_t caps,
   NS_ENSURE_TRUE(!mTransaction, NS_ERROR_IN_PROGRESS);
 
   // reset the read timers to wash away any idle time
-  mLastWriteTime = mLastReadTime = PR_IntervalNow();
+  mLastReadTime = PR_IntervalNow();
+  mLastWriteTime = TimeStamp::Now();
 
   // Connection failures are Activated() just like regular transacions.
   // If we don't have a confirmation of a connected socket then test it
@@ -668,7 +683,16 @@ nsresult nsHttpConnection::Activate(nsAHttpTransaction* trans, uint32_t caps,
   nsresult rv = NS_OK;
   // If this is an extended connection then we have already performed the proxy
   // connect and don't need to do it a second time.
-  if (!mExtendedCONNECTHttp2Session) {
+  //
+  // Happy Eyeballs drives the outer connection with a speculative transaction
+  // that carries no request data, and the tunnel belongs to the real
+  // transaction: it is the one that needs OnProxyConnectComplete and the inner
+  // TLS layer. A CONNECT issued by the speculative transaction would consume
+  // the tunnel and leave the real transaction with a connection it can't use.
+  // Staying in UNINITIALIZED means the real transaction's own Activate sets the
+  // tunnel up, exactly as on the legacy DnsAndConnectSocket path.
+  if (!mExtendedCONNECTHttp2Session &&
+      !mTransaction->IsHappyEyeballsTransaction()) {
     rv = CheckTunnelIsNeeded(mTransaction);
   }
   if (NS_FAILED(rv)) goto failed_activation;
@@ -740,9 +764,11 @@ nsresult nsHttpConnection::AddTransaction(nsAHttpTransaction* httpTransaction,
   needTunnel = needTunnel && httpTransaction->QueryHttpTransaction();
 
   // Let the transaction know that the tunnel is already established and we
-  // don't need to setup the tunnel again.
-  if (transCI->UsingConnect()) {
-    MOZ_ASSERT(mProxyConnectResponseHead);
+  // don't need to setup the tunnel again. Note that we only have a response
+  // head if the CONNECT request was sent on this connection - for example a
+  // HTTP/2 proxy connection tunnels each transaction in its own stream, so
+  // there is nothing to report here.
+  if (transCI->UsingConnect() && mProxyConnectResponseHead) {
     httpTransaction->OnProxyConnectComplete(mProxyConnectResponseHead);
   }
 
@@ -751,7 +777,8 @@ nsresult nsHttpConnection::AddTransaction(nsAHttpTransaction* httpTransaction,
 
   if (mSpdySession) {
     nsCOMPtr<nsIInterfaceRequestor> callbacks = GetCallbacks();
-    if (!mSpdySession->AddStream(httpTransaction, priority, callbacks)) {
+    RefPtr<ASpdySession> spdySession = mSpdySession;
+    if (!spdySession->AddStream(httpTransaction, priority, callbacks)) {
       MOZ_ASSERT(false);  // this cannot happen!
       httpTransaction->Close(NS_ERROR_ABORT);
       return NS_ERROR_FAILURE;
@@ -760,6 +787,16 @@ nsresult nsHttpConnection::AddTransaction(nsAHttpTransaction* httpTransaction,
 
   (void)ResumeSend();
   return NS_OK;
+}
+
+void nsHttpConnection::DetachSetupTransaction(nsAHttpTransaction* aDriver) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  if (!aDriver || mTransaction != aDriver) {
+    return;
+  }
+  LOG(("nsHttpConnection::DetachSetupTransaction [this=%p trans=%p]", this,
+       aDriver));
+  mTransaction = nullptr;
 }
 
 void nsHttpConnection::SwapTransaction(nsAHttpTransaction* aOld,
@@ -774,6 +811,24 @@ void nsHttpConnection::SwapTransaction(nsAHttpTransaction* aOld,
     return;
   }
   mTransaction = aNew;
+}
+
+nsresult nsHttpConnection::CreateInnerConnection(
+    TunnelSetupTransaction* aDriver, HttpConnectionBase** aInnerConnection) {
+  if (!mSpdySession) {
+    return NS_ERROR_UNEXPECTED;
+  }
+
+  nsCOMPtr<nsIInterfaceRequestor> callbacks = GetCallbacks();
+  auto result =
+      mSpdySession->CreateTunnelStream(aDriver, callbacks, mRtt,
+                                       /* aIsExtendedCONNECT */ false);
+  if (result.isErr()) {
+    return result.unwrapErr();
+  }
+  RefPtr<nsHttpConnection> conn = result.unwrap();
+  conn.forget(aInnerConnection);
+  return NS_OK;
 }
 
 nsresult nsHttpConnection::CreateTunnelStream(
@@ -848,10 +903,14 @@ void nsHttpConnection::Close(nsresult reason, bool aIsShutdown) {
     if (mIdleMonitoring) EndIdleMonitoring();
 
     // The connection and security errors clear out alt-svc mappings
-    // in case any previously validated ones are now invalid
+    // in case any previously validated ones are now invalid.
+    // Not for a connection running inside a tunnel: its errors can come from
+    // the tunnel being torn down rather than from the origin, so they say
+    // nothing about whether the origin's alternatives are still valid.
     if (((reason == NS_ERROR_NET_RESET) ||
          (NS_ERROR_GET_MODULE(reason) == NS_ERROR_MODULE_SECURITY)) &&
-        mConnInfo && !(mTransactionCaps & NS_HTTP_ERROR_SOFTLY)) {
+        mConnInfo && !mInSpdyTunnel &&
+        !(mTransactionCaps & NS_HTTP_ERROR_SOFTLY)) {
       gHttpHandler->ClearHostMapping(mConnInfo);
     }
     if (mTlsHandshaker->EarlyDataWasAvailable() &&
@@ -1347,19 +1406,24 @@ uint32_t nsHttpConnection::ReadTimeoutTick(PRIntervalTime now) {
     return mSpdySession->ReadTimeoutTick(now);
   }
 
+  if (!mResponseTimeoutEnabled && mTlsHandshaker->NPNComplete()) {
+    return UINT32_MAX;
+  }
+
   uint32_t nextTickAfter = UINT32_MAX;
+  TimeDuration elapsed = TimeStamp::Now() - mLastWriteTime;
   // Timeout if the response is taking too long to arrive.
   if (mResponseTimeoutEnabled) {
     NS_WARNING_ASSERTION(
         gHttpHandler->ResponseTimeoutEnabled(),
         "Timing out a response, but response timeout is disabled!");
 
-    PRIntervalTime initialResponseDelta = now - mLastWriteTime;
+    TimeDuration responseTimeout = TimeDuration::FromMilliseconds(
+        PR_IntervalToMilliseconds(mTransaction->ResponseTimeout()));
 
-    if (initialResponseDelta > mTransaction->ResponseTimeout()) {
-      LOG(("canceling transaction: no response for %ums: timeout is %dms\n",
-           PR_IntervalToMilliseconds(initialResponseDelta),
-           PR_IntervalToMilliseconds(mTransaction->ResponseTimeout())));
+    if (elapsed > responseTimeout) {
+      LOG(("canceling transaction: no response for %.0fms: timeout is %.0fms\n",
+           elapsed.ToMilliseconds(), responseTimeout.ToMilliseconds()));
 
       mResponseTimeoutEnabled = false;
       SetCloseReason(ConnectionCloseReason::IDLE_TIMEOUT);
@@ -1367,8 +1431,8 @@ uint32_t nsHttpConnection::ReadTimeoutTick(PRIntervalTime now) {
       CloseTransaction(mTransaction, NS_ERROR_NET_TIMEOUT);
       return UINT32_MAX;
     }
-    nextTickAfter = PR_IntervalToSeconds(mTransaction->ResponseTimeout()) -
-                    PR_IntervalToSeconds(initialResponseDelta);
+    nextTickAfter = static_cast<uint32_t>(responseTimeout.ToSeconds()) -
+                    static_cast<uint32_t>(elapsed.ToSeconds());
     nextTickAfter = std::max(nextTickAfter, 1U);
   }
 
@@ -1377,16 +1441,15 @@ uint32_t nsHttpConnection::ReadTimeoutTick(PRIntervalTime now) {
     // connection is activated and only change when a transaction
     // succesfullu write to the socket and this can only happen after
     // the TLS handshake is done.
-    PRIntervalTime initialTLSDelta = now - mLastWriteTime;
-    if (initialTLSDelta >
-        PR_MillisecondsToInterval(gHttpHandler->TLSHandshakeTimeout())) {
+    if (elapsed >
+        TimeDuration::FromMilliseconds(gHttpHandler->TLSHandshakeTimeout())) {
       LOG(
           ("canceling transaction: tls handshake takes too long: tls handshake "
-           "last %ums, timeout is %dms.",
-           PR_IntervalToMilliseconds(initialTLSDelta),
-           gHttpHandler->TLSHandshakeTimeout()));
+           "last %.0fms, timeout is %dms.",
+           elapsed.ToMilliseconds(), gHttpHandler->TLSHandshakeTimeout()));
 
       // This will also close the connection
+      NoteHandshakeTimeout();
       SetCloseReason(ConnectionCloseReason::TLS_TIMEOUT);
       CloseTransaction(mTransaction, NS_ERROR_NET_TIMEOUT);
       return UINT32_MAX;
@@ -1551,7 +1614,7 @@ void nsHttpConnection::ForceSendIO(nsITimer* aTimer, void* aClosure) {
   nsHttpConnection* self = static_cast<nsHttpConnection*>(aClosure);
   MOZ_ASSERT(aTimer == self->mForceSendTimer);
   self->mForceSendTimer = nullptr;
-  NS_DispatchToCurrentThread(new HttpConnectionForceIO(self, false));
+  DispatchToCurrent(new HttpConnectionForceIO(self, false));
 }
 
 nsresult nsHttpConnection::MaybeForceSendIO() {
@@ -1579,7 +1642,7 @@ nsresult nsHttpConnection::ForceRecv() {
   LOG(("nsHttpConnection::ForceRecv [this=%p]\n", this));
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
 
-  return NS_DispatchToCurrentThread(new HttpConnectionForceIO(this, true));
+  return DispatchToCurrent(new HttpConnectionForceIO(this, true));
 }
 
 // trigger an asynchronous write
@@ -1621,7 +1684,7 @@ HttpVersion nsHttpConnection::Version() {
   return mLastHttpResponseVersion;
 }
 
-PRIntervalTime nsHttpConnection::LastWriteTime() { return mLastWriteTime; }
+TimeStamp nsHttpConnection::LastWriteTime() { return mLastWriteTime; }
 
 //-----------------------------------------------------------------------------
 // nsHttpConnection <private>
@@ -1736,10 +1799,20 @@ nsresult nsHttpConnection::OnReadSegment(const char* buf, uint32_t count,
   nsresult rv = mSocketOut->Write(buf, count, countRead);
   if (NS_FAILED(rv)) {
     mSocketOutCondition = rv;
+  } else if (*countRead == 0 && mTlsHandshaker->EarlyDataUsed() &&
+             !mTlsHandshaker->NPNComplete()) {
+    // NSS accepts no more early data once the allowance of the session ticket
+    // is used up. The rest is sent after the handshake completes.
+    LOG(
+        ("nsHttpConnection::OnReadSegment [this=%p] early data limit reached, "
+         "waiting for the handshake",
+         this));
+    mTlsHandshaker->SetEarlyDataLimitReached();
+    mSocketOutCondition = NS_BASE_STREAM_WOULD_BLOCK;
   } else if (*countRead == 0) {
     mSocketOutCondition = NS_BASE_STREAM_CLOSED;
   } else {
-    mLastWriteTime = PR_IntervalNow();
+    mLastWriteTime = TimeStamp::Now();
     mSocketOutCondition = NS_OK;  // reset condition
     if (!TunnelSetupInProgress()) {
       mTotalBytesWritten += *countRead;
@@ -1763,7 +1836,12 @@ nsresult nsHttpConnection::OnSocketWritable() {
   const uint32_t maxWriteAttempts = 128;
   uint32_t writeAttempts = 0;
 
-  if (mTransactionCaps & NS_HTTP_CONNECT_ONLY) {
+  // Only the connection that issues the CONNECT, once the real transaction
+  // rides it. An H2 outer proxy connection and an inner connection's setup
+  // driver still have work to do, and closing them here would fail the attempt.
+  if ((mTransactionCaps & NS_HTTP_CONNECT_ONLY) &&
+      mUsingSpdyVersion == SpdyVersion::NONE && mTransaction &&
+      mTransaction->QueryHttpTransaction()) {
     if (!mConnInfo->UsingConnect()) {
       // A CONNECT has been requested for this connection but will never
       // be performed. This should never happen.
@@ -1806,12 +1884,17 @@ nsresult nsHttpConnection::OnSocketWritable() {
         // etc.. and that is negotiated with NPN/ALPN in the SSL handshake.
         if (!mTlsHandshaker->EnsureNPNComplete() &&
             (!mTlsHandshaker->EarlyDataUsed() ||
-             mTlsHandshaker->TlsHandshakeComplitionPending())) {
-          // The handshake is not done and we cannot write 0RTT data or nss has
-          // already finished 0RTT data.
+             mTlsHandshaker->TlsHandshakeComplitionPending() ||
+             mTlsHandshaker->EarlyDataLimitReached())) {
+          // The handshake is not done and we cannot write 0RTT data, nss has
+          // already finished 0RTT data, or the early data limit is reached.
           mSocketOutCondition = NS_BASE_STREAM_WOULD_BLOCK;
         } else if (!mTransaction) {
-          rv = NS_ERROR_FAILURE;
+          // A connect-only connection waits for the consumer to take the
+          // transport; failing here would close the tunnel under the handover.
+          rv = (mTransactionCaps & NS_HTTP_CONNECT_ONLY)
+                   ? NS_BASE_STREAM_WOULD_BLOCK
+                   : NS_ERROR_FAILURE;
           LOG(("  No Transaction In OnSocketWritable\n"));
         } else if (NS_SUCCEEDED(rv)) {
           // for non spdy sessions let the connection manager know
@@ -1863,7 +1946,11 @@ nsresult nsHttpConnection::OnSocketWritable() {
       again = false;
     } else if (NS_FAILED(mSocketOutCondition)) {
       if (mSocketOutCondition == NS_BASE_STREAM_WOULD_BLOCK) {
-        if (!mTlsHandshaker->EarlyDataCanNotBeUsed()) {
+        if (mTlsHandshaker->EarlyDataLimitReached()) {
+          // Polling for write would busy wait until the handshake completes;
+          // reading drives the handshake instead.
+          rv = ResumeRecv();
+        } else if (!mTlsHandshaker->EarlyDataCanNotBeUsed()) {
           // continue writing
           // We are not going to poll for write if the handshake is in progress,
           // but early data cannot be used.
@@ -1961,7 +2048,6 @@ nsresult nsHttpConnection::OnSocketReadable() {
   mLastReadTime = now;
 
   nsresult rv = NS_OK;
-  uint32_t n;
   bool again = true;
 
   do {
@@ -1984,9 +2070,13 @@ nsresult nsHttpConnection::OnSocketReadable() {
     }
 
     mSocketInCondition = NS_OK;
+    uint32_t n = 0;
     if (!mTransaction) {
-      rv = NS_ERROR_FAILURE;
-      LOG(("  No Transaction In OnSocketWritable\n"));
+      // See the matching case in OnSocketWritable.
+      rv = (mTransactionCaps & NS_HTTP_CONNECT_ONLY)
+               ? NS_BASE_STREAM_WOULD_BLOCK
+               : NS_ERROR_FAILURE;
+      LOG(("  No Transaction In OnSocketReadable\n"));
     } else {
       RefPtr<nsAHttpTransaction> transaction = mTransaction;
       rv = transaction->WriteSegmentsAgain(
@@ -2037,9 +2127,34 @@ void nsHttpConnection::SetupSecondaryTLS() {
   }
   MOZ_ASSERT(ci);
 
+  uint32_t controlFlags = 0;
+  if (mTransactionCaps & NS_HTTP_LOAD_ANONYMOUS) {
+    controlFlags |= nsISocketProvider::ANONYMOUS_CONNECT;
+  }
+  if ((mTransactionCaps & NS_HTTP_LOAD_ANONYMOUS_CONNECT_ALLOW_CLIENT_CERT) ||
+      ci->GetAnonymousAllowClientCert()) {
+    controlFlags |= nsISocketProvider::ANONYMOUS_CONNECT_ALLOW_CLIENT_CERT;
+  }
+  if (ci->GetPrivate()) {
+    controlFlags |= nsISocketProvider::NO_PERMANENT_STORAGE;
+  }
+  if (mTransactionCaps & NS_HTTP_DISALLOW_ECH) {
+    controlFlags |= nsISocketProvider::DONT_TRY_ECH;
+  }
+  if (mTransactionCaps & NS_HTTP_IS_RETRY) {
+    controlFlags |= nsISocketProvider::IS_RETRY;
+  }
+  if (((mTransactionCaps & NS_HTTP_BE_CONSERVATIVE) ||
+       ci->GetBeConservative()) &&
+      gHttpHandler->ConnMgr()->BeConservativeIfProxied(ci->ProxyInfo())) {
+    controlFlags |= nsISocketProvider::BE_CONSERVATIVE;
+  }
+
   RefPtr<TLSTransportLayer> transportLayer =
       new TLSTransportLayer(mSocketTransport, mSocketIn, mSocketOut, this);
-  if (transportLayer->Init(ci->Origin(), ci->OriginPort())) {
+  if (transportLayer->Init(ci->Origin(), ci->OriginPort(),
+                           ci->GetOriginAttributes(), controlFlags,
+                           ci->GetTlsFlags())) {
     mSocketIn = transportLayer->GetInputStreamWrapper();
     mSocketOut = transportLayer->GetOutputStreamWrapper();
     mSocketTransport = transportLayer;
@@ -2408,9 +2523,6 @@ void nsHttpConnection::CheckForTraffic(bool check) {
 void nsHttpConnection::SetEvent(nsresult aStatus) {
   LOG(("nsHttpConnection::SetEvent [this=%p status=%" PRIx32 "]\n", this,
        static_cast<uint32_t>(aStatus)));
-  if (!mBootstrappedTimingsSet) {
-    mBootstrappedTimingsSet = true;
-  }
   switch (aStatus) {
     case NS_NET_STATUS_RESOLVING_HOST:
       mBootstrappedTimings.domainLookupStart = TimeStamp::Now();
@@ -2645,9 +2757,11 @@ void nsHttpConnection::HandshakeDoneInternal() {
 
   int16_t tlsVersion;
   tlsSocketControl->GetSSLVersionUsed(&tlsVersion);
-  mConnInfo->SetLessThanTls13(
-      (tlsVersion < nsITLSSocketControl::TLS_VERSION_1_3) &&
-      (tlsVersion != nsITLSSocketControl::SSL_VERSION_UNKNOWN));
+  mConnInfo = mConnInfo->Mutate()
+                  .SetLessThanTls13(
+                      (tlsVersion < nsITLSSocketControl::TLS_VERSION_1_3) &&
+                      (tlsVersion != nsITLSSocketControl::SSL_VERSION_UNKNOWN))
+                  .Finalize();
 #ifndef ANDROID
   mTlsHandshaker->EarlyDataTelemetry(tlsVersion, earlyDataAccepted,
                                      mContentBytesWritten0RTT);
@@ -2703,6 +2817,16 @@ void nsHttpConnection::HandshakeDoneInternal() {
 }
 
 void nsHttpConnection::SetTunnelSetupDone() {
+  // Happy Eyeballs' speculative transaction skips tunnel setup (see Activate),
+  // so an HE-driven outer proxy connection reaches here with no proxy-connect
+  // stream to retire. The end state is the same either way: an H2 outer hop
+  // tunnels per stream via CreateTunnelStream, not through this one.
+  if (mState == HttpConnectionState::UNINITIALIZED) {
+    MOZ_ASSERT(!mProxyConnectStream);
+    ChangeState(HttpConnectionState::REQUEST);
+    return;
+  }
+
   MOZ_ASSERT(mProxyConnectStream);
   MOZ_ASSERT(mState == HttpConnectionState::SETTING_UP_TUNNEL);
 

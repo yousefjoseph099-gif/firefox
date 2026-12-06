@@ -13,6 +13,7 @@
 
 #include <memory>
 #include <optional>
+#include <set>
 #include <variant>
 #include <vector>
 
@@ -43,6 +44,7 @@ class FrameEncodeSettingsBuilder {
       std::vector<int> reference_buffers);
   FrameEncodeSettingsBuilder& UpdateBuffer(std::optional<int> update_buffer);
   FrameEncodeSettingsBuilder& EffortLevel(int effort_level);
+  FrameEncodeSettingsBuilder& GeneratePsnr(bool generate_psnr);
   FrameEncodeSettingsBuilder& FrameOutput(
       std::unique_ptr<VideoEncoderInterface::FrameOutput> frame_output);
 
@@ -67,7 +69,8 @@ class StaticEncoderSettingsBuilder {
           rc_mode);
   StaticEncoderSettingsBuilder& CqpRcMode();
   StaticEncoderSettingsBuilder& CbrRcMode(TimeDelta max_buffer_size,
-                                          TimeDelta target_buffer_size);
+                                          TimeDelta target_buffer_size,
+                                          double max_intra_bitrate_factor);
   StaticEncoderSettingsBuilder& MaxNumberOfThreads(int max_number_of_threads);
 
   VideoEncoderFactoryInterface::StaticEncoderSettings Build();
@@ -90,7 +93,7 @@ class PredictionConstraintsBuilder {
   PredictionConstraintsBuilder& ScalingFactors(
       std::vector<Rational> scaling_factors);
   PredictionConstraintsBuilder& SupportedFrameTypes(
-      std::vector<VideoEncoderInterface::FrameType> supported_frame_types);
+      std::set<VideoEncoderInterface::FrameType> supported_frame_types);
 
   VideoEncoderFactoryInterface::Capabilities::PredictionConstraints Build();
 
@@ -116,6 +119,9 @@ class CapabilitiesBuilder {
   CapabilitiesBuilder& WithPerformance(
       FunctionView<
           void(VideoEncoderFactoryInterface::Capabilities::Performance&)> f);
+  CapabilitiesBuilder& WithOutputCapabilities(
+      FunctionView<void(
+          VideoEncoderFactoryInterface::Capabilities::OutputCapabilities&)> f);
 
   CapabilitiesBuilder& EncodingFormats(
       std::vector<EncodingFormat> encoding_formats);

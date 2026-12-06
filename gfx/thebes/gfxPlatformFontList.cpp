@@ -156,8 +156,12 @@ const gfxFontEntry::ScriptRange gfxPlatformFontList::sComplexScriptRanges[] = {
 };
 
 static const char* kObservedPrefs[] = {
-    "font.", "font.name-list.", "intl.accept_languages",  // hmmmm...
-    "browser.display.use_document_fonts.icon_font_allowlist", nullptr};
+    "font.",
+    "font.name-list.",
+    "intl.accept_languages",  // hmmmm...
+    "browser.display.use_document_fonts.icon_font_allowlist",
+    "gfx.font_rendering.fontations.enabled",
+};
 
 static const char kFontSystemWhitelistPref[] = "font.system.whitelist";
 
@@ -190,9 +194,14 @@ class gfxFontListPrefObserver final : public nsIObserver {
 static void FontListPrefChanged(const char* aPref, void* aData = nullptr) {
   // XXX this could be made to only clear out the cache for the prefs that were
   // changed but it probably isn't that big a deal.
-  gfxPlatformFontList::PlatformFontList()->ClearLangGroupPrefFonts();
-  gfxPlatformFontList::PlatformFontList()->LoadIconFontOverrideList();
-  gfxFontCache::GetCache()->Flush();
+  auto* pfl = gfxPlatformFontList::PlatformFontList();
+  if (aPref && !strcmp(aPref, "gfx.font_rendering.fontations.enabled")) {
+    pfl->UpdateFontList(true);
+  } else {
+    pfl->ClearLangGroupPrefFonts();
+    pfl->LoadIconFontOverrideList();
+    gfxFontCache::GetCache()->Flush();
+  }
 }
 
 static gfxFontListPrefObserver* gFontListPrefObserver = nullptr;
@@ -287,7 +296,6 @@ bool gfxPlatformFontList::Initialize(gfxPlatformFontList* aList) {
   sPlatformFontList = aList;
   if (XRE_IsParentProcess() &&
       StaticPrefs::gfx_font_list_omt_enabled_AtStartup() &&
-      StaticPrefs::gfx_e10s_font_list_shared_AtStartup() &&
       !gfxPlatform::InSafeMode()) {
     // We call nsRFPService::CalculateFontLocaleAllowlist so that it reads
     // intl.accept_languages while we are still on the main thread.
@@ -310,7 +318,7 @@ gfxPlatformFontList::gfxPlatformFontList(bool aNeedFullnamePostscriptNames)
       mOtherFamilyNames(16),
       mSharedCmaps(8) {
   if (aNeedFullnamePostscriptNames) {
-    mExtraNames = MakeUnique<ExtraNames>();
+    mExtraNames = std::make_unique<ExtraNames>();
   }
 
   mLangService = nsLanguageAtomService::GetService();
@@ -318,7 +326,7 @@ gfxPlatformFontList::gfxPlatformFontList(bool aNeedFullnamePostscriptNames)
   LoadBadUnderlineList();
   LoadIconFontOverrideList();
 
-  mFontPrefs = MakeUnique<FontPrefs>();
+  mFontPrefs = std::make_unique<FontPrefs>();
 
   gfxFontUtils::GetPrefsFontList(kFontSystemWhitelistPref, mEnabledFontsList);
   mFontFamilyWhitelistActive = !mEnabledFontsList.IsEmpty();
@@ -783,43 +791,41 @@ bool gfxPlatformFontList::InitFontList() {
 
   InitializeCodepointsWithNoFonts();
 
-  // Try to initialize the cross-process shared font list if enabled by prefs.
-  if (StaticPrefs::gfx_e10s_font_list_shared_AtStartup()) {
-    for (const auto& entry : mFontEntries.Values()) {
-      if (!entry) {
-        continue;
-      }
-      AutoWriteLock lock(entry->mLock);
-      entry->mShmemCharacterMap = nullptr;
-      entry->mShmemFace = nullptr;
-      entry->mFamilyName.Truncate();
+  // Try to initialize the cross-process shared font list.
+  for (const auto& entry : mFontEntries.Values()) {
+    if (!entry) {
+      continue;
     }
-    mFontEntries.Clear();
-    mShmemCharMaps.Clear();
-    bool oldSharedList = SharedFontList() != nullptr;
-    delete mSharedFontList.exchange(new fontlist::FontList(mFontlistInitCount));
-    InitSharedFontListForPlatform();
-    auto* newList = SharedFontList();
-    if (newList && newList->Initialized()) {
-      if (mLocalNameTable.Count()) {
-        newList->SetLocalNames(mLocalNameTable);
-        mLocalNameTable.Clear();
-      }
+    AutoWriteLock lock(entry->mLock);
+    entry->mShmemCharacterMap = nullptr;
+    entry->mShmemFace = nullptr;
+    entry->mFamilyName.Truncate();
+  }
+  mFontEntries.Clear();
+  mShmemCharMaps.Clear();
+  bool oldSharedList = SharedFontList() != nullptr;
+  delete mSharedFontList.exchange(new fontlist::FontList(mFontlistInitCount));
+  InitSharedFontListForPlatform();
+  auto* newList = SharedFontList();
+  if (newList && newList->Initialized()) {
+    if (mLocalNameTable.Count()) {
+      newList->SetLocalNames(mLocalNameTable);
+      mLocalNameTable.Clear();
+    }
+  } else {
+    // something went wrong, fall back to in-process list
+    gfxCriticalNote << "Failed to initialize shared font list, "
+                       "falling back to in-process list.";
+    delete mSharedFontList.exchange(nullptr);
+  }
+  if (oldSharedList && XRE_IsParentProcess()) {
+    // notify all children of the change
+    if (NS_IsMainThread()) {
+      dom::ContentParent::NotifyUpdatedFonts(true);
     } else {
-      // something went wrong, fall back to in-process list
-      gfxCriticalNote << "Failed to initialize shared font list, "
-                         "falling back to in-process list.";
-      delete mSharedFontList.exchange(nullptr);
-    }
-    if (oldSharedList && XRE_IsParentProcess()) {
-      // notify all children of the change
-      if (NS_IsMainThread()) {
-        dom::ContentParent::NotifyUpdatedFonts(true);
-      } else {
-        NS_DispatchToMainThread(NS_NewRunnableFunction(
-            "NotifyUpdatedFonts callback",
-            [] { dom::ContentParent::NotifyUpdatedFonts(true); }));
-      }
+      NS_DispatchToMainThread(NS_NewRunnableFunction(
+          "NotifyUpdatedFonts callback",
+          [] { dom::ContentParent::NotifyUpdatedFonts(true); }));
     }
   }
 
@@ -935,7 +941,7 @@ bool gfxPlatformFontList::InitOtherFamilyNames(
 
   if (SharedFontList() && !XRE_IsParentProcess()) {
     if (NS_IsMainThread()) {
-      bool initialized;
+      bool initialized = false;
       dom::ContentChild::GetSingleton()->SendInitOtherFamilyNames(
           GetGeneration(), aDeferOtherFamilyNamesLoading, &initialized);
       mOtherFamilyNamesInitialized.compareExchange(false, initialized);
@@ -1044,7 +1050,7 @@ gfxFontEntry* gfxPlatformFontList::LookupInFaceNameLists(
     // names not completely initialized, so keep track of lookup misses
     if (!mFaceNameListsInitialized) {
       if (!mFaceNamesMissed) {
-        mFaceNamesMissed = MakeUnique<nsTHashSet<nsCString>>(2);
+        mFaceNamesMissed = std::make_unique<nsTHashSet<nsCString>>(2);
       }
       mFaceNamesMissed->Insert(aFaceName);
     }
@@ -1893,7 +1899,7 @@ bool gfxPlatformFontList::FindAndAddFamiliesLocked(
 
 void gfxPlatformFontList::AddToMissedNames(const nsCString& aKey) {
   if (!mOtherNamesMissed) {
-    mOtherNamesMissed = MakeUnique<nsTHashSet<nsCString>>(2);
+    mOtherNamesMissed = std::make_unique<nsTHashSet<nsCString>>(2);
   }
   mOtherNamesMissed->Insert(aKey);
 }
@@ -2366,10 +2372,9 @@ void gfxPlatformFontList::AddGenericFonts(
   AutoLock lock(mLock);
 
   // TODO(eri): For now the math generic language uses the legacy
-  // "serif.x-math" configuration font list to avoid excesive
+  // "serif.x-math" configuration font list to avoid excessive
   // repetition until a better font preference system can be found.
-  if (StaticPrefs::mathml_font_family_math_enabled() &&
-      aGenericType == StyleGenericFontFamily::Math) {
+  if (aGenericType == StyleGenericFontFamily::Math) {
     aGenericType = StyleGenericFontFamily::Serif;
     aLanguage = nsGkAtoms::x_math;
   }
@@ -2952,7 +2957,7 @@ void gfxPlatformFontList::ClearLangGroupPrefFontsLocked() {
   mEmojiPrefFont = nullptr;
 
   // Create a new FontPrefs and replace the existing one.
-  mFontPrefs = MakeUnique<FontPrefs>();
+  mFontPrefs = std::make_unique<FontPrefs>();
 }
 
 // Support for memory reporting
@@ -3163,33 +3168,31 @@ void gfxPlatformFontList::CancelInitOtherFamilyNamesTask() {
 }
 
 void gfxPlatformFontList::ShareFontListShmBlockToProcess(
-    uint32_t aGeneration, uint32_t aIndex, base::ProcessId aPid,
+    uint32_t aGeneration, uint32_t aIndex,
     mozilla::ipc::ReadOnlySharedMemoryHandle* aOut) {
   auto list = SharedFontList();
   if (!list) {
     return;
   }
   if (!aGeneration || GetGeneration() == aGeneration) {
-    list->ShareShmBlockToProcess(aIndex, aPid, aOut);
+    list->ShareShmBlockToProcess(aIndex, aOut);
   } else {
     *aOut = nullptr;
   }
 }
 
 void gfxPlatformFontList::ShareFontListToProcess(
-    nsTArray<mozilla::ipc::ReadOnlySharedMemoryHandle>* aBlocks,
-    base::ProcessId aPid) {
+    nsTArray<mozilla::ipc::ReadOnlySharedMemoryHandle>* aBlocks) {
   auto list = SharedFontList();
   if (list) {
-    list->ShareBlocksToProcess(aBlocks, aPid);
+    list->ShareBlocksToProcess(aBlocks);
   }
 }
 
 mozilla::ipc::ReadOnlySharedMemoryHandle
-gfxPlatformFontList::ShareShmBlockToProcess(uint32_t aIndex,
-                                            base::ProcessId aPid) {
+gfxPlatformFontList::ShareShmBlockToProcess(uint32_t aIndex) {
   MOZ_RELEASE_ASSERT(SharedFontList());
-  return SharedFontList()->ShareBlockToProcess(aIndex, aPid);
+  return SharedFontList()->ShareBlockToProcess(aIndex);
 }
 
 void gfxPlatformFontList::ShmBlockAdded(

@@ -20,17 +20,19 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import mozilla.components.compose.base.annotation.FlexibleWindowPreview
+import mozilla.components.compose.base.theme.Theme
+import mozilla.components.compose.draggable.ItemInteractionHandler
 import mozilla.components.ui.icons.R as iconsR
 import org.mozilla.fenix.R
 import org.mozilla.fenix.pbmlock.UnlockPrivateTabsTrayScreen
 import org.mozilla.fenix.tabstray.TabsTrayTestTag
-import org.mozilla.fenix.tabstray.controller.TabInteractionHandler
 import org.mozilla.fenix.tabstray.data.TabsTrayItem
 import org.mozilla.fenix.tabstray.redux.state.TabsTrayState.Mode
 import org.mozilla.fenix.tabstray.redux.state.TabsTrayState.PrivateBrowsingState
 import org.mozilla.fenix.tabstray.redux.state.TabsTrayState.TabsTrayConfig
+import org.mozilla.fenix.tabstray.telemetry.OnTabClose
+import org.mozilla.fenix.tabstray.telemetry.TabCloseType
 import org.mozilla.fenix.theme.FirefoxTheme
-import org.mozilla.fenix.theme.Theme
 
 private val EmptyPageWidth = 190.dp
 
@@ -39,10 +41,10 @@ private val EmptyPageWidth = 190.dp
  *
  * @param state The current snapshot of [PrivateBrowsingState].
  * @param config The current snapshot of [TabsTrayConfig].
- * @param onTabClose Invoked when the user clicks to close a tab.
+ * @param onTabClose Invoked when the user closes a tab, with the [TabCloseType] of the interaction.
  * @param onItemClick Invoked when the user clicks on a tab.
  * @param onItemLongClick Invoked when the user long clicks on a tab.
- * @param tabInteractionHandler Handlers tab interactions such as moves and drag and drop.
+ * @param itemInteractionHandler Handles tab interactions such as moves and drag and drop.
  * @param onUnlockPbmClick Invoked when user clicks on Unlock button.
  */
 @Suppress("LongParameterList")
@@ -50,10 +52,10 @@ private val EmptyPageWidth = 190.dp
 internal fun PrivateTabsPage(
     state: PrivateBrowsingState,
     config: TabsTrayConfig,
-    onTabClose: (TabsTrayItem.Tab) -> Unit,
+    onTabClose: OnTabClose,
     onItemClick: (TabsTrayItem) -> Unit,
     onItemLongClick: (TabsTrayItem) -> Unit,
-    tabInteractionHandler: TabInteractionHandler,
+    itemInteractionHandler: ItemInteractionHandler,
     onUnlockPbmClick: () -> Unit,
 ) {
     when {
@@ -69,7 +71,7 @@ internal fun PrivateTabsPage(
             TabLayout(
                 tabs = state.tabs,
                 displayTabsInGrid = config.displayTabsInGrid,
-                tabInteractionHandler = tabInteractionHandler,
+                itemInteractionHandler = itemInteractionHandler,
                 selectedItemIndex = state.selectedItemIndex,
                 selectionMode = Mode.Normal, // Multiselection is not supported in private tabs
                 modifier = Modifier.testTag(TabsTrayTestTag.PRIVATE_TABS_LIST),
@@ -80,6 +82,7 @@ internal fun PrivateTabsPage(
                 onCloseTabGroupClick = {},
                 onShareTabGroupClick = {},
                 onDeleteTabGroupClick = {},
+                onUngroupTabGroupClick = {},
                 onTabGroupOnboardingDismiss = {},
                 dragAndDropEnabled = false,
                 displayTabGroupOnboarding = false,

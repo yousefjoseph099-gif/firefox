@@ -1,5 +1,22 @@
 // Helpers for Media Source Extensions tests
 
+// The registerCleanupFunction() in runWithMSE() below intentionally aborts
+// any in-flight media resource fetch. If a play() promise is still pending
+// at that point, it rejects with AbortError; callers aren't expected to
+// catch that themselves, so silence just this specific rejection instead of
+// letting it show up as a JS error in logs.
+window.addEventListener("unhandledrejection", function (event) {
+  if (
+    event.reason instanceof DOMException &&
+    event.reason.name == "AbortError" &&
+    event.reason.message.startsWith(
+      "The fetching process for the media resource was aborted"
+    )
+  ) {
+    event.preventDefault();
+  }
+});
+
 let gMSETestPrefs = [
   ["media.mediasource.enabled", true],
   ["media.audio-max-decode-error", 0],
@@ -12,7 +29,9 @@ function addMSEPrefs(...prefs) {
 }
 
 async function runWithMSE(testFunction) {
-  await once(window, "load");
+  if (document.readyState !== "complete") {
+    await once(window, "load");
+  }
   await SpecialPowers.pushPrefEnv({ set: gMSETestPrefs });
 
   const ms = new MediaSource();
@@ -31,6 +50,7 @@ async function runWithMSE(testFunction) {
     await testFunction(ms, el);
   } catch (e) {
     ok(false, `${testFunction.name} failed with error ${e.name}`);
+    SimpleTest.finish();
     throw e;
   }
 }
@@ -232,4 +252,24 @@ function logEvents(el) {
   ].forEach(type =>
     el.addEventListener(type, e => info(`got ${e.type} event`))
   );
+}
+
+// Splits a fragmented MP4 file into the init segment and one media segment per
+// moof.
+function splitIntoFragments(buffer) {
+  const view = new DataView(buffer);
+  const segments = [];
+  let segmentStart = 0;
+  let offset = 0;
+  while (offset < buffer.byteLength) {
+    const size = view.getUint32(offset);
+    const type = String.fromCharCode(...new Uint8Array(buffer, offset + 4, 4));
+    if (type == "moof" && offset > segmentStart) {
+      segments.push(buffer.slice(segmentStart, offset));
+      segmentStart = offset;
+    }
+    offset += size;
+  }
+  segments.push(buffer.slice(segmentStart));
+  return segments;
 }

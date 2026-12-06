@@ -3,15 +3,16 @@ subsuite = "a11y"
 support-files = [
   "head.js",
   "!/accessible/tests/browser/shared-head.js",
+  "!/accessible/tests/browser/*.sys.mjs",
   "!/accessible/tests/mochitest/*.js",
-]
-skip-if = [
-  "tsan", # Bug 1963506
 ]
 prefs = [
   # Required for the eval in invokeContentTask in shared-head.js
   "security.allow_eval_with_system_principal=true"
 ]
+
+["browser_addClickListenersToHiddenNodes.js"]
+disabled = "Disabled as we want to run this only as perftest, not regular CI"
 
 ["browser_addManyIds.js"]
 disabled = "Disabled as we want to run this only as perftest, not regular CI"
@@ -28,8 +29,17 @@ disabled = "Disabled as we want to run this only as perftest, not regular CI"
 ["browser_implicitRoleARIAExpanded.js"]
 disabled = "Disabled as we want to run this only as perftest, not regular CI"
 
+["browser_panManySVGShapes.js"]
+disabled = "Disabled as we want to run this only as perftest, not regular CI"
+
 ["browser_reflowPseudoelements.js"]
 disabled = "Disabled as we want to run this only as perftest, not regular CI"
 
 ["browser_removeManySpellingErrors.js"]
+disabled = "Disabled as we want to run this only as perftest, not regular CI"
+
+["browser_shadowHostManyChildren.js"]
+disabled = "Disabled as we want to run this only as perftest, not regular CI"
+
+["browser_testCSSVisibilityChange.js"]
 disabled = "Disabled as we want to run this only as perftest, not regular CI"

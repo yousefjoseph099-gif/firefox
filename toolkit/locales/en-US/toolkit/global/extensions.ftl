@@ -59,7 +59,6 @@ webext-perms-update-accept =
     .label = Update
     .accesskey = U
 
-webext-perms-optional-perms-list-intro = It wants to:
 webext-perms-optional-perms-allow =
     .label = Allow
     .accesskey = A
@@ -168,7 +167,16 @@ webext-site-perms-midi = Access MIDI devices
 webext-site-perms-midi-sysex = Access MIDI devices with SysEx support
 webext-site-perms-serial = Access serial devices
 
-## Colorway theme migration
+## Confirmation dialog shown when an extension requests to uninstall itself.
+## Variables:
+##   $extension (String): name of the extension which is about to be uninstalled.
 
-webext-colorway-theme-migration-notification-message = <b>Your colorway theme was removed.</b> { -brand-shorter-name } updated its colorways collection. You can find the latest versions on the add-ons site.
-webext-colorway-theme-migration-notification-button = Get updated colorways
+webext-uninstall-confirmation-title = Uninstall { $extension }
+webext-uninstall-confirmation-message = The extension “{ $extension }” is requesting to be uninstalled. What would you like to do?
+webext-uninstall-confirmation-button-uninstall = Uninstall
+webext-uninstall-confirmation-button-keep = Keep Installed
+
+##
+
+# Title of the file picker opened when an extension saves a page as PDF.
+webext-save-as-pdf-dialog-title = Save As

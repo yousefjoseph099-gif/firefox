@@ -1,3 +1,7 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 package mozilla.components.feature.prompts.dialog
 
 import mozilla.components.concept.storage.CreditCardValidationDelegate
@@ -21,6 +25,9 @@ internal class TestPromptFeature : Prompter {
     var canceledPrompt: TestPrompt? = null
         private set
 
+    var saveSecurityCode: Boolean? = null
+        private set
+
     override fun onCancel(
         sessionId: String,
         promptRequestUID: String,
@@ -35,6 +42,10 @@ internal class TestPromptFeature : Prompter {
         value: Any?,
     ) {
         confirmedPrompt = TestPrompt(sessionId, promptRequestUID, value)
+    }
+
+    override fun onSaveSecurityCodeChanged(enabled: Boolean) {
+        saveSecurityCode = enabled
     }
 
     override fun onClear(sessionId: String, promptRequestUID: String) = Unit

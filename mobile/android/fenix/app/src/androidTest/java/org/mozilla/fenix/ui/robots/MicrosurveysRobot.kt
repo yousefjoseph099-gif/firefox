@@ -4,7 +4,6 @@
 package org.mozilla.fenix.ui.robots
 
 import android.util.Log
-import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotDisplayed
@@ -29,7 +28,6 @@ import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.packageName
 
-@OptIn(ExperimentalTestApi::class)
 class MicrosurveysRobot {
     fun verifySurveyButton(composeTestRule: ComposeTestRule) {
         composeTestRule
@@ -252,8 +250,6 @@ fun surveyScreen(
     MicrosurveysRobot().interact()
     return MicrosurveysRobot.Transition(composeTestRule)
 }
-
-private fun surveyButton() = itemContainingText(getStringResource(R.string.preferences_take_survey))
 
 private fun surveyNoThanksButton() = itemContainingText(getStringResource(R.string.preferences_not_take_survey))
 

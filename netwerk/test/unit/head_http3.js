@@ -5,9 +5,12 @@
 /* import-globals-from head_channels.js */
 /* import-globals-from head_cookies.js */
 
-const { HTTP3Server: HeadHTTP3Server } = ChromeUtils.importESModule(
-  "resource://testing-common/NodeServer.sys.mjs"
-);
+const {
+  HTTP3Server: HeadHTTP3Server,
+  NodeHTTP2Server: HeadNodeHTTP2Server,
+  NodeHTTP2ProxyServer: HeadNodeHTTP2ProxyServer,
+  startOnSharedPort: headStartOnSharedPort,
+} = ChromeUtils.importESModule("resource://testing-common/NodeServer.sys.mjs");
 
 const SERVER_PATH = Services.env.get("MOZ_HTTP3_SERVER_PATH");
 const CERT_DB_PATH = Services.env.get("MOZ_HTTP3_CERT_DB_PATH");
@@ -23,11 +26,46 @@ async function create_h3_server() {
   return with_http3_server((_, h3Port) => h3Port);
 }
 
-async function create_masque_proxy_server() {
-  return with_http3_server(server => ({
-    masqueProxyPort: server.masque_proxy_port(),
-    noResponsePort: server.no_response_port(),
-  }));
+// Starts an HTTP/2 server, stopped at cleanup. |handlers| maps each path to
+// its handler, and defaults to answering "/" with a 200.
+async function create_h2_server(
+  handlers = {
+    "/": (req, resp) => {
+      resp.writeHead(200, {
+        "Content-Type": "text/plain",
+        "Content-Length": 2,
+      });
+      resp.end("ok");
+    },
+  }
+) {
+  // The server installs its CA cert, which needs a profile.
+  do_get_profile();
+  const server = new HeadNodeHTTP2Server();
+  await server.start();
+  registerCleanupFunction(() => server.stop());
+  for (const [path, handler] of Object.entries(handlers)) {
+    await server.registerPathHandler(path, handler);
+  }
+  return server;
+}
+
+// Also starts the HTTP/2 proxy that MASQUE falls back to, on the same port.
+// `env` holds extra environment variables for the HTTP/3 server process.
+async function create_masque_proxy_server(env = {}) {
+  const server = new HeadHTTP3Server();
+  const fallbackProxy = new HeadNodeHTTP2ProxyServer();
+  const stop = async () => {
+    await fallbackProxy.stop();
+    await server.stop();
+  };
+  await headStartOnSharedPort(
+    () => server.start(SERVER_PATH, CERT_DB_PATH, env),
+    () => fallbackProxy.startWithoutProxyFilter(server.masque_proxy_port()),
+    stop
+  );
+  registerCleanupFunction(stop);
+  return { masqueProxyPort: server.masque_proxy_port() };
 }
 
 async function http3_setup_tests(http3version, reload) {
@@ -71,6 +109,7 @@ async function http3_setup_tests(http3version, reload) {
   addCertFromFile(certdb, "../unit/http2-ca.pem", "CTu,u,u");
 
   await setup_altsvc("https://foo.example.com/", h3Route, http3version);
+  return h3Port;
 }
 
 function makeChan(uri) {
@@ -146,4 +185,24 @@ function http3_clear_prefs() {
   );
   Services.prefs.clearUserPref("network.http.http3.support_version1");
   dump("cleanup done\n");
+}
+
+async function cancelAllConnections() {
+  Services.obs.notifyObservers(null, "net:cancel-all-connections");
+  await sleep(1);
+}
+
+function openH3Channel(aFlags = CL_ALLOW_UNKNOWN_CL) {
+  let chan = makeChan("https://foo.example.com/30");
+  chan.loadFlags = Ci.nsIRequest.LOAD_BYPASS_CACHE;
+  return channelOpenPromise(chan, aFlags);
+}
+
+async function openFreshH3Connection() {
+  // As in test_http3_0rtt.js: close the existing h3 connection first.
+  await cancelAllConnections();
+  // Without Happy Eyeballs, an earlier failed h3 connection excludes the origin.
+  Services.obs.notifyObservers(null, "network:reset-http3-excluded-list");
+  let [req] = await openH3Channel();
+  Assert.equal(req.protocolVersion, "h3");
 }

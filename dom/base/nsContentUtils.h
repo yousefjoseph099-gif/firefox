@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <tuple>
+#include <utility>
 
 #include "ErrorList.h"
 #include "Units.h"
@@ -42,12 +43,14 @@
 #include "mozilla/dom/FromParser.h"
 #include "mozilla/fallible.h"
 #include "mozilla/gfx/Point.h"
+#include "mozilla/intl/FluentArg.h"
 #include "nsCOMPtr.h"
 #include "nsIContent.h"
 #include "nsIContentPolicy.h"
 #include "nsINode.h"
 #include "nsIScriptError.h"
 #include "nsIThread.h"
+#include "nsIWeakReferenceUtils.h"
 #include "nsLiteralString.h"
 #include "nsMargin.h"
 #include "nsPIDOMWindow.h"
@@ -132,6 +135,7 @@ class PropertyDescriptor;
 }  // namespace JS
 
 namespace mozilla {
+class CycleCollectedJSContext;
 class Dispatcher;
 class EditorBase;
 class ErrorResult;
@@ -175,6 +179,7 @@ class DataTransfer;
 enum class DeprecatedOperations : uint16_t;
 class Document;
 class DocumentFragment;
+class Sanitizer;
 class DOMArena;
 class Element;
 class Event;
@@ -277,7 +282,53 @@ enum class PropertiesFile : uint8_t {
 
 namespace mozilla::dom {
 enum JSONBehavior { UndefinedIsNullStringLiteral, UndefinedIsVoidString };
+
+// Fluent resources that can be used to report localized messages from C++.
+enum class FluentResourceFile : uint8_t {
+  DOM,
+  DOM_DEPRECATIONS,
+  DOM_DIALOGS,
+  DOM_FORM_VALIDATION,
+  DOM_ACCESSIBLE,
+  TOOLKIT_KEYS,
+  _COUNT
+};
+
+enum class AltText : bool { Exclude, Include };
 }  // namespace mozilla::dom
+
+/**
+ * Declares the nsContentUtils::Dispatch*Event() overloads which don't take a
+ * `Document`, but retrieve it from the event target or from a window instead.
+ * The remaining arguments are forwarded to the overload taking a `Document`,
+ * so its default arguments keep working.
+ *
+ * The `Document` is only used for creating the DOM event before dispatching
+ * the event, i.e., it's not referred after that.  Therefore, the caller does
+ * not need to hold it and using `MOZ_KnownLive()` here is safe, while doing so
+ * at the callers may look like the `Document` won't be changed.
+ */
+#define NS_INLINE_DECL_DISPATCH_EVENT_OVERLOADS(aMethodName)               \
+  template <typename... Args>                                              \
+  MOZ_CAN_RUN_SCRIPT static nsresult aMethodName(                          \
+      nsINode* aTarget, const nsAString& aEventName, Args&&... aArgs) {    \
+    return aMethodName(MOZ_KnownLive(DocumentForEventDispatch(aTarget)),   \
+                       aTarget, aEventName, std::forward<Args>(aArgs)...); \
+  }                                                                        \
+  template <typename... Args>                                              \
+  MOZ_CAN_RUN_SCRIPT static nsresult aMethodName(                          \
+      nsPIDOMWindowInner* aWindow, mozilla::dom::EventTarget* aTarget,     \
+      const nsAString& aEventName, Args&&... aArgs) {                      \
+    return aMethodName(MOZ_KnownLive(DocumentForEventDispatch(aWindow)),   \
+                       aTarget, aEventName, std::forward<Args>(aArgs)...); \
+  }                                                                        \
+  template <typename... Args>                                              \
+  MOZ_CAN_RUN_SCRIPT static nsresult aMethodName(                          \
+      nsPIDOMWindowOuter* aWindow, mozilla::dom::EventTarget* aTarget,     \
+      const nsAString& aEventName, Args&&... aArgs) {                      \
+    return aMethodName(MOZ_KnownLive(DocumentForEventDispatch(aWindow)),   \
+                       aTarget, aEventName, std::forward<Args>(aArgs)...); \
+  }
 
 class nsContentUtils {
   friend class nsAutoScriptBlockerSuppressNodeRemoved;
@@ -738,6 +789,11 @@ class nsContentUtils {
    *  Pass a cache object as aIndexCache if you expect to repeatedly call this
    * function with the same value as aBoundary1 or aBoundary2.
    *
+   *  If aAncestorLimiter is non-null, it must be an inclusive ancestor of both
+   * containers in aKind.  Ancestor walks stop there.  Same-container
+   * comparisons only assert containment in debug builds.  Differing-container
+   * comparisons return Nothing if a chain misses the limiter.
+   *
    *  @return -1 if point1 < point2,
    *          1 if point1 > point2,
    *          0 if point1 == point2.
@@ -748,7 +804,8 @@ class nsContentUtils {
   static mozilla::Maybe<int32_t> ComparePoints(
       const mozilla::RangeBoundaryBase<PT1, RT1>& aBoundary1,
       const mozilla::RangeBoundaryBase<PT2, RT2>& aBoundary2,
-      NodeIndexCache* aIndexCache = nullptr);
+      NodeIndexCache* aIndexCache = nullptr,
+      const nsINode* aAncestorLimiter = nullptr);
 
   /**
    * DO NOT USE this method for comparing the points in new code.  this method
@@ -1372,22 +1429,45 @@ class nsContentUtils {
           mozilla::JSCallingLocation::Get());
 
   /**
+   * Report a message localized with Fluent to the error console.
+   *   @param aErrorFlags See nsIScriptError.
+   *   @param aCategory Name of module reporting error.
+   *   @param aDocument Reference to the document which triggered the message.
+   *   @param aFile Fluent resource containing the localized message.
+   *   @param aL10nId Fluent message identifier.
+   *   @param [aArgs=empty-array] (Optional) Named arguments for the message.
+   *   @param aLocation message location. Pass the empty location to omit it.
+   */
+  static nsresult ReportToConsole(
+      uint32_t aErrorFlags, const nsACString& aCategory,
+      const Document* aDocument, mozilla::dom::FluentResourceFile aFile,
+      const nsACString& aL10nId,
+      const nsTArray<mozilla::intl::FluentArg>& aArgs =
+          nsTArray<mozilla::intl::FluentArg>(),
+      const mozilla::SourceLocation& aLocation =
+          mozilla::JSCallingLocation::Get());
+
+  /**
    * Queue a deprecation report for a deprecated operation, to be delivered
    * through the Reporting API. The localized warning message for the operation
-   * is looked up in the DOM properties file.
-   *   @param aGlobal The global object the report is associated with.
-   *   @param aDoc Document used to localize the warning message. May be null.
+   * is looked up in Fluent if it has been migrated, or in the DOM properties
+   * file otherwise.
+   *   @param aGlobal The global object the report is associated with. It is
+   *          also used to decide whether to localize the message in en-US.
    *   @param aURI URI to attribute the report to. If it uses the data scheme,
    *          only the scheme is reported to avoid copying a potentially long
    *          spec.
    *   @param aOperation The deprecated operation being reported.
    *   @param aLocation Source location of the operation. Pass the empty
    *          location to omit line and column information.
+   *   @param aParams Parameters for the warning message, as passed to
+   *          Document::WarnOnceAbout.
    */
-  static void ReportDeprecation(nsIGlobalObject* aGlobal, const Document* aDoc,
-                                nsIURI* aURI,
-                                mozilla::dom::DeprecatedOperations aOperation,
-                                const mozilla::JSCallingLocation& aLocation);
+  static void ReportDeprecation(
+      nsIGlobalObject* aGlobal, nsIURI* aURI,
+      mozilla::dom::DeprecatedOperations aOperation,
+      const mozilla::JSCallingLocation& aLocation,
+      const nsTArray<nsString>& aParams = nsTArray<nsString>());
 
   static void ReportEmptyGetElementByIdArg(const Document* aDoc);
 
@@ -1520,6 +1600,47 @@ class nsContentUtils {
       const nsTArray<nsString>& aParamArray, nsAString& aResult);
 
   /**
+   * Format the Fluent message |aL10nId| from resource |aFile| synchronously,
+   * using the application locales. Returns an error if the message is missing
+   * or can't be formatted.
+   */
+  static nsresult FormatFluentString(
+      mozilla::dom::FluentResourceFile aFile, const nsACString& aL10nId,
+      const nsTArray<mozilla::intl::FluentArg>& aArgs, nsAString& aResult);
+
+  /**
+   * Same as FormatFluentString, except that it uses the en-US locale if
+   * aGlobal (a window or a worker global) should spoof English. Use this for
+   * strings that are exposed to web content.
+   */
+  static nsresult FormatMaybeLocalizedFluentString(
+      mozilla::dom::FluentResourceFile aFile, const nsACString& aL10nId,
+      const nsTArray<mozilla::intl::FluentArg>& aArgs, nsIGlobalObject* aGlobal,
+      nsAString& aResult);
+
+  /**
+   * Same as above, but uses aDocument to decide whether to spoof English (see
+   * GetMaybeLocalizedString).
+   */
+  static nsresult FormatMaybeLocalizedFluentString(
+      mozilla::dom::FluentResourceFile aFile, const nsACString& aL10nId,
+      const nsTArray<mozilla::intl::FluentArg>& aArgs,
+      const Document* aDocument, nsAString& aResult);
+
+  /**
+   * If the warning for aOperation has been migrated to Fluent, sets its message
+   * identifier (in FluentResourceFile::DOM_DEPRECATIONS) and arguments, and
+   * returns true. aParams are the positional parameters passed to
+   * Document::WarnOnceAbout. This is transitional: once all deprecation
+   * warnings are migrated, the identifiers should move to
+   * nsDeprecatedOperationList.inc.
+   */
+  static bool GetDeprecationFluentMessage(
+      mozilla::dom::DeprecatedOperations aOperation,
+      const nsTArray<nsString>& aParams, nsACString& aL10nId,
+      nsTArray<mozilla::intl::FluentArg>& aArgs);
+
+  /**
    * Returns true if aDocument is a chrome document
    */
   static bool IsChromeDoc(const Document* aDocument);
@@ -1617,18 +1738,17 @@ class nsContentUtils {
    * @param aCopmosed      Is the event composed.
    * @param aDefaultAction Set to true if default action should be taken,
    *                       see EventTarget::DispatchEvent.
+   *
+   * The overloads which do not take a `Document` compute it from the event
+   * target or from the given window, see `DocumentForEventDispatch()`.
    */
-  // TODO: annotate with `MOZ_CAN_RUN_SCRIPT`
-  // (https://bugzilla.mozilla.org/show_bug.cgi?id=1625902).
-  static nsresult DispatchTrustedEvent(
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchTrustedEvent(
       Document* aDoc, mozilla::dom::EventTarget* aTarget,
       const nsAString& aEventName, CanBubble, Cancelable,
       Composed aComposed = Composed::eDefault, bool* aDefaultAction = nullptr,
       SystemGroupOnly aSystemGroupOnly = SystemGroupOnly::eNo);
 
-  // TODO: annotate with `MOZ_CAN_RUN_SCRIPT`
-  // (https://bugzilla.mozilla.org/show_bug.cgi?id=1625902).
-  static nsresult DispatchTrustedEvent(
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchTrustedEvent(
       Document* aDoc, mozilla::dom::EventTarget* aTarget,
       const nsAString& aEventName, CanBubble aCanBubble, Cancelable aCancelable,
       bool* aDefaultAction,
@@ -1638,9 +1758,10 @@ class nsContentUtils {
                                 aSystemGroupOnly);
   }
 
+  NS_INLINE_DECL_DISPATCH_EVENT_OVERLOADS(DispatchTrustedEvent)
+
   /**
    * This method creates and dispatches a trusted event using an event message.
-   * @param aDoc           The document which will be used to create the event.
    * @param aTarget        The target of the event.
    * @param aEventMessage  The event message.
    * @param aCanBubble     Whether the event can bubble.
@@ -1649,16 +1770,15 @@ class nsContentUtils {
    *                       see EventTarget::DispatchEvent.
    */
   template <class WidgetEventType>
-  static nsresult DispatchTrustedEvent(
-      Document* aDoc, mozilla::dom::EventTarget* aTarget,
-      EventMessage aEventMessage, CanBubble aCanBubble, Cancelable aCancelable,
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchTrustedEvent(
+      mozilla::dom::EventTarget* aTarget, EventMessage aEventMessage,
+      CanBubble aCanBubble, Cancelable aCancelable,
       bool* aDefaultAction = nullptr,
       ChromeOnlyDispatch aOnlyChromeDispatch = ChromeOnlyDispatch::eNo) {
     WidgetEventType event(true, aEventMessage);
     MOZ_ASSERT(GetEventClassIDFromMessage(aEventMessage) == event.mClass);
-    return DispatchEvent(aDoc, aTarget, event, aEventMessage, aCanBubble,
-                         aCancelable, Trusted::eYes, aDefaultAction,
-                         aOnlyChromeDispatch);
+    return DispatchEvent(aTarget, event, aEventMessage, aCanBubble, aCancelable,
+                         Trusted::eYes, aDefaultAction, aOnlyChromeDispatch);
   }
 
   /**
@@ -1709,12 +1829,16 @@ class nsContentUtils {
    * @param aCancelable    Is the event cancelable.
    * @param aDefaultAction Set to true if default action should be taken,
    *                       see EventTarget::DispatchEvent.
+   *
+   * The overloads which do not take a `Document` compute it from the event
+   * target or from the given window, see `DocumentForEventDispatch()`.
    */
-  static nsresult DispatchUntrustedEvent(Document* aDoc,
-                                         mozilla::dom::EventTarget* aTarget,
-                                         const nsAString& aEventName, CanBubble,
-                                         Cancelable,
-                                         bool* aDefaultAction = nullptr);
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchUntrustedEvent(
+      Document* aDoc, mozilla::dom::EventTarget* aTarget,
+      const nsAString& aEventName, CanBubble, Cancelable,
+      bool* aDefaultAction = nullptr);
+
+  NS_INLINE_DECL_DISPATCH_EVENT_OVERLOADS(DispatchUntrustedEvent)
 
   /**
    * This method creates and dispatches a untrusted event using an event
@@ -1728,16 +1852,15 @@ class nsContentUtils {
    *                       see EventTarget::DispatchEvent.
    */
   template <class WidgetEventType>
-  static nsresult DispatchUntrustedEvent(
-      Document* aDoc, mozilla::dom::EventTarget* aTarget,
-      EventMessage aEventMessage, CanBubble aCanBubble, Cancelable aCancelable,
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchUntrustedEvent(
+      mozilla::dom::EventTarget* aTarget, EventMessage aEventMessage,
+      CanBubble aCanBubble, Cancelable aCancelable,
       bool* aDefaultAction = nullptr,
       ChromeOnlyDispatch aOnlyChromeDispatch = ChromeOnlyDispatch::eNo) {
     WidgetEventType event(false, aEventMessage);
     MOZ_ASSERT(GetEventClassIDFromMessage(aEventMessage) == event.mClass);
-    return DispatchEvent(aDoc, aTarget, event, aEventMessage, aCanBubble,
-                         aCancelable, Trusted::eNo, aDefaultAction,
-                         aOnlyChromeDispatch);
+    return DispatchEvent(aTarget, event, aEventMessage, aCanBubble, aCancelable,
+                         Trusted::eNo, aDefaultAction, aOnlyChromeDispatch);
   }
 
   /**
@@ -1757,12 +1880,16 @@ class nsContentUtils {
    * @param aCancelable    Is the event cancelable.
    * @param aDefaultAction Set to true if default action should be taken,
    *                       see EventTarget::DispatchEvent.
+   *
+   * The overloads which do not take a `Document` compute it from the event
+   * target or from the given window, see `DocumentForEventDispatch()`.
    */
-  static nsresult DispatchChromeEvent(Document* aDoc,
-                                      mozilla::dom::EventTarget* aTarget,
-                                      const nsAString& aEventName, CanBubble,
-                                      Cancelable,
-                                      bool* aDefaultAction = nullptr);
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchChromeEvent(
+      Document* aDoc, mozilla::dom::EventTarget* aTarget,
+      const nsAString& aEventName, CanBubble, Cancelable,
+      bool* aDefaultAction = nullptr);
+
+  NS_INLINE_DECL_DISPATCH_EVENT_OVERLOADS(DispatchChromeEvent)
 
   /**
    * Helper to dispatch a "framefocusrequested" event to chrome, which will only
@@ -1789,22 +1916,25 @@ class nsContentUtils {
    * @param aComposed      Is the event composed.
    * @param aDefaultAction Set to true if default action should be taken,
    *                       see EventTarget::DispatchEvent.
+   *
+   * The overloads which do not take a `Document` compute it from the event
+   * target or from the given window, see `DocumentForEventDispatch()`.
    */
-  static nsresult DispatchEventOnlyToChrome(
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchEventOnlyToChrome(
       Document* aDoc, mozilla::dom::EventTarget* aTarget,
       const nsAString& aEventName, CanBubble, Cancelable,
       Composed aComposed = Composed::eDefault, bool* aDefaultAction = nullptr);
 
-  static nsresult DispatchEventOnlyToChrome(Document* aDoc,
-                                            mozilla::dom::EventTarget* aTarget,
-                                            const nsAString& aEventName,
-                                            CanBubble aCanBubble,
-                                            Cancelable aCancelable,
-                                            bool* aDefaultAction) {
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchEventOnlyToChrome(
+      Document* aDoc, mozilla::dom::EventTarget* aTarget,
+      const nsAString& aEventName, CanBubble aCanBubble, Cancelable aCancelable,
+      bool* aDefaultAction) {
     return DispatchEventOnlyToChrome(aDoc, aTarget, aEventName, aCanBubble,
                                      aCancelable, Composed::eDefault,
                                      aDefaultAction);
   }
+
+  NS_INLINE_DECL_DISPATCH_EVENT_OVERLOADS(DispatchEventOnlyToChrome)
 
   /**
    * Determines if an event attribute name (such as onclick) is valid for
@@ -1876,19 +2006,6 @@ class nsContentUtils {
                                         mozilla::EventClassID aEventClassID,
                                         EventMessage* aEventMessage);
 
-  /**
-   * Adds aManager to the list of the managers nodes own, which is used for
-   * unmarking gray JS listeners during cycle collection.
-   */
-  static void AddNodeListenerManager(mozilla::EventListenerManager* aManager);
-
-  /**
-   * Removes aManager from that list, if it's in it.  Only for
-   * ~EventListenerManager.
-   */
-  static void RemoveNodeListenerManager(
-      mozilla::EventListenerManager* aManager);
-
   static void AddEntryToDOMArenaTable(nsINode* aNode,
                                       mozilla::dom::DOMArena* aDOMArena);
 
@@ -1897,8 +2014,6 @@ class nsContentUtils {
 
   static already_AddRefed<mozilla::dom::DOMArena> TakeEntryFromDOMArenaTable(
       const nsINode* aNode);
-
-  static void UnmarkGrayJSListenersInCCGenerationDocuments();
 
   static bool IsInitialized() { return sInitialized; }
 
@@ -1959,9 +2074,26 @@ class nsContentUtils {
   // automatically do default sanitization using the nsTreeSantizer when called
   // from system privileged or about: code.
   static const int32_t kParseFragmentPrivilegedDefaultSanitization = -1;
-  // Warning: Only use this for safe callers that do their own sanitization like
-  // setHTML().
+  // Warning: Only use this for callers that do their own sanitization like
+  // setHTML(), or that deliberately do none like setHTMLUnsafe() without a
+  // sanitizer.
   static const int32_t kParseFragmentNoSanitization = -2;
+
+  /**
+   * Whether ParseFragmentHTML() and ParseFragmentXML() sanitize a fragment
+   * parsed for a node with aPrincipal, given their aFlags.
+   */
+  static bool ShouldSanitizeFragment(nsIPrincipal* aPrincipal, int32_t aFlags);
+
+  /**
+   * Whether ParseFragmentHTML(), ParseDocumentHTML() or ParseFragmentXML() is
+   * running, which they don't allow to be reentered.
+   */
+  static bool IsFragmentParsingActive() { return sFragmentParsingActive; }
+
+  enum class SanitizerMode { Safe, Unsafe };
+
+  enum class DeclarativeShadowRoots { Allow, Disallow };
 
   /**
    * Invoke the fragment parsing algorithm (innerHTML) using the HTML parser.
@@ -1987,6 +2119,15 @@ class nsContentUtils {
    * for setHTML(), which already does its own sanitization.
    * @param aCustomElementRegistry the (scoped) registry to use for custom
    * element definitions.
+   * @param aSanitizer the Sanitizer API configuration to apply while parsing
+   * (the spec's "parser sanitizer configuration"), or nullptr not to sanitize
+   * while parsing.
+   * @param aSanitizerMode whether to safely sanitize, i.e.
+   * "remove javascript navigation URLs".
+   * @param aDeclarativeShadowRoots the fragment parsing algorithm's
+   * allowDeclarativeShadowRoots; DeclarativeShadowRoots::Allow only for
+   * setHTML() and setHTMLUnsafe(). Defaults to
+   * DeclarativeShadowRoots::Disallow.
    * @return NS_ERROR_DOM_INVALID_STATE_ERR if a re-entrant attempt to parse
    *         fragments is made, NS_ERROR_OUT_OF_MEMORY if aSourceBuffer is too
    *         long and NS_OK otherwise.
@@ -1996,7 +2137,11 @@ class nsContentUtils {
       nsAtom* aContextLocalName, int32_t aContextNamespace, bool aQuirks,
       bool aPreventScriptExecution, int32_t aFlags,
       mozilla::Maybe<RefPtr<mozilla::dom::CustomElementRegistry>>
-          aCustomElementRegistry);
+          aCustomElementRegistry,
+      mozilla::dom::Sanitizer* aSanitizer = nullptr,
+      SanitizerMode aSanitizerMode = SanitizerMode::Unsafe,
+      DeclarativeShadowRoots aDeclarativeShadowRoots =
+          DeclarativeShadowRoots::Disallow);
 
   /**
    * Invoke the fragment parsing algorithm (innerHTML) using the XML parser.
@@ -2034,13 +2179,20 @@ class nsContentUtils {
    *                        child nodes.
    * @param aScriptingEnabledForNoscriptParsing whether <noscript> is parsed
    *                                            as if scripting was enabled
+   * @param aSanitizer the Sanitizer API configuration to apply while parsing
+   * (the spec's "parser sanitizer configuration"), or nullptr not to sanitize
+   * while parsing.
+   * @param aSanitizerMode whether to safely sanitize, i.e.
+   * "remove javascript navigation URLs".
    * @return NS_ERROR_DOM_INVALID_STATE_ERR if a re-entrant attempt to parse
    *         fragments is made, NS_ERROR_OUT_OF_MEMORY if aSourceBuffer is too
    *         long and NS_OK otherwise.
    */
-  static nsresult ParseDocumentHTML(const nsAString& aSourceBuffer,
-                                    Document* aTargetDocument,
-                                    bool aScriptingEnabledForNoscriptParsing);
+  static nsresult ParseDocumentHTML(
+      const nsAString& aSourceBuffer, Document* aTargetDocument,
+      bool aScriptingEnabledForNoscriptParsing,
+      mozilla::dom::Sanitizer* aSanitizer = nullptr,
+      SanitizerMode aSanitizerMode = SanitizerMode::Unsafe);
 
   /**
    * Converts HTML source to plain text by parsing the source and using the
@@ -2118,16 +2270,29 @@ class nsContentUtils {
   [[nodiscard]] static bool GetNodeTextContent(const nsINode* aNode, bool aDeep,
                                                nsAString& aResult,
                                                const mozilla::fallible_t&);
-
   static void GetNodeTextContent(const nsINode* aNode, bool aDeep,
                                  nsAString& aResult);
-
-  /**
-   * Same as GetNodeTextContents but appends the result rather than sets it.
-   */
+  // Same as GetNodeTextContents but appends the result rather than sets it.
   static bool AppendNodeTextContent(const nsINode* aNode, bool aDeep,
                                     nsAString& aResult,
                                     const mozilla::fallible_t&);
+  // Same as above, but returning utf-8.
+  static void GetNodeTextContent(const nsINode* aNode, bool aDeep,
+                                 nsACString& aResult);
+  [[nodiscard]] static bool GetNodeTextContent(const nsINode* aNode, bool aDeep,
+                                               nsACString& aResult,
+                                               const mozilla::fallible_t&);
+  static bool AppendNodeTextContent(const nsINode* aNode, bool aDeep,
+                                    nsACString& aResult,
+                                    const mozilla::fallible_t&);
+
+  /**
+   * Collect HTML-aware text content, optionally including image alternative
+   * text. https://html.spec.whatwg.org/#get-html-aware-text-content
+   */
+  static void GetHTMLAwareTextContent(const mozilla::dom::Element& aElement,
+                                      mozilla::dom::AltText aAltText,
+                                      nsAString& aResult);
 
   /**
    * Utility method that checks if a given node has any non-empty children. This
@@ -2235,10 +2400,8 @@ class nsContentUtils {
    *
    * @param aContent the node on which a link was triggered.
    * @param aLinkURI the URI of the link, must be non-null.
-   * @param aTargetSpec the target (like target=, may be empty).
    */
-  static void TriggerLinkMouseOver(nsIContent* aContent, nsIURI* aLinkURI,
-                                   const nsString& aTargetSpec);
+  static void TriggerLinkMouseOver(nsIContent* aContent, nsIURI* aLinkURI);
 
   /**
    * Get the link location.
@@ -2533,6 +2696,9 @@ class nsContentUtils {
    */
   static already_AddRefed<mozilla::dom::ContentList> GetElementsByClassName(
       nsINode* aRootNode, const nsAString& aClasses);
+
+  static bool MatchClassNames(mozilla::dom::Element* aElement,
+                              int32_t aNamespaceID, nsAtom* aAtom, void* aData);
 
   /**
    * Returns a presshell for this document, if there is one. This will be
@@ -3100,6 +3266,8 @@ class nsContentUtils {
       const mozilla::CSSPoint& aPoint, const nsPoint& aOffset,
       nsPresContext* aPresContext);
 
+  static EventMessage ContentCommandFromString(const nsAString& aType);
+
   /**
    * Synthesize a mouse event to the given widget
    * (See synthesizeMouseEvent in Window.webidl).
@@ -3133,12 +3301,12 @@ class nsContentUtils {
       const mozilla::dom::Optional<
           mozilla::OwningNonNull<mozilla::dom::VoidFunction>>& aCallback);
 
-  static void FirePageShowEventForFrameLoaderSwap(
+  MOZ_CAN_RUN_SCRIPT static void FirePageShowEventForFrameLoaderSwap(
       nsIDocShellTreeItem* aItem,
       mozilla::dom::EventTarget* aChromeEventHandler, bool aFireIfShowing,
       bool aOnlySystemGroup = false);
 
-  static void FirePageHideEventForFrameLoaderSwap(
+  MOZ_CAN_RUN_SCRIPT static void FirePageHideEventForFrameLoaderSwap(
       nsIDocShellTreeItem* aItem,
       mozilla::dom::EventTarget* aChromeEventHandler,
       bool aOnlySystemGroup = false);
@@ -3410,7 +3578,14 @@ class nsContentUtils {
    * Split an id generated by GenerateProcessSpecificId back into the process id
    * and the serial number it was composed from, returned in that order.
    */
-  static std::tuple<uint64_t, uint64_t> SplitProcessSpecificId(uint64_t aId);
+  static std::tuple<GeckoChildID, uint64_t> SplitProcessSpecificId(
+      uint64_t aId);
+
+  /**
+   * Check if the given ID generated with `GenerateProcessSpecificId` is from
+   * the given GeckoChildID.
+   */
+  static bool IsProcessSpecificIdFrom(uint64_t aId, GeckoChildID aChildId);
 
   /**
    * Generate a window ID which is unique across processes and will never be
@@ -3676,27 +3851,34 @@ class nsContentUtils {
                              JS::MutableHandle<JS::Value> vp,
                              bool aAllowWrapping);
 
-  // TODO: Convert this to MOZ_CAN_RUN_SCRIPT (bug 1415230)
-  MOZ_CAN_RUN_SCRIPT_BOUNDARY static nsresult DispatchEvent(
+  // Used by NS_INLINE_DECL_DISPATCH_EVENT_OVERLOADS().  Note that after
+  // dispatching the event, the returned `Document` may have been destroyed
+  // and/or the event target may be owned by a different `Document`.
+  static Document* DocumentForEventDispatch(nsINode* aTarget) {
+    return aTarget->OwnerDoc();
+  }
+  static Document* DocumentForEventDispatch(nsPIDOMWindowInner* aWindow) {
+    return aWindow->GetExtantDoc();
+  }
+  static Document* DocumentForEventDispatch(nsPIDOMWindowOuter* aWindow) {
+    return aWindow->GetExtantDoc();
+  }
+
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchEvent(
       Document* aDoc, mozilla::dom::EventTarget* aTarget,
       const nsAString& aEventName, CanBubble, Cancelable, Composed, Trusted,
       bool* aDefaultAction = nullptr,
       ChromeOnlyDispatch = ChromeOnlyDispatch::eNo,
       SystemGroupOnly = SystemGroupOnly::eNo);
 
-  // TODO: Convert this to MOZ_CAN_RUN_SCRIPT (bug 1415230)
-  MOZ_CAN_RUN_SCRIPT_BOUNDARY static nsresult DispatchEvent(
-      Document* aDoc, mozilla::dom::EventTarget* aTarget,
-      mozilla::WidgetEvent& aWidgetEvent, EventMessage aEventMessage, CanBubble,
-      Cancelable, Trusted, bool* aDefaultAction = nullptr,
+  MOZ_CAN_RUN_SCRIPT static nsresult DispatchEvent(
+      mozilla::dom::EventTarget* aTarget, mozilla::WidgetEvent& aWidgetEvent,
+      EventMessage aEventMessage, CanBubble, Cancelable, Trusted,
+      bool* aDefaultAction = nullptr,
       ChromeOnlyDispatch = ChromeOnlyDispatch::eNo);
-
-  static void InitializeModifierStrings();
 
   static void DropFragmentParsers();
 
-  static bool MatchClassNames(mozilla::dom::Element* aElement,
-                              int32_t aNamespaceID, nsAtom* aAtom, void* aData);
   static void DestroyClassNameArray(void* aData);
   static void* AllocClassMatchingInfo(nsINode* aRootNode,
                                       const nsString* aClasses);
@@ -3794,7 +3976,8 @@ class nsContentUtils {
   template <TreeKind aKind>
   static mozilla::Maybe<int32_t> ComparePointsWithIndices(
       const nsINode* aParent1, uint32_t aOffset1, const nsINode* aParent2,
-      uint32_t aOffset2, NodeIndexCache* aIndexCache = nullptr);
+      uint32_t aOffset2, NodeIndexCache* aIndexCache = nullptr,
+      const nsINode* aAncestorLimiter = nullptr);
 
   /**
    * Helper method for ComparePoints() and ComparePointsWithIndices(). This
@@ -3852,12 +4035,6 @@ class nsContentUtils {
    */
   static bool sFragmentParsingActive;
 
-  static nsString* sShiftText;
-  static nsString* sControlText;
-  static nsString* sCommandOrWinText;
-  static nsString* sAltText;
-  static nsString* sModifierSeparator;
-
   // Alternate data mime types, used by the ScriptLoader to register and read
   // the bytecode out of the nsCacheInfoChannel.
   static nsCString* sJSScriptBytecodeMimeType;
@@ -3869,6 +4046,8 @@ class nsContentUtils {
   static int32_t sInnerOrOuterWindowCount;
   static uint32_t sInnerOrOuterWindowSerialCounter;
 };
+
+#undef NS_INLINE_DECL_DISPATCH_EVENT_OVERLOADS
 
 /* static */ inline ExtContentPolicyType
 nsContentUtils::InternalContentPolicyTypeToExternal(nsContentPolicyType aType) {
@@ -3927,6 +4106,7 @@ nsContentUtils::InternalContentPolicyTypeToExternal(nsContentPolicyType aType) {
       return ExtContentPolicy::TYPE_FETCH;
 
     case nsIContentPolicy::TYPE_INTERNAL_EXTERNAL_RESOURCE:
+    case nsIContentPolicy::TYPE_INTERNAL_SPECULATION_RULES:
       return ExtContentPolicy::TYPE_OTHER;
 
     case nsIContentPolicy::TYPE_INTERNAL_JSON_PRELOAD:
@@ -3992,6 +4172,20 @@ class MOZ_STACK_CLASS nsAutoScriptBlockerSuppressNodeRemoved
   }
 };
 
+// Like nsAutoMicroTask, but doesn't perform a checkpoint for a document
+// without an inner window (e.g. an SVG image): such documents can't run
+// script, so a checkpoint from them would only run other documents'
+// microtasks.
+class MOZ_STACK_CLASS nsAutoMicroTaskForDocument {
+ public:
+  explicit nsAutoMicroTaskForDocument(const mozilla::dom::Document* aDocument);
+  MOZ_CAN_RUN_SCRIPT ~nsAutoMicroTaskForDocument();
+
+ private:
+  // Null when the checkpoint is skipped.
+  mozilla::CycleCollectedJSContext* const mContext;
+};
+
 namespace mozilla::dom {
 
 class TreeOrderComparator {
@@ -4009,14 +4203,23 @@ class TreeOrderComparator {
 #define NS_INTERFACE_MAP_ENTRY_TEAROFF(_interface, _allocator) \
   NS_INTERFACE_MAP_ENTRY_TEAROFF_AMBIGUOUS(_interface, _interface, _allocator)
 
-#define NS_INTERFACE_MAP_ENTRY_TEAROFF_AMBIGUOUS(_interface, _implClass, \
-                                                 _allocator)             \
-  if (aIID.Equals(NS_GET_IID(_interface))) {                             \
-    foundInterface = static_cast<_implClass*>(_allocator);               \
-    if (!foundInterface) {                                               \
-      *aInstancePtr = nullptr;                                           \
-      return NS_ERROR_OUT_OF_MEMORY;                                     \
-    }                                                                    \
+#define NS_INTERFACE_MAP_ENTRY_TEAROFF_AMBIGUOUS(_interface, _implClass,      \
+                                                 _allocator)                  \
+  if (aIID.Equals(NS_GET_IID(_interface))) {                                  \
+    static_assert(                                                          \
+        /* Check the interface correctly defines HasWeakReferenceTearoff */ \
+        /* This is needed for do_GetWeakReference static checks          */ \
+        /* (see do_GetWeakReference and GetCheckedWeakReference)         */ \
+        !std::is_same_v<_interface, nsISupportsWeakReference> ||            \
+            mozilla::detail::ProvidesWeakReferenceTearoff<                  \
+                std::remove_pointer_t<decltype(this)>>,                     \
+        "declare `static constexpr bool kHasWeakReferenceTearoff = true;` " \
+        "in the class that tears off nsISupportsWeakReference"); \
+    foundInterface = static_cast<_implClass*>(_allocator);                    \
+    if (!foundInterface) {                                                    \
+      *aInstancePtr = nullptr;                                                \
+      return NS_ERROR_OUT_OF_MEMORY;                                          \
+    }                                                                         \
   } else
 
 /*

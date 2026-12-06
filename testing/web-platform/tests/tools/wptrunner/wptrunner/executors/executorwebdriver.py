@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import pathlib
 import socket
 import threading
 import traceback
@@ -54,11 +55,14 @@ from .protocol import (BaseProtocolPart,
                        WebExtensionsProtocolPart,
                        merge_dicts)
 
-from typing import Any, List, Dict, Optional
+from typing import Any, List, Dict, Optional, Mapping, TYPE_CHECKING, Union
 from webdriver.client import Session
 from webdriver import error as webdriver_error
 from webdriver.bidi import error as webdriver_bidi_error
 from webdriver.bidi.protocol import bidi_deserialize
+
+if TYPE_CHECKING:
+    from webdriver.bidi.undefined import Undefined
 
 here = os.path.dirname(__file__)
 
@@ -107,6 +111,9 @@ class WebDriverBaseProtocolPart(BaseProtocolPart):
 
     def load(self, url):
         self.webdriver.url = url
+
+    def refresh(self):
+        self.webdriver.refresh()
 
     def wait(self):
         while True:
@@ -186,6 +193,15 @@ class WebDriverBidiBluetoothProtocolPart(BidiBluetoothProtocolPart):
         await self.webdriver.bidi_session.bluetooth.simulate_gatt_disconnection(
             context=context,
             address=address)
+
+    async def simulate_gatt_mtu_change(self,
+            context: str,
+            address: str,
+            mtu: int) -> None:
+        await self.webdriver.bidi_session.bluetooth.simulate_gatt_mtu_change(
+            context=context,
+            address=address,
+            mtu=mtu)
 
     async def simulate_service(self,
             context: str,
@@ -278,6 +294,17 @@ class WebDriverBidiBrowsingContextProtocolPart(BidiBrowsingContextProtocolPart):
                                  user_text: Optional[str] = None) -> None:
         await self.webdriver.bidi_session.browsing_context.handle_user_prompt(
             context=context, accept=accept, user_text=user_text)
+
+    async def set_viewport(self,
+                           context: Optional[str],
+                           viewport: Union[Optional[Mapping[str, Any]], "Undefined"],
+                           device_pixel_ratio: Union[Optional[float], "Undefined"],
+                           user_contexts: Optional[List[str]]) -> None:
+        await self.webdriver.bidi_session.browsing_context.set_viewport(
+            context=context,
+            viewport=viewport,
+            device_pixel_ratio=device_pixel_ratio,
+            user_contexts=user_contexts)
 
 
 class WebDriverBidiEventsProtocolPart(BidiEventsProtocolPart):
@@ -403,14 +430,30 @@ class WebDriverBidiEmulationProtocolPart(BidiEmulationProtocolPart):
         return await self.webdriver.bidi_session.emulation.set_locale_override(
             locale=locale, contexts=contexts)
 
+    async def set_media_features_override(self, features, contexts):
+        return await self.webdriver.bidi_session.emulation.set_media_features_override(
+            features=features, contexts=contexts)
+
     async def set_screen_orientation_override(self, screen_orientation,
             contexts):
         return await self.webdriver.bidi_session.emulation.set_screen_orientation_override(
             screen_orientation=screen_orientation, contexts=contexts)
 
+    async def set_scrollbar_type_override(self, scrollbar_type, contexts):
+        return await self.webdriver.bidi_session.emulation.set_scrollbar_type_override(
+            scrollbar_type=scrollbar_type, contexts=contexts)
+
+    async def set_text_layout_mode_override(self, text_layout_mode, contexts):
+        return await self.webdriver.bidi_session.emulation.set_text_layout_mode_override(
+            text_layout_mode=text_layout_mode, contexts=contexts)
+
     async def set_touch_override(self, max_touch_points, contexts):
         return await self.webdriver.bidi_session.emulation.set_touch_override(
             max_touch_points=max_touch_points, contexts=contexts)
+
+    async def set_viewport_meta_override(self, viewport_meta, contexts):
+        return await self.webdriver.bidi_session.emulation.set_viewport_meta_override(
+            viewport_meta=viewport_meta, contexts=contexts)
 
 
 class WebDriverBidiPermissionsProtocolPart(BidiPermissionsProtocolPart):
@@ -461,7 +504,10 @@ class WebDriverBidiWebExtensionsProtocolPart(WebExtensionsProtocolPart):
 
     def _resolve_path(self, path):
         if self.parent.test_path is not None:
-            return self.parent.test_path.rsplit("/", 1)[0] + path
+            # Handle Windows forward slashes.
+            test_dir = pathlib.Path(self.parent.test_path).parent
+            if test_dir.parts:
+                return f"{test_dir.as_posix()}/{path.lstrip('/')}"
         return path
 
 class WebDriverTestharnessProtocolPart(TestharnessProtocolPart):
@@ -612,6 +658,10 @@ class WebDriverCookiesProtocolPart(CookiesProtocolPart):
 class WebDriverWindowProtocolPart(WindowProtocolPart):
     def setup(self):
         self.webdriver = self.parent.webdriver
+
+    def create(self, type_hint=None):
+        self.logger.debug(f"Creating new {type_hint}")
+        return self.webdriver.new_window(type_hint=type_hint)
 
     def minimize(self):
         self.logger.debug("Minimizing")
@@ -883,6 +933,11 @@ class WebDriverVirtualAuthenticatorProtocolPart(VirtualAuthenticatorProtocolPart
     def set_user_verified(self, authenticator_id, uv):
         return self.webdriver.send_session_command("POST", "webauthn/authenticator/%s/uv" % authenticator_id, uv)
 
+    def set_credential_properties(self, authenticator_id, credential_id, props):
+        return self.webdriver.send_session_command(
+            "POST",
+            "webauthn/authenticator/%s/credentials/%s/props" % (authenticator_id, credential_id), props)
+
 
 class WebDriverSPCTransactionsProtocolPart(SPCTransactionsProtocolPart):
     def setup(self):
@@ -1059,7 +1114,10 @@ class WebDriverWebExtensionsProtocolPart(WebExtensionsProtocolPart):
 
     def _resolve_path(self, path):
         if self.parent.test_path is not None:
-            return self.parent.test_path.rsplit("/", 1)[0] + path
+            # Handle Windows forward slashes.
+            test_dir = pathlib.Path(self.parent.test_path).parent
+            if test_dir.parts:
+                return f"{test_dir.as_posix()}/{path.lstrip('/')}"
         return path
 
 

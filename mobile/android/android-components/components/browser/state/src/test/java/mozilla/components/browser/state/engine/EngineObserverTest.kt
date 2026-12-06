@@ -13,6 +13,7 @@ import kotlinx.coroutines.test.runTest
 import mozilla.components.browser.state.action.BrowserAction
 import mozilla.components.browser.state.action.ContentAction
 import mozilla.components.browser.state.action.CrashAction
+import mozilla.components.browser.state.action.PictureInPictureAction
 import mozilla.components.browser.state.action.ReaderAction
 import mozilla.components.browser.state.action.TabListAction
 import mozilla.components.browser.state.action.TrackingProtectionAction
@@ -32,6 +33,7 @@ import mozilla.components.concept.engine.Settings
 import mozilla.components.concept.engine.content.blocking.Tracker
 import mozilla.components.concept.engine.history.HistoryItem
 import mozilla.components.concept.engine.manifest.WebAppManifest
+import mozilla.components.concept.engine.media.PictureInPictureVideoDetails
 import mozilla.components.concept.engine.mediasession.MediaSession
 import mozilla.components.concept.engine.permission.PermissionRequest
 import mozilla.components.concept.engine.prompt.PromptRequest
@@ -87,6 +89,12 @@ class EngineObserverTest {
 
                 override fun checkForPdfViewer(
                     onResult: (Boolean) -> Unit,
+                    onException: (Throwable) -> Unit,
+                ) {}
+
+                override fun addSignatureToPdf(
+                    text: String,
+                    onResult: () -> Unit,
                     onException: (Throwable) -> Unit,
                 ) {}
 
@@ -223,6 +231,12 @@ class EngineObserverTest {
                     onException: (Throwable) -> Unit,
                 ) {}
 
+                override fun addSignatureToPdf(
+                    text: String,
+                    onResult: () -> Unit,
+                    onException: (Throwable) -> Unit,
+                ) {}
+
                 override fun getBrokenSiteReport(
                     onResult: (JSONObject) -> Unit,
                     onException: (Throwable) -> Unit,
@@ -352,6 +366,12 @@ class EngineObserverTest {
                     onException: (Throwable) -> Unit,
                 ) {}
 
+                override fun addSignatureToPdf(
+                    text: String,
+                    onResult: () -> Unit,
+                    onException: (Throwable) -> Unit,
+                ) {}
+
                 override fun getBrokenSiteReport(
                     onResult: (JSONObject) -> Unit,
                     onException: (Throwable) -> Unit,
@@ -477,6 +497,12 @@ class EngineObserverTest {
                     onException: (Throwable) -> Unit,
                 ) {}
 
+                override fun addSignatureToPdf(
+                    text: String,
+                    onResult: () -> Unit,
+                    onException: (Throwable) -> Unit,
+                ) {}
+
                 override fun getBrokenSiteReport(
                     onResult: (JSONObject) -> Unit,
                     onException: (Throwable) -> Unit,
@@ -597,6 +623,12 @@ class EngineObserverTest {
 
                 override fun checkForPdfViewer(
                     onResult: (Boolean) -> Unit,
+                    onException: (Throwable) -> Unit,
+                ) {}
+
+                override fun addSignatureToPdf(
+                    text: String,
+                    onResult: () -> Unit,
                     onException: (Throwable) -> Unit,
                 ) {}
 
@@ -2104,7 +2136,13 @@ class EngineObserverTest {
                 scope = this,
             )
         val intent: Intent = mock()
-        observer.onLaunchIntentRequest(url = url, appIntent = intent, fallbackUrl = null, appName = null)
+        observer.onLaunchIntentRequest(
+            url = url,
+            appIntent = intent,
+            fallbackUrl = null,
+            appName = null,
+            sourceUrl = "https://www.example.org",
+        )
         testScheduler.advanceUntilIdle()
 
         captureActionsMiddleware.assertFirstAction(ContentAction.UpdateAppIntentAction::class) { action ->
@@ -2113,6 +2151,7 @@ class EngineObserverTest {
             assertEquals(intent, action.appIntent.appIntent)
             assertNull(action.appIntent.appName)
             assertNull(action.appIntent.fallbackUrl)
+            assertEquals("https://www.example.org", action.appIntent.sourceUrl)
         }
     }
 
@@ -2331,6 +2370,87 @@ class EngineObserverTest {
         captureActionsMiddleware.assertFirstAction(ReaderAction.UpdateReaderScrollYAction::class) { action ->
             assertEquals("tab-id", action.tabId)
             assertEquals(1234, action.scrollY)
+        }
+    }
+
+    @Test
+    fun `onEnterPictureInPicture dispatches EnterAction`() = runTest {
+        val captureActionsMiddleware = CaptureActionsMiddleware<BrowserState, BrowserAction>()
+        val store = BrowserStore(middleware = listOf(captureActionsMiddleware))
+        val observer = createEngineObserver(tabId = "tab-id", store = store, scope = this)
+        val session: EngineSession = mock()
+
+        val videoDetails = PictureInPictureVideoDetails(videoWidth = 360, videoHeight = 640)
+        observer.onEnterPictureInPicture(session, videoDetails)
+        testScheduler.advanceUntilIdle()
+
+        captureActionsMiddleware.assertFirstAction(PictureInPictureAction.EnterAction::class) { action ->
+            assertEquals("tab-id", action.tabId)
+            assertEquals(session, action.engineSession)
+            assertEquals(videoDetails, action.videoDetails)
+        }
+    }
+
+    @Test
+    fun `onPictureInPictureRequestFinished dispatches ConsumeRequestAction`() = runTest {
+        val captureActionsMiddleware = CaptureActionsMiddleware<BrowserState, BrowserAction>()
+        val store = BrowserStore(middleware = listOf(captureActionsMiddleware))
+        val observer = createEngineObserver(tabId = "tab-id", store = store, scope = this)
+
+        observer.onPictureInPictureRequestFinished()
+        testScheduler.advanceUntilIdle()
+
+        captureActionsMiddleware.assertFirstAction(PictureInPictureAction.ConsumeRequestAction::class) { action ->
+            assertEquals("tab-id", action.tabId)
+        }
+    }
+
+    @Test
+    fun `onExitPictureInPicture dispatches ExitAction`() = runTest {
+        val captureActionsMiddleware = CaptureActionsMiddleware<BrowserState, BrowserAction>()
+        val store = BrowserStore(middleware = listOf(captureActionsMiddleware))
+        val observer = createEngineObserver(tabId = "tab-id", store = store, scope = this)
+
+        observer.onExitPictureInPicture()
+        testScheduler.advanceUntilIdle()
+
+        captureActionsMiddleware.assertFirstAction(PictureInPictureAction.ExitAction::class) { action ->
+            assertEquals("tab-id", action.tabId)
+        }
+    }
+
+    @Test
+    fun `onPictureInPictureAvailable dispatches UpdateAvailabilityAction`() = runTest {
+        val captureActionsMiddleware = CaptureActionsMiddleware<BrowserState, BrowserAction>()
+        val store = BrowserStore(middleware = listOf(captureActionsMiddleware))
+        val observer = createEngineObserver(tabId = "tab-id", store = store, scope = this)
+
+        observer.onPictureInPictureAvailable()
+        testScheduler.advanceUntilIdle()
+
+        captureActionsMiddleware.assertFirstAction(PictureInPictureAction.UpdateAvailabilityAction::class) { action ->
+            assertEquals("tab-id", action.tabId)
+            assertTrue(action.available)
+        }
+    }
+
+    @Test
+    fun `onLoadingStateChange resets picture-in-picture availability only when a load starts`() = runTest {
+        val captureActionsMiddleware = CaptureActionsMiddleware<BrowserState, BrowserAction>()
+        val store = BrowserStore(middleware = listOf(captureActionsMiddleware))
+        val observer = createEngineObserver(tabId = "tab-id", store = store, scope = this)
+
+        observer.onLoadingStateChange(false)
+        testScheduler.advanceUntilIdle()
+
+        captureActionsMiddleware.assertNotDispatched(PictureInPictureAction.UpdateAvailabilityAction::class)
+
+        observer.onLoadingStateChange(true)
+        testScheduler.advanceUntilIdle()
+
+        captureActionsMiddleware.assertFirstAction(PictureInPictureAction.UpdateAvailabilityAction::class) { action ->
+            assertEquals("tab-id", action.tabId)
+            assertFalse(action.available)
         }
     }
 

@@ -39,7 +39,7 @@ export var UnitTestObjs = {
 export function createAutofillKey() {
    
 const result = UniFFIScaffolding.callSync(
-    16, // uniffi_autofill_fn_func_create_autofill_key
+    0, // uniffi_autofill_fn_func_create_autofill_key
 )
 return handleRustResult(
     result,
@@ -49,53 +49,54 @@ return handleRustResult(
 }
 
 /**
- * Decrypt an arbitrary string - `key` must have come from `create_key()`
- * and `ciphertext` must have come from `encrypt_string()`
- * @param {string} key
- * @param {string} ciphertext
- * @returns {string}
+ * createAutofillStoreWithNssKeymanager
+ * @param {string} path
+ * @param {PrimaryPasswordAuthenticator} primaryPasswordAuthenticator
+ * @returns {Promise<Store>}}
  */
-export function decryptString(
-    key, 
-    ciphertext) {
+export async function createAutofillStoreWithNssKeymanager(
+    path, 
+    primaryPasswordAuthenticator) {
    
-FfiConverterString.checkType(key);
-FfiConverterString.checkType(ciphertext);
-const result = UniFFIScaffolding.callSync(
-    17, // uniffi_autofill_fn_func_decrypt_string
-    FfiConverterString.lower(key),
-    FfiConverterString.lower(ciphertext),
+FfiConverterString.checkType(path);
+FfiConverterTypePrimaryPasswordAuthenticator.checkType(primaryPasswordAuthenticator);
+const result = await UniFFIScaffolding.callAsyncWrapper(
+    1, // uniffi_autofill_fn_func_create_autofill_store_with_nss_keymanager
+    FfiConverterString.lower(path),
+    FfiConverterTypePrimaryPasswordAuthenticator.lower(primaryPasswordAuthenticator),
 )
 return handleRustResult(
     result,
-    FfiConverterString.lift.bind(FfiConverterString),
+    FfiConverterTypeStore.lift.bind(FfiConverterTypeStore),
     FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
 )
 }
 
 /**
- * Encrypt an arbitrary string - `key` must have come from `create_key()`
+ * Create a Store with StaticKeyManager by passing in a db path and a
+ * static key
+ * @param {string} path
  * @param {string} key
- * @param {string} cleartext
- * @returns {string}
+ * @returns {Promise<Store>}}
  */
-export function encryptString(
-    key, 
-    cleartext) {
+export async function createAutofillStoreWithStaticKeyManager(
+    path, 
+    key) {
    
+FfiConverterString.checkType(path);
 FfiConverterString.checkType(key);
-FfiConverterString.checkType(cleartext);
-const result = UniFFIScaffolding.callSync(
-    18, // uniffi_autofill_fn_func_encrypt_string
+const result = await UniFFIScaffolding.callAsyncWrapper(
+    2, // uniffi_autofill_fn_func_create_autofill_store_with_static_key_manager
+    FfiConverterString.lower(path),
     FfiConverterString.lower(key),
-    FfiConverterString.lower(cleartext),
 )
 return handleRustResult(
     result,
-    FfiConverterString.lift.bind(FfiConverterString),
+    FfiConverterTypeStore.lift.bind(FfiConverterTypeStore),
     FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
 )
 }
+
 
 
 
@@ -855,15 +856,54 @@ export class FfiConverterTypeAddressTombstone extends FfiConverterArrayBuffer {
         }
     }
 }
+// Export the FFIConverter object to make external types work.
+export class FfiConverterOptionalString extends FfiConverterArrayBuffer {
+    static checkType(value) {
+        if (value !== undefined && value !== null) {
+            FfiConverterString.checkType(value)
+        }
+    }
+
+    static read(dataStream) {
+        const code = dataStream.readUint8(0);
+        switch (code) {
+            case 0:
+                return null
+            case 1:
+                return FfiConverterString.read(dataStream)
+            default:
+                throw new UniFFIError(`Unexpected code: ${code}`);
+        }
+    }
+
+    static write(dataStream, value) {
+        if (value === null || value === undefined) {
+            dataStream.writeUint8(0);
+            return;
+        }
+        dataStream.writeUint8(1);
+        FfiConverterString.write(dataStream, value)
+    }
+
+    static computeSize(value) {
+        if (value === null || value === undefined) {
+            return 1;
+        }
+        return 1 + FfiConverterString.computeSize(value)
+    }
+}
 /**
- * What you get back as a credit-card.
+ * What you get back as a credit-card. The number comes back decrypted;
+ * it is empty for a scrubbed card or one saved without a number. A number
+ * the key cannot read fails the read.
  */
 export class CreditCard {
     constructor(
         {
             guid, 
             ccName, 
-            ccNumberEnc, 
+            ccNumber, 
+            ccCvv= null, 
             ccNumberLast4, 
             ccExpMonth, 
             ccExpYear, 
@@ -875,7 +915,8 @@ export class CreditCard {
         } = {
             guid: undefined, 
             ccName: undefined, 
-            ccNumberEnc: undefined, 
+            ccNumber: undefined, 
+            ccCvv: undefined, 
             ccNumberLast4: undefined, 
             ccExpMonth: undefined, 
             ccExpYear: undefined, 
@@ -903,10 +944,18 @@ export class CreditCard {
             throw e;
         }
         try {
-            FfiConverterString.checkType(ccNumberEnc)
+            FfiConverterString.checkType(ccNumber)
         } catch (e) {
             if (e instanceof UniFFITypeError) {
-                e.addItemDescriptionPart("ccNumberEnc");
+                e.addItemDescriptionPart("ccNumber");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterOptionalString.checkType(ccCvv)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("ccCvv");
             }
             throw e;
         }
@@ -985,7 +1034,11 @@ export class CreditCard {
         /**
          * @type {string}
          */
-        this.ccNumberEnc = ccNumberEnc;
+        this.ccNumber = ccNumber;
+        /**
+         * @type {?string}
+         */
+        this.ccCvv = ccCvv;
         /**
          * @type {string}
          */
@@ -1024,7 +1077,8 @@ export class CreditCard {
         return (
             this.guid == other.guid
             && this.ccName == other.ccName
-            && this.ccNumberEnc == other.ccNumberEnc
+            && this.ccNumber == other.ccNumber
+            && this.ccCvv == other.ccCvv
             && this.ccNumberLast4 == other.ccNumberLast4
             && this.ccExpMonth == other.ccExpMonth
             && this.ccExpYear == other.ccExpYear
@@ -1043,7 +1097,8 @@ export class FfiConverterTypeCreditCard extends FfiConverterArrayBuffer {
         return new CreditCard({
             guid: FfiConverterString.read(dataStream),
             ccName: FfiConverterString.read(dataStream),
-            ccNumberEnc: FfiConverterString.read(dataStream),
+            ccNumber: FfiConverterString.read(dataStream),
+            ccCvv: FfiConverterOptionalString.read(dataStream),
             ccNumberLast4: FfiConverterString.read(dataStream),
             ccExpMonth: FfiConverterInt64.read(dataStream),
             ccExpYear: FfiConverterInt64.read(dataStream),
@@ -1057,7 +1112,8 @@ export class FfiConverterTypeCreditCard extends FfiConverterArrayBuffer {
     static write(dataStream, value) {
         FfiConverterString.write(dataStream, value.guid);
         FfiConverterString.write(dataStream, value.ccName);
-        FfiConverterString.write(dataStream, value.ccNumberEnc);
+        FfiConverterString.write(dataStream, value.ccNumber);
+        FfiConverterOptionalString.write(dataStream, value.ccCvv);
         FfiConverterString.write(dataStream, value.ccNumberLast4);
         FfiConverterInt64.write(dataStream, value.ccExpMonth);
         FfiConverterInt64.write(dataStream, value.ccExpYear);
@@ -1072,7 +1128,8 @@ export class FfiConverterTypeCreditCard extends FfiConverterArrayBuffer {
         let totalSize = 0;
         totalSize += FfiConverterString.computeSize(value.guid);
         totalSize += FfiConverterString.computeSize(value.ccName);
-        totalSize += FfiConverterString.computeSize(value.ccNumberEnc);
+        totalSize += FfiConverterString.computeSize(value.ccNumber);
+        totalSize += FfiConverterOptionalString.computeSize(value.ccCvv);
         totalSize += FfiConverterString.computeSize(value.ccNumberLast4);
         totalSize += FfiConverterInt64.computeSize(value.ccExpMonth);
         totalSize += FfiConverterInt64.computeSize(value.ccExpYear);
@@ -1106,10 +1163,18 @@ export class FfiConverterTypeCreditCard extends FfiConverterArrayBuffer {
             throw e;
         }
         try {
-            FfiConverterString.checkType(value.ccNumberEnc);
+            FfiConverterString.checkType(value.ccNumber);
         } catch (e) {
             if (e instanceof UniFFITypeError) {
-                e.addItemDescriptionPart(".ccNumberEnc");
+                e.addItemDescriptionPart(".ccNumber");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterOptionalString.checkType(value.ccCvv);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".ccCvv");
             }
             throw e;
         }
@@ -1174,6 +1239,625 @@ export class FfiConverterTypeCreditCard extends FfiConverterArrayBuffer {
         } catch (e) {
             if (e instanceof UniFFITypeError) {
                 e.addItemDescriptionPart(".timesUsed");
+            }
+            throw e;
+        }
+    }
+}
+
+
+/**
+ * A credit card stored in the database, minus the encrypted fields.
+ * 
+ * Reading these never needs the encryption key, so consumers listing cards by name,
+ * last four digits and expiry can do so without forcing the user to authenticate.
+ * See `list_credit_card_candidates()`.
+ */
+export class CreditCardCandidate {
+    constructor(
+        {
+            guid, 
+            ccName, 
+            ccNumberLast4, 
+            hasCvv, 
+            ccExpMonth, 
+            ccExpYear, 
+            ccType, 
+            timeCreated, 
+            timeLastUsed, 
+            timeLastModified, 
+            timesUsed
+        } = {
+            guid: undefined, 
+            ccName: undefined, 
+            ccNumberLast4: undefined, 
+            hasCvv: undefined, 
+            ccExpMonth: undefined, 
+            ccExpYear: undefined, 
+            ccType: undefined, 
+            timeCreated: undefined, 
+            timeLastUsed: undefined, 
+            timeLastModified: undefined, 
+            timesUsed: undefined
+        }
+    ) {
+        try {
+            FfiConverterString.checkType(guid)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("guid");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterString.checkType(ccName)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("ccName");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterString.checkType(ccNumberLast4)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("ccNumberLast4");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterBoolean.checkType(hasCvv)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("hasCvv");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(ccExpMonth)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("ccExpMonth");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(ccExpYear)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("ccExpYear");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterString.checkType(ccType)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("ccType");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(timeCreated)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("timeCreated");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterOptionalInt64.checkType(timeLastUsed)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("timeLastUsed");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(timeLastModified)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("timeLastModified");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(timesUsed)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("timesUsed");
+            }
+            throw e;
+        }
+        /**
+         * @type {string}
+         */
+        this.guid = guid;
+        /**
+         * @type {string}
+         */
+        this.ccName = ccName;
+        /**
+         * @type {string}
+         */
+        this.ccNumberLast4 = ccNumberLast4;
+        /**
+         * @type {boolean}
+         */
+        this.hasCvv = hasCvv;
+        /**
+         * @type {number}
+         */
+        this.ccExpMonth = ccExpMonth;
+        /**
+         * @type {number}
+         */
+        this.ccExpYear = ccExpYear;
+        /**
+         * @type {string}
+         */
+        this.ccType = ccType;
+        /**
+         * @type {number}
+         */
+        this.timeCreated = timeCreated;
+        /**
+         * @type {?number}
+         */
+        this.timeLastUsed = timeLastUsed;
+        /**
+         * @type {number}
+         */
+        this.timeLastModified = timeLastModified;
+        /**
+         * @type {number}
+         */
+        this.timesUsed = timesUsed;
+    }
+
+    equals(other) {
+        return (
+            this.guid == other.guid
+            && this.ccName == other.ccName
+            && this.ccNumberLast4 == other.ccNumberLast4
+            && this.hasCvv == other.hasCvv
+            && this.ccExpMonth == other.ccExpMonth
+            && this.ccExpYear == other.ccExpYear
+            && this.ccType == other.ccType
+            && this.timeCreated == other.timeCreated
+            && this.timeLastUsed == other.timeLastUsed
+            && this.timeLastModified == other.timeLastModified
+            && this.timesUsed == other.timesUsed
+        )
+    }
+}
+
+// Export the FFIConverter object to make external types work.
+export class FfiConverterTypeCreditCardCandidate extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        return new CreditCardCandidate({
+            guid: FfiConverterString.read(dataStream),
+            ccName: FfiConverterString.read(dataStream),
+            ccNumberLast4: FfiConverterString.read(dataStream),
+            hasCvv: FfiConverterBoolean.read(dataStream),
+            ccExpMonth: FfiConverterInt64.read(dataStream),
+            ccExpYear: FfiConverterInt64.read(dataStream),
+            ccType: FfiConverterString.read(dataStream),
+            timeCreated: FfiConverterInt64.read(dataStream),
+            timeLastUsed: FfiConverterOptionalInt64.read(dataStream),
+            timeLastModified: FfiConverterInt64.read(dataStream),
+            timesUsed: FfiConverterInt64.read(dataStream),
+        });
+    }
+    static write(dataStream, value) {
+        FfiConverterString.write(dataStream, value.guid);
+        FfiConverterString.write(dataStream, value.ccName);
+        FfiConverterString.write(dataStream, value.ccNumberLast4);
+        FfiConverterBoolean.write(dataStream, value.hasCvv);
+        FfiConverterInt64.write(dataStream, value.ccExpMonth);
+        FfiConverterInt64.write(dataStream, value.ccExpYear);
+        FfiConverterString.write(dataStream, value.ccType);
+        FfiConverterInt64.write(dataStream, value.timeCreated);
+        FfiConverterOptionalInt64.write(dataStream, value.timeLastUsed);
+        FfiConverterInt64.write(dataStream, value.timeLastModified);
+        FfiConverterInt64.write(dataStream, value.timesUsed);
+    }
+
+    static computeSize(value) {
+        let totalSize = 0;
+        totalSize += FfiConverterString.computeSize(value.guid);
+        totalSize += FfiConverterString.computeSize(value.ccName);
+        totalSize += FfiConverterString.computeSize(value.ccNumberLast4);
+        totalSize += FfiConverterBoolean.computeSize(value.hasCvv);
+        totalSize += FfiConverterInt64.computeSize(value.ccExpMonth);
+        totalSize += FfiConverterInt64.computeSize(value.ccExpYear);
+        totalSize += FfiConverterString.computeSize(value.ccType);
+        totalSize += FfiConverterInt64.computeSize(value.timeCreated);
+        totalSize += FfiConverterOptionalInt64.computeSize(value.timeLastUsed);
+        totalSize += FfiConverterInt64.computeSize(value.timeLastModified);
+        totalSize += FfiConverterInt64.computeSize(value.timesUsed);
+        return totalSize
+    }
+
+    static checkType(value) {
+        super.checkType(value);
+        if (!(value instanceof CreditCardCandidate)) {
+            throw new UniFFITypeError(`Expected 'CreditCardCandidate', found '${typeof value}'`);
+        }
+        try {
+            FfiConverterString.checkType(value.guid);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".guid");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterString.checkType(value.ccName);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".ccName");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterString.checkType(value.ccNumberLast4);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".ccNumberLast4");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterBoolean.checkType(value.hasCvv);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".hasCvv");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.ccExpMonth);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".ccExpMonth");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.ccExpYear);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".ccExpYear");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterString.checkType(value.ccType);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".ccType");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.timeCreated);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".timeCreated");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterOptionalInt64.checkType(value.timeLastUsed);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".timeLastUsed");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.timeLastModified);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".timeLastModified");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.timesUsed);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".timesUsed");
+            }
+            throw e;
+        }
+    }
+}
+/**
+ * Metadata fields managed internally by the library: the guid, timestamps and
+ * local sync state. These are automatically set on `add_credit_card` and
+ * updated on operations like `touch` and `update_credit_card`. Not included in
+ * `UpdatableCreditCardFields`; use `add_credit_card_with_meta` when importing
+ * records that already have metadata.
+ */
+export class CreditCardMeta {
+    constructor(
+        {
+            guid, 
+            timeCreated, 
+            timeLastUsed, 
+            timeLastModified, 
+            timesUsed, 
+            syncChangeCounter
+        } = {
+            guid: undefined, 
+            timeCreated: undefined, 
+            timeLastUsed: undefined, 
+            timeLastModified: undefined, 
+            timesUsed: undefined, 
+            syncChangeCounter: undefined
+        }
+    ) {
+        try {
+            FfiConverterString.checkType(guid)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("guid");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(timeCreated)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("timeCreated");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterOptionalInt64.checkType(timeLastUsed)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("timeLastUsed");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(timeLastModified)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("timeLastModified");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(timesUsed)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("timesUsed");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(syncChangeCounter)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("syncChangeCounter");
+            }
+            throw e;
+        }
+        /**
+         * @type {string}
+         */
+        this.guid = guid;
+        /**
+         * @type {number}
+         */
+        this.timeCreated = timeCreated;
+        /**
+         * @type {?number}
+         */
+        this.timeLastUsed = timeLastUsed;
+        /**
+         * @type {number}
+         */
+        this.timeLastModified = timeLastModified;
+        /**
+         * @type {number}
+         */
+        this.timesUsed = timesUsed;
+        /**
+         * @type {number}
+         */
+        this.syncChangeCounter = syncChangeCounter;
+    }
+
+    equals(other) {
+        return (
+            this.guid == other.guid
+            && this.timeCreated == other.timeCreated
+            && this.timeLastUsed == other.timeLastUsed
+            && this.timeLastModified == other.timeLastModified
+            && this.timesUsed == other.timesUsed
+            && this.syncChangeCounter == other.syncChangeCounter
+        )
+    }
+}
+
+// Export the FFIConverter object to make external types work.
+export class FfiConverterTypeCreditCardMeta extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        return new CreditCardMeta({
+            guid: FfiConverterString.read(dataStream),
+            timeCreated: FfiConverterInt64.read(dataStream),
+            timeLastUsed: FfiConverterOptionalInt64.read(dataStream),
+            timeLastModified: FfiConverterInt64.read(dataStream),
+            timesUsed: FfiConverterInt64.read(dataStream),
+            syncChangeCounter: FfiConverterInt64.read(dataStream),
+        });
+    }
+    static write(dataStream, value) {
+        FfiConverterString.write(dataStream, value.guid);
+        FfiConverterInt64.write(dataStream, value.timeCreated);
+        FfiConverterOptionalInt64.write(dataStream, value.timeLastUsed);
+        FfiConverterInt64.write(dataStream, value.timeLastModified);
+        FfiConverterInt64.write(dataStream, value.timesUsed);
+        FfiConverterInt64.write(dataStream, value.syncChangeCounter);
+    }
+
+    static computeSize(value) {
+        let totalSize = 0;
+        totalSize += FfiConverterString.computeSize(value.guid);
+        totalSize += FfiConverterInt64.computeSize(value.timeCreated);
+        totalSize += FfiConverterOptionalInt64.computeSize(value.timeLastUsed);
+        totalSize += FfiConverterInt64.computeSize(value.timeLastModified);
+        totalSize += FfiConverterInt64.computeSize(value.timesUsed);
+        totalSize += FfiConverterInt64.computeSize(value.syncChangeCounter);
+        return totalSize
+    }
+
+    static checkType(value) {
+        super.checkType(value);
+        if (!(value instanceof CreditCardMeta)) {
+            throw new UniFFITypeError(`Expected 'CreditCardMeta', found '${typeof value}'`);
+        }
+        try {
+            FfiConverterString.checkType(value.guid);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".guid");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.timeCreated);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".timeCreated");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterOptionalInt64.checkType(value.timeLastUsed);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".timeLastUsed");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.timeLastModified);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".timeLastModified");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.timesUsed);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".timesUsed");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.syncChangeCounter);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".syncChangeCounter");
+            }
+            throw e;
+        }
+    }
+}
+/**
+ * A tombstone for a record deleted locally but not yet uploaded, supplied to
+ * `add_many_credit_card_tombstones` when migrating from another store.
+ */
+export class CreditCardTombstone {
+    constructor(
+        {
+            guid, 
+            timeDeleted
+        } = {
+            guid: undefined, 
+            timeDeleted: undefined
+        }
+    ) {
+        try {
+            FfiConverterString.checkType(guid)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("guid");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(timeDeleted)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("timeDeleted");
+            }
+            throw e;
+        }
+        /**
+         * @type {string}
+         */
+        this.guid = guid;
+        /**
+         * @type {number}
+         */
+        this.timeDeleted = timeDeleted;
+    }
+
+    equals(other) {
+        return (
+            this.guid == other.guid
+            && this.timeDeleted == other.timeDeleted
+        )
+    }
+}
+
+// Export the FFIConverter object to make external types work.
+export class FfiConverterTypeCreditCardTombstone extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        return new CreditCardTombstone({
+            guid: FfiConverterString.read(dataStream),
+            timeDeleted: FfiConverterInt64.read(dataStream),
+        });
+    }
+    static write(dataStream, value) {
+        FfiConverterString.write(dataStream, value.guid);
+        FfiConverterInt64.write(dataStream, value.timeDeleted);
+    }
+
+    static computeSize(value) {
+        let totalSize = 0;
+        totalSize += FfiConverterString.computeSize(value.guid);
+        totalSize += FfiConverterInt64.computeSize(value.timeDeleted);
+        return totalSize
+    }
+
+    static checkType(value) {
+        super.checkType(value);
+        if (!(value instanceof CreditCardTombstone)) {
+            throw new UniFFITypeError(`Expected 'CreditCardTombstone', found '${typeof value}'`);
+        }
+        try {
+            FfiConverterString.checkType(value.guid);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".guid");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterInt64.checkType(value.timeDeleted);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".timeDeleted");
             }
             throw e;
         }
@@ -2037,21 +2721,24 @@ export class FfiConverterTypeUpdatableAddressFieldsWithMeta extends FfiConverter
     }
 }
 /**
- * What you pass to create or update a credit-card.
+ * What you pass to create or update a credit-card. The number is given in
+ * cleartext; the store encrypts it and derives the last-4 digits itself.
+ * On update, a null `cc_cvv` keeps the stored CVV and an empty one clears
+ * it.
  */
 export class UpdatableCreditCardFields {
     constructor(
         {
             ccName, 
-            ccNumberEnc, 
-            ccNumberLast4, 
+            ccNumber, 
+            ccCvv= null, 
             ccExpMonth, 
             ccExpYear, 
             ccType
         } = {
             ccName: undefined, 
-            ccNumberEnc: undefined, 
-            ccNumberLast4: undefined, 
+            ccNumber: undefined, 
+            ccCvv: undefined, 
             ccExpMonth: undefined, 
             ccExpYear: undefined, 
             ccType: undefined
@@ -2066,18 +2753,18 @@ export class UpdatableCreditCardFields {
             throw e;
         }
         try {
-            FfiConverterString.checkType(ccNumberEnc)
+            FfiConverterString.checkType(ccNumber)
         } catch (e) {
             if (e instanceof UniFFITypeError) {
-                e.addItemDescriptionPart("ccNumberEnc");
+                e.addItemDescriptionPart("ccNumber");
             }
             throw e;
         }
         try {
-            FfiConverterString.checkType(ccNumberLast4)
+            FfiConverterOptionalString.checkType(ccCvv)
         } catch (e) {
             if (e instanceof UniFFITypeError) {
-                e.addItemDescriptionPart("ccNumberLast4");
+                e.addItemDescriptionPart("ccCvv");
             }
             throw e;
         }
@@ -2112,11 +2799,11 @@ export class UpdatableCreditCardFields {
         /**
          * @type {string}
          */
-        this.ccNumberEnc = ccNumberEnc;
+        this.ccNumber = ccNumber;
         /**
-         * @type {string}
+         * @type {?string}
          */
-        this.ccNumberLast4 = ccNumberLast4;
+        this.ccCvv = ccCvv;
         /**
          * @type {number}
          */
@@ -2134,8 +2821,8 @@ export class UpdatableCreditCardFields {
     equals(other) {
         return (
             this.ccName == other.ccName
-            && this.ccNumberEnc == other.ccNumberEnc
-            && this.ccNumberLast4 == other.ccNumberLast4
+            && this.ccNumber == other.ccNumber
+            && this.ccCvv == other.ccCvv
             && this.ccExpMonth == other.ccExpMonth
             && this.ccExpYear == other.ccExpYear
             && this.ccType == other.ccType
@@ -2148,8 +2835,8 @@ export class FfiConverterTypeUpdatableCreditCardFields extends FfiConverterArray
     static read(dataStream) {
         return new UpdatableCreditCardFields({
             ccName: FfiConverterString.read(dataStream),
-            ccNumberEnc: FfiConverterString.read(dataStream),
-            ccNumberLast4: FfiConverterString.read(dataStream),
+            ccNumber: FfiConverterString.read(dataStream),
+            ccCvv: FfiConverterOptionalString.read(dataStream),
             ccExpMonth: FfiConverterInt64.read(dataStream),
             ccExpYear: FfiConverterInt64.read(dataStream),
             ccType: FfiConverterString.read(dataStream),
@@ -2157,8 +2844,8 @@ export class FfiConverterTypeUpdatableCreditCardFields extends FfiConverterArray
     }
     static write(dataStream, value) {
         FfiConverterString.write(dataStream, value.ccName);
-        FfiConverterString.write(dataStream, value.ccNumberEnc);
-        FfiConverterString.write(dataStream, value.ccNumberLast4);
+        FfiConverterString.write(dataStream, value.ccNumber);
+        FfiConverterOptionalString.write(dataStream, value.ccCvv);
         FfiConverterInt64.write(dataStream, value.ccExpMonth);
         FfiConverterInt64.write(dataStream, value.ccExpYear);
         FfiConverterString.write(dataStream, value.ccType);
@@ -2167,8 +2854,8 @@ export class FfiConverterTypeUpdatableCreditCardFields extends FfiConverterArray
     static computeSize(value) {
         let totalSize = 0;
         totalSize += FfiConverterString.computeSize(value.ccName);
-        totalSize += FfiConverterString.computeSize(value.ccNumberEnc);
-        totalSize += FfiConverterString.computeSize(value.ccNumberLast4);
+        totalSize += FfiConverterString.computeSize(value.ccNumber);
+        totalSize += FfiConverterOptionalString.computeSize(value.ccCvv);
         totalSize += FfiConverterInt64.computeSize(value.ccExpMonth);
         totalSize += FfiConverterInt64.computeSize(value.ccExpYear);
         totalSize += FfiConverterString.computeSize(value.ccType);
@@ -2189,18 +2876,18 @@ export class FfiConverterTypeUpdatableCreditCardFields extends FfiConverterArray
             throw e;
         }
         try {
-            FfiConverterString.checkType(value.ccNumberEnc);
+            FfiConverterString.checkType(value.ccNumber);
         } catch (e) {
             if (e instanceof UniFFITypeError) {
-                e.addItemDescriptionPart(".ccNumberEnc");
+                e.addItemDescriptionPart(".ccNumber");
             }
             throw e;
         }
         try {
-            FfiConverterString.checkType(value.ccNumberLast4);
+            FfiConverterOptionalString.checkType(value.ccCvv);
         } catch (e) {
             if (e instanceof UniFFITypeError) {
-                e.addItemDescriptionPart(".ccNumberLast4");
+                e.addItemDescriptionPart(".ccCvv");
             }
             throw e;
         }
@@ -2225,6 +2912,97 @@ export class FfiConverterTypeUpdatableCreditCardFields extends FfiConverterArray
         } catch (e) {
             if (e instanceof UniFFITypeError) {
                 e.addItemDescriptionPart(".ccType");
+            }
+            throw e;
+        }
+    }
+}
+/**
+ * A credit card together with its metadata, passed to `add_credit_card_with_meta`
+ * and `update_credit_card_with_meta` when importing a record from another store.
+ */
+export class UpdatableCreditCardFieldsWithMeta {
+    constructor(
+        {
+            fields, 
+            meta
+        } = {
+            fields: undefined, 
+            meta: undefined
+        }
+    ) {
+        try {
+            FfiConverterTypeUpdatableCreditCardFields.checkType(fields)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("fields");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterTypeCreditCardMeta.checkType(meta)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("meta");
+            }
+            throw e;
+        }
+        /**
+         * @type {UpdatableCreditCardFields}
+         */
+        this.fields = fields;
+        /**
+         * @type {CreditCardMeta}
+         */
+        this.meta = meta;
+    }
+
+    equals(other) {
+        return (
+            this.fields.equals(other.fields)
+            && this.meta.equals(other.meta)
+        )
+    }
+}
+
+// Export the FFIConverter object to make external types work.
+export class FfiConverterTypeUpdatableCreditCardFieldsWithMeta extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        return new UpdatableCreditCardFieldsWithMeta({
+            fields: FfiConverterTypeUpdatableCreditCardFields.read(dataStream),
+            meta: FfiConverterTypeCreditCardMeta.read(dataStream),
+        });
+    }
+    static write(dataStream, value) {
+        FfiConverterTypeUpdatableCreditCardFields.write(dataStream, value.fields);
+        FfiConverterTypeCreditCardMeta.write(dataStream, value.meta);
+    }
+
+    static computeSize(value) {
+        let totalSize = 0;
+        totalSize += FfiConverterTypeUpdatableCreditCardFields.computeSize(value.fields);
+        totalSize += FfiConverterTypeCreditCardMeta.computeSize(value.meta);
+        return totalSize
+    }
+
+    static checkType(value) {
+        super.checkType(value);
+        if (!(value instanceof UpdatableCreditCardFieldsWithMeta)) {
+            throw new UniFFITypeError(`Expected 'UpdatableCreditCardFieldsWithMeta', found '${typeof value}'`);
+        }
+        try {
+            FfiConverterTypeUpdatableCreditCardFields.checkType(value.fields);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".fields");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterTypeCreditCardMeta.checkType(value.meta);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".meta");
             }
             throw e;
         }
@@ -2863,6 +3641,192 @@ export class FfiConverterTypeAutofillApiError extends FfiConverterArrayBuffer {
 
     static errorClass = AutofillApiError;
 }
+
+/**
+ * A bulk insert result entry, returned per input record by `add_many_credit_cards_with_meta`
+ */
+export class CreditCardBulkResultEntry {}
+/**
+ * Success
+ */
+CreditCardBulkResultEntry.Success = class extends CreditCardBulkResultEntry{
+   constructor({creditCard = undefined } = {}) {
+                super();
+            try {
+                FfiConverterTypeCreditCard.checkType(creditCard);
+            } catch (e) {
+                if (e instanceof UniFFITypeError) {
+                    e.addItemDescriptionPart("creditCard");
+                }
+                throw e;
+            }
+            this.creditCard = creditCard;
+    }
+}
+/**
+ * Error
+ */
+CreditCardBulkResultEntry.Error = class extends CreditCardBulkResultEntry{
+   constructor({message = undefined } = {}) {
+                super();
+            try {
+                FfiConverterString.checkType(message);
+            } catch (e) {
+                if (e instanceof UniFFITypeError) {
+                    e.addItemDescriptionPart("message");
+                }
+                throw e;
+            }
+            this.message = message;
+    }
+}
+
+// Export the FFIConverter object to make external types work.
+export class FfiConverterTypeCreditCardBulkResultEntry extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        // Use sequential indices (1-based) for the wire format to match the Rust scaffolding
+        switch (dataStream.readInt32()) {
+            case 1:
+                return new CreditCardBulkResultEntry.Success({
+                    creditCard: FfiConverterTypeCreditCard.read(dataStream)
+                });
+            case 2:
+                return new CreditCardBulkResultEntry.Error({
+                    message: FfiConverterString.read(dataStream)
+                });
+            default:
+                throw new UniFFITypeError("Unknown CreditCardBulkResultEntry variant");
+        }
+    }
+
+    static write(dataStream, value) {
+        // Use sequential indices (1-based) for the wire format to match the Rust scaffolding
+        if (value instanceof CreditCardBulkResultEntry.Success) {
+            dataStream.writeInt32(1);
+            FfiConverterTypeCreditCard.write(dataStream, value.creditCard);
+            return;
+        }
+        if (value instanceof CreditCardBulkResultEntry.Error) {
+            dataStream.writeInt32(2);
+            FfiConverterString.write(dataStream, value.message);
+            return;
+        }
+        throw new UniFFITypeError("Unknown CreditCardBulkResultEntry variant");
+    }
+
+    static computeSize(value) {
+        // Size of the Int indicating the variant
+        let totalSize = 4;
+        if (value instanceof CreditCardBulkResultEntry.Success) {
+            totalSize += FfiConverterTypeCreditCard.computeSize(value.creditCard);
+            return totalSize;
+        }
+        if (value instanceof CreditCardBulkResultEntry.Error) {
+            totalSize += FfiConverterString.computeSize(value.message);
+            return totalSize;
+        }
+        throw new UniFFITypeError("Unknown CreditCardBulkResultEntry variant");
+    }
+
+    static checkType(value) {
+      if (!(value instanceof CreditCardBulkResultEntry)) {
+        throw new UniFFITypeError(`${value} is not a subclass instance of CreditCardBulkResultEntry`);
+      }
+    }
+}
+
+/**
+ * Per-record result of `add_many_credit_card_tombstones`.
+ */
+export class CreditCardBulkTombstoneResultEntry {}
+/**
+ * Success
+ */
+CreditCardBulkTombstoneResultEntry.Success = class extends CreditCardBulkTombstoneResultEntry{
+   constructor({guid = undefined } = {}) {
+                super();
+            try {
+                FfiConverterString.checkType(guid);
+            } catch (e) {
+                if (e instanceof UniFFITypeError) {
+                    e.addItemDescriptionPart("guid");
+                }
+                throw e;
+            }
+            this.guid = guid;
+    }
+}
+/**
+ * Error
+ */
+CreditCardBulkTombstoneResultEntry.Error = class extends CreditCardBulkTombstoneResultEntry{
+   constructor({message = undefined } = {}) {
+                super();
+            try {
+                FfiConverterString.checkType(message);
+            } catch (e) {
+                if (e instanceof UniFFITypeError) {
+                    e.addItemDescriptionPart("message");
+                }
+                throw e;
+            }
+            this.message = message;
+    }
+}
+
+// Export the FFIConverter object to make external types work.
+export class FfiConverterTypeCreditCardBulkTombstoneResultEntry extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        // Use sequential indices (1-based) for the wire format to match the Rust scaffolding
+        switch (dataStream.readInt32()) {
+            case 1:
+                return new CreditCardBulkTombstoneResultEntry.Success({
+                    guid: FfiConverterString.read(dataStream)
+                });
+            case 2:
+                return new CreditCardBulkTombstoneResultEntry.Error({
+                    message: FfiConverterString.read(dataStream)
+                });
+            default:
+                throw new UniFFITypeError("Unknown CreditCardBulkTombstoneResultEntry variant");
+        }
+    }
+
+    static write(dataStream, value) {
+        // Use sequential indices (1-based) for the wire format to match the Rust scaffolding
+        if (value instanceof CreditCardBulkTombstoneResultEntry.Success) {
+            dataStream.writeInt32(1);
+            FfiConverterString.write(dataStream, value.guid);
+            return;
+        }
+        if (value instanceof CreditCardBulkTombstoneResultEntry.Error) {
+            dataStream.writeInt32(2);
+            FfiConverterString.write(dataStream, value.message);
+            return;
+        }
+        throw new UniFFITypeError("Unknown CreditCardBulkTombstoneResultEntry variant");
+    }
+
+    static computeSize(value) {
+        // Size of the Int indicating the variant
+        let totalSize = 4;
+        if (value instanceof CreditCardBulkTombstoneResultEntry.Success) {
+            totalSize += FfiConverterString.computeSize(value.guid);
+            return totalSize;
+        }
+        if (value instanceof CreditCardBulkTombstoneResultEntry.Error) {
+            totalSize += FfiConverterString.computeSize(value.message);
+            return totalSize;
+        }
+        throw new UniFFITypeError("Unknown CreditCardBulkTombstoneResultEntry variant");
+    }
+
+    static checkType(value) {
+      if (!(value instanceof CreditCardBulkTombstoneResultEntry)) {
+        throw new UniFFITypeError(`${value} is not a subclass instance of CreditCardBulkTombstoneResultEntry`);
+      }
+    }
+}
 // Export the FFIConverter object to make external types work.
 export class FfiConverterSequenceString extends FfiConverterArrayBuffer {
     static read(dataStream) {
@@ -2906,46 +3870,11 @@ export class FfiConverterSequenceString extends FfiConverterArrayBuffer {
         })
     }
 }
-// Export the FFIConverter object to make external types work.
-export class FfiConverterOptionalString extends FfiConverterArrayBuffer {
-    static checkType(value) {
-        if (value !== undefined && value !== null) {
-            FfiConverterString.checkType(value)
-        }
-    }
-
-    static read(dataStream) {
-        const code = dataStream.readUint8(0);
-        switch (code) {
-            case 0:
-                return null
-            case 1:
-                return FfiConverterString.read(dataStream)
-            default:
-                throw new UniFFIError(`Unexpected code: ${code}`);
-        }
-    }
-
-    static write(dataStream, value) {
-        if (value === null || value === undefined) {
-            dataStream.writeUint8(0);
-            return;
-        }
-        dataStream.writeUint8(1);
-        FfiConverterString.write(dataStream, value)
-    }
-
-    static computeSize(value) {
-        if (value === null || value === undefined) {
-            return 1;
-        }
-        return 1 + FfiConverterString.computeSize(value)
-    }
-}
 
 /**
- * The bridged sync engine for addresses. The canonical docs are in
- * services/interfaces/mozIBridgedSyncEngine.idl.
+ * The bridged sync engine for addresses, which wraps the
+ * `sync15::engine::SyncEngine` implemented by this component (see
+ * `sync15::engine::BridgedEngineWrapper`).
  * NOTE: all timestamps here are milliseconds.
  */
 export class AddressesBridgedEngineInterface {
@@ -3034,8 +3963,9 @@ export class AddressesBridgedEngineInterface {
 }
 
 /**
- * The bridged sync engine for addresses. The canonical docs are in
- * services/interfaces/mozIBridgedSyncEngine.idl.
+ * The bridged sync engine for addresses, which wraps the
+ * `sync15::engine::SyncEngine` implemented by this component (see
+ * `sync15::engine::BridgedEngineWrapper`).
  * NOTE: all timestamps here are milliseconds.
  */
 export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
@@ -3063,7 +3993,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
        
         FfiConverterInt64.checkType(serverModifiedMillis);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            19, // uniffi_autofill_fn_method_addressesbridgedengine_apply
+            99, // uniffi_autofill_fn_method_addressesbridgedengine_apply
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
             FfiConverterInt64.lower(serverModifiedMillis),
         )
@@ -3084,7 +4014,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
        
         FfiConverterString.checkType(newSyncId);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            20, // uniffi_autofill_fn_method_addressesbridgedengine_ensure_current_sync_id
+            100, // uniffi_autofill_fn_method_addressesbridgedengine_ensure_current_sync_id
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
             FfiConverterString.lower(newSyncId),
         )
@@ -3102,7 +4032,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
     async lastSync() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            21, // uniffi_autofill_fn_method_addressesbridgedengine_last_sync
+            101, // uniffi_autofill_fn_method_addressesbridgedengine_last_sync
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
         )
         return handleRustResult(
@@ -3118,7 +4048,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
     async reset() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            22, // uniffi_autofill_fn_method_addressesbridgedengine_reset
+            102, // uniffi_autofill_fn_method_addressesbridgedengine_reset
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
         )
         return handleRustResult(
@@ -3135,7 +4065,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
     async resetSyncId() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            23, // uniffi_autofill_fn_method_addressesbridgedengine_reset_sync_id
+            103, // uniffi_autofill_fn_method_addressesbridgedengine_reset_sync_id
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
         )
         return handleRustResult(
@@ -3157,7 +4087,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
         FfiConverterInt64.checkType(newTimestamp);
         FfiConverterSequenceString.checkType(uploadedIds);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            24, // uniffi_autofill_fn_method_addressesbridgedengine_set_uploaded
+            104, // uniffi_autofill_fn_method_addressesbridgedengine_set_uploaded
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
             FfiConverterInt64.lower(newTimestamp),
             FfiConverterSequenceString.lower(uploadedIds),
@@ -3178,7 +4108,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
        
         FfiConverterSequenceString.checkType(incomingEnvelopesAsJson);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            25, // uniffi_autofill_fn_method_addressesbridgedengine_store_incoming
+            105, // uniffi_autofill_fn_method_addressesbridgedengine_store_incoming
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
             FfiConverterSequenceString.lower(incomingEnvelopesAsJson),
         )
@@ -3195,7 +4125,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
     async syncFinished() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            26, // uniffi_autofill_fn_method_addressesbridgedengine_sync_finished
+            106, // uniffi_autofill_fn_method_addressesbridgedengine_sync_finished
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
         )
         return handleRustResult(
@@ -3212,7 +4142,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
     async syncId() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            27, // uniffi_autofill_fn_method_addressesbridgedengine_sync_id
+            107, // uniffi_autofill_fn_method_addressesbridgedengine_sync_id
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
         )
         return handleRustResult(
@@ -3228,7 +4158,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
     async syncStarted() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            28, // uniffi_autofill_fn_method_addressesbridgedengine_sync_started
+            108, // uniffi_autofill_fn_method_addressesbridgedengine_sync_started
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
         )
         return handleRustResult(
@@ -3244,7 +4174,7 @@ export class AddressesBridgedEngine extends AddressesBridgedEngineInterface {
     async wipe() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            29, // uniffi_autofill_fn_method_addressesbridgedengine_wipe
+            109, // uniffi_autofill_fn_method_addressesbridgedengine_wipe
             FfiConverterTypeAddressesBridgedEngine.lowerReceiver(this),
         )
         return handleRustResult(
@@ -3278,11 +4208,361 @@ export class FfiConverterTypeAddressesBridgedEngine extends FfiConverter {
     }
 
     static read(dataStream) {
-        return this.lift(dataStream.readPointer(4));
+        return this.lift(dataStream.readPointer(2));
     }
 
     static write(dataStream, value) {
-        dataStream.writePointer(4, this.lower(value));
+        dataStream.writePointer(2, this.lower(value));
+    }
+
+    static computeSize(value) {
+        return 8;
+    }
+}
+
+
+/**
+ * The bridged sync engine for credit cards, which wraps the
+ * `sync15::engine::SyncEngine` implemented by this component (see
+ * `sync15::engine::BridgedEngineWrapper`).
+ * NOTE: all timestamps here are milliseconds.
+ */
+export class CreditCardsBridgedEngineInterface {
+    /**
+     * apply
+     * @param {number} serverModifiedMillis
+     * @returns {Promise<Array.<string>>}}
+     */
+    async apply(
+        serverModifiedMillis) {
+      throw Error("apply not implemented");
+    }
+    /**
+     * ensureCurrentSyncId
+     * @param {string} newSyncId
+     * @returns {Promise<string>}}
+     */
+    async ensureCurrentSyncId(
+        newSyncId) {
+      throw Error("ensureCurrentSyncId not implemented");
+    }
+    /**
+     * lastSync
+     * @returns {Promise<number>}}
+     */
+    async lastSync() {
+      throw Error("lastSync not implemented");
+    }
+    /**
+     * reset
+     */
+    async reset() {
+      throw Error("reset not implemented");
+    }
+    /**
+     * resetSyncId
+     * @returns {Promise<string>}}
+     */
+    async resetSyncId() {
+      throw Error("resetSyncId not implemented");
+    }
+    /**
+     * setUploaded
+     * @param {number} newTimestamp
+     * @param {Array.<string>} uploadedIds
+     */
+    async setUploaded(
+        newTimestamp, 
+        uploadedIds) {
+      throw Error("setUploaded not implemented");
+    }
+    /**
+     * storeIncoming
+     * @param {Array.<string>} incomingEnvelopesAsJson
+     */
+    async storeIncoming(
+        incomingEnvelopesAsJson) {
+      throw Error("storeIncoming not implemented");
+    }
+    /**
+     * syncFinished
+     */
+    async syncFinished() {
+      throw Error("syncFinished not implemented");
+    }
+    /**
+     * syncId
+     * @returns {Promise<?string>}}
+     */
+    async syncId() {
+      throw Error("syncId not implemented");
+    }
+    /**
+     * syncStarted
+     */
+    async syncStarted() {
+      throw Error("syncStarted not implemented");
+    }
+    /**
+     * wipe
+     */
+    async wipe() {
+      throw Error("wipe not implemented");
+    }
+
+}
+
+/**
+ * The bridged sync engine for credit cards, which wraps the
+ * `sync15::engine::SyncEngine` implemented by this component (see
+ * `sync15::engine::BridgedEngineWrapper`).
+ * NOTE: all timestamps here are milliseconds.
+ */
+export class CreditCardsBridgedEngine extends CreditCardsBridgedEngineInterface {
+    // Use `init` to instantiate this class.
+    // DO NOT USE THIS CONSTRUCTOR DIRECTLY
+    constructor(opts) {
+        super();
+        if (!Object.prototype.hasOwnProperty.call(opts, constructUniffiObject)) {
+            throw new UniFFIError("Attempting to construct an int using the JavaScript constructor directly" +
+            "Please use a UDL defined constructor, or the init function for the primary constructor")
+        }
+        if (!(opts[constructUniffiObject] instanceof UniFFIPointer)) {
+            throw new UniFFIError("Attempting to create a UniFFI object with a pointer that is not an instance of UniFFIPointer")
+        }
+        this[uniffiObjectPtr] = opts[constructUniffiObject];
+    }
+
+    /**
+     * apply
+     * @param {number} serverModifiedMillis
+     * @returns {Promise<Array.<string>>}}
+     */
+    async apply(
+        serverModifiedMillis) {
+       
+        FfiConverterInt64.checkType(serverModifiedMillis);
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            110, // uniffi_autofill_fn_method_creditcardsbridgedengine_apply
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+            FfiConverterInt64.lower(serverModifiedMillis),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterSequenceString.lift.bind(FfiConverterSequenceString),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * ensureCurrentSyncId
+     * @param {string} newSyncId
+     * @returns {Promise<string>}}
+     */
+    async ensureCurrentSyncId(
+        newSyncId) {
+       
+        FfiConverterString.checkType(newSyncId);
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            111, // uniffi_autofill_fn_method_creditcardsbridgedengine_ensure_current_sync_id
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+            FfiConverterString.lower(newSyncId),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterString.lift.bind(FfiConverterString),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * lastSync
+     * @returns {Promise<number>}}
+     */
+    async lastSync() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            112, // uniffi_autofill_fn_method_creditcardsbridgedengine_last_sync
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterInt64.lift.bind(FfiConverterInt64),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * reset
+     */
+    async reset() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            113, // uniffi_autofill_fn_method_creditcardsbridgedengine_reset
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            (result) => undefined,
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * resetSyncId
+     * @returns {Promise<string>}}
+     */
+    async resetSyncId() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            114, // uniffi_autofill_fn_method_creditcardsbridgedengine_reset_sync_id
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterString.lift.bind(FfiConverterString),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * setUploaded
+     * @param {number} newTimestamp
+     * @param {Array.<string>} uploadedIds
+     */
+    async setUploaded(
+        newTimestamp, 
+        uploadedIds) {
+       
+        FfiConverterInt64.checkType(newTimestamp);
+        FfiConverterSequenceString.checkType(uploadedIds);
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            115, // uniffi_autofill_fn_method_creditcardsbridgedengine_set_uploaded
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+            FfiConverterInt64.lower(newTimestamp),
+            FfiConverterSequenceString.lower(uploadedIds),
+        )
+        return handleRustResult(
+            result,
+            (result) => undefined,
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * storeIncoming
+     * @param {Array.<string>} incomingEnvelopesAsJson
+     */
+    async storeIncoming(
+        incomingEnvelopesAsJson) {
+       
+        FfiConverterSequenceString.checkType(incomingEnvelopesAsJson);
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            116, // uniffi_autofill_fn_method_creditcardsbridgedengine_store_incoming
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+            FfiConverterSequenceString.lower(incomingEnvelopesAsJson),
+        )
+        return handleRustResult(
+            result,
+            (result) => undefined,
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * syncFinished
+     */
+    async syncFinished() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            117, // uniffi_autofill_fn_method_creditcardsbridgedengine_sync_finished
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            (result) => undefined,
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * syncId
+     * @returns {Promise<?string>}}
+     */
+    async syncId() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            118, // uniffi_autofill_fn_method_creditcardsbridgedengine_sync_id
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterOptionalString.lift.bind(FfiConverterOptionalString),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * syncStarted
+     */
+    async syncStarted() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            119, // uniffi_autofill_fn_method_creditcardsbridgedengine_sync_started
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            (result) => undefined,
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * wipe
+     */
+    async wipe() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            120, // uniffi_autofill_fn_method_creditcardsbridgedengine_wipe
+            FfiConverterTypeCreditCardsBridgedEngine.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            (result) => undefined,
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+}
+
+// Export the FFIConverter object to make external types work.
+export class FfiConverterTypeCreditCardsBridgedEngine extends FfiConverter {
+    static lift(value) {
+        const opts = {};
+        opts[constructUniffiObject] = value;
+        return new CreditCardsBridgedEngine(opts);
+    }
+
+    static lower(value) {
+        const ptr = value[uniffiObjectPtr];
+        if (!(ptr instanceof UniFFIPointer)) {
+            throw new UniFFITypeError("Object is not a 'CreditCardsBridgedEngine' instance");
+        }
+        return ptr;
+    }
+
+    static lowerReceiver(value) {
+        // This works exactly the same as lower for non-trait interfaces
+        return this.lower(value);
+    }
+
+    static read(dataStream) {
+        return this.lift(dataStream.readPointer(3));
+    }
+
+    static write(dataStream, value) {
+        dataStream.writePointer(3, this.lower(value));
     }
 
     static computeSize(value) {
@@ -3462,8 +4742,178 @@ export class FfiConverterSequenceTypeAddressBulkResultEntry extends FfiConverter
         })
     }
 }
+// Export the FFIConverter object to make external types work.
+export class FfiConverterSequenceTypeCreditCardTombstone extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        const len = dataStream.readInt32();
+        const arr = [];
+        for (let i = 0; i < len; i++) {
+            arr.push(FfiConverterTypeCreditCardTombstone.read(dataStream));
+        }
+        return arr;
+    }
 
+    static write(dataStream, value) {
+        dataStream.writeInt32(value.length);
+        value.forEach((innerValue) => {
+            FfiConverterTypeCreditCardTombstone.write(dataStream, innerValue);
+        })
+    }
 
+    static computeSize(value) {
+        // The size of the length
+        let size = 4;
+        for (const innerValue of value) {
+            size += FfiConverterTypeCreditCardTombstone.computeSize(innerValue);
+        }
+        return size;
+    }
+
+    static checkType(value) {
+        if (!Array.isArray(value)) {
+            throw new UniFFITypeError(`${value} is not an array`);
+        }
+        value.forEach((innerValue, idx) => {
+            try {
+                FfiConverterTypeCreditCardTombstone.checkType(innerValue);
+            } catch (e) {
+                if (e instanceof UniFFITypeError) {
+                    e.addItemDescriptionPart(`[${idx}]`);
+                }
+                throw e;
+            }
+        })
+    }
+}
+// Export the FFIConverter object to make external types work.
+export class FfiConverterSequenceTypeCreditCardBulkTombstoneResultEntry extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        const len = dataStream.readInt32();
+        const arr = [];
+        for (let i = 0; i < len; i++) {
+            arr.push(FfiConverterTypeCreditCardBulkTombstoneResultEntry.read(dataStream));
+        }
+        return arr;
+    }
+
+    static write(dataStream, value) {
+        dataStream.writeInt32(value.length);
+        value.forEach((innerValue) => {
+            FfiConverterTypeCreditCardBulkTombstoneResultEntry.write(dataStream, innerValue);
+        })
+    }
+
+    static computeSize(value) {
+        // The size of the length
+        let size = 4;
+        for (const innerValue of value) {
+            size += FfiConverterTypeCreditCardBulkTombstoneResultEntry.computeSize(innerValue);
+        }
+        return size;
+    }
+
+    static checkType(value) {
+        if (!Array.isArray(value)) {
+            throw new UniFFITypeError(`${value} is not an array`);
+        }
+        value.forEach((innerValue, idx) => {
+            try {
+                FfiConverterTypeCreditCardBulkTombstoneResultEntry.checkType(innerValue);
+            } catch (e) {
+                if (e instanceof UniFFITypeError) {
+                    e.addItemDescriptionPart(`[${idx}]`);
+                }
+                throw e;
+            }
+        })
+    }
+}
+// Export the FFIConverter object to make external types work.
+export class FfiConverterSequenceTypeUpdatableCreditCardFieldsWithMeta extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        const len = dataStream.readInt32();
+        const arr = [];
+        for (let i = 0; i < len; i++) {
+            arr.push(FfiConverterTypeUpdatableCreditCardFieldsWithMeta.read(dataStream));
+        }
+        return arr;
+    }
+
+    static write(dataStream, value) {
+        dataStream.writeInt32(value.length);
+        value.forEach((innerValue) => {
+            FfiConverterTypeUpdatableCreditCardFieldsWithMeta.write(dataStream, innerValue);
+        })
+    }
+
+    static computeSize(value) {
+        // The size of the length
+        let size = 4;
+        for (const innerValue of value) {
+            size += FfiConverterTypeUpdatableCreditCardFieldsWithMeta.computeSize(innerValue);
+        }
+        return size;
+    }
+
+    static checkType(value) {
+        if (!Array.isArray(value)) {
+            throw new UniFFITypeError(`${value} is not an array`);
+        }
+        value.forEach((innerValue, idx) => {
+            try {
+                FfiConverterTypeUpdatableCreditCardFieldsWithMeta.checkType(innerValue);
+            } catch (e) {
+                if (e instanceof UniFFITypeError) {
+                    e.addItemDescriptionPart(`[${idx}]`);
+                }
+                throw e;
+            }
+        })
+    }
+}
+// Export the FFIConverter object to make external types work.
+export class FfiConverterSequenceTypeCreditCardBulkResultEntry extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        const len = dataStream.readInt32();
+        const arr = [];
+        for (let i = 0; i < len; i++) {
+            arr.push(FfiConverterTypeCreditCardBulkResultEntry.read(dataStream));
+        }
+        return arr;
+    }
+
+    static write(dataStream, value) {
+        dataStream.writeInt32(value.length);
+        value.forEach((innerValue) => {
+            FfiConverterTypeCreditCardBulkResultEntry.write(dataStream, innerValue);
+        })
+    }
+
+    static computeSize(value) {
+        // The size of the length
+        let size = 4;
+        for (const innerValue of value) {
+            size += FfiConverterTypeCreditCardBulkResultEntry.computeSize(innerValue);
+        }
+        return size;
+    }
+
+    static checkType(value) {
+        if (!Array.isArray(value)) {
+            throw new UniFFITypeError(`${value} is not an array`);
+        }
+        value.forEach((innerValue, idx) => {
+            try {
+                FfiConverterTypeCreditCardBulkResultEntry.checkType(innerValue);
+            } catch (e) {
+                if (e instanceof UniFFITypeError) {
+                    e.addItemDescriptionPart(`[${idx}]`);
+                }
+                throw e;
+            }
+        })
+    }
+}
 // Export the FFIConverter object to make external types work.
 export class FfiConverterSequenceTypeAddress extends FfiConverterArrayBuffer {
     static read(dataStream) {
@@ -3593,6 +5043,49 @@ export class FfiConverterSequenceTypePassport extends FfiConverterArrayBuffer {
         })
     }
 }
+// Export the FFIConverter object to make external types work.
+export class FfiConverterSequenceTypeCreditCardCandidate extends FfiConverterArrayBuffer {
+    static read(dataStream) {
+        const len = dataStream.readInt32();
+        const arr = [];
+        for (let i = 0; i < len; i++) {
+            arr.push(FfiConverterTypeCreditCardCandidate.read(dataStream));
+        }
+        return arr;
+    }
+
+    static write(dataStream, value) {
+        dataStream.writeInt32(value.length);
+        value.forEach((innerValue) => {
+            FfiConverterTypeCreditCardCandidate.write(dataStream, innerValue);
+        })
+    }
+
+    static computeSize(value) {
+        // The size of the length
+        let size = 4;
+        for (const innerValue of value) {
+            size += FfiConverterTypeCreditCardCandidate.computeSize(innerValue);
+        }
+        return size;
+    }
+
+    static checkType(value) {
+        if (!Array.isArray(value)) {
+            throw new UniFFITypeError(`${value} is not an array`);
+        }
+        value.forEach((innerValue, idx) => {
+            try {
+                FfiConverterTypeCreditCardCandidate.checkType(innerValue);
+            } catch (e) {
+                if (e instanceof UniFFITypeError) {
+                    e.addItemDescriptionPart(`[${idx}]`);
+                }
+                throw e;
+            }
+        })
+    }
+}
 
 /**
  * StoreInterface
@@ -3626,6 +5119,15 @@ export class StoreInterface {
       throw Error("addCreditCard not implemented");
     }
     /**
+     * addCreditCardWithMeta
+     * @param {UpdatableCreditCardFieldsWithMeta} entryWithMeta
+     * @returns {Promise<CreditCard>}}
+     */
+    async addCreditCardWithMeta(
+        entryWithMeta) {
+      throw Error("addCreditCardWithMeta not implemented");
+    }
+    /**
      * addManyAddressTombstones
      * @param {Array.<AddressTombstone>} tombstones
      * @returns {Promise<Array.<AddressBulkTombstoneResultEntry[keyof AddressBulkTombstoneResultEntry]>>}}
@@ -3642,6 +5144,24 @@ export class StoreInterface {
     async addManyAddressesWithMeta(
         entriesWithMeta) {
       throw Error("addManyAddressesWithMeta not implemented");
+    }
+    /**
+     * addManyCreditCardTombstones
+     * @param {Array.<CreditCardTombstone>} tombstones
+     * @returns {Promise<Array.<CreditCardBulkTombstoneResultEntry[keyof CreditCardBulkTombstoneResultEntry]>>}}
+     */
+    async addManyCreditCardTombstones(
+        tombstones) {
+      throw Error("addManyCreditCardTombstones not implemented");
+    }
+    /**
+     * addManyCreditCardsWithMeta
+     * @param {Array.<UpdatableCreditCardFieldsWithMeta>} entriesWithMeta
+     * @returns {Promise<Array.<CreditCardBulkResultEntry[keyof CreditCardBulkResultEntry]>>}}
+     */
+    async addManyCreditCardsWithMeta(
+        entriesWithMeta) {
+      throw Error("addManyCreditCardsWithMeta not implemented");
     }
     /**
      * addPassport
@@ -3683,6 +5203,15 @@ export class StoreInterface {
       throw Error("countAllPassports not implemented");
     }
     /**
+     * Returns a bridged sync engine for credit cards, for use by Desktop's
+     * Sync framework. Constructing it only assembles structs and never touches
+     * the DB, so it cannot fail.
+     * @returns {Promise<CreditCardsBridgedEngine>}}
+     */
+    async creditCardsBridgedEngine() {
+      throw Error("creditCardsBridgedEngine not implemented");
+    }
+    /**
      * deleteAddress
      * @param {string} guid
      * @returns {Promise<boolean>}}
@@ -3693,9 +5222,25 @@ export class StoreInterface {
     }
     /**
      * Removes every address and every address tombstone.
+     * 
+     * A migration primitive: it leaves the sync mirror intact and produces no
+     * tombstones, so the deletions are never uploaded and a synced profile gets
+     * the records back on the next sync. Use `delete_address` to delete on the
+     * user's behalf.
      */
     async deleteAllAddresses() {
       throw Error("deleteAllAddresses not implemented");
+    }
+    /**
+     * Removes every credit card and every credit card tombstone.
+     * 
+     * A migration primitive: it leaves the sync mirror intact and produces no
+     * tombstones, so the deletions are never uploaded and a synced profile gets
+     * the records back on the next sync. Use `delete_credit_card` to delete on the
+     * user's behalf.
+     */
+    async deleteAllCreditCards() {
+      throw Error("deleteAllCreditCards not implemented");
     }
     /**
      * deleteCreditCard
@@ -3755,6 +5300,17 @@ export class StoreInterface {
       throw Error("getCreditCard not implemented");
     }
     /**
+     * A single stored credit card without its encrypted fields. Like
+     * `list_credit_card_candidates` this never touches the key; use
+     * `get_credit_card` when the number or CVV is needed.
+     * @param {string} guid
+     * @returns {Promise<CreditCardCandidate>}}
+     */
+    async getCreditCardCandidate(
+        guid) {
+      throw Error("getCreditCardCandidate not implemented");
+    }
+    /**
      * getPassport
      * @param {string} guid
      * @returns {Promise<Passport>}}
@@ -3762,6 +5318,16 @@ export class StoreInterface {
     async getPassport(
         guid) {
       throw Error("getPassport not implemented");
+    }
+    /**
+     * Every stored credit card without its encrypted fields. Unlike
+     * `get_all_credit_cards` this never touches the key, so listing cannot
+     * prompt for a primary password; read the one card that needs its
+     * secrets with `get_credit_card`.
+     * @returns {Promise<Array.<CreditCardCandidate>>}}
+     */
+    async listCreditCardCandidates() {
+      throw Error("listCreditCardCandidates not implemented");
     }
     /**
      * registerWithSyncManager
@@ -3791,11 +5357,9 @@ export class StoreInterface {
      * 
      * NB: This function was created to unblock iOS credit card users who are unable to sync records and should not be used
      * outside of this use case.
-     * @param {string} localEncryptionKey
      * @returns {Promise<CreditCardsDeletionMetrics>}}
      */
-    async scrubUndecryptableCreditCardDataForRemoteReplacement(
-        localEncryptionKey) {
+    async scrubUndecryptableCreditCardDataForRemoteReplacement() {
       throw Error("scrubUndecryptableCreditCardDataForRemoteReplacement not implemented");
     }
     /**
@@ -3857,6 +5421,14 @@ export class StoreInterface {
       throw Error("updateCreditCard not implemented");
     }
     /**
+     * updateCreditCardWithMeta
+     * @param {UpdatableCreditCardFieldsWithMeta} entryWithMeta
+     */
+    async updateCreditCardWithMeta(
+        entryWithMeta) {
+      throw Error("updateCreditCardWithMeta not implemented");
+    }
+    /**
      * updatePassport
      * @param {string} guid
      * @param {UpdatablePassportFields} p
@@ -3889,15 +5461,19 @@ export class Store extends StoreInterface {
     /**
      * init
      * @param {string} dbpath
+     * @param {EncryptorDecryptor} encdec
      * @returns {Promise<Store>}}
      */
     static async init(
-        dbpath) {
+        dbpath, 
+        encdec) {
        
         FfiConverterString.checkType(dbpath);
+        FfiConverterTypeEncryptorDecryptor.checkType(encdec);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            30, // uniffi_autofill_fn_constructor_store_new
+            121, // uniffi_autofill_fn_constructor_store_new
             FfiConverterString.lower(dbpath),
+            FfiConverterTypeEncryptorDecryptor.lower(encdec),
         )
         return handleRustResult(
             result,
@@ -3916,7 +5492,7 @@ export class Store extends StoreInterface {
        
         FfiConverterTypeUpdatableAddressFields.checkType(a);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            31, // uniffi_autofill_fn_method_store_add_address
+            122, // uniffi_autofill_fn_method_store_add_address
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterTypeUpdatableAddressFields.lower(a),
         )
@@ -3937,7 +5513,7 @@ export class Store extends StoreInterface {
        
         FfiConverterTypeUpdatableAddressFieldsWithMeta.checkType(entryWithMeta);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            32, // uniffi_autofill_fn_method_store_add_address_with_meta
+            123, // uniffi_autofill_fn_method_store_add_address_with_meta
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterTypeUpdatableAddressFieldsWithMeta.lower(entryWithMeta),
         )
@@ -3958,9 +5534,30 @@ export class Store extends StoreInterface {
        
         FfiConverterTypeUpdatableCreditCardFields.checkType(cc);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            33, // uniffi_autofill_fn_method_store_add_credit_card
+            124, // uniffi_autofill_fn_method_store_add_credit_card
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterTypeUpdatableCreditCardFields.lower(cc),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterTypeCreditCard.lift.bind(FfiConverterTypeCreditCard),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * addCreditCardWithMeta
+     * @param {UpdatableCreditCardFieldsWithMeta} entryWithMeta
+     * @returns {Promise<CreditCard>}}
+     */
+    async addCreditCardWithMeta(
+        entryWithMeta) {
+       
+        FfiConverterTypeUpdatableCreditCardFieldsWithMeta.checkType(entryWithMeta);
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            125, // uniffi_autofill_fn_method_store_add_credit_card_with_meta
+            FfiConverterTypeStore.lowerReceiver(this),
+            FfiConverterTypeUpdatableCreditCardFieldsWithMeta.lower(entryWithMeta),
         )
         return handleRustResult(
             result,
@@ -3979,7 +5576,7 @@ export class Store extends StoreInterface {
        
         FfiConverterSequenceTypeAddressTombstone.checkType(tombstones);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            34, // uniffi_autofill_fn_method_store_add_many_address_tombstones
+            126, // uniffi_autofill_fn_method_store_add_many_address_tombstones
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterSequenceTypeAddressTombstone.lower(tombstones),
         )
@@ -4000,13 +5597,55 @@ export class Store extends StoreInterface {
        
         FfiConverterSequenceTypeUpdatableAddressFieldsWithMeta.checkType(entriesWithMeta);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            35, // uniffi_autofill_fn_method_store_add_many_addresses_with_meta
+            127, // uniffi_autofill_fn_method_store_add_many_addresses_with_meta
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterSequenceTypeUpdatableAddressFieldsWithMeta.lower(entriesWithMeta),
         )
         return handleRustResult(
             result,
             FfiConverterSequenceTypeAddressBulkResultEntry.lift.bind(FfiConverterSequenceTypeAddressBulkResultEntry),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * addManyCreditCardTombstones
+     * @param {Array.<CreditCardTombstone>} tombstones
+     * @returns {Promise<Array.<CreditCardBulkTombstoneResultEntry[keyof CreditCardBulkTombstoneResultEntry]>>}}
+     */
+    async addManyCreditCardTombstones(
+        tombstones) {
+       
+        FfiConverterSequenceTypeCreditCardTombstone.checkType(tombstones);
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            128, // uniffi_autofill_fn_method_store_add_many_credit_card_tombstones
+            FfiConverterTypeStore.lowerReceiver(this),
+            FfiConverterSequenceTypeCreditCardTombstone.lower(tombstones),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterSequenceTypeCreditCardBulkTombstoneResultEntry.lift.bind(FfiConverterSequenceTypeCreditCardBulkTombstoneResultEntry),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * addManyCreditCardsWithMeta
+     * @param {Array.<UpdatableCreditCardFieldsWithMeta>} entriesWithMeta
+     * @returns {Promise<Array.<CreditCardBulkResultEntry[keyof CreditCardBulkResultEntry]>>}}
+     */
+    async addManyCreditCardsWithMeta(
+        entriesWithMeta) {
+       
+        FfiConverterSequenceTypeUpdatableCreditCardFieldsWithMeta.checkType(entriesWithMeta);
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            129, // uniffi_autofill_fn_method_store_add_many_credit_cards_with_meta
+            FfiConverterTypeStore.lowerReceiver(this),
+            FfiConverterSequenceTypeUpdatableCreditCardFieldsWithMeta.lower(entriesWithMeta),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterSequenceTypeCreditCardBulkResultEntry.lift.bind(FfiConverterSequenceTypeCreditCardBulkResultEntry),
             FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
         )
     }
@@ -4021,7 +5660,7 @@ export class Store extends StoreInterface {
        
         FfiConverterTypeUpdatablePassportFields.checkType(p);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            36, // uniffi_autofill_fn_method_store_add_passport
+            130, // uniffi_autofill_fn_method_store_add_passport
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterTypeUpdatablePassportFields.lower(p),
         )
@@ -4041,7 +5680,7 @@ export class Store extends StoreInterface {
     async addressesBridgedEngine() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            37, // uniffi_autofill_fn_method_store_addresses_bridged_engine
+            131, // uniffi_autofill_fn_method_store_addresses_bridged_engine
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4058,7 +5697,7 @@ export class Store extends StoreInterface {
     async countAllAddresses() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            38, // uniffi_autofill_fn_method_store_count_all_addresses
+            132, // uniffi_autofill_fn_method_store_count_all_addresses
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4075,7 +5714,7 @@ export class Store extends StoreInterface {
     async countAllCreditCards() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            39, // uniffi_autofill_fn_method_store_count_all_credit_cards
+            133, // uniffi_autofill_fn_method_store_count_all_credit_cards
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4092,13 +5731,32 @@ export class Store extends StoreInterface {
     async countAllPassports() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            40, // uniffi_autofill_fn_method_store_count_all_passports
+            134, // uniffi_autofill_fn_method_store_count_all_passports
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
             result,
             FfiConverterInt64.lift.bind(FfiConverterInt64),
             FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * Returns a bridged sync engine for credit cards, for use by Desktop's
+     * Sync framework. Constructing it only assembles structs and never touches
+     * the DB, so it cannot fail.
+     * @returns {Promise<CreditCardsBridgedEngine>}}
+     */
+    async creditCardsBridgedEngine() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            135, // uniffi_autofill_fn_method_store_credit_cards_bridged_engine
+            FfiConverterTypeStore.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterTypeCreditCardsBridgedEngine.lift.bind(FfiConverterTypeCreditCardsBridgedEngine),
+            null,
         )
     }
 
@@ -4112,7 +5770,7 @@ export class Store extends StoreInterface {
        
         FfiConverterString.checkType(guid);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            41, // uniffi_autofill_fn_method_store_delete_address
+            136, // uniffi_autofill_fn_method_store_delete_address
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
         )
@@ -4125,11 +5783,37 @@ export class Store extends StoreInterface {
 
     /**
      * Removes every address and every address tombstone.
+     * 
+     * A migration primitive: it leaves the sync mirror intact and produces no
+     * tombstones, so the deletions are never uploaded and a synced profile gets
+     * the records back on the next sync. Use `delete_address` to delete on the
+     * user's behalf.
      */
     async deleteAllAddresses() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            42, // uniffi_autofill_fn_method_store_delete_all_addresses
+            137, // uniffi_autofill_fn_method_store_delete_all_addresses
+            FfiConverterTypeStore.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            (result) => undefined,
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * Removes every credit card and every credit card tombstone.
+     * 
+     * A migration primitive: it leaves the sync mirror intact and produces no
+     * tombstones, so the deletions are never uploaded and a synced profile gets
+     * the records back on the next sync. Use `delete_credit_card` to delete on the
+     * user's behalf.
+     */
+    async deleteAllCreditCards() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            138, // uniffi_autofill_fn_method_store_delete_all_credit_cards
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4149,7 +5833,7 @@ export class Store extends StoreInterface {
        
         FfiConverterString.checkType(guid);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            43, // uniffi_autofill_fn_method_store_delete_credit_card
+            139, // uniffi_autofill_fn_method_store_delete_credit_card
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
         )
@@ -4170,7 +5854,7 @@ export class Store extends StoreInterface {
        
         FfiConverterString.checkType(guid);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            44, // uniffi_autofill_fn_method_store_delete_passport
+            140, // uniffi_autofill_fn_method_store_delete_passport
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
         )
@@ -4191,7 +5875,7 @@ export class Store extends StoreInterface {
        
         FfiConverterString.checkType(guid);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            45, // uniffi_autofill_fn_method_store_get_address
+            141, // uniffi_autofill_fn_method_store_get_address
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
         )
@@ -4209,7 +5893,7 @@ export class Store extends StoreInterface {
     async getAllAddresses() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            46, // uniffi_autofill_fn_method_store_get_all_addresses
+            142, // uniffi_autofill_fn_method_store_get_all_addresses
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4226,7 +5910,7 @@ export class Store extends StoreInterface {
     async getAllCreditCards() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            47, // uniffi_autofill_fn_method_store_get_all_credit_cards
+            143, // uniffi_autofill_fn_method_store_get_all_credit_cards
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4243,7 +5927,7 @@ export class Store extends StoreInterface {
     async getAllPassports() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            48, // uniffi_autofill_fn_method_store_get_all_passports
+            144, // uniffi_autofill_fn_method_store_get_all_passports
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4263,13 +5947,36 @@ export class Store extends StoreInterface {
        
         FfiConverterString.checkType(guid);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            49, // uniffi_autofill_fn_method_store_get_credit_card
+            145, // uniffi_autofill_fn_method_store_get_credit_card
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
         )
         return handleRustResult(
             result,
             FfiConverterTypeCreditCard.lift.bind(FfiConverterTypeCreditCard),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * A single stored credit card without its encrypted fields. Like
+     * `list_credit_card_candidates` this never touches the key; use
+     * `get_credit_card` when the number or CVV is needed.
+     * @param {string} guid
+     * @returns {Promise<CreditCardCandidate>}}
+     */
+    async getCreditCardCandidate(
+        guid) {
+       
+        FfiConverterString.checkType(guid);
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            146, // uniffi_autofill_fn_method_store_get_credit_card_candidate
+            FfiConverterTypeStore.lowerReceiver(this),
+            FfiConverterString.lower(guid),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterTypeCreditCardCandidate.lift.bind(FfiConverterTypeCreditCardCandidate),
             FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
         )
     }
@@ -4284,7 +5991,7 @@ export class Store extends StoreInterface {
        
         FfiConverterString.checkType(guid);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            50, // uniffi_autofill_fn_method_store_get_passport
+            147, // uniffi_autofill_fn_method_store_get_passport
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
         )
@@ -4296,12 +6003,32 @@ export class Store extends StoreInterface {
     }
 
     /**
+     * Every stored credit card without its encrypted fields. Unlike
+     * `get_all_credit_cards` this never touches the key, so listing cannot
+     * prompt for a primary password; read the one card that needs its
+     * secrets with `get_credit_card`.
+     * @returns {Promise<Array.<CreditCardCandidate>>}}
+     */
+    async listCreditCardCandidates() {
+       
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            148, // uniffi_autofill_fn_method_store_list_credit_card_candidates
+            FfiConverterTypeStore.lowerReceiver(this),
+        )
+        return handleRustResult(
+            result,
+            FfiConverterSequenceTypeCreditCardCandidate.lift.bind(FfiConverterSequenceTypeCreditCardCandidate),
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
      * registerWithSyncManager
      */
     async registerWithSyncManager() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            51, // uniffi_autofill_fn_method_store_register_with_sync_manager
+            149, // uniffi_autofill_fn_method_store_register_with_sync_manager
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4320,7 +6047,7 @@ export class Store extends StoreInterface {
     async runMaintenance() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            52, // uniffi_autofill_fn_method_store_run_maintenance
+            150, // uniffi_autofill_fn_method_store_run_maintenance
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4336,7 +6063,7 @@ export class Store extends StoreInterface {
     async scrubEncryptedData() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            53, // uniffi_autofill_fn_method_store_scrub_encrypted_data
+            151, // uniffi_autofill_fn_method_store_scrub_encrypted_data
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4353,17 +6080,13 @@ export class Store extends StoreInterface {
      * 
      * NB: This function was created to unblock iOS credit card users who are unable to sync records and should not be used
      * outside of this use case.
-     * @param {string} localEncryptionKey
      * @returns {Promise<CreditCardsDeletionMetrics>}}
      */
-    async scrubUndecryptableCreditCardDataForRemoteReplacement(
-        localEncryptionKey) {
+    async scrubUndecryptableCreditCardDataForRemoteReplacement() {
        
-        FfiConverterString.checkType(localEncryptionKey);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            54, // uniffi_autofill_fn_method_store_scrub_undecryptable_credit_card_data_for_remote_replacement
+            152, // uniffi_autofill_fn_method_store_scrub_undecryptable_credit_card_data_for_remote_replacement
             FfiConverterTypeStore.lowerReceiver(this),
-            FfiConverterString.lower(localEncryptionKey),
         )
         return handleRustResult(
             result,
@@ -4378,7 +6101,7 @@ export class Store extends StoreInterface {
     async shutdown() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            55, // uniffi_autofill_fn_method_store_shutdown
+            153, // uniffi_autofill_fn_method_store_shutdown
             FfiConverterTypeStore.lowerReceiver(this),
         )
         return handleRustResult(
@@ -4397,7 +6120,7 @@ export class Store extends StoreInterface {
        
         FfiConverterString.checkType(guid);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            56, // uniffi_autofill_fn_method_store_touch_address
+            154, // uniffi_autofill_fn_method_store_touch_address
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
         )
@@ -4417,7 +6140,7 @@ export class Store extends StoreInterface {
        
         FfiConverterString.checkType(guid);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            57, // uniffi_autofill_fn_method_store_touch_credit_card
+            155, // uniffi_autofill_fn_method_store_touch_credit_card
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
         )
@@ -4437,7 +6160,7 @@ export class Store extends StoreInterface {
        
         FfiConverterString.checkType(guid);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            58, // uniffi_autofill_fn_method_store_touch_passport
+            156, // uniffi_autofill_fn_method_store_touch_passport
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
         )
@@ -4460,7 +6183,7 @@ export class Store extends StoreInterface {
         FfiConverterString.checkType(guid);
         FfiConverterTypeUpdatableAddressFields.checkType(a);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            59, // uniffi_autofill_fn_method_store_update_address
+            157, // uniffi_autofill_fn_method_store_update_address
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
             FfiConverterTypeUpdatableAddressFields.lower(a),
@@ -4481,7 +6204,7 @@ export class Store extends StoreInterface {
        
         FfiConverterTypeUpdatableAddressFieldsWithMeta.checkType(entryWithMeta);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            60, // uniffi_autofill_fn_method_store_update_address_with_meta
+            158, // uniffi_autofill_fn_method_store_update_address_with_meta
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterTypeUpdatableAddressFieldsWithMeta.lower(entryWithMeta),
         )
@@ -4504,10 +6227,30 @@ export class Store extends StoreInterface {
         FfiConverterString.checkType(guid);
         FfiConverterTypeUpdatableCreditCardFields.checkType(cc);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            61, // uniffi_autofill_fn_method_store_update_credit_card
+            159, // uniffi_autofill_fn_method_store_update_credit_card
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
             FfiConverterTypeUpdatableCreditCardFields.lower(cc),
+        )
+        return handleRustResult(
+            result,
+            (result) => undefined,
+            FfiConverterTypeAutofillApiError.lift.bind(FfiConverterTypeAutofillApiError),
+        )
+    }
+
+    /**
+     * updateCreditCardWithMeta
+     * @param {UpdatableCreditCardFieldsWithMeta} entryWithMeta
+     */
+    async updateCreditCardWithMeta(
+        entryWithMeta) {
+       
+        FfiConverterTypeUpdatableCreditCardFieldsWithMeta.checkType(entryWithMeta);
+        const result = await UniFFIScaffolding.callAsyncWrapper(
+            160, // uniffi_autofill_fn_method_store_update_credit_card_with_meta
+            FfiConverterTypeStore.lowerReceiver(this),
+            FfiConverterTypeUpdatableCreditCardFieldsWithMeta.lower(entryWithMeta),
         )
         return handleRustResult(
             result,
@@ -4528,7 +6271,7 @@ export class Store extends StoreInterface {
         FfiConverterString.checkType(guid);
         FfiConverterTypeUpdatablePassportFields.checkType(p);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            62, // uniffi_autofill_fn_method_store_update_passport
+            161, // uniffi_autofill_fn_method_store_update_passport
             FfiConverterTypeStore.lowerReceiver(this),
             FfiConverterString.lower(guid),
             FfiConverterTypeUpdatablePassportFields.lower(p),
@@ -4564,11 +6307,11 @@ export class FfiConverterTypeStore extends FfiConverter {
     }
 
     static read(dataStream) {
-        return this.lift(dataStream.readPointer(5));
+        return this.lift(dataStream.readPointer(4));
     }
 
     static write(dataStream, value) {
-        dataStream.writePointer(5, this.lower(value));
+        dataStream.writePointer(4, this.lower(value));
     }
 
     static computeSize(value) {
@@ -4576,5 +6319,15 @@ export class FfiConverterTypeStore extends FfiConverter {
     }
 }
 
+import {
+  FfiConverterTypePrimaryPasswordAuthenticator,
+} from "./RustDbCrypto.sys.mjs";
 
+// Export the FFIConverter object to make external types work.
+export { FfiConverterTypePrimaryPasswordAuthenticator };
+import {
+  FfiConverterTypeEncryptorDecryptor,
+} from "./RustDbCrypto.sys.mjs";
 
+// Export the FFIConverter object to make external types work.
+export { FfiConverterTypeEncryptorDecryptor };

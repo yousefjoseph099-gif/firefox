@@ -168,6 +168,15 @@ function rursh_object(i) {
     return i;
 }
 
+var uceFault_rotate_number = eval(`(${uceFault})`.replace('uceFault', 'uceFault_rotate_number'));
+function rrotate_number(i) {
+    var x = i >>> 1 | i << 31;
+    if (uceFault_rotate_number(i) || uceFault_rotate_number(i))
+        assertEq(x, -2147483599);
+    assertRecoveredOnBailout(x, true);
+    return i;
+}
+
 var uceFault_signextend8_1 = eval(`(${uceFault})`.replace('uceFault', 'uceFault_signextend8_1'));
 function rsignextend8_1(i) {
     var x = (i << 24) >> 24;
@@ -1891,6 +1900,16 @@ function rbigintmod(i) {
     return i;
 }
 
+let uceFault_mulmod_bigint = eval(`(${uceFault})`.replace('uceFault', 'uceFault_mulmod_bigint'));
+function rbigintmulmod(i) {
+    var a = i + 18446744073709551616n;
+    var x = (a * a) % 1000000007n;
+    if (uceFault_mulmod_bigint(i) || uceFault_mulmod_bigint(i))
+        assertEq(x, 583754857n  /* = (99 + 2**64) ** 2 % 1000000007 */);
+    assertRecoveredOnBailout(x, true);
+    return i;
+}
+
 let uceFault_pow_bigint = eval(`(${uceFault})`.replace('uceFault', 'uceFault_pow_bigint'));
 function rbigintpow(i) {
     var x = i ** 5n;
@@ -2147,6 +2166,7 @@ for (j = 100 - max; j < 100; j++) {
     rrsh_object(i);
     rursh_number(i);
     rursh_object(i);
+    rrotate_number(i);
     rsignextend8_1(i);
     rsignextend8_2(i);
     rsignextend16_1(i);
@@ -2321,6 +2341,7 @@ for (j = 100 - max; j < 100; j++) {
     rbigintmul(BigInt(i));
     rbigintdiv(BigInt(i));
     rbigintmod(BigInt(i));
+    rbigintmulmod(BigInt(i));
     rbigintpow(BigInt(i));
     rbigintinc(BigInt(i));
     rbigintdec(BigInt(i));

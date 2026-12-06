@@ -48,6 +48,7 @@ class SessionAccessibility final
   int GetNodeClassName(int32_t aID);
   void SetText(int32_t aID, jni::String::Param aText);
   void Click(int32_t aID);
+  void ChangeValueBySteps(int32_t aID, double aSteps);
   bool Pivot(int32_t aID, int32_t aGranularity, bool aForward, bool aInclusive);
   void ExploreByTouch(int32_t aID, float aX, float aY);
   bool NavigateText(int32_t aID, int32_t aGranularity, int32_t aStartOffset,
@@ -76,11 +77,17 @@ class SessionAccessibility final
                             bool aFromUser);
   void SendSelectedEvent(Accessible* aAccessible, bool aSelected);
   void SendClickedEvent(Accessible* aAccessible, uint32_t aFlags);
-  void SendWindowContentChangedEvent();
+  void SendWindowContentChangedEvent(Accessible* aAccessible = nullptr);
   void SendWindowStateChangedEvent(Accessible* aAccessible);
   void SendAnnouncementEvent(Accessible* aAccessible,
                              const nsAString& aAnnouncement,
                              uint16_t aPriority);
+  void SendValueChangedEvent(Accessible* aAccessible);
+
+  static const int32_t kLiveRegionContentChangedLimit = 10;
+  void MaybeSendLiveRegionEvents(Accessible* aAccessible,
+                                 int32_t aStartTextOffset = -1,
+                                 int32_t aEndTextOffset = -1);
 
   Accessible* GetAccessibleByID(int32_t aID) const;
 
@@ -91,6 +98,11 @@ class SessionAccessibility final
   static void UnregisterAccessible(Accessible* aAccessible);
   static void UnregisterAll(PresShell* aPresShell);
 
+  // Registers the top-level remote document of this window if it was created
+  // before this instance was attached to it. Its descendants get their IDs
+  // lazily from GetOrAssignVirtualViewID.
+  void RegisterExistingTopLevelDocs();
+
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(SessionAccessibility)
 
  private:
@@ -98,6 +110,15 @@ class SessionAccessibility final
 
   void PopulateNodeInfo(Accessible* aAccessible,
                         mozilla::jni::Object::Param aNodeInfo);
+
+  // Gives aAccessible a virtual view ID and maps it in this instance. Unlike
+  // RegisterAccessible, this doesn't look up the instance, so it is safe to
+  // call from the Android UI thread.
+  void AssignVirtualViewID(Accessible* aAccessible);
+
+  // Returns the virtual view ID of aAccessible. If it is a remote accessible
+  // without one, other than a top-level document, assigns one first.
+  int32_t GetOrAssignVirtualViewID(Accessible* aAccessible);
 
   void SetAttached(bool aAttached, already_AddRefed<Runnable> aRunnable);
 

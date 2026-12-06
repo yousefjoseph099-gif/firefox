@@ -10,15 +10,15 @@
 "use strict";
 
 const UNIT_L10N_IDS = [
-  "perftools-memory-unit-b",
-  "perftools-memory-unit-kib",
-  "perftools-memory-unit-mib",
-  "perftools-memory-unit-gib",
-  "perftools-memory-unit-tib",
-  "perftools-memory-unit-pib",
-  "perftools-memory-unit-eib",
-  "perftools-memory-unit-zib",
-  "perftools-memory-unit-yib",
+  "perftools-memory-unit-b2",
+  "perftools-memory-unit-kib2",
+  "perftools-memory-unit-mib2",
+  "perftools-memory-unit-gib2",
+  "perftools-memory-unit-tib2",
+  "perftools-memory-unit-pib2",
+  "perftools-memory-unit-eib2",
+  "perftools-memory-unit-zib2",
+  "perftools-memory-unit-yib2",
 ];
 
 const AppConstants = ChromeUtils.importESModule(
@@ -473,12 +473,13 @@ const featureDescriptions = [
     title: "Trace real-time audio callbacks.",
   },
   {
-    name: "No Timer Resolution Change",
-    value: "notimerresolutionchange",
+    name: "Windows System Tick Sampling",
+    value: "winsystemticksampling",
     title:
-      "Do not enhance the timer resolution for sampling intervals < 10ms, to " +
-      "avoid affecting timer-sensitive code. Warning: Sampling interval may " +
-      "increase in some processes.",
+      "Keep sampling on the system timer tick, without high-resolution " +
+      "timers or timer resolution changes, to minimize wakeups and avoid " +
+      "affecting timer-sensitive code. Warning: The sampling interval " +
+      "will be at least ~16ms.",
     disabledReason: "Windows only.",
   },
   {

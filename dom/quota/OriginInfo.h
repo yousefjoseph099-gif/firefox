@@ -7,6 +7,7 @@
 
 #include "Assertions.h"
 #include "ClientUsageArray.h"
+#include "mozilla/StaticString.h"
 #include "mozilla/ThreadSafeWeakPtr.h"
 #include "mozilla/dom/quota/QuotaManager.h"
 
@@ -30,15 +31,21 @@ class OriginInfo final : public SupportsThreadSafeWeakPtr<OriginInfo> {
 
   OriginInfo(GroupInfo* aGroupInfo, const nsACString& aOrigin,
              const nsACString& aStorageOrigin, bool aIsPrivate,
-             const ClientUsageArray& aClientUsages, uint64_t aUsage,
-             int64_t aAccessTime, int32_t aMaintenanceDate, bool aPersisted,
-             bool aDirectoryExists);
+             bool aIsEncrypted, const ClientUsageArray& aClientUsages,
+             int64_t aUsage, int64_t aAccessTime, int32_t aMaintenanceDate,
+             bool aPersisted, bool aDirectoryExists);
 
   GroupInfo* GetGroupInfo() const { return mGroupInfo; }
 
   const nsCString& Origin() const { return mOrigin; }
 
   int64_t LockedUsage() const;
+
+  int64_t LockedReservedUsage() const {
+    AssertCurrentThreadOwnsQuotaMutex();
+
+    return mReservedUsage;
+  }
 
   int64_t LockedAccessTime() const {
     AssertCurrentThreadOwnsQuotaMutex();
@@ -70,7 +77,22 @@ class OriginInfo final : public SupportsThreadSafeWeakPtr<OriginInfo> {
     return IsDirty();
   }
 
+  // See mDirtyOnDisk.
+  bool LockedDirtyOnDisk() const {
+    AssertCurrentThreadOwnsQuotaMutex();
+
+    return mDirtyOnDisk;
+  }
+
+  bool LockedHasWriteLease() const {
+    AssertCurrentThreadOwnsQuotaMutex();
+
+    return mWriteLeaseCount != 0;
+  }
+
   bool IsPrivate() const { return mIsPrivate; }
+
+  bool IsEncrypted() const { return mIsEncrypted; }
 
   bool IsExtensionOrigin() const { return mIsExtension; }
 
@@ -83,6 +105,24 @@ class OriginInfo final : public SupportsThreadSafeWeakPtr<OriginInfo> {
   void LockedSetClean() {
     AssertCurrentThreadOwnsQuotaMutex();
     mMetadataDirty = false;
+    mDirtyOnDisk = false;
+    mCacheRowStale = false;
+  }
+
+  bool LockedCacheRowStale() const {
+    AssertCurrentThreadOwnsQuotaMutex();
+
+    return mCacheRowStale;
+  }
+
+  void LockedClearCacheRowStale() {
+    AssertCurrentThreadOwnsQuotaMutex();
+    mCacheRowStale = false;
+  }
+
+  void LockedSetCacheRowStale() {
+    AssertCurrentThreadOwnsQuotaMutex();
+    mCacheRowStale = true;
   }
 
   OriginMetadata FlattenToOriginMetadata() const;
@@ -92,10 +132,6 @@ class OriginInfo final : public SupportsThreadSafeWeakPtr<OriginInfo> {
   FullOriginMetadata LockedFlattenToFullOriginMetadata() const;
 
   nsresult LockedBindToStatement(mozIStorageStatement* aStatement) const;
-
-  nsresult UpdateDirtyMetadata(mozIStorageConnection* aConnection,
-                               uint32_t aMetadataFlags,
-                               int64_t aLastAccessTime) const;
 
  private:
   // Private destructor, to discourage deletion outside of Release():
@@ -143,20 +179,32 @@ class OriginInfo final : public SupportsThreadSafeWeakPtr<OriginInfo> {
 
   void LockedDirectoryCreated();
 
-  void LockedTruncateUsages(Client::Type aClientType, uint64_t aDelta,
+  void LockedTruncateUsages(Client::Type aClientType, int64_t aDelta,
                             DirtyTrackingAutoLock& aProofOfLock);
 
-  Maybe<bool> LockedUpdateUsages(Client::Type aClientType, uint64_t aDelta,
+  Maybe<bool> LockedUpdateUsages(Client::Type aClientType, int64_t aDelta,
                                  DirtyTrackingAutoLock& aProofOfLock);
 
-  bool LockedUpdateUsagesForEviction(Client::Type aClientType, uint64_t aDelta,
+  bool LockedUpdateUsagesForEviction(Client::Type aClientType, int64_t aDelta,
                                      DirtyTrackingAutoLock& aProofOfLock);
+
+  // Reservations count against the group and global limits like usage does,
+  // but they are not part of the persisted metadata and do not dirty it.
+  // Same return value convention as LockedUpdateUsages.
+  Maybe<bool> LockedReserve(uint64_t aDelta);
+
+  bool LockedReserveForEviction(uint64_t aDelta);
+
+  void LockedUnreserve(int64_t aDelta);
+
+  // Applies a committed usage delta and adjusts the reservation atomically.
+  void LockedCommitReservation(Client::Type aClientType, int64_t aDelta,
+                               int64_t aReservationDelta,
+                               DirtyTrackingAutoLock& aProofOfLock);
 
   constexpr TimeStamp GetLastModifiedTime() const { return mLastModifiedTime; }
 
-#if defined(NIGHTLY_BUILD) || defined(DEBUG)
   bool CheckIfUsageIsConsistent(const nsACString& context) const;
-#endif  // defined(NIGHTLY_BUILD) || defined(DEBUG)
 
   nsTHashMap<nsStringHashKey, NotNull<CanonicalQuotaObject*>>
       mCanonicalQuotaObjects;
@@ -166,6 +214,7 @@ class OriginInfo final : public SupportsThreadSafeWeakPtr<OriginInfo> {
   int64_t mAccessTime;
   int32_t mMaintenanceDate;
   bool mIsPrivate;
+  bool mIsEncrypted;
   bool mAccessed;
   bool mPersisted;
   const bool mIsExtension;
@@ -188,10 +237,61 @@ class OriginInfo final : public SupportsThreadSafeWeakPtr<OriginInfo> {
 
   void MakeDirty(DirtyTrackingAutoLock& aProofOfLock);
 
+  // Records the quotamanager.usage_underflow event if aUsage is negative.
+  void LockedMaybeRecordUsageUnderflow(Client::Type aClientType, int64_t aUsage,
+                                       StaticString aCallSite);
+
+  // Sets the in-memory dirty flag and, if the origin directory exists, queues
+  // the origin for a metadata flush.
+  void LockedMarkDirty();
+
+  // LockedMarkDirty plus a note that the dirty flag was just recorded in the
+  // storage database (see QuotaManager::FlagOriginInfoAsDirtyOnDisk).
+  void LockedMarkDirtyOnDisk();
+
+  void LockedAcquireWriteLease();
+
+  void LockedReleaseWriteLease();
+
+  void LockedAdjustReservedUsage(int64_t aDelta);
+
+  // Group usage including reservations, across complementary persistence
+  // types, as used by the group limit check.
+  int64_t LockedGroupUsageWithReservations() const;
+
   ClientUsageArray mClientUsages;
-  uint64_t mUsage;
+  // Per client, how many times a negative usage was seen for this OriginInfo.
+  // Used to throttle usage_underflow telemetry events.
+  Array<uint32_t, Client::TYPE_MAX> mUsageUnderflowCount{};
+
+  // Signed for the same reason as QuotaManager::mTemporaryStorageUsage: though
+  // it shouldn't go negative, in case that happens (transient state or bug
+  // elsewhere) don't let the value underflow, which would result in a huge
+  // number, making all integers comparisons to become buggy. See bug 2066923
+  // and bug 1585978 for details.
+  int64_t mUsage;
+  // Nonnegative space reserved for uncommitted writes. Not persisted.
+  int64_t mReservedUsage = 0;
   TimeStamp mLastModifiedTime;
   bool mMetadataDirty = false;
+  // Whether this origin's row in the storage database is missing or does not
+  // match this OriginInfo. Set during origin initialization: true when
+  // InitQuotaForOrigin found no row for the origin, or a row that differs
+  // from the metadata obtained from disk. PopulateCacheAfterScan and
+  // UnloadQuota upsert every such row; the cache is marked complete only
+  // when no origin has a stale row left. Cleared whenever a full row is
+  // upserted from this OriginInfo. Independent of mDirtyOnDisk, which is
+  // about one bit of a row that already exists.
+  bool mCacheRowStale = true;
+  // Whether the Dirty bit is known to be set in this origin's row of the
+  // storage database, i.e. the origin has already been recorded on disk as
+  // dirty. Set once a write lease recorded the bit, or the row was created
+  // with it, so later leases can skip that IO. Says nothing about the other
+  // columns of the row. Conservatively false after initialization even if
+  // the row is dirty, so the first lease always records it. Cleared when the
+  // row is settled clean.
+  bool mDirtyOnDisk = false;
+  uint64_t mWriteLeaseCount = 0;
 };
 
 class OriginInfoAccessTimeComparator {

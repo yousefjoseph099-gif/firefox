@@ -5,9 +5,9 @@
 #ifndef mozilla_psm_PKCS11ModuleChild_h
 #define mozilla_psm_PKCS11ModuleChild_h
 
-#if !defined(NIGHTLY_BUILD) || defined(MOZ_NO_SMART_CARDS)
-#  error This file should only be used under NIGHTLY_BUILD and when MOZ_NO_SMART_CARDS is not defined.
-#endif  // !NIGHTLY_BUILD || MOZ_NO_SMART_CARDS
+#if defined(MOZ_NO_SMART_CARDS)
+#  error This file should only be used when MOZ_NO_SMART_CARDS is not defined.
+#endif  // MOZ_NO_SMART_CARDS
 
 #include "mozilla/psm/PPKCS11ModuleChild.h"
 #include "nsIObserver.h"
@@ -50,6 +50,13 @@ class PKCS11ModuleChild final : public PPKCS11ModuleChild {
                                          ResetTokenResolver&& aResolver);
 
   ipc::IPCResult RecvCancelProtectedAuth(uint64_t uuid);
+
+  ipc::IPCResult RecvFindObjects(SearchingFor aSearchingFor,
+                                 FindObjectsResolver&& aResolver);
+
+  ipc::IPCResult RecvSign(nsTArray<uint8_t> aCertificate,
+                          nsTArray<uint8_t> aData, nsTArray<uint8_t> aParams,
+                          SignResolver&& aResolver);
 
   // Called by RemotePKCS11PasswordPrompt to prompt for a password in the
   // parent and then return it to NSS.

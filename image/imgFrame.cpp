@@ -348,8 +348,7 @@ nsresult imgFrame::InitWithDrawable(gfxDrawable* aDrawable,
 #endif
 
     if (gfxPlatform::GetPlatform()->SupportsAzureContentForType(aBackend)) {
-      target = gfxPlatform::GetPlatform()->CreateDrawTargetForBackend(
-          aBackend, mImageSize, mFormat);
+      target = gfx::Factory::CreateDrawTarget(aBackend, mImageSize, mFormat);
     } else {
       target = gfxPlatform::GetPlatform()->CreateOffscreenContentDrawTarget(
           mImageSize, mFormat);
@@ -529,9 +528,10 @@ nsresult imgFrame::ImageUpdatedInternal(const nsIntRect& aUpdateRect) {
   return NS_OK;
 }
 
-void imgFrame::Finish(Opacity aFrameOpacity /* = Opacity::SOME_TRANSPARENCY */,
-                      bool aFinalize /* = true */,
-                      bool aOrientationSwapsWidthAndHeight /* = false */) {
+void imgFrame::Finish(
+    Opacity /*aFrameOpacity*/ /* = Opacity::SOME_TRANSPARENCY */,
+    bool aFinalize /* = true */,
+    bool aOrientationSwapsWidthAndHeight /* = false */) {
   MonitorAutoLock lock(mMonitor);
 
   IntRect frameRect(GetRect());

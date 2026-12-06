@@ -2,20 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-@file:Suppress("TooManyFunctions")
-
 package org.mozilla.fenix.ui.robots
 
 import android.util.Log
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeTimeoutException
-import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertAny
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
@@ -32,21 +30,22 @@ import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.espresso.Espresso.closeSoftKeyboard
-import androidx.test.espresso.Espresso.onView
-import androidx.test.espresso.action.ViewActions.pressImeActionButton
 import androidx.test.espresso.intent.Intents
 import androidx.test.espresso.intent.matcher.IntentMatchers
-import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.By.textContains
 import androidx.test.uiautomator.UiSelector
 import androidx.test.uiautomator.Until
 import mozilla.components.browser.toolbar.R as toolbarR
+import mozilla.components.compose.browser.awesomebar.AwesomeBarTestTags
+import mozilla.components.compose.browser.awesomebar.AwesomeBarTestTags.CURRENT_URL_IN_SITE_DETAILS
+import mozilla.components.compose.browser.awesomebar.AwesomeBarTestTags.EDIT_CURRENT_SITE_URL_BUTTON
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.ADDRESSBAR_EDIT_MODE
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.ADDRESSBAR_EDIT_MODE_HORIZONTAL_DIVIDER
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.ADDRESSBAR_SEARCH_BOX
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.SEARCH_SELECTOR
 import mozilla.components.feature.qr.R as qrR
+import mozilla.components.support.ktx.util.URLStringUtils
 import org.junit.Assert.assertTrue
 import org.mozilla.fenix.R
 import org.mozilla.fenix.bookmarks.BookmarksTestTag.BOOKMARK_PLACEHOLDER
@@ -57,13 +56,12 @@ import org.mozilla.fenix.helpers.Constants.RETRY_COUNT
 import org.mozilla.fenix.helpers.Constants.SPEECH_RECOGNITION
 import org.mozilla.fenix.helpers.Constants.TAG
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
+import org.mozilla.fenix.helpers.FeatureSettingsHelper.Companion.settings
 import org.mozilla.fenix.helpers.MatcherHelper.itemContainingText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithDescription
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResId
-import org.mozilla.fenix.helpers.SessionLoadedIdlingResource
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTimeShort
-import org.mozilla.fenix.helpers.TestHelper.appContext
 import org.mozilla.fenix.helpers.TestHelper.appName
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.packageName
@@ -84,7 +82,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         }
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyScanButton(isDisplayed: Boolean) {
         if (isDisplayed) {
             Log.i(TAG, "verifyScanButton: Waiting for $waitingTime until the scan QR button is exists")
@@ -151,7 +148,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "closeVoiceSearchDialog: Clicked device back button")
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyTheSuggestionsHeader(headerText: String) {
         Log.i(TAG, "verifyTheFirefoxSuggestHeader: Trying to verify the Firefox Suggest header is displayed.")
         this@SearchRobot.composeTestRule.waitUntilExactlyOneExists(hasText(headerText), waitingTime)
@@ -163,7 +159,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
      * Verifies that the sponsored suggestions are displayed. For regular search suggestions, use
      * [verifySearchSuggestionsAreDisplayed].
      */
-    @OptIn(ExperimentalTestApi::class)
     fun verifySponsoredSuggestionsResults(
         vararg searchSuggestions: String,
         searchTerm: String,
@@ -226,7 +221,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
      * Verifies that the regular search suggestions are displayed. For sponsored suggestions, use
      * [verifySponsoredSuggestionsResults].
      */
-    @OptIn(ExperimentalTestApi::class)
     fun verifySearchSuggestionsAreDisplayed(vararg searchSuggestions: String) {
         composeTestRule.waitForIdle()
         for (searchSuggestion in searchSuggestions) {
@@ -238,17 +232,16 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
                 "verifySearchSuggestionsAreDisplayed: Waiting for $waitingTime ms until $searchSuggestion search suggestion exists.",
             )
             composeTestRule.waitUntilAtLeastOneExists(
-                hasTestTag("mozac.awesomebar.suggestion") and hasText(searchSuggestion, substring = true),
+                hasTestTag(AwesomeBarTestTags.SUGGESTION) and hasText(searchSuggestion, substring = true),
                 waitingTime,
             )
             composeTestRule
-                .onAllNodesWithTag("mozac.awesomebar.suggestion")
+                .onAllNodesWithTag(AwesomeBarTestTags.SUGGESTION)
                 .assertAny(hasText(searchSuggestion, substring = true))
             Log.i(TAG, "verifySearchSuggestionsAreDisplayed: Verified $searchSuggestion search suggestion exists.")
         }
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyBookmarkSearchSuggestionsAreDisplayed(vararg searchSuggestions: String) {
         composeTestRule.waitForIdle()
         for (searchSuggestion in searchSuggestions) {
@@ -281,7 +274,7 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
                 "verifySuggestionsAreNotDisplayed: Trying to verify that there are no $searchSuggestion related search suggestions",
             )
             this@SearchRobot.composeTestRule
-                .onAllNodesWithTag("mozac.awesomebar.suggestions")
+                .onAllNodesWithTag(AwesomeBarTestTags.SUGGESTIONS)
                 .assertAny(hasText(searchSuggestion).not())
             Log.i(
                 TAG,
@@ -307,7 +300,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         }
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifySearchSuggestionsCount(numberOfSuggestions: Int, searchTerm: String) {
         for (i in 1..RETRY_COUNT) {
             Log.i(TAG, "verifySearchSuggestionsCount: Started try #$i")
@@ -317,7 +309,7 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
                     "verifySearchSuggestionsCount: Compose test rule is waiting for $waitingTime ms until the note count equals to: $numberOfSuggestions",
                 )
                 this@SearchRobot.composeTestRule.waitUntilNodeCount(
-                    hasTestTag("mozac.awesomebar.suggestion"),
+                    hasTestTag(AwesomeBarTestTags.SUGGESTION),
                     numberOfSuggestions,
                     waitingTime,
                 )
@@ -330,7 +322,7 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
                     "verifySearchSuggestionsCount: Trying to verify that the count of the search suggestions equals: $numberOfSuggestions",
                 )
                 this@SearchRobot.composeTestRule
-                    .onAllNodesWithTag("mozac.awesomebar.suggestion")
+                    .onAllNodesWithTag(AwesomeBarTestTags.SUGGESTION)
                     .assertCountEquals(numberOfSuggestions)
                 Log.i(
                     TAG,
@@ -431,7 +423,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "verifySearchSelectorButton: Verified that the search selector button is displayed")
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun clickSearchSelectorButton() {
         Log.i(TAG, "clickSearchSelectorButton: Waiting for $waitingTime until the search selector button exists")
         composeTestRule.waitUntilAtLeastOneExists(hasTestTag(SEARCH_SELECTOR), waitingTime)
@@ -467,7 +458,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "verifyBookmarkSearchBarPlaceholder: Verification successful")
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifySearchShortcutList(vararg searchEngineNames: String, isSearchEngineDisplayed: Boolean) {
         for (searchEngineName in searchEngineNames) {
             if (isSearchEngineDisplayed) {
@@ -497,7 +487,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         }
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun selectTemporarySearchMethod(searchEngineName: String) {
         Log.i(TAG, "verifySearchShortcutList: Waiting for $waitingTime until search shortcut: $searchEngineName exists")
         composeTestRule.waitUntilAtLeastOneExists(hasContentDescription(searchEngineName), waitingTime)
@@ -552,7 +541,11 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         )
         assertTrue(
             "$TAG: Neither the device camera was opened nor the camera app error message was displayed",
-            mDevice.findObject(UiSelector().resourceId("$packageName:id/view_finder")).waitForExists(waitingTime) ||
+            // The Lens camera shows its title whether or not a camera is available.
+            mDevice
+                .findObject(UiSelector().text(getStringResource(R.string.lens_camera_title_qr)))
+                .waitForExists(waitingTime) ||
+                mDevice.findObject(UiSelector().resourceId("$packageName:id/view_finder")).exists() ||
                 // In case there is no camera available, an error will be shown.
                 mDevice.findObject(UiSelector().resourceId("$packageName:id/camera_error")).exists(),
         )
@@ -597,7 +590,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "typeBookmarkSearch: Compose is now idle")
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun clickClearButton() {
         Log.i(TAG, "openSearch: Waiting for $waitingTime until the clear toolbar button exists")
         composeTestRule.waitUntilAtLeastOneExists(
@@ -619,7 +611,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "tapOutsideToDismissSearchBar: Clicked outside the search bar")
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun longClickToolbar() {
         Log.i(TAG, "longClickToolbar: Trying to perform \"Close soft keyboard\" action")
         closeSoftKeyboard()
@@ -631,6 +622,14 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "longClickToolbar: Performed long click on the toolbar")
     }
 
+    fun clickEditUrlButton() {
+        Log.i(TAG, "clickEditURLButton: Trying to tap the \"Edit URL\" button in the awesomebar")
+        composeTestRule.waitForIdle()
+        mDevice.waitForIdle()
+        composeTestRule.onNodeWithTag(EDIT_CURRENT_SITE_URL_BUTTON).performTouchInput { click() }
+        Log.i(TAG, "clickEditURLButton: tapped the \"Edit URL\" button in the awesomebar")
+    }
+
     fun clickPasteText() {
         for (i in 1..RETRY_COUNT) {
             Log.i(TAG, "clickPasteText: Started try #$i")
@@ -639,7 +638,7 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
                 mDevice.findObject(UiSelector().textContains("Paste")).waitForExists(waitingTime)
                 Log.i(TAG, "clickPasteText: Waited for $waitingTime ms for the \"Paste\" option to exist")
                 Log.i(TAG, "clickPasteText: Trying to click the \"Paste\" button")
-                mDevice.findObject(By.textContains("Paste")).click()
+                mDevice.findObject(textContains("Paste")).click()
                 Log.i(TAG, "clickPasteText: Clicked the \"Paste\" button")
 
                 break
@@ -676,15 +675,36 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
         )
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyTypedToolbarText(expectedText: String, exists: Boolean) {
-        Log.i(TAG, "verifyTypedToolbarText: Waiting for $waitingTime until the edit mode toolbar search box exists")
-        composeTestRule.waitUntilAtLeastOneExists(hasTestTag(ADDRESSBAR_SEARCH_BOX), waitingTime)
-        Log.i(TAG, "verifyTypedToolbarText: Waited for $waitingTime until the edit mode toolbar search box exists")
+        Log.i(TAG, "verifyTypedToolbarText: Waiting for $waitingTime until the edited URL exists")
+        composeTestRule.waitUntilAtLeastOneExists(
+            hasTestTag(ADDRESSBAR_SEARCH_BOX) or hasText(CURRENT_URL_IN_SITE_DETAILS),
+            waitingTime,
+        )
+        Log.i(TAG, "verifyTypedToolbarText: Waited for $waitingTime until the edited URL exists")
         Log.i(TAG, "verifyTypedToolbarText: Verifying that text '$expectedText' exists?: $exists")
-        val normalizedExpectedText = normalizeWhitespace(expectedText)
+        val normalizedExpectedText =
+            normalizeWhitespace(expectedText).let {
+                when (settings.showAddressBarInFocusMode) {
+                    true -> URLStringUtils.toDisplayUrl(it).toString()
+                    else -> it
+                }
+            }
         val actualText =
-            composeTestRule.onNodeWithTag(ADDRESSBAR_SEARCH_BOX).fetchSemanticsNode().config.toNormalizedToolbarText()
+            when (settings.showAddressBarInFocusMode) {
+                true ->
+                    composeTestRule
+                        .onNodeWithTag(CURRENT_URL_IN_SITE_DETAILS, true)
+                        .fetchSemanticsNode()
+                        .config
+                        .toNormalizedToolbarText()
+                false ->
+                    composeTestRule
+                        .onNodeWithTag(ADDRESSBAR_SEARCH_BOX)
+                        .fetchSemanticsNode()
+                        .config
+                        .toNormalizedToolbarText()
+            }
 
         assertTrue(
             "Expected toolbar text '$normalizedExpectedText' to ${if (exists) "exist" else "not exist"} in '$actualText'",
@@ -764,8 +784,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
     }
 
     class Transition(private val composeTestRule: ComposeTestRule) {
-        private lateinit var sessionLoadedIdlingResource: SessionLoadedIdlingResource
-
         fun dismissSearchBar(interact: HomeScreenRobot.() -> Unit): HomeScreenRobot.Transition {
             Log.i(TAG, "dismissSearchBar: Trying to click device back button")
             mDevice.pressBack()
@@ -812,7 +830,6 @@ class SearchRobot(private val composeTestRule: ComposeTestRule) {
             return BrowserRobot.Transition(composeTestRule)
         }
 
-        @OptIn(ExperimentalTestApi::class)
         fun clickSearchEngineSettings(
             interact: SettingsSubMenuSearchRobot.() -> Unit
         ): SettingsSubMenuSearchRobot.Transition {
@@ -871,34 +888,6 @@ fun searchScreen(composeTestRule: ComposeTestRule, interact: SearchRobot.() -> U
     return SearchRobot.Transition(composeTestRule)
 }
 
-private fun browserToolbarEditView() = mDevice.findObject(UiSelector().resourceId(ADDRESSBAR_SEARCH_BOX))
-
-private fun pressImeActionOnToolbarEditView() {
-    val context = appContext
-    val resId =
-        context.resources.getIdentifier(
-            "mozac_browser_toolbar_edit_url_view",
-            "id",
-            packageName,
-        )
-
-    Log.i(TAG, "pressImeActionOnToolbarEditView: Trying to perform pressImeActionButton via Espresso")
-    onView(withId(resId)).perform(pressImeActionButton())
-    Log.i(TAG, "pressImeActionOnToolbarEditView: Performed pressImeActionButton via Espresso")
-}
-
 private fun dismissPermissionButton() = mDevice.findObject(UiSelector().text("Dismiss"))
 
 private fun goToPermissionsSettingsButton() = mDevice.findObject(UiSelector().text("Go to settings"))
-
-private fun scanButton() = itemWithDescription("Scan")
-
-private fun clearButton() =
-    mDevice.findObject(UiSelector().resourceId("$packageName:id/mozac_browser_toolbar_clear_view"))
-
-private fun searchWrapper() = mDevice.findObject(UiSelector().resourceId("$packageName:id/search_wrapper"))
-
-private fun searchShortcutList() =
-    mDevice.findObject(UiSelector().resourceId("$packageName:id/mozac_browser_menu_recyclerView"))
-
-private fun voiceSearchButton() = mDevice.findObject(UiSelector().description("Voice search"))

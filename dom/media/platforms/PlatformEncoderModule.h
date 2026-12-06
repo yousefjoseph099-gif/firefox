@@ -15,7 +15,6 @@
 #  include "mozilla/MozPromise.h"
 #  include "mozilla/RefPtr.h"
 #  include "mozilla/TaskQueue.h"
-#  include "mozilla/dom/ImageBitmapBinding.h"
 #  include "nsISupportsImpl.h"
 
 namespace mozilla {
@@ -45,6 +44,26 @@ class PlatformEncoderModule {
   virtual media::EncodeSupportSet Supports(
       const EncoderConfig& aConfig) const = 0;
   virtual media::EncodeSupportSet SupportsCodec(CodecType aCodecType) const = 0;
+
+  // The largest frame size, in pixels, this module's encoders for aCodecType
+  // accept. Nothing() when the limit is unknown.
+  virtual Maybe<uint32_t> MaxPixelsPerFrame(CodecType aCodecType) const {
+    return Nothing();
+  }
+
+  using SupportsEncoderPromise =
+      MozPromise<media::EncodeSupportSet, nsresult, /* IsExclusive = */ true>;
+
+  // Asynchronous variant of Supports(). The default resolves with the
+  // synchronous result; modules that proxy to a remote process override this
+  // to first wait until that process has reported its codec support, so the
+  // answer reflects accurate hardware capabilities. Must be called off the
+  // main thread.
+  virtual RefPtr<SupportsEncoderPromise> SupportsAsync(
+      const EncoderConfig& aConfig) const {
+    return SupportsEncoderPromise::CreateAndResolve(Supports(aConfig),
+                                                    __func__);
+  }
 
   // Returns a readable name for this Platform Encoder Module
   virtual const char* GetName() const = 0;

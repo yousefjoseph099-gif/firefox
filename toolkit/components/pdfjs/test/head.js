@@ -1,23 +1,30 @@
 // A page render can be cancelled, for example by the scale change the sidebar
 // triggers when it opens, and then no "textlayerrendered" is dispatched for it.
 // So check the state of the DOM instead of pairing up the render events.
-function waitForPdfJS(browser, url = null) {
-  const loadPromise = BrowserTestUtils.waitForContentEvent(
+// "annotationlayerrendered" can also be dispatched before its layer exists.
+function waitForPdfJSLayerRendered(browser, eventName) {
+  return BrowserTestUtils.waitForContentEvent(
     browser,
-    "textlayerrendered",
+    eventName,
     false,
     event => {
       const doc = event.target.ownerDocument || event.target;
       const pages = doc.querySelectorAll(".page[data-loaded='true']");
+      const selector =
+        event.type === "textlayerrendered"
+          ? ".textLayer:not([hidden]) .endOfContent"
+          : ".annotationLayer:not([hidden])";
       return (
         !!pages.length &&
-        Array.from(pages).every(page =>
-          page.querySelector(".textLayer:not([hidden]) .endOfContent")
-        )
+        Array.from(pages).every(page => page.querySelector(selector))
       );
     },
     true
   );
+}
+
+function waitForPdfJS(browser, url = null) {
+  const loadPromise = waitForPdfJSLayerRendered(browser, "textlayerrendered");
   if (url) {
     BrowserTestUtils.startLoadingURIString(browser, url);
   }
@@ -37,50 +44,37 @@ async function waitForPdfJSClose(browser, closeTab = false) {
   }
 }
 
-async function waitForPdfJSAnnotationLayer(browser, url) {
-  let loadPromise = BrowserTestUtils.waitForContentEvent(
-    browser,
-    "annotationlayerrendered",
-    false,
-    null,
-    true
-  );
-  let pagePromise = waitForPdfJS(browser, url);
-  return Promise.all([pagePromise, loadPromise]);
+function waitForPdfJSAnnotationLayer(browser, url) {
+  return Promise.all([
+    waitForPdfJSLayerRendered(browser, "annotationlayerrendered"),
+    waitForPdfJS(browser, url),
+  ]);
 }
 
 async function waitForPdfJSAllLayers(browser, url, layers) {
-  let loadPromise = BrowserTestUtils.waitForContentEvent(
-    browser,
-    "textlayerrendered",
-    false,
-    null,
-    true
-  );
-  let annotationPromise = BrowserTestUtils.waitForContentEvent(
-    browser,
-    "annotationlayerrendered",
-    false,
-    null,
-    true
-  );
-  let annotationEditorPromise = BrowserTestUtils.waitForContentEvent(
+  const annotationEditorPromise = BrowserTestUtils.waitForContentEvent(
     browser,
     "annotationeditorlayerrendered",
     false,
     null,
     true
   );
-  let pagePromise = waitForPdfJS(browser, url);
-
   await Promise.all([
-    pagePromise,
-    loadPromise,
-    annotationPromise,
     annotationEditorPromise,
+    waitForPdfJSAnnotationLayer(browser, url),
   ]);
 
-  await SpecialPowers.spawn(browser, [layers], async function (layers) {
+  await waitForPdfJSLayers(browser, layers);
+}
+
+/**
+ * Wait for each page's expected PDF layers.
+ *
+ * @param {MozBrowser|BrowsingContext} target Target containing the viewer.
+ * @param {Array<Array<string>>} layers Expected layer classes by page.
+ */
+async function waitForPdfJSLayers(target, layers) {
+  await SpecialPowers.spawn(target, [layers], async function (layers) {
     const { ContentTaskUtils } = ChromeUtils.importESModule(
       "resource://testing-common/ContentTaskUtils.sys.mjs"
     );
@@ -231,7 +225,7 @@ async function enableEditor(browser, name, expectedPageRendered) {
  *
  * @param {object} browser
  * @param {string} text
- * @returns {object} the bbox of the span containing the text.
+ * @returns {object} the bbox of the text.
  */
 async function getSpanBox(browser, text, pageNumber = 1) {
   return SpecialPowers.spawn(
@@ -251,19 +245,28 @@ async function getSpanBox(browser, text, pageNumber = 1) {
         "The text layer must be displayed"
       );
 
-      let targetSpan = null;
-      for (const span of document.querySelectorAll(
-        `.page[data-page-number='${number}'] .textLayer span`
-      )) {
-        if (span.innerText.includes(text)) {
-          targetSpan = span;
+      // A span can extend beyond its glyphs (e.g. a trailing space fitted to
+      // the PDF glyph positions), so measure the text itself.
+      const walker = document.createTreeWalker(
+        document.querySelector(
+          `.page[data-page-number='${number}'] .textLayer`
+        ),
+        content.NodeFilter.SHOW_TEXT
+      );
+      let range = null;
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const start = node.data.indexOf(text);
+        if (start !== -1) {
+          range = document.createRange();
+          range.setStart(node, start);
+          range.setEnd(node, start + text.length);
           break;
         }
       }
 
-      Assert.ok(!!targetSpan, `document must have a span containing '${text}'`);
+      Assert.ok(!!range, `document must have a span containing '${text}'`);
 
-      const { x, y, width, height } = targetSpan.getBoundingClientRect();
+      const { x, y, width, height } = range.getBoundingClientRect();
       return { x, y, width, height };
     }
   );
@@ -296,21 +299,11 @@ async function countElements(browser, selector) {
  */
 async function clickAt(browser, x, y, n = 1) {
   info(`Click at: (${x}, ${y}), ${n} times`);
+  // Keep mousedown and mouseup in one content query.
   await BrowserTestUtils.synthesizeMouseAtPoint(
     x,
     y,
     {
-      type: "mousedown",
-      button: 0,
-      clickCount: n,
-    },
-    browser
-  );
-  await BrowserTestUtils.synthesizeMouseAtPoint(
-    x,
-    y,
-    {
-      type: "mouseup",
       button: 0,
       clickCount: n,
     },
@@ -327,20 +320,17 @@ async function clickAt(browser, x, y, n = 1) {
  */
 async function clickOn(browser, selector) {
   await waitForSelector(browser, selector);
-  const [x, y] = await SpecialPowers.spawn(
-    browser,
-    [selector],
-    async selector => {
-      const element = content.document.querySelector(selector);
-      Assert.ok(
-        !!element,
-        `Element "${selector}" must be available in order to be clicked`
-      );
-      const { x, y, width, height } = element.getBoundingClientRect();
-      return [x + width / 2, y + height / 2];
-    }
-  );
-  await clickAt(browser, x, y);
+  info(`Click on: ${selector}`);
+  await SpecialPowers.spawn(browser, [selector], sel => {
+    content.document.querySelector(sel).scrollIntoView({
+      behavior: "instant",
+      block: "nearest",
+      inline: "nearest",
+    });
+  });
+  // Resolve the target and dispatch its click in the same content query.
+  await BrowserTestUtils.synthesizeMouseAtCenter(selector, {}, browser);
+  await TestUtils.waitForTick();
 }
 
 function focusEditorLayer(browser) {
@@ -575,4 +565,164 @@ function waitForTimeout(browser, n) {
     content.setTimeout(resolve, n);
     return promise;
   });
+}
+
+/**
+ * A window which hasn't received its dimensions from the parent process yet has
+ * a zero-sized viewport, and one whose painting is still suppressed has an empty
+ * display list. In both cases hit-testing a synthesized mouse event finds no
+ * frame at all, so the event is dispatched to the document itself and the
+ * context menu code bails out before opening the menu (bug 1478596). Hit-testing
+ * starts at the top-level document, hence the walk through the ancestors.
+ *
+ * @param {object} target a browser element or a browsing context.
+ */
+async function waitForHitTestableContent(target) {
+  const contexts = [];
+  for (let context = target.browsingContext ?? target; context; ) {
+    contexts.unshift(context);
+    context = context.parent;
+  }
+  for (const context of contexts) {
+    await SpecialPowers.spawn(context, [], async function () {
+      const { ContentTaskUtils } = ChromeUtils.importESModule(
+        "resource://testing-common/ContentTaskUtils.sys.mjs"
+      );
+      await ContentTaskUtils.waitForCondition(
+        () =>
+          !content.windowUtils.paintingSuppressed &&
+          content.innerWidth &&
+          content.innerHeight,
+        "The window must be hit-testable"
+      );
+    });
+  }
+}
+
+/**
+ * Open the content context menu at the given point.
+ *
+ * This is a modified version from browser_contextmenuFillLogins.js.
+ *
+ * @param {object} browser a browser element or a browsing context.
+ * @param {number} x
+ * @param {number} y
+ * @returns {Promise<HTMLElement>} the context menu.
+ */
+async function openContextMenuAt(browser, x, y) {
+  const contextMenu = document.getElementById("contentAreaContextMenu");
+
+  await waitForHitTestableContent(browser);
+
+  const contextMenuShownPromise = BrowserTestUtils.waitForEvent(
+    contextMenu,
+    "popupshown"
+  );
+
+  info(`Opening context menu at coordinates: ${x}, ${y}`);
+  await BrowserTestUtils.synthesizeMouseAtPoint(
+    x,
+    y,
+    {
+      type: "contextmenu",
+      button: 2,
+    },
+    browser
+  );
+
+  await contextMenuShownPromise;
+  return contextMenu;
+}
+
+/**
+ * Open a context menu at the center of the given box and collect the given
+ * menu entries.
+ *
+ * @param {object} browser a browser element or a browsing context.
+ * @param {object} box
+ * @param {Array<string>} ids the entries to collect.
+ * @param {boolean} waitForStatesChanged wait for the pdf.js editing states.
+ * @returns {Promise<Map<string,HTMLElement>>} the collected menu entries.
+ */
+async function openContextMenuAndGetItems(
+  browser,
+  box,
+  ids,
+  waitForStatesChanged = false
+) {
+  info(`Opening context menu at the center of box: ${JSON.stringify(box)}`);
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  const statesChangedPromise = waitForStatesChanged
+    ? BrowserTestUtils.waitForContentEvent(
+        browser,
+        "editingstateschanged",
+        false,
+        null,
+        true
+      )
+    : null;
+
+  const { x, y, width, height } = box;
+  await openContextMenuAt(browser, x + width / 2, y + height / 2);
+  await statesChangedPromise;
+
+  return new Map(ids.map(id => [id, document.getElementById(id) || null]));
+}
+
+/**
+ * Hide the context menu.
+ */
+async function hideContextMenu() {
+  info("Hiding context menu");
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  const contextMenu = document.getElementById("contentAreaContextMenu");
+  const popupHiddenPromise = BrowserTestUtils.waitForEvent(
+    contextMenu,
+    "popuphidden"
+  );
+  contextMenu.hidePopup();
+  await popupHiddenPromise;
+}
+
+/**
+ * Asserts that the enabled pdfjs menuitems are the expected ones.
+ *
+ * @param {Map<string,HTMLElement>} menuitems
+ * @param {Array<string>} expected
+ */
+function assertMenuitems(menuitems, expected) {
+  Assert.deepEqual(
+    [...menuitems.values()]
+      .filter(
+        elmt =>
+          !elmt.id.includes("-sep-") &&
+          !elmt.hidden &&
+          [null, "false"].includes(elmt.getAttribute("disabled"))
+      )
+      .map(elmt => elmt.id),
+    expected
+  );
+}
+
+/**
+ * Activate a context menu entry and wait for the editing action it triggers.
+ *
+ * @param {object} browser a browser element or a browsing context.
+ * @param {Map<string,HTMLElement>} items
+ * @param {string} entry
+ */
+async function clickOnItem(browser, items, entry) {
+  info(`Clicking on menu item ${entry}`);
+  const editingPromise = BrowserTestUtils.waitForContentEvent(
+    browser,
+    "editingaction",
+    false,
+    null,
+    true
+  );
+  const contextMenu = document.getElementById("contentAreaContextMenu");
+  contextMenu.activateItem(items.get(entry));
+  await editingPromise;
 }

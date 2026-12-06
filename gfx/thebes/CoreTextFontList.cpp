@@ -526,9 +526,8 @@ void CTFontEntry::InitSkrifaFontFace() {
   }
 
   // Instantiate a Skrifa font, if the file is a single font face.
-  const uint8_t* data = static_cast<const uint8_t*>(file.Data());
-  const size_t size = file.Size();
-  if (auto* skf = skrifa_font_new(data, size)) {
+  const Span<const uint8_t> span = file.AsSpan();
+  if (auto* skf = skrifa_font_new(span.data(), span.size())) {
     SetSkrifaFont(skf, std::move(file));
     return;
   }
@@ -536,7 +535,8 @@ void CTFontEntry::InitSkrifaFontFace() {
   // Try to find a face that matches this entry's name, treating data as a
   // collection.
   uint32_t index = 0;
-  while (SkrifaFontRef* skf = skrifa_font_new_from_index(data, size, index++)) {
+  while (SkrifaFontRef* skf =
+             skrifa_font_new_from_index(span.data(), span.size(), index++)) {
     // Loop as long as we can create fonts for successive indexes until finding
     // the right face.
     nsAutoCString psname;
@@ -618,6 +618,13 @@ class FontTableRec {
 }
 
 hb_blob_t* CTFontEntry::GetFontTableInternal(uint32_t aTag) {
+  if (mAvar2Polyfilled && (aTag == TRUETYPE_TAG('a', 'v', 'a', 'r') ||
+                           aTag == TRUETYPE_TAG('f', 'v', 'a', 'r'))) {
+    MOZ_ASSERT(mUserFontData && mUserFontData->mFontData);
+    // Use the original tables for HarfBuzz and axis enumeration.
+    return gfxFontUtils::GetTableFromFontData(mUserFontData->mFontData->Data(),
+                                              aTag);
+  }
   mLock.ReadLock();
   AutoCFTypeRef<CGFontRef> fontRef(CreateOrCopyFontRef());
   mLock.ReadUnlock();
@@ -1578,12 +1585,27 @@ already_AddRefed<gfxFontEntry> CoreTextFontList::MakePlatformFont(
   CrashReporter::AutoRecordAnnotation autoFontName(
       CrashReporter::Annotation::FontName, aFontName);
 
+  // If Core Text does not apply avar v2, create the CGFont from the polyfill
+  // font. The entry provides the original avar and fvar tables to other code.
+  // See GetFontTableInternal.
+  RefPtr<FontData> fontData = aFontData;
+  bool avar2Polyfilled = false;
+  if (!gfxPlatform::HasNativeAvar2Support() &&
+      gfxFontUtils::FontHasAvar2(aFontData->Data())) {
+    if (RefPtr<FontData> transformed = gfxFontUtils::BuildAvar2PolyfillFont(
+            aFontData->Data(), aFontData->Length())) {
+      fontData = std::move(transformed);
+      avar2Polyfilled = true;
+    }
+  }
+
   // Increment the refcount of the FontData, and create a DataProvider that
   // wraps the data buffer. The provider will Release the FontData reference
   // when it is no longer needed.
-  aFontData->AddRef();
+  FontData* data = fontData.get();
+  data->AddRef();
   AutoCFTypeRef<CGDataProviderRef> provider(::CGDataProviderCreateWithData(
-      aFontData, aFontData->Data(), aFontData->Length(), ReleaseFontData));
+      data, data->Data(), data->Length(), ReleaseFontData));
 
   AutoCFTypeRef<CGFontRef> fontRef(::CGFontCreateWithDataProvider(provider));
   if (!fontRef) {
@@ -1593,6 +1615,7 @@ already_AddRefed<gfxFontEntry> CoreTextFontList::MakePlatformFont(
   RefPtr newFontEntry =
       MakeRefPtr<CTFontEntry>(uniqueName, fontRef, aWeightForEntry,
                               aWidthForEntry, aStyleForEntry, true, false);
+  newFontEntry->mAvar2Polyfilled = avar2Polyfilled;
 
   return newFontEntry.forget();
 }

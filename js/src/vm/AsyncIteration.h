@@ -47,18 +47,18 @@
 // ```
 //   (operand here)                  # VALUE
 //   GetAliasedVar ".generator"      # VALUE .generator
-//   Await 0                         # RVAL GENERATOR RESUMEKIND
+//   Await 0                         # RVAL RESUMEKIND
 //
-//   AfterYield                      # RVAL GENERATOR RESUMEKIND
-//   CheckResumeKind                 # RVAL
+//   AfterYield                      # RVAL RESUMEKIND
+//   [resume-kind check]             # RVAL
 // ```
 //
 // Async generators don't use JSOp::AsyncAwait, and that part is handled
 // in AsyncGeneratorResume, and AsyncGeneratorAwait called there.
 //
-// Both JSOp::Await and JSOp::Yield behave in the exactly same way,
-// and AsyncGeneratorResume checks the last opcode and branches for
-// await/yield/return cases.
+// JSOp::Await, JSOp::Yield and JSOp::AwaitThenYield suspend the generator in
+// the exact same way, and AsyncGeneratorResume checks the last opcode and
+// branches for await/yield/return cases.
 //
 //
 // # Reaction jobs and resume after await
@@ -73,24 +73,18 @@
 // # Yield
 //
 // `yield` is implemented with the following bytecode sequence:
-// (Ignoring CanSkipAwait for simplicity)
 //
 // ```
 //   (operand here)                  # VALUE
 //   GetAliasedVar ".generator"      # VALUE .generator
-//   Await 1                         # RVAL GENERATOR RESUMEKIND
-//   AfterYield                      # RVAL GENERATOR RESUMEKIND
-//   CheckResumeKind                 # RVAL
+//   AwaitThenYield 1                # RVAL RESUMEKIND
 //
-//   GetAliasedVar ".generator"      # RVAL .generator
-//   Yield 2                         # RVAL2 GENERATOR RESUMEKIND
-//
-//   AfterYield                      # RVAL2 GENERATOR RESUMEKIND
-//   CheckResumeKind                 # RVAL2
+//   AfterYield                      # RVAL RESUMEKIND
+//   [resume-kind check]             # RVAL
 // ```
 //
-// The 1st part (JSOp::Await + JSOp::CheckResumeKind) performs an implicit
-// `await`, as specified in Yield step 2.
+// JSOp::AwaitThenYield suspends execution and performs the implicit `await`, as
+// specified in Yield step 2:
 //
 //   Yield ( value )
 //   https://tc39.es/ecma262/#sec-yield
@@ -98,8 +92,18 @@
 //     2. If generatorKind is async, return
 //        ? AsyncGeneratorYield(? Await(value)).
 //
-// The 2nd part (JSOp::Yield) suspends execution and yields the result of
-// `await`, as specified in AsyncGeneratorYield.
+// When the await is fulfilled, AsyncGeneratorYieldAwaitedFulfilled yields the
+// result of `await`, as specified in AsyncGeneratorYield. When it's rejected,
+// AsyncGeneratorYieldAwaitedRejected resumes the generator with a throw
+// completion.
+//
+// AsyncGeneratorResume can skip the await (and yield the awaited value
+// immediately) if there's no JS code on the stack, the job queue is empty and
+// the operand is either a non-thenable value or an already-fulfilled promise.
+// See CanSkipAwaitAfterSuspend.
+//
+// Note that `yield*` uses JSOp::Yield, which suspends execution and yields the
+// operand without awaiting it.
 //
 //   AsyncGeneratorYield ( value )
 //   https://tc39.es/ecma262/#sec-asyncgeneratoryield
@@ -134,7 +138,7 @@
 //          execution context again.
 //       f. Return ? AsyncGeneratorUnwrapYieldResumption(resumptionValue).
 //
-// The last part (JSOp::CheckResumeKind) checks the resumption type and
+// The last part (the resume-kind check) checks the resumption type and
 // resumes/throws/returns the execution, as specified in
 // AsyncGeneratorUnwrapYieldResumption
 //
@@ -160,16 +164,16 @@
 // ```
 //   (operand here)                  # VALUE
 //   GetAliasedVar ".generator"      # VALUE .generator
-//   Await 0                         # RVAL GENERATOR RESUMEKIND
-//   AfterYield                      # RVAL GENERATOR RESUMEKIND
-//   CheckResumeKind                 # RVAL
+//   Await 0                         # RVAL RESUMEKIND
+//   AfterYield                      # RVAL RESUMEKIND
+//   [resume-kind check]             # RVAL
 //
 //   SetRval                         #
 //   GetAliasedVar ".generator"      # .generator
 //   FinalYieldRval                  #
 // ```
 //
-// The 1st part (JSOp::Await + JSOp::CheckResumeKind) performs implicit
+// The 1st part (JSOp::Await + the resume-kind check) performs implicit
 // `await`, as specified in ReturnStatement's Evaluation step 3.
 //
 //   ReturnStatement: return Expression;
@@ -249,8 +253,8 @@
 // PromiseHandler::AsyncGeneratorYieldReturnAwaitedRejected), and resumes the
 // generator with the result of await.
 //
-// The return completion is finally handled in JSOp::CheckResumeKind
-// after JSOp::Yield.
+// The return completion is finally handled by the resume-kind check
+// after JSOp::AwaitThenYield.
 //
 //   AsyncGeneratorUnwrapYieldResumption ( resumptionValue )
 //   https://tc39.es/ecma262/#sec-asyncgeneratorunwrapyieldresumption

@@ -271,6 +271,7 @@ class EventStateManager : public nsSupportsWeakReference, public nsIObserver {
 
   void SetPresContext(nsPresContext* aPresContext);
   void ClearFrameRefs(nsIFrame* aFrame);
+  void MaybeLeavePendingLink(bool aWasCanceled);
 
   nsIFrame* GetEventTarget();
   nsIContent* GetExplicitEventTargetContent(const WidgetEvent* = nullptr);
@@ -559,6 +560,10 @@ class EventStateManager : public nsSupportsWeakReference, public nsIObserver {
    */
   nsIContent* GetTrackingDragGestureContent() const {
     return mGestureDownContent;
+  }
+
+  dom::BrowserParent* GetTrackingDragGestureTopLevelRemoteTarget() const {
+    return mGestureDownTopLevelRemoteTarget;
   }
 
   // Update the tracked gesture content to the parent of its frame when it's
@@ -1332,6 +1337,11 @@ class EventStateManager : public nsSupportsWeakReference, public nsIObserver {
   void RemoveNodeFromChainIfNeeded(ElementState aState,
                                    nsIContent* aContentRemoved, bool aNotify);
 
+  // Tells the hovered document's speculation rules that the deepest hovered
+  // node is about to become aNewHover, so that it can start or cancel the
+  // hover delay for a moderate eagerness prefetch.
+  void NotifySpeculationRulesOfHover(nsIContent* aNewHover);
+
   [[nodiscard]] bool IsEventOutsideDragThreshold(
       const WidgetInputEvent& aEvent) const;
 
@@ -1402,6 +1412,10 @@ class EventStateManager : public nsSupportsWeakReference, public nsIObserver {
     Maybe<FormControlType> mDownInputControlType;
     uint32_t mClickCount = 0;
   };
+  friend void ImplCycleCollectionUnlink(LastMouseButtonPressInfo& aInfo);
+  friend void ImplCycleCollectionTraverse(
+      nsCycleCollectionTraversalCallback& cb, LastMouseButtonPressInfo& aInfo,
+      const char* aName, uint32_t aFlags);
 
   const LastMouseButtonPressInfo& GetLastMouseButtonPressInfo(
       int16_t aButton) const;
@@ -1418,6 +1432,12 @@ class EventStateManager : public nsSupportsWeakReference, public nsIObserver {
   // Last mouse event screen point (in device pixel) when mouse was locked, used
   // to restore mouse position after unlocking.
   static LayoutDeviceIntPoint sPreLockScreenPoint;
+
+  // Screen point of the last event that wasn't synthesized for tests, if any.
+  // Only this is used to restore the pointer after unlocking, so that
+  // synthesized events don't move the real cursor somewhere it never was.
+  static Maybe<CSSIntPoint> sLastRealScreenPoint;
+  static bool sRestorePointerAfterUnlock;
 
   // Stores the mRefPoint of the last synthetic mouse move we dispatched
   // to re-center the mouse when we were pointer locked. If this is (-1,-1) it
@@ -1446,6 +1466,7 @@ class EventStateManager : public nsSupportsWeakReference, public nsIObserver {
   // as the target in most cases but not always - for example when dragging
   // an <area> of an image map this is the image. (bug 289667)
   nsCOMPtr<nsIContent> mGestureDownFrameOwner;
+  RefPtr<dom::BrowserParent> mGestureDownTopLevelRemoteTarget;
   // Data associated with a drag started in a content process.
   RefPtr<dom::RemoteDragStartData> mGestureDownDragStartData;
   // State of keys when the original gesture-down happened
@@ -1453,9 +1474,8 @@ class EventStateManager : public nsSupportsWeakReference, public nsIObserver {
   uint16_t mGestureDownButtons;
   int16_t mGestureDownButton;
 
-  LastMouseButtonPressInfo mLastPrimaryButtonPressInfo;
-  LastMouseButtonPressInfo mLastMiddleButtonPressInfo;
-  LastMouseButtonPressInfo mLastSecondaryButtonPressInfo;
+  AutoTArray<LastMouseButtonPressInfo, 5> mLastButtonPressInfo = {
+      {}, {}, {}, {}, {}};
 
   nsCOMPtr<nsIContent> mActiveContent;
   nsCOMPtr<nsIContent> mHoverContent;
@@ -1466,6 +1486,7 @@ class EventStateManager : public nsSupportsWeakReference, public nsIObserver {
   // The primary frame of the link currently shown in the status bar.
   // Checked in ClearFrameRefs to avoid stalling link status bar.
   WeakFrame mLinkOverFrame;
+  RefPtr<dom::Element> mPendingLeaveLinkElement;
 
   nsPresContext* mPresContext;      // Not refcnted
   RefPtr<dom::Document> mDocument;  // Doesn't necessarily need to be owner

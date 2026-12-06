@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -31,6 +32,7 @@ struct dma_buf_sync {
 #define DMA_BUF_IOCTL_SYNC _IOW(DMA_BUF_BASE, 0, struct dma_buf_sync)
 
 struct pw_thread_loop;
+struct spa_buffer;
 
 namespace webrtc {
 
@@ -40,7 +42,7 @@ struct PipeWireVersion {
   static PipeWireVersion Parse(const std::string_view& version);
 
   // Returns whether current version is newer or same as required version
-  bool operator>=(const PipeWireVersion& other);
+  bool operator>=(const PipeWireVersion& other) const;
 
   std::string_view ToStringView() const;
 
@@ -76,6 +78,18 @@ class PipeWireInitializer {
   PipeWireInitializer& operator=(const PipeWireInitializer&) = delete;
 };
 
+// Returns whether the first data plane of `buffer` has a chunk that is not
+// flagged as corrupted. The chunk size is left to the caller: a zero-sized
+// chunk is empty when the data is read through a mapping, but not when a
+// DMA-BUF is imported from its plane descriptors.
+bool PipeWireBufferHasUncorruptedChunk(const spa_buffer& buffer);
+
+// Returns whether `buffer` has an uncorrupted first chunk with a nonzero size,
+// for callers that use the chunk size as the frame length whatever the memory
+// type. A nonempty chunk flagged SPA_CHUNK_FLAG_EMPTY can still hold valid
+// neutral image data.
+bool PipeWireBufferHasFrameData(const spa_buffer& buffer);
+
 // We should synchronize DMA Buffer object access from CPU to avoid potential
 // cache incoherency and data loss.
 // See
@@ -102,12 +116,17 @@ static bool SyncDmaBuf(int fd, uint64_t start_or_end) {
 
 class ScopedBuf {
  public:
+  enum class AccessMode { kReadOnly, kReadWrite };
+  enum class BufferType { kMemFd, kDmaBuf };
+
   ScopedBuf() {}
-  ScopedBuf(uint8_t* map, int map_size, int fd, bool is_dma_buf = false)
-      : map_(map), map_size_(map_size), fd_(fd), is_dma_buf_(is_dma_buf) {}
+  ScopedBuf(const ScopedBuf&) = delete;
+  ScopedBuf& operator=(const ScopedBuf&) = delete;
+  ScopedBuf(ScopedBuf&&) = delete;
+  ScopedBuf& operator=(ScopedBuf&&) = delete;
   ~ScopedBuf() {
     if (map_ != MAP_FAILED) {
-      if (is_dma_buf_) {
+      if (buffer_type_ == BufferType::kDmaBuf) {
         SyncDmaBuf(fd_, DMA_BUF_SYNC_END);
       }
       munmap(map_, map_size_);
@@ -116,24 +135,19 @@ class ScopedBuf {
 
   explicit operator bool() { return map_ != MAP_FAILED; }
 
-  void initialize(uint8_t* map, int map_size, int fd, bool is_dma_buf = false) {
-    map_ = map;
-    map_size_ = map_size;
-    is_dma_buf_ = is_dma_buf;
-    fd_ = fd;
-
-    if (is_dma_buf_) {
-      SyncDmaBuf(fd_, DMA_BUF_SYNC_START);
-    }
-  }
+  void initialize(int fd,
+                  size_t maxsize,
+                  off_t mapoffset,
+                  BufferType buffer_type,
+                  AccessMode mode = AccessMode::kReadOnly);
 
   uint8_t* get() { return map_; }
 
  protected:
   uint8_t* map_ = static_cast<uint8_t*>(MAP_FAILED);
-  int map_size_;
-  int fd_;
-  bool is_dma_buf_;
+  size_t map_size_ = 0;
+  int fd_ = -1;
+  BufferType buffer_type_ = BufferType::kMemFd;
 };
 
 }  // namespace webrtc

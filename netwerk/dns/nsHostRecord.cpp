@@ -11,6 +11,33 @@
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/glean/NetwerkDnsMetrics.h"
+#include "prio.h"
+
+static nsLiteralCString AddrFamilyLabel(uint16_t aAF) {
+  switch (aAF) {
+    case PR_AF_INET:
+      return "ipv4"_ns;
+    case PR_AF_INET6:
+      return "ipv6"_ns;
+    case PR_AF_UNSPEC:
+      return "unspec"_ns;
+    default:
+      return "other"_ns;
+  }
+}
+
+nsLiteralCString RecordFamilyLabel(nsHostRecord* aRec) {
+  switch (aRec->type) {
+    case nsIDNSService::RESOLVE_TYPE_DEFAULT:
+      return AddrFamilyLabel(aRec->af);
+    case nsIDNSService::RESOLVE_TYPE_HTTPSSVC:
+      return "https"_ns;
+    case nsIDNSService::RESOLVE_TYPE_TXT:
+      return "txt"_ns;
+    default:
+      return "other"_ns;
+  }
+}
 
 //----------------------------------------------------------------------------
 // this macro filters out any flags that are not used when constructing the
@@ -32,29 +59,31 @@
 using namespace mozilla;
 using namespace mozilla::net;
 
-struct HostResolverMarker {
-  static constexpr mozilla::Span<const char> MarkerTypeName() {
-    return mozilla::MakeStringSpan("HostResolver");
-  }
-  static void StreamJSONMarkerData(
-      mozilla::baseprofiler::SpliceableJSONWriter& aWriter,
-      const mozilla::ProfilerString8View& aHost,
-      const mozilla::ProfilerString8View& aOriginSuffix, uint16_t aType,
+struct HostResolverMarker : public BaseMarkerType<HostResolverMarker> {
+  static constexpr const char* Name = "HostResolver";
+  // "Native DNS Lookup" and "TRR DNS Lookup" only differ by their name.
+  static constexpr bool ETWStoreName = true;
+  using MS = MarkerSchema;
+  static constexpr MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+  };
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"host", MS::InputType::CString, nullptr, MS::Format::SanitizedString},
+      {"originSuffix", MS::InputType::CString, nullptr,
+       MS::Format::SanitizedString},
+      {"qtype", MS::InputType::Uint32, nullptr, MS::Format::Integer},
+      {"flags", MS::InputType::Uint32, nullptr, MS::Format::Hexadecimal},
+  };
+  static constexpr const char* TableLabel = "{marker.data.host}";
+
+  // TODO: Remove once bug 2071910 is fixed.
+  static void TranslateMarkerInputToSchema(
+      void* aContext, const mozilla::ProfilerString8View& aHost,
+      const mozilla::ProfilerString8View& aOriginSuffix, uint32_t aType,
       uint32_t aFlags) {
-    aWriter.StringProperty("host", aHost);
-    aWriter.StringProperty("originSuffix", aOriginSuffix);
-    aWriter.IntProperty("qtype", aType);
-    aWriter.IntProperty("flags", aFlags);
-  }
-  static MarkerSchema MarkerTypeDisplay() {
-    using MS = MarkerSchema;
-    MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.SetTableLabel("{marker.data.host}");
-    schema.AddKeyFormat("host", MS::Format::SanitizedString);
-    schema.AddKeyFormat("originSuffix", MS::Format::SanitizedString);
-    schema.AddKeyFormat("qtype", MS::Format::Integer);
-    schema.AddKeyFormat("flags", MS::Format::Hexadecimal);
-    return schema;
+    ETW::OutputMarkerSchema(aContext, HostResolverMarker{}, aHost,
+                            aOriginSuffix, aType, aFlags);
   }
 };
 
@@ -155,7 +184,7 @@ void nsHostRecord::CopyExpirationTimesAndFlagsFrom(
   mValidEnd = aFromHostRecord->mValidEnd;
   mGraceStart = aFromHostRecord->mGraceStart;
   mDoomed = aFromHostRecord->mDoomed;
-  mTtl = uint32_t(aFromHostRecord->mTtl);
+  mTtl = aFromHostRecord->mTtl.load();
 }
 
 bool nsHostRecord::HasUsableResult(const mozilla::TimeStamp& now,
@@ -165,12 +194,6 @@ bool nsHostRecord::HasUsableResult(const mozilla::TimeStamp& now,
   }
 
   return HasUsableResultInternal(now, queryFlags);
-}
-
-nsresult nsHostRecord::GetFromStaleCache(bool* aResult) {
-  NS_ENSURE_ARG(aResult);
-  *aResult = mFromStaleCache;
-  return NS_OK;
 }
 
 //----------------------------------------------------------------------------
@@ -586,7 +609,11 @@ uint32_t TypeHostRecord::GetType() {
         return nsIDNSService::RESOLVE_TYPE_DEFAULT;
       },
       [](TypeRecordTxt&) { return nsIDNSService::RESOLVE_TYPE_TXT; },
-      [](TypeRecordHTTPSSVC&) { return nsIDNSService::RESOLVE_TYPE_HTTPSSVC; });
+      [&](TypeRecordHTTPSSVC&) {
+        return type == nsIDNSService::RESOLVE_TYPE_SVCB
+                   ? nsIDNSService::RESOLVE_TYPE_SVCB
+                   : nsIDNSService::RESOLVE_TYPE_HTTPSSVC;
+      });
 }
 
 TypeRecordResultType TypeHostRecord::GetResults() {
@@ -710,6 +737,18 @@ TypeHostRecord::GetTtl(uint32_t* aResult) {
   return NS_OK;
 }
 
+NS_IMETHODIMP
+TypeHostRecord::GetResolverAddrs(nsTArray<nsCString>& aResult) {
+  MutexAutoLock lock(mResultsLock);
+  aResult.Clear();
+  for (const auto& addr : mResolverAddrs) {
+    nsCString str;
+    addr.ToString(str);
+    aResult.AppendElement(std::move(str));
+  }
+  return NS_OK;
+}
+
 void TypeHostRecord::ResolveComplete() {
   if (IsRelevantTRRSkipReason(mTRRSkippedReason)) {
     glean::dns::trr_relevant_skip_reason_trr_first_type_rec
@@ -719,6 +758,9 @@ void TypeHostRecord::ResolveComplete() {
 
   // Record the lookup time, keyed by whether it was resolved over DoH/TRR or
   // natively; failed lookups go to a separate metric.
+  if (type == nsIDNSService::RESOLVE_TYPE_SVCB) {
+    return;
+  }
   if (mTRRSuccess) {
     glean::dns::https_rr_lookup_time.Get("doh"_ns).AccumulateRawDuration(
         mTrrDuration);

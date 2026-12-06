@@ -30,7 +30,6 @@
 #include "audio/mock_voe_channel_proxy.h"
 #include "call/audio_receive_stream.h"
 #include "call/audio_state.h"
-#include "call/rtp_packet_sink_interface.h"
 #include "call/rtp_stream_receiver_controller.h"
 #include "modules/audio_coding/include/audio_coding_module_typedefs.h"
 #include "modules/audio_device/include/mock_audio_device.h"
@@ -118,30 +117,17 @@ const NetworkStatistics kNetworkStats = {.currentBufferSize = 123,
                                          .totalInterruptionDurationMs = -1};
 const AudioDecodingCallStats kAudioDecodeStats = MakeAudioDecodeStatsForTest();
 
-class DummySinkValidator : public RtpSinkValidator {
- public:
-  void OnSinkAdded(RtpPacketSinkInterface* sink) override {}
-  void OnSinkRemoved(RtpPacketSinkInterface* sink) override {}
-  bool IsValidSink(RtpPacketSinkInterface* sink) const override { return true; }
-};
-
 struct ConfigHelper {
-  ConfigHelper(TaskQueueBase* network_thread,
-               TaskQueueBase* worker_thread,
-               bool use_null_audio_processing)
+  ConfigHelper(TaskQueueBase* network_thread, bool use_null_audio_processing)
       : ConfigHelper(network_thread,
-                     worker_thread,
                      make_ref_counted<MockAudioMixer>(),
                      use_null_audio_processing) {}
 
   ConfigHelper(TaskQueueBase* network_thread,
-               TaskQueueBase* worker_thread,
                scoped_refptr<MockAudioMixer> audio_mixer,
                bool use_null_audio_processing)
       : audio_mixer_(audio_mixer),
-        rtp_stream_receiver_controller_(network_thread,
-                                        worker_thread,
-                                        &dummy_validator_) {
+        rtp_stream_receiver_controller_(network_thread) {
     AudioState::Config config;
     config.audio_mixer = audio_mixer_;
     config.audio_processing =
@@ -170,7 +156,7 @@ struct ConfigHelper {
 
   std::unique_ptr<AudioReceiveStreamImpl> CreateAudioReceiveStream() {
     auto ret = std::make_unique<AudioReceiveStreamImpl>(
-        CreateTestEnvironment(), stream_config_, audio_state_,
+        CreateTestEnvironment(), std::move(stream_config_), audio_state_,
         std::unique_ptr<voe::ChannelReceiveInterface>(channel_receive_));
     ret->RegisterWithTransport(&rtp_stream_receiver_controller_);
     return ret;
@@ -181,9 +167,6 @@ struct ConfigHelper {
   MockChannelReceive* channel_receive() { return channel_receive_; }
 
   void SetupMockForGetStats() {
-    using ::testing::DoAll;
-    using ::testing::SetArgPointee;
-
     ASSERT_TRUE(channel_receive_);
     EXPECT_CALL(*channel_receive_, GetRTCPStatistics())
         .WillOnce(Return(kChannelStats));
@@ -210,7 +193,6 @@ struct ConfigHelper {
   scoped_refptr<MockAudioMixer> audio_mixer_;
   AudioReceiveStreamInterface::Config stream_config_;
   ::testing::StrictMock<MockChannelReceive>* channel_receive_ = nullptr;
-  DummySinkValidator dummy_validator_;
   RtpStreamReceiverController rtp_stream_receiver_controller_;
   MockTransport rtcp_send_transport_;
 };
@@ -242,8 +224,7 @@ TEST(AudioReceiveStreamTest, ConfigToString) {
 TEST(AudioReceiveStreamTest, ConstructDestruct) {
   test::RunLoop loop;
   for (bool use_null_audio_processing : {false, true}) {
-    ConfigHelper helper(loop.task_queue(), loop.task_queue(),
-                        use_null_audio_processing);
+    ConfigHelper helper(loop.task_queue(), use_null_audio_processing);
     auto recv_stream = helper.CreateAudioReceiveStream();
     recv_stream->UnregisterFromTransport();
   }
@@ -252,8 +233,7 @@ TEST(AudioReceiveStreamTest, ConstructDestruct) {
 TEST(AudioReceiveStreamTest, ReceiveRtcpPacket) {
   test::RunLoop loop;
   for (bool use_null_audio_processing : {false, true}) {
-    ConfigHelper helper(loop.task_queue(), loop.task_queue(),
-                        use_null_audio_processing);
+    ConfigHelper helper(loop.task_queue(), use_null_audio_processing);
     auto recv_stream = helper.CreateAudioReceiveStream();
     std::vector<uint8_t> rtcp_packet = CreateRtcpSenderReport();
     EXPECT_CALL(*helper.channel_receive(),
@@ -267,8 +247,7 @@ TEST(AudioReceiveStreamTest, ReceiveRtcpPacket) {
 TEST(AudioReceiveStreamTest, GetStats) {
   test::RunLoop loop;
   for (bool use_null_audio_processing : {false, true}) {
-    ConfigHelper helper(loop.task_queue(), loop.task_queue(),
-                        use_null_audio_processing);
+    ConfigHelper helper(loop.task_queue(), use_null_audio_processing);
     auto recv_stream = helper.CreateAudioReceiveStream();
     helper.SetupMockForGetStats();
     AudioReceiveStreamInterface::Stats stats =
@@ -356,8 +335,7 @@ TEST(AudioReceiveStreamTest, GetStats) {
 TEST(AudioReceiveStreamTest, SetGain) {
   test::RunLoop loop;
   for (bool use_null_audio_processing : {false, true}) {
-    ConfigHelper helper(loop.task_queue(), loop.task_queue(),
-                        use_null_audio_processing);
+    ConfigHelper helper(loop.task_queue(), use_null_audio_processing);
     auto recv_stream = helper.CreateAudioReceiveStream();
     EXPECT_CALL(*helper.channel_receive(),
                 SetChannelOutputVolumeScaling(FloatEq(0.765f)));
@@ -369,10 +347,9 @@ TEST(AudioReceiveStreamTest, SetGain) {
 TEST(AudioReceiveStreamTest, StreamsShouldBeAddedToMixerOnceOnStart) {
   test::RunLoop loop;
   for (bool use_null_audio_processing : {false, true}) {
-    ConfigHelper helper1(loop.task_queue(), loop.task_queue(),
+    ConfigHelper helper1(loop.task_queue(), use_null_audio_processing);
+    ConfigHelper helper2(loop.task_queue(), helper1.audio_mixer(),
                          use_null_audio_processing);
-    ConfigHelper helper2(loop.task_queue(), loop.task_queue(),
-                         helper1.audio_mixer(), use_null_audio_processing);
     auto recv_stream1 = helper1.CreateAudioReceiveStream();
     auto recv_stream2 = helper2.CreateAudioReceiveStream();
 
@@ -406,17 +383,15 @@ TEST(AudioReceiveStreamTest, StreamsShouldBeAddedToMixerOnceOnStart) {
 TEST(AudioReceiveStreamTest, ReconfigureWithUpdatedConfig) {
   test::RunLoop loop;
   for (bool use_null_audio_processing : {false, true}) {
-    ConfigHelper helper(loop.task_queue(), loop.task_queue(),
-                        use_null_audio_processing);
+    ConfigHelper helper(loop.task_queue(), use_null_audio_processing);
     auto recv_stream = helper.CreateAudioReceiveStream();
-
-    auto new_config = helper.config();
 
     MockChannelReceive& channel_receive = *helper.channel_receive();
 
-    new_config.decoder_map.emplace(1, SdpAudioFormat("foo", 8000, 1));
-    EXPECT_CALL(channel_receive, SetReceiveCodecs(new_config.decoder_map));
-    recv_stream->SetDecoderMap(new_config.decoder_map);
+    std::map<int, SdpAudioFormat> new_decoder_map;
+    new_decoder_map.emplace(1, SdpAudioFormat("foo", 8000, 1));
+    EXPECT_CALL(channel_receive, SetReceiveCodecs(new_decoder_map));
+    recv_stream->SetDecoderMap(new_decoder_map);
 
     EXPECT_CALL(channel_receive, SetNACKStatus(true, 15 + 1)).Times(1);
     recv_stream->SetNackHistory(300 + 20);
@@ -428,8 +403,7 @@ TEST(AudioReceiveStreamTest, ReconfigureWithUpdatedConfig) {
 TEST(AudioReceiveStreamTest, SetFrameDecryptorForwardsToChannelReceive) {
   test::RunLoop loop;
   for (bool use_null_audio_processing : {false, true}) {
-    ConfigHelper helper(loop.task_queue(), loop.task_queue(),
-                        use_null_audio_processing);
+    ConfigHelper helper(loop.task_queue(), use_null_audio_processing);
     auto recv_stream = helper.CreateAudioReceiveStream();
 
     scoped_refptr<FrameDecryptorInterface> mock_frame_decryptor =

@@ -7,6 +7,7 @@
 
 #include "ipc/IPCMessageUtils.h"
 #include "mozilla/OriginAttributes.h"
+#include "mozilla/Result.h"
 #include "nsCOMPtr.h"
 #include "nscore.h"
 
@@ -97,16 +98,15 @@ bool StorageKeysEqual(const PrincipalInfo& aLeft, const PrincipalInfo& aRight);
  * the necessary fallback information, like a serialized requestPrincipal,
  * to generate a valid nsIContentSecurityPolicy.
  */
-already_AddRefed<nsIContentSecurityPolicy> CSPInfoToCSP(
-    const CSPInfo& aCSPInfo, mozilla::dom::Document* aRequestingDoc,
-    nsresult* aOptionalResult = nullptr);
+Result<already_AddRefed<nsIContentSecurityPolicy>, nsresult> CSPInfoToCSP(
+    const CSPInfo& aCSPInfo, mozilla::dom::Document* aRequestingDoc);
 
 /**
  * Convert an nsIContentSecurityPolicy to a CSPInfo.
  *
  * MUST be called on the main thread only.
  */
-nsresult CSPToCSPInfo(nsIContentSecurityPolicy* aCSP, CSPInfo* aCSPInfo);
+Result<CSPInfo, nsresult> CSPToCSPInfo(nsIContentSecurityPolicy* aCSP);
 
 /**
  * Return true if this PrincipalInfo is a content principal and it has
@@ -125,9 +125,8 @@ already_AddRefed<nsIRedirectHistoryEntry> RHEntryInfoToRHEntry(
  * Convert an nsIRedirectHistoryEntry to a RedirectHistoryEntryInfo.
  */
 
-nsresult RHEntryToRHEntryInfo(
-    nsIRedirectHistoryEntry* aRHEntry,
-    mozilla::net::RedirectHistoryEntryInfo* aRHEntryInfo);
+Result<mozilla::net::RedirectHistoryEntryInfo, nsresult> RHEntryToRHEntryInfo(
+    nsIRedirectHistoryEntry* aRHEntry);
 
 /**
  * Convert a LoadInfo to LoadInfoArgs struct.
@@ -138,20 +137,22 @@ nsresult LoadInfoToLoadInfoArgs(nsILoadInfo* aLoadInfo,
 /**
  * Convert LoadInfoArgs to a LoadInfo.
  */
-nsresult LoadInfoArgsToLoadInfo(const mozilla::net::LoadInfoArgs& aLoadInfoArgs,
-                                const nsACString& aOriginRemoteType,
-                                nsILoadInfo** outLoadInfo);
-nsresult LoadInfoArgsToLoadInfo(const mozilla::net::LoadInfoArgs& aLoadInfoArgs,
-                                const nsACString& aOriginRemoteType,
-                                nsINode* aCspToInheritLoadingContext,
-                                nsILoadInfo** outLoadInfo);
-nsresult LoadInfoArgsToLoadInfo(const net::LoadInfoArgs& aLoadInfoArgs,
-                                const nsACString& aOriginRemoteType,
-                                mozilla::net::LoadInfo** outLoadInfo);
-nsresult LoadInfoArgsToLoadInfo(const net::LoadInfoArgs& aLoadInfoArgs,
-                                const nsACString& aOriginRemoteType,
-                                nsINode* aCspToInheritLoadingContext,
-                                mozilla::net::LoadInfo** outLoadInfo);
+nsresult LoadInfoArgsToLoadInfo(
+    const mozilla::net::LoadInfoArgs& aLoadInfoArgs,
+    const mozilla::dom::RemoteType& aOriginRemoteType,
+    nsILoadInfo** outLoadInfo);
+nsresult LoadInfoArgsToLoadInfo(
+    const mozilla::net::LoadInfoArgs& aLoadInfoArgs,
+    const mozilla::dom::RemoteType& aOriginRemoteType,
+    nsINode* aCspToInheritLoadingContext, nsILoadInfo** outLoadInfo);
+nsresult LoadInfoArgsToLoadInfo(
+    const net::LoadInfoArgs& aLoadInfoArgs,
+    const mozilla::dom::RemoteType& aOriginRemoteType,
+    mozilla::net::LoadInfo** outLoadInfo);
+nsresult LoadInfoArgsToLoadInfo(
+    const net::LoadInfoArgs& aLoadInfoArgs,
+    const mozilla::dom::RemoteType& aOriginRemoteType,
+    nsINode* aCspToInheritLoadingContext, mozilla::net::LoadInfo** outLoadInfo);
 
 /**
  * Fills ParentLoadInfoForwarderArgs with properties we want to carry to child

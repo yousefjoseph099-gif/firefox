@@ -19,17 +19,12 @@ for f in $ALL_MOZ_YAML_FILES; do
 	IFS='' read -r -d '' INPUT <<"EOF"
 import sys
 import yaml
-enabled = False
 with open(sys.argv[1]) as yaml_in:
 	o = yaml.safe_load(yaml_in)
-	if "updatebot" in o:
-		if 'tasks' in o["updatebot"]:
-			for t in o["updatebot"]["tasks"]:
-				if t["type"] == "vendoring":
-					if t.get("enabled", True) and t.get("platform", "Linux").lower() == "linux":
-						enabled = True
-if enabled:
-	print(sys.argv[1])
+for t in o.get("updatebot", {}).get("tasks", ()):
+	if t["type"] == "vendoring" and t.get("enabled", True):
+		print(sys.argv[1])
+		break
 EOF
 
 	FILE=$(python3 -c "$INPUT" $f)
@@ -42,24 +37,25 @@ done
 
 for FILE in "${UPDATEBOT_YAML_FILES[@]}"; do
 	REVISION=$(yq eval ".origin.revision" $FILE)
-	HAS_PATCHES=$(yq eval ".vendoring.patches | (. != null)" $FILE)
-	
+	STAGES=$(yq eval ".vendoring.stages | length" $FILE)
+
 	echo "$FILE - $REVISION"
-	if [[ $HAS_PATCHES == "false" ]]; then
-		./mach vendor $FILE --force --revision $REVISION
-		if [[ $? == 1 ]]; then
-			exit 1
-		fi
+	# A library with one stage, or none, needs no --stage
+	if [[ $STAGES -gt 1 ]]; then
+		FIRST_STAGE="--stage 1"
 	else
-		./mach vendor $FILE --force --revision $REVISION --patch-mode=none
-		if [[ $? == 1 ]]; then
-			exit 1
-		fi
-		./mach vendor $FILE --force --revision $REVISION --patch-mode=only --ignore-modified
-		if [[ $? == 1 ]]; then
-			exit 1
-		fi
+		FIRST_STAGE=""
 	fi
+	./mach vendor $FILE --force --revision $REVISION $FIRST_STAGE
+	if [[ $? == 1 ]]; then
+		exit 1
+	fi
+	for ((STAGE = 2; STAGE <= STAGES; STAGE++)); do
+		./mach vendor $FILE --stage $STAGE
+		if [[ $? == 1 ]]; then
+			exit 1
+		fi
+	done
 	hg revert .
 	hg purge
 done

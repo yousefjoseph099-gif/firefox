@@ -41,14 +41,13 @@
       - 1proc
       - msix
       - no-fission
-      - socketprocess
       - xorigin
 
 # android isolated-process
 - kind: test
-  test_platform: android-em.*/debug-isolated-process
+  test_platform: android-em.*/debug
   unittest_suite: xpcshell
-  unittest_variant: null
+  unittest_variant: geckoview-isolated-process
 
 # linux wayland
 - kind: *unittest-kinds
@@ -102,7 +101,6 @@
 - kind: browsertime
   test_platform: &perf-platforms
       - android-em-14-x86_64-shippable-qr/opt
-      - linux1804-64-shippable-qr/opt
       - linux2404-64-shippable/opt
       - macosx1470-64-shippable/opt
       - windows11-64-24h2-shippable/opt
@@ -111,7 +109,6 @@
   raptor_try_name:
       - browsertime-benchmark-custom-car-speedometer3
       - browsertime-benchmark-firefox-speedometer3
-      - browsertime-responsiveness-firefox-reddit-billgates-ama
       - browsertime-youtube-playback-firefox-youtube-playback-widevine-h264-sfr
       - browsertime-youtube-playback-firefox-youtube-playback-widevine-hfr
       - browsertime-youtube-playback-firefox-youtube-playback-widevine-vp9-sfr
@@ -141,3 +138,4 @@
 
 ### Startup tests
 - kind: startup-test
+  shipping_product: firefox

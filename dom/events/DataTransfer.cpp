@@ -213,6 +213,14 @@ DataTransfer::DataTransfer(nsISupports* aParent,
   // Order is important for DataTransfer; ensure the returned list items follow
   // the sequence specified in kNonPlainTextExternalFormats.
   AutoTArray<nsCString, std::size(kNonPlainTextExternalFormats)> typesArray;
+  // First, adding web custom formats.
+  for (const auto& flavor : flavors) {
+    if (StringBeginsWith(flavor, nsLiteralCString(kWebCustomFormatPrefix))) {
+      MOZ_ASSERT(StaticPrefs::dom_clipboard_customFormatSupport_enabled());
+      typesArray.AppendElement(flavor);
+    }
+  }
+  // Second, adding format in kNonPlainTextExternalFormats sequence.
   for (const auto& format : kNonPlainTextExternalFormats) {
     if (flavors.Contains(format)) {
       typesArray.AppendElement(format);
@@ -360,7 +368,11 @@ DataTransfer::WaitForClipboardDataSnapshotAndCreate(
       MakeRefPtr<ClipboardGetDataSnapshotCallback>(
           doc->GetScopeObject(), nsIClipboard::kGlobalClipboard);
 
-  AutoTArray<nsCString, std::size(kNonPlainTextExternalFormats)> types;
+  AutoTArray<nsCString, std::size(kNonPlainTextExternalFormats) + 1> types;
+  if (StaticPrefs::dom_clipboard_customFormatSupport_enabled()) {
+    // Adding kWebCustomFormatMapType to retrieve the web custom formats.
+    types.AppendElement(kWebCustomFormatMapType);
+  }
   types.AppendElements(
       Span<const nsLiteralCString>(kNonPlainTextExternalFormats));
 
@@ -713,7 +725,8 @@ bool DataTransfer::PrincipalMaySetData(const nsAString& aType,
     // special-case the url types as they are simple variations of urls.
     // In addition, allow x-moz-place flavors to be added by WebExtensions.
     if (FindInReadable(kInternal_Mimetype_Prefix, aType) &&
-        !StringBeginsWith(aType, u"text/x-moz-url"_ns)) {
+        (!StringBeginsWith(aType, u"text/x-moz-url"_ns) ||
+         aType.EqualsLiteral(kURLPrivateMime))) {
       auto principal = BasePrincipal::Cast(aPrincipal);
       if (!principal->AddonPolicy() ||
           !StringBeginsWith(aType, u"text/x-moz-place"_ns)) {
@@ -881,6 +894,7 @@ void DataTransfer::GetExternalClipboardFormats(const bool& aPlainTextOnly,
   // First, adding web custom formats.
   for (const auto& flavor : flavors) {
     if (StringBeginsWith(flavor, nsLiteralCString(kWebCustomFormatPrefix))) {
+      MOZ_ASSERT(StaticPrefs::dom_clipboard_customFormatSupport_enabled());
       aResult.AppendElement(flavor);
     }
   }
@@ -950,16 +964,19 @@ nsresult DataTransfer::SetDataAtInternal(const nsAString& aFormat,
     return NS_ERROR_DOM_INDEX_SIZE_ERR;
   }
 
+  nsAutoString format;
+  GetRealFormat(aFormat, format);
+
   // Don't allow the custom type to be assigned.
-  if (aFormat.EqualsLiteral(kCustomTypesMime)) {
+  if (format.EqualsLiteral(kCustomTypesMime)) {
     return NS_ERROR_DOM_NOT_SUPPORTED_ERR;
   }
 
-  if (!PrincipalMaySetData(aFormat, aData, aSubjectPrincipal)) {
+  if (!PrincipalMaySetData(format, aData, aSubjectPrincipal)) {
     return NS_ERROR_DOM_SECURITY_ERR;
   }
 
-  return SetDataWithPrincipal(aFormat, aData, aIndex, aSubjectPrincipal);
+  return SetDataWithPrincipal(format, aData, aIndex, aSubjectPrincipal);
 }
 
 void DataTransfer::MozSetDataAt(JSContext* aCx, const nsAString& aFormat,
@@ -1339,6 +1356,25 @@ already_AddRefed<nsITransferable> DataTransfer::GetTransferable(
           transferable->AddDataFlavor(format.get());
           transferable->SetConverter(converter);
           continue;
+        }
+
+        // Per the Clipboard API spec, web custom format data is written as text
+        // after UTF-8 decoding. navigator.clipboard.write() stores it as UTF-8,
+        // which is also the encoding expected by native clipboards.
+        if (StringBeginsWith(format,
+                             nsLiteralCString(kWebCustomFormatPrefix))) {
+          if (nsCOMPtr<nsISupportsString> str =
+                  do_QueryInterface(convertedData)) {
+            nsAutoString data;
+            str->GetData(data);
+            nsCOMPtr<nsISupportsCString> cStr =
+                do_CreateInstance(NS_SUPPORTS_CSTRING_CONTRACTID);
+            if (!cStr) {
+              return nullptr;
+            }
+            cStr->SetData(NS_ConvertUTF16toUTF8(data));
+            convertedData = cStr.forget();
+          }
         }
 
         nsresult rv =

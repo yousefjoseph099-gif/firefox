@@ -4,11 +4,13 @@
 
 package org.mozilla.fenix.components.appstate.snackbar
 
+import androidx.annotation.StringRes
 import com.google.android.material.snackbar.BaseTransientBottomBar.LENGTH_SHORT
 import mozilla.components.browser.state.state.content.DownloadState
 import mozilla.components.concept.storage.BookmarkNode
 import mozilla.components.concept.sync.TabData
 import org.mozilla.fenix.bookmarks.BookmarksGlobalResultReport
+import org.mozilla.fenix.ipprotection.ui.IPProtectionSnackbarBinding
 
 /**
  * The state of the snackbar to display.
@@ -157,17 +159,43 @@ sealed class SnackbarState {
     data class CannotOpenFileError(val downloadState: DownloadState) : SnackbarState()
 
     /**
-     * Display a snackbar when there is a connection error.
+     * Display a snackbar related to the IP Protection feature with an action that navigates the user into the ip
+     * protection settings screen. Unlike the general [ShowSnackbar], this state is also consumed by
+     * [IPProtectionSnackbarBinding], which lets the snackbar be drawn on top of menus and to avoid double invocation,
+     * depending on which binding has focus.
      *
-     * @property title The title to display in the snackbar.
+     * @property titleResId The string resource id of the title to display in the snackbar.
+     * @property arguments Any placeholder arguments to insert into the title.
      */
-    data class IPProtectionConnectionError(val title: String) : SnackbarState()
+    data class IPProtectionShowActionSettingsSnackbar(
+        @StringRes val titleResId: Int,
+        val arguments: List<Any> = emptyList(),
+    ) : SnackbarState()
 
     /**
-     * Display a snackbar when the IP protection monthly data limit has been reached, offering an action to navigate to
-     * the VPN settings screen.
+     * Display a text only snackbar related to the IP Protection feature. Unlike the general [ShowSnackbar], this state
+     * is also consumed by [IPProtectionSnackbarBinding], which lets the snackbar be drawn on top of menus and to avoid
+     * double invocation, depending on which binding has focus.
      *
      * @property title The title to display in the snackbar.
      */
-    data class IPProtectionDataLimitReached(val title: String) : SnackbarState()
+    data class IPProtectionShowSnackbar(val title: String) : SnackbarState()
+
+    /**
+     * Display a SnackBar confirming that the user successfully added a tab to a group. Contains a VIEW action that
+     * allows the user to view the expanded group.
+     *
+     * @property groupTitle Title of the group, shown in the SnackBar text.
+     * @property groupId Identifier of the group, used for navigating to the group in the TabsTray.
+     */
+    data class TabAddedToGroup(val groupTitle: String, val groupId: String) : SnackbarState()
+
+    /**
+     * Display a SnackBar confirming that the user successfully moved a tab from one group to another. Contains a VIEW
+     * action that allows the user to view the expanded group.
+     *
+     * @property groupTitle Title of the group, shown in the SnackBar text.
+     * @property groupId Identifier of the group, used for navigating to the group in the TabsTray.
+     */
+    data class TabMovedToGroup(val groupTitle: String, val groupId: String) : SnackbarState()
 }

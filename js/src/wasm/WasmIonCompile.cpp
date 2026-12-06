@@ -321,7 +321,6 @@ class RootCompiler {
   // The current stack of bytecode offsets of the caller functions of the
   // function currently being inlined.
   BytecodeOffsetVector inlinedCallerOffsets_;
-  InlinedCallerOffsetIndex inlinedCallerOffsetsIndex_;
 
   // Compilation statistics for this function.
   CompileStats funcStats_;
@@ -389,17 +388,15 @@ class RootCompiler {
 
   [[nodiscard]] bool generate();
 
-  InlinedCallerOffsetIndex inlinedCallerOffsetsIndex() const {
-    return inlinedCallerOffsetsIndex_;
-  }
-
   // Add a compile info for an inlined function. This keeps the inlined
   // function's compile info alive for the outermost function's
-  // compilation.
+  // compilation. On success, `*inlinedCallerOffsetsIndex` is set to the
+  // index the inlined callee should use for its call and trap sites.
   [[nodiscard]] CompileInfo* startInlineCall(
       uint32_t callerFuncIndex, BytecodeOffset callerOffset,
       uint32_t calleeFuncIndex, uint32_t numLocals, size_t inlineeBytecodeSize,
-      InliningHeuristics::CallKind callKind);
+      InliningHeuristics::CallKind callKind,
+      InlinedCallerOffsetIndex* inlinedCallerOffsetsIndex);
   void finishInlineCall();
 
   // Add a try note and return the index.
@@ -440,6 +437,10 @@ class FunctionCompiler {
   // second inlinee, etc.
   const FunctionCompiler* callerCompiler_;
   const uint32_t inliningDepth_;
+
+  // The index of the inlined caller offsets for this function's call and trap
+  // sites. This is 'none' for the root function and set per inlined callee.
+  const InlinedCallerOffsetIndex inlinedCallerOffsetsIndex_;
 
   // Information about this function's bytecode and parsing state
   IonOpIter iter_;
@@ -497,6 +498,7 @@ class FunctionCompiler {
       : rootCompiler_(rootCompiler),
         callerCompiler_(nullptr),
         inliningDepth_(0),
+        inlinedCallerOffsetsIndex_(),
         iter_(rootCompiler.codeMeta(), decoder, locals),
         functionBodyOffset_(decoder.beginOffset()),
         func_(func),
@@ -514,10 +516,12 @@ class FunctionCompiler {
   // Construct a FunctionCompiler for an inlined callee of a compilation
   FunctionCompiler(const FunctionCompiler* callerCompiler, Decoder& decoder,
                    const FuncCompileInput& func, const ValTypeVector& locals,
-                   const CompileInfo& compileInfo)
+                   const CompileInfo& compileInfo,
+                   InlinedCallerOffsetIndex inlinedCallerOffsetsIndex)
       : rootCompiler_(callerCompiler->rootCompiler_),
         callerCompiler_(callerCompiler),
         inliningDepth_(callerCompiler_->inliningDepth() + 1),
+        inlinedCallerOffsetsIndex_(inlinedCallerOffsetsIndex),
         iter_(rootCompiler_.codeMeta(), decoder, locals),
         functionBodyOffset_(decoder.beginOffset()),
         func_(func),
@@ -555,16 +559,16 @@ class FunctionCompiler {
   MBasicBlock* getCurBlock() const { return curBlock_; }
   BytecodeOffset bytecodeOffset() const { return iter_.bytecodeOffset(); }
   CallSiteDesc callSiteDesc(CallSiteKind kind) {
-    return CallSiteDesc(bytecodeOffset().offset(),
-                        rootCompiler_.inlinedCallerOffsetsIndex(), kind);
+    return CallSiteDesc(bytecodeOffset().offset(), inlinedCallerOffsetsIndex_,
+                        kind);
   }
   TrapSiteDesc trapSiteDesc() {
     return TrapSiteDesc(wasm::BytecodeOffset(bytecodeOffset()),
-                        rootCompiler_.inlinedCallerOffsetsIndex());
+                        inlinedCallerOffsetsIndex_);
   }
   TrapSiteDesc trapSiteDescWithCallSiteLineNumber() {
     return TrapSiteDesc(wasm::BytecodeOffset(readBytecodeOffset()),
-                        rootCompiler_.inlinedCallerOffsetsIndex());
+                        inlinedCallerOffsetsIndex_);
   }
   FeatureUsage featureUsage() const { return iter_.featureUsage(); }
 
@@ -618,7 +622,7 @@ class FunctionCompiler {
     for (size_t i = args.lengthWithoutStackResults(); i < locals_.length();
          i++) {
       ValType slotValType = locals_[i];
-#ifndef ENABLE_WASM_SIMD
+#ifndef ENABLE_JIT_SIMD
       if (slotValType == ValType::V128) {
         return iter().fail("Ion has no SIMD support yet");
       }
@@ -663,7 +667,7 @@ class FunctionCompiler {
     // Initialize all local slots to zero value
     for (size_t i = type.args().length(); i < locals_.length(); i++) {
       ValType slotValType = locals_[i];
-#ifndef ENABLE_WASM_SIMD
+#ifndef ENABLE_JIT_SIMD
       if (slotValType == ValType::V128) {
         return iter().fail("Ion has no SIMD support yet");
       }
@@ -772,7 +776,7 @@ class FunctionCompiler {
   template <typename T>
   MDefinition* constantTargetWord(T) = delete;
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MDefinition* constantV128(V128 v) {
     if (inDeadCode()) {
       return nullptr;
@@ -803,7 +807,7 @@ class FunctionCompiler {
         return constantI32(0);
       case ValType::I64:
         return constantI64(int64_t(0));
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
       case ValType::V128:
         return constantV128(V128(0));
 #endif
@@ -1278,7 +1282,7 @@ class FunctionCompiler {
     return ins;
   }
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   // About Wasm SIMD as supported by Ion:
   //
   // The expectation is that Ion will only ever support SIMD on x86 and x64,
@@ -1418,7 +1422,7 @@ class FunctionCompiler {
 
   // Also see below for SIMD memory references
 
-#endif  // ENABLE_WASM_SIMD
+#endif  // ENABLE_JIT_SIMD
 
   /************************************************ Linear memory accesses */
 
@@ -1879,7 +1883,7 @@ class FunctionCompiler {
     return binop;
   }
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MDefinition* loadSplatSimd128(Scalar::Type viewType,
                                 const LinearMemoryAddress<MDefinition*>& addr,
                                 wasm::SimdOp splatOp) {
@@ -1898,6 +1902,9 @@ class FunctionCompiler {
         || (js::jit::CPUInfo::IsAVX2Present() &&
             (viewType == Scalar::Uint8 || viewType == Scalar::Uint16 ||
              viewType == Scalar::Float32))
+#  elif defined(JS_CODEGEN_LOONG64)
+        || viewType == Scalar::Uint8 || viewType == Scalar::Uint16 ||
+        viewType == Scalar::Float32
 #  endif
     ) {
       access.setSplatSimd128Load();
@@ -1992,7 +1999,7 @@ class FunctionCompiler {
     curBlock_->add(store);
     return true;
   }
-#endif  // ENABLE_WASM_SIMD
+#endif  // ENABLE_JIT_SIMD
 
   /************************************************ Global variable accesses */
 
@@ -2339,7 +2346,7 @@ class FunctionCompiler {
 #endif
       case ABIArg::GPR:
       case ABIArg::FPU:
-        return callState->regArgs.append(MWasmCallBase::Arg(arg.reg(), argDef));
+        return callState->regArgs.emplaceBack(arg.reg(), argDef);
       case ABIArg::Stack: {
         auto* mir =
             MWasmStackArg::New(alloc(), arg.offsetFromArgBase(), argDef);
@@ -2435,8 +2442,8 @@ class FunctionCompiler {
       return true;
     }
 
-    if (!callState->regArgs.append(
-            MWasmCallBase::Arg(AnyRegister(InstanceReg), instancePointer_))) {
+    if (!callState->regArgs.emplaceBack(AnyRegister(InstanceReg),
+                                        instancePointer_)) {
       return false;
     }
 
@@ -2497,7 +2504,7 @@ class FunctionCompiler {
         }
         break;
       }
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
       case MIRType::Simd128:
         MOZ_CRASH("SIMD128 not supported in builtin ABI");
 #endif
@@ -2573,7 +2580,7 @@ class FunctionCompiler {
                                            result.type().toMaybeRefType());
             break;
           case wasm::ValType::V128:
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
             def = MWasmFloatRegisterResult::New(alloc(), MIRType::Simd128,
                                                 result.fpr());
 #else
@@ -2824,7 +2831,7 @@ class FunctionCompiler {
     MOZ_ASSERT(!inDeadCode());
 
     CallCompileState callState(ABIKind::Wasm);
-    CallSiteDesc desc(bytecodeOffset, rootCompiler_.inlinedCallerOffsetsIndex(),
+    CallSiteDesc desc(bytecodeOffset, inlinedCallerOffsetsIndex_,
                       CallSiteKind::Func);
     ResultType resultType = ResultType::Vector(funcType.results());
     auto callee = CalleeDesc::function(funcIndex);
@@ -2958,7 +2965,7 @@ class FunctionCompiler {
       return false;
     }
 
-    CallSiteDesc desc(lineOrBytecode, rootCompiler_.inlinedCallerOffsetsIndex(),
+    CallSiteDesc desc(lineOrBytecode, inlinedCallerOffsetsIndex_,
                       CallSiteKind::Indirect);
     ArgTypeVector argTypes(funcType);
     ResultType resultType = ResultType::Vector(funcType.results());
@@ -2975,7 +2982,7 @@ class FunctionCompiler {
     MOZ_ASSERT(!inDeadCode());
 
     CallCompileState callState(ABIKind::Wasm);
-    CallSiteDesc desc(lineOrBytecode, rootCompiler_.inlinedCallerOffsetsIndex(),
+    CallSiteDesc desc(lineOrBytecode, inlinedCallerOffsetsIndex_,
                       CallSiteKind::Import);
     auto callee = CalleeDesc::import(instanceDataOffset);
     ArgTypeVector argTypes(funcType);
@@ -2997,7 +3004,7 @@ class FunctionCompiler {
 
     MOZ_ASSERT(builtin.failureMode == FailureMode::Infallible);
 
-    CallSiteDesc desc(bytecodeOffset, rootCompiler_.inlinedCallerOffsetsIndex(),
+    CallSiteDesc desc(bytecodeOffset, inlinedCallerOffsetsIndex_,
                       CallSiteKind::Symbolic);
     auto callee = CalleeDesc::builtin(builtin.identity);
 
@@ -3077,7 +3084,7 @@ class FunctionCompiler {
       return true;
     }
 
-    CallSiteDesc desc(bytecodeOffset, rootCompiler_.inlinedCallerOffsetsIndex(),
+    CallSiteDesc desc(bytecodeOffset, inlinedCallerOffsetsIndex_,
                       CallSiteKind::Symbolic);
     if (builtin.failureMode != FailureMode::Infallible &&
         !beginCatchableCall(callState)) {
@@ -3243,7 +3250,7 @@ class FunctionCompiler {
 
     CallCompileState callState(ABIKind::Wasm);
     CalleeDesc callee = CalleeDesc::wasmFuncRef();
-    CallSiteDesc desc(lineOrBytecode, rootCompiler_.inlinedCallerOffsetsIndex(),
+    CallSiteDesc desc(lineOrBytecode, inlinedCallerOffsetsIndex_,
                       CallSiteKind::FuncRef);
     ArgTypeVector argTypes(funcType);
     ResultType resultType = ResultType::Vector(funcType.results());
@@ -3861,8 +3868,7 @@ class FunctionCompiler {
     }
 
     pendingBlocks_[absolute].hint = branchHint;
-    return pendingBlocks_[absolute].patches.append(
-        ControlFlowPatch(ins, index));
+    return pendingBlocks_[absolute].patches.emplaceBack(ins, index);
   }
 
   [[nodiscard]] bool br(uint32_t relativeDepth, const DefVector& values) {
@@ -4465,10 +4471,9 @@ class FunctionCompiler {
     const TagOffsetVector& offsets = tagType->exceptionArgOffsets();
 
     // Get the data pointer from the exception object
-    auto* data = MWasmLoadField::New(
-        alloc(), exception, nullptr, WasmExceptionObject::offsetOfData(),
-        mozilla::Nothing(), MIRType::Pointer, MWideningOp::None,
-        AliasSet::Load(AliasSet::Any));
+    auto* data = MWasmLoadInternalField::New(
+        alloc(), exception, MIRType::Pointer,
+        WasmExceptionObject::offsetOfData(), mozilla::Nothing());
     if (!data) {
       return false;
     }
@@ -4619,10 +4624,9 @@ class FunctionCompiler {
     }
 
     // Load the data pointer from the object
-    auto* data = MWasmLoadField::New(
-        alloc(), exception, nullptr, WasmExceptionObject::offsetOfData(),
-        mozilla::Nothing(), MIRType::Pointer, MWideningOp::None,
-        AliasSet::Load(AliasSet::Any));
+    auto* data = MWasmLoadInternalField::New(
+        alloc(), exception, MIRType::Pointer,
+        WasmExceptionObject::offsetOfData(), mozilla::Nothing());
     if (!data) {
       return false;
     }
@@ -4810,15 +4814,16 @@ class FunctionCompiler {
   // Generate a write of `value` at address `base + offset`, where `offset` is
   // known at JIT time.  If the written value is a reftype, the previous value
   // at `base + offset` will be retrieved and handed off to the post-write
-  // barrier.  `keepAlive` will be referenced by the instruction so as to hold
-  // it live (from the GC's point of view).
+  // barrier. `wasmObject` is the object owning the location. It will be
+  // referenced by the instruction so as to hold it live (from the GC's point
+  // of view).
   [[nodiscard]] bool writeGcValueAtBasePlusOffset(
-      uint32_t bytecodeOffset, StorageType type, MDefinition* keepAlive,
+      uint32_t bytecodeOffset, StorageType type, MDefinition* wasmObject,
       AliasSet::Flag aliasBitset, MDefinition* value, MDefinition* base,
       uint32_t offset, uint32_t fieldIndex, bool needsTrapInfo,
       WasmPreBarrierKind preBarrierKind, WasmPostBarrierKind postBarrierKind) {
     MOZ_ASSERT(aliasBitset != 0);
-    MOZ_ASSERT(keepAlive->type() == MIRType::WasmAnyRef);
+    MOZ_ASSERT(wasmObject->type() == MIRType::WasmAnyRef);
     MOZ_ASSERT(type.widenToValType().toMIRType() == value->type());
     MNarrowingOp narrowingOp = fieldStoreInfoToMIR(type);
 
@@ -4829,7 +4834,7 @@ class FunctionCompiler {
       }
 
       auto* store = MWasmStoreField::New(
-          alloc(), base, keepAlive, offset, mozilla::Some(fieldIndex), value,
+          alloc(), base, wasmObject, offset, mozilla::Some(fieldIndex), value,
           narrowingOp, AliasSet::Store(aliasBitset), maybeTrap);
       if (!store) {
         return false;
@@ -4850,7 +4855,7 @@ class FunctionCompiler {
 
     // Store the new value
     auto* store = MWasmStoreFieldRef::New(
-        alloc(), instancePointer_, base, keepAlive, offset,
+        alloc(), instancePointer_, base, wasmObject, offset,
         mozilla::Some(fieldIndex), value, AliasSet::Store(aliasBitset),
         mozilla::Some(trapSiteDesc()), preBarrierKind);
     if (!store) {
@@ -4861,7 +4866,7 @@ class FunctionCompiler {
     // Call the post-write barrier
     switch (postBarrierKind) {
       case WasmPostBarrierKind::WholeCell:
-        return postBarrierWholeCell(bytecodeOffset, keepAlive, value);
+        return postBarrierWholeCell(bytecodeOffset, wasmObject, value);
       case WasmPostBarrierKind::Edge:
         MOZ_CRASH("WasmPostBarrierKind::Edge not supported");
       case WasmPostBarrierKind::None:
@@ -4931,14 +4936,15 @@ class FunctionCompiler {
 
   // Generate a read from address `base + offset`, where `offset` is known at
   // JIT time.  The loaded value will be widened as described by `type` and
-  // `fieldWideningOp`.  `keepAlive` will be referenced by the instruction so as
-  // to hold it live (from the GC's point of view).
+  // `fieldWideningOp`. `wasmObject` is the object owning the location.
+  // It will be referenced by the instruction so as to hold it live
+  // (from the GC's point of view).
   [[nodiscard]] MDefinition* readGcValueAtBasePlusOffset(
-      StorageType type, FieldWideningOp fieldWideningOp, MDefinition* keepAlive,
-      AliasSet::Flag aliasBitset, MDefinition* base, uint32_t offset,
-      uint32_t fieldIndex, bool needsTrapInfo) {
+      StorageType type, FieldWideningOp fieldWideningOp,
+      MDefinition* wasmObject, AliasSet::Flag aliasBitset, MDefinition* base,
+      uint32_t offset, uint32_t fieldIndex, bool needsTrapInfo) {
     MOZ_ASSERT(aliasBitset != 0);
-    MOZ_ASSERT(keepAlive->type() == MIRType::WasmAnyRef);
+    MOZ_ASSERT(wasmObject->type() == MIRType::WasmAnyRef);
     MIRType mirType;
     MWideningOp mirWideningOp;
     fieldLoadInfoToMIR(type, fieldWideningOp, &mirType, &mirWideningOp);
@@ -4947,7 +4953,7 @@ class FunctionCompiler {
       maybeTrap.emplace(trapSiteDesc());
     }
 
-    auto* load = MWasmLoadField::New(alloc(), base, keepAlive, offset,
+    auto* load = MWasmLoadField::New(alloc(), base, wasmObject, offset,
                                      mozilla::Some(fieldIndex), mirType,
                                      mirWideningOp, AliasSet::Load(aliasBitset),
                                      maybeTrap, type.toMaybeRefType());
@@ -5072,10 +5078,8 @@ class FunctionCompiler {
     if (path.hasOOL()) {
       // The path has two components, of which the first (the IL component) is
       // the offset where the OOL pointer is stored.  Hence `path.ilOffset()`.
-      auto* loadDataPointer = MWasmLoadField::New(
-          alloc(), structObject, nullptr, path.ilOffset(), mozilla::Nothing(),
-          MIRType::WasmStructData, MWideningOp::None,
-          AliasSet::Load(AliasSet::WasmStructOutlineDataPointer),
+      auto* loadDataPointer = MWasmLoadInternalField::New(
+          alloc(), structObject, MIRType::WasmStructData, path.ilOffset(),
           mozilla::Some(trapSiteDesc()));
       if (!loadDataPointer) {
         return false;
@@ -5118,10 +5122,8 @@ class FunctionCompiler {
     if (path.hasOOL()) {
       // The path has two components, of which the first (the IL component) is
       // the offset where the OOL pointer is stored.  Hence `path.ilOffset()`.
-      auto* loadDataPointer = MWasmLoadField::New(
-          alloc(), structObject, nullptr, path.ilOffset(), mozilla::Nothing(),
-          MIRType::WasmStructData, MWideningOp::None,
-          AliasSet::Load(AliasSet::WasmStructOutlineDataPointer),
+      auto* loadDataPointer = MWasmLoadInternalField::New(
+          alloc(), structObject, MIRType::WasmStructData, path.ilOffset(),
           mozilla::Some(trapSiteDesc()));
       if (!loadDataPointer) {
         return nullptr;
@@ -5186,11 +5188,9 @@ class FunctionCompiler {
       MDefinition* arrayObject) {
     MOZ_ASSERT(arrayObject->type() == MIRType::WasmAnyRef);
 
-    auto* numElements = MWasmLoadField::New(
-        alloc(), arrayObject, nullptr, WasmArrayObject::offsetOfNumElements(),
-        mozilla::Nothing(), MIRType::Int32, MWideningOp::None,
-        AliasSet::Load(AliasSet::WasmArrayNumElements),
-        mozilla::Some(trapSiteDesc()));
+    auto* numElements = MWasmLoadInternalField::New(
+        alloc(), arrayObject, MIRType::Int32,
+        WasmArrayObject::offsetOfNumElements(), mozilla::Some(trapSiteDesc()));
     if (!numElements) {
       return nullptr;
     }
@@ -5204,11 +5204,9 @@ class FunctionCompiler {
   [[nodiscard]] MDefinition* getWasmArrayObjectData(MDefinition* arrayObject) {
     MOZ_ASSERT(arrayObject->type() == MIRType::WasmAnyRef);
 
-    auto* data = MWasmLoadField::New(
-        alloc(), arrayObject, nullptr, WasmArrayObject::offsetOfData(),
-        mozilla::Nothing(), MIRType::WasmArrayData, MWideningOp::None,
-        AliasSet::Load(AliasSet::WasmArrayDataPointer),
-        mozilla::Some(trapSiteDesc()));
+    auto* data = MWasmLoadInternalField::New(
+        alloc(), arrayObject, MIRType::WasmArrayData,
+        WasmArrayObject::offsetOfData(), mozilla::Some(trapSiteDesc()));
     if (!data) {
       return nullptr;
     }
@@ -5265,10 +5263,11 @@ class FunctionCompiler {
       return nullptr;
     }
 
-    // Create a bounds check.
+    // Create a bounds check. The BCE pass eliminates it when the array was
+    // created with a constant length and the index is a constant in range.
     auto* boundsCheck =
         MWasmBoundsCheck::New(alloc(), index, numElements, trapSiteDesc(),
-                              MWasmBoundsCheck::Target::Other);
+                              MWasmBoundsCheck::Target::Array);
     if (!boundsCheck) {
       return nullptr;
     }
@@ -5597,31 +5596,78 @@ class FunctionCompiler {
     MDefinition* ref = values.back();
     MOZ_ASSERT(ref->type() == MIRType::WasmAnyRef);
 
-    MDefinition* success = refTest(ref, destType);
-    if (!success) {
+    // We generally want to emit an MWasmRefTest, an MTest, and an MWasmRefCast
+    // along the test-success branch. The cast is immovable but should be a
+    // no-op 100% of the time because of our test/cast optimizations.
+
+    MDefinition* refTestSuccess = refTest(ref, destType);
+    if (!refTestSuccess) {
       return false;
     }
 
-    MTest* test;
-    if (onSuccess) {
-      test = MTest::New(alloc(), success, nullptr, fallthroughBlock);
-      if (!test || !addControlFlowPatch(test, labelRelativeDepth,
-                                        MTest::TrueBranchIndex, branchHint)) {
-        return false;
-      }
-    } else {
-      test = MTest::New(alloc(), success, fallthroughBlock, nullptr);
+    if (!onSuccess) {
+      // For br_on_cast_fail, the fallthrough path gets the MWasmRefCast
+      // (because the cast succeeded) and we don't need to do anything fancy for
+      // the success path.
+
+      MTest* test =
+          MTest::New(alloc(), refTestSuccess, fallthroughBlock, nullptr);
       if (!test || !addControlFlowPatch(test, labelRelativeDepth,
                                         MTest::FalseBranchIndex, branchHint)) {
         return false;
       }
+      if (!pushDefs(values)) {
+        return false;
+      }
+      curBlock_->end(test);
+      curBlock_ = fallthroughBlock;
+
+      MDefinition* cast = refCast(ref, destType);
+      if (!cast) {
+        return false;
+      }
+      iter().setResult(cast);
+
+      return true;
     }
 
-    if (!pushDefs(values)) {
+    // For br_on_cast, the fallthrough uses the original ref (since the cast
+    // failed), while the success has a new block containing only the
+    // MWasmRefCast.
+
+    MBasicBlock* successBlock = nullptr;
+    if (!newBlock(curBlock_, &successBlock)) {
       return false;
     }
 
+    MTest* test =
+        MTest::New(alloc(), refTestSuccess, successBlock, fallthroughBlock);
+    if (!test) {
+      return false;
+    }
     curBlock_->end(test);
+    curBlock_ = successBlock;
+
+    MDefinition* cast = refCast(ref, destType);
+    if (!cast) {
+      return false;
+    }
+
+    DefVector castValues;
+    if (!castValues.appendAll(values)) {
+      return false;
+    }
+    castValues.back() = cast;
+    if (!pushDefs(castValues)) {
+      return false;
+    }
+
+    MGoto* jump = MGoto::New(alloc());
+    if (!jump || !addControlFlowPatch(jump, labelRelativeDepth,
+                                      MGoto::TargetIndex, branchHint)) {
+      return false;
+    }
+    curBlock_->end(jump);
     curBlock_ = fallthroughBlock;
     return true;
   }
@@ -5818,6 +5864,7 @@ class FunctionCompiler {
   bool emitResumeThrowRef();
   bool emitSwitch();
   bool emitGuardSuspending();
+  bool emitExternToCont();
 #endif
   bool emitGetLocal();
   bool emitSetLocal();
@@ -6399,14 +6446,16 @@ bool FunctionCompiler::emitInlineCall(const FuncType& funcType,
     return false;
   }
 
+  InlinedCallerOffsetIndex inlinedCallerOffsetsIndex;
   CompileInfo* compileInfo = rootCompiler().startInlineCall(
       this->funcIndex(), bytecodeOffset(), funcIndex, locals.length(),
-      funcRange.size(), callKind);
+      funcRange.size(), callKind, &inlinedCallerOffsetsIndex);
   if (!compileInfo) {
     return false;
   }
 
-  FunctionCompiler calleeCompiler(this, d, func, locals, *compileInfo);
+  FunctionCompiler calleeCompiler(this, d, func, locals, *compileInfo,
+                                  inlinedCallerOffsetsIndex);
   if (!calleeCompiler.initInline(args)) {
     MOZ_ASSERT(!error);
     return false;
@@ -6639,7 +6688,7 @@ bool FunctionCompiler::emitGetGlobal() {
       result = constantF64(value.f64());
       break;
     case ValType::V128:
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
       result = constantV128(value.v128());
       break;
 #else
@@ -7311,7 +7360,7 @@ bool FunctionCompiler::emitMemCopyInline(uint32_t memoryIndex, MDefinition* dst,
 
   // Compute the number of copies of each width we will need to do
   size_t remainder = length;
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   size_t numCopies16 = 0;
   if (MacroAssembler::SupportsFastUnalignedFPAccesses()) {
     numCopies16 = remainder / sizeof(V128);
@@ -7334,7 +7383,7 @@ bool FunctionCompiler::emitMemCopyInline(uint32_t memoryIndex, MDefinition* dst,
   size_t offset = 0;
   DefVector loadedValues;
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   for (uint32_t i = 0; i < numCopies16; i++) {
     MemoryAccessDesc access(memoryIndex, Scalar::Simd128, 1, offset,
                             trapSiteDesc(), hugeMemoryEnabled(memoryIndex));
@@ -7442,7 +7491,7 @@ bool FunctionCompiler::emitMemCopyInline(uint32_t memoryIndex, MDefinition* dst,
   }
 #endif
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   for (uint32_t i = 0; i < numCopies16; i++) {
     offset -= sizeof(V128);
 
@@ -7569,7 +7618,7 @@ bool FunctionCompiler::emitMemFillInline(uint32_t memoryIndex,
 
   // Compute the number of copies of each width we will need to do
   size_t remainder = length;
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   size_t numCopies16 = 0;
   if (MacroAssembler::SupportsFastUnalignedFPAccesses()) {
     numCopies16 = remainder / sizeof(V128);
@@ -7587,7 +7636,7 @@ bool FunctionCompiler::emitMemFillInline(uint32_t memoryIndex,
   size_t numCopies1 = remainder;
 
   // Generate splatted definitions for wider fills as needed
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MDefinition* val16 = numCopies16 ? constantV128(V128(value)) : nullptr;
 #endif
 #ifdef JS_64BIT
@@ -7649,7 +7698,7 @@ bool FunctionCompiler::emitMemFillInline(uint32_t memoryIndex,
   }
 #endif
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   for (uint32_t i = 0; i < numCopies16; i++) {
     offset -= sizeof(V128);
 
@@ -8206,7 +8255,7 @@ bool FunctionCompiler::emitI64MulWide(bool isSigned) {
 //
 // SIMD support
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 bool FunctionCompiler::emitConstSimd128() {
   V128 v128;
   if (!iter().readV128Const(&v128)) {
@@ -8389,7 +8438,7 @@ bool FunctionCompiler::emitStoreLaneSimd128(uint32_t laneSize) {
   return storeLaneSimd128(laneSize, addr, laneIndex, src);
 }
 
-#endif  // ENABLE_WASM_SIMD
+#endif  // ENABLE_JIT_SIMD
 
 bool FunctionCompiler::emitRefAsNonNull() {
   MDefinition* ref;
@@ -9846,6 +9895,17 @@ bool FunctionCompiler::emitGuardSuspending() {
   return true;
 }
 
+bool FunctionCompiler::emitExternToCont() {
+  uint32_t contTypeIndex;
+  MDefinition* ref;
+  if (!iter().readExternToCont(&contTypeIndex, &ref)) {
+    return false;
+  }
+
+  iter().setResult(ref);
+  return true;
+}
+
 #endif  // ENABLE_WASM_JSPI
 
 bool FunctionCompiler::emitBodyExprs() {
@@ -10240,8 +10300,7 @@ bool FunctionCompiler::emitBodyExprs() {
       case uint16_t(Op::F32ConvertI32S):
         CHECK(emitConversion<MToFloat32>(ValType::I32, ValType::F32));
       case uint16_t(Op::F32ConvertI32U):
-        CHECK(
-            emitConversion<MWasmUnsignedToFloat32>(ValType::I32, ValType::F32));
+        CHECK(emitConversion<MUnsignedToFloat32>(ValType::I32, ValType::F32));
       case uint16_t(Op::F32ConvertI64S):
       case uint16_t(Op::F32ConvertI64U):
         CHECK(emitConvertI64ToFloatingPoint(ValType::F32, MIRType::Float32,
@@ -10251,8 +10310,7 @@ bool FunctionCompiler::emitBodyExprs() {
       case uint16_t(Op::F64ConvertI32S):
         CHECK(emitConversion<MToDouble>(ValType::I32, ValType::F64));
       case uint16_t(Op::F64ConvertI32U):
-        CHECK(
-            emitConversion<MWasmUnsignedToDouble>(ValType::I32, ValType::F64));
+        CHECK(emitConversion<MUnsignedToDouble>(ValType::I32, ValType::F64));
       case uint16_t(Op::F64ConvertI64S):
       case uint16_t(Op::F64ConvertI64U):
         CHECK(emitConvertI64ToFloatingPoint(ValType::F64, MIRType::Double,
@@ -10432,7 +10490,7 @@ bool FunctionCompiler::emitBodyExprs() {
       }
 
       // SIMD operations
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
       case uint16_t(Op::SimdPrefix): {
         if (!codeMeta().simdAvailable()) {
           return iter().unrecognizedOpcode(&op);
@@ -11020,6 +11078,8 @@ bool FunctionCompiler::emitBodyExprs() {
 #ifdef ENABLE_WASM_JSPI
           case uint32_t(MozOp::GuardSuspending):
             CHECK(emitGuardSuspending());
+          case uint32_t(MozOp::ExternToCont):
+            CHECK(emitExternToCont());
 #endif  // ENABLE_WASM_JSPI
 
           default:
@@ -11116,7 +11176,8 @@ bool RootCompiler::generate() {
 CompileInfo* RootCompiler::startInlineCall(
     uint32_t callerFuncIndex, BytecodeOffset callerOffset,
     uint32_t calleeFuncIndex, uint32_t numLocals, size_t inlineeBytecodeSize,
-    InliningHeuristics::CallKind callKind) {
+    InliningHeuristics::CallKind callKind,
+    InlinedCallerOffsetIndex* inlinedCallerOffsetsIndex) {
   if (callKind == InliningHeuristics::CallKind::Direct) {
     inliningStats_.inlinedDirectBytecodeSize += inlineeBytecodeSize;
     inliningStats_.inlinedDirectFunctions += 1;
@@ -11154,7 +11215,7 @@ CompileInfo* RootCompiler::startInlineCall(
   }
 
   if (!inliningContext_.append(std::move(inlinedCallerOffsets),
-                               &inlinedCallerOffsetsIndex_)) {
+                               inlinedCallerOffsetsIndex)) {
     return nullptr;
   }
 

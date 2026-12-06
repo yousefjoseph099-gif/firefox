@@ -33,6 +33,7 @@ enum TrrType {
   TRRTYPE_AAAA = 28,
   TRRTYPE_OPT = 41,
   TRRTYPE_TXT = 16,
+  TRRTYPE_SVCB = nsIDNSService::RESOLVE_TYPE_SVCB,          // 64
   TRRTYPE_HTTPSSVC = nsIDNSService::RESOLVE_TYPE_HTTPSSVC,  // 65
 };
 
@@ -69,6 +70,12 @@ class DNSPacket {
 
   void SetOriginHost(const Maybe<nsCString>& aHost) { mOriginHost = aHost; }
 
+  // True when the aCname returned by the last Decode() call came from an HTTPS
+  // AliasMode (SvcPriority 0) record rather than a plain CNAME record. Only an
+  // AliasMode TargetName has to be chased by the client (RFC 9460); a CNAME is
+  // already resolved by the recursive resolver.
+  bool CnameIsHTTPSAlias() const { return mCnameIsHTTPSAlias; }
+
   nsresult FillBuffer(std::function<int(unsigned char response[MAX_SIZE])>&&);
 
   static nsresult ParseHTTPS(uint16_t aRDLen, struct SVCB& aParsed,
@@ -77,6 +84,10 @@ class DNSPacket {
                              const nsACString& aOriginHost,
                              bool aAllowRFC1918 = true);
   void SetNativePacket(bool aNative) { mNativePacket = aNative; }
+
+  // Returns true if both DNS names are equal, ignoring case (RFC 4343) and a
+  // trailing root dot.
+  static bool IsSameName(const nsACString& aName, const nsACString& aOther);
 
   static nsresult GetQname(nsACString& aQname, unsigned int& aIndex,
                            const unsigned char* aBuffer,
@@ -102,6 +113,7 @@ class DNSPacket {
   bool mNativePacket = false;
   nsresult mStatus = NS_OK;
   Maybe<nsCString> mOriginHost;
+  bool mCnameIsHTTPSAlias = false;
 };
 
 }  // namespace net

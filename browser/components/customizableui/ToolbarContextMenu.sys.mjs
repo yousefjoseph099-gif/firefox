@@ -256,8 +256,8 @@ export var ToolbarContextMenu = {
     document.l10n.setAttributes(
       toggleVerticalTabsItem,
       gBrowser.tabContainer?.verticalMode
-        ? "toolbar-context-turn-off-vertical-tabs"
-        : "toolbar-context-turn-on-vertical-tabs"
+        ? "toolbar-context-turn-off-vertical-tabs2"
+        : "toolbar-context-turn-on-vertical-tabs2"
     );
     document.getElementById("toolbar-context-customize-sidebar").hidden =
       !sidebarRevampEnabled ||
@@ -346,7 +346,7 @@ export var ToolbarContextMenu = {
         .toggleAttribute("disabled", closedCount == 0);
       document.l10n.setArgs(
         document.getElementById("toolbar-context-undoCloseTab"),
-        { tabCount: closedCount }
+        { tabCount: Math.max(closedCount, 1) }
       );
       return;
     }

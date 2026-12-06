@@ -152,7 +152,9 @@ TEST(DelayBasedCongestionControlTest,
 TEST(DelayBasedCongestionControlTest,
      RefWindowScaleFactorDueToMinAverageQueueDelay) {
   SimulatedClock clock(Timestamp::Seconds(1234));
-  Environment env = CreateTestEnvironment({.time = &clock});
+  Environment env = CreateTestEnvironment(
+      {.field_trials = "WebRTC-Bwe-ScreamV2/ReduceJitter:false/",
+       .time = &clock});
   ScreamV2Parameters params(env.field_trials());
   DelayBasedCongestionControl delay_controller(params);
 
@@ -202,7 +204,9 @@ TEST(DelayBasedCongestionControlTest,
 TEST(DelayBasedCongestionControlTest,
      RefWindowScaleFactorDueToLatencyDifference) {
   SimulatedClock clock(Timestamp::Seconds(1234));
-  Environment env = CreateTestEnvironment({.time = &clock});
+  Environment env = CreateTestEnvironment(
+      {.field_trials = "WebRTC-Bwe-ScreamV2/ReduceJitter:false/",
+       .time = &clock});
   ScreamV2Parameters params(env.field_trials());
   DelayBasedCongestionControl delay_controller(params);
 
@@ -259,6 +263,43 @@ TEST(DelayBasedCongestionControlTest,
   EXPECT_NEAR(
       delay_controller.ref_window_scale_factor_due_to_latency_difference(), 1.0,
       0.01);
+}
+
+TEST(DelayBasedCongestionControlTest,
+     PacketsSentOutsideBurstDoNotReduceRefWindowScaleFactor) {
+  SimulatedClock clock(Timestamp::Seconds(1234));
+  Environment env = CreateTestEnvironment({.time = &clock});
+  ScreamV2Parameters params(env.field_trials());
+  DelayBasedCongestionControl delay_controller(params);
+
+  // Feed packets with 50ms delay difference, but sent 100ms apart (> 25ms burst
+  // delta).
+  for (int i = 0; i < 10; ++i) {
+    clock.AdvanceTime(TimeDelta::Millis(100));
+    TransportPacketsFeedback msg;
+    msg.feedback_time = clock.CurrentTime();
+
+    PacketResult packet1;
+    packet1.receive_time = clock.CurrentTime() - TimeDelta::Millis(50);
+    packet1.sent_packet.send_time =
+        clock.CurrentTime() - TimeDelta::Millis(150);
+    packet1.sent_packet.sequence_number = i * 2;
+
+    PacketResult packet2;
+    packet2.receive_time = clock.CurrentTime();
+    packet2.sent_packet.send_time = clock.CurrentTime() - TimeDelta::Millis(50);
+    packet2.sent_packet.sequence_number = i * 2 + 1;
+
+    msg.packet_feedbacks.push_back(packet1);
+    msg.packet_feedbacks.push_back(packet2);
+    delay_controller.Update(ParseScreamFeedback(msg, params), /*alr=*/false);
+  }
+
+  // Because send delta is 100ms > 25ms, latency_difference is 0 and scale
+  // factor remains 1.0.
+  EXPECT_DOUBLE_EQ(
+      delay_controller.ref_window_scale_factor_due_to_latency_difference(),
+      1.0);
 }
 
 TEST(DelayBasedCongestionControlTest, RttDecaysSlowerInAlr) {
@@ -351,6 +392,94 @@ TEST(DelayBasedCongestionControlTest, RttIncreasesSlowerInAlr) {
 
 // TODO: bugs.webrtc.org/447037083 - add tests for clock drift in feedback NTP
 // time.
+
+TEST(DelayBasedCongestionControlTest,
+     LatencyDifferenceWithNegativeOneWayDelay) {
+  SimulatedClock clock(Timestamp::Seconds(1234));
+  Environment env = CreateTestEnvironment({.time = &clock});
+  DelayBasedCongestionControl delay_controller(
+      ScreamV2Parameters(env.field_trials()));
+
+  // Send packets where receiver clock is behind sender clock (negative OWD),
+  // but there is zero latency variation between packets.
+  for (int i = 0; i < 50; ++i) {
+    clock.AdvanceTime(TimeDelta::Millis(10));
+    TransportPacketsFeedback msg;
+    msg.feedback_time = clock.CurrentTime();
+
+    PacketResult packet1;
+    packet1.receive_time = clock.CurrentTime();
+    packet1.sent_packet.send_time =
+        clock.CurrentTime() + TimeDelta::Millis(100);
+    packet1.sent_packet.sequence_number = i * 2;
+
+    PacketResult packet2;
+    packet2.receive_time = clock.CurrentTime();
+    packet2.sent_packet.send_time =
+        clock.CurrentTime() + TimeDelta::Millis(100);
+    packet2.sent_packet.sequence_number = i * 2 + 1;
+
+    msg.packet_feedbacks.push_back(packet1);
+    msg.packet_feedbacks.push_back(packet2);
+    delay_controller.Update(ParseScreamFeedback(msg), /*alr=*/false);
+  }
+
+  EXPECT_EQ(delay_controller.latency_difference_avg(), TimeDelta::Zero());
+  EXPECT_DOUBLE_EQ(
+      delay_controller.ref_window_scale_factor_due_to_latency_difference(),
+      1.0);
+}
+
+TEST(DelayBasedCongestionControlTest,
+     ReduceJitterTracksShortAndLongQueueDelayTrend) {
+  SimulatedClock clock(Timestamp::Seconds(1234));
+  Environment env = CreateTestEnvironment(
+      {.field_trials = "WebRTC-Bwe-ScreamV2/ReduceJitter:true/",
+       .time = &clock});
+  DelayBasedCongestionControl delay_controller(
+      ScreamV2Parameters(env.field_trials()));
+
+  auto send_feedback_with_qdelay = [&](TimeDelta qdelay) {
+    clock.AdvanceTime(TimeDelta::Millis(25));
+    TransportPacketsFeedback msg;
+    msg.feedback_time = clock.CurrentTime();
+    PacketResult packet;
+    packet.receive_time = clock.CurrentTime();
+    packet.sent_packet.send_time =
+        clock.CurrentTime() - TimeDelta::Millis(50) - qdelay;
+    packet.sent_packet.sequence_number = 0;
+    msg.packet_feedbacks.push_back(packet);
+    delay_controller.Update(ParseScreamFeedback(msg), /*alr=*/false);
+  };
+
+  send_feedback_with_qdelay(/*qdelay=*/TimeDelta::Zero());
+  EXPECT_DOUBLE_EQ(
+      delay_controller.ref_window_scale_factor_due_to_latency_difference(),
+      1.0);
+
+  // Simulate rising queue delay.
+  Timestamp start_time = clock.CurrentTime();
+  while (clock.CurrentTime() < start_time + TimeDelta::Millis(500)) {
+    send_feedback_with_qdelay(/*qdelay=*/TimeDelta::Millis(20));
+  }
+  EXPECT_LT(
+      delay_controller.ref_window_scale_factor_due_to_latency_difference(),
+      0.8);
+
+  // When queue delay stabilizes, the scale factor recovers back above 0.95
+  // despite queue delay staying high.
+  start_time = clock.CurrentTime();
+  while (delay_controller.ref_window_scale_factor_due_to_latency_difference() <=
+             0.95 &&
+         clock.CurrentTime() < start_time + TimeDelta::Seconds(30)) {
+    send_feedback_with_qdelay(/*qdelay=*/TimeDelta::Millis(20));
+  }
+  EXPECT_GT(
+      delay_controller.ref_window_scale_factor_due_to_latency_difference(),
+      0.95);
+  EXPECT_LT(clock.CurrentTime() - start_time, TimeDelta::Seconds(20));
+  EXPECT_GT(clock.CurrentTime() - start_time, TimeDelta::Seconds(10));
+}
 
 }  // namespace
 }  // namespace webrtc

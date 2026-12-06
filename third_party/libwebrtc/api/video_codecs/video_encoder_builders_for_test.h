@@ -78,6 +78,10 @@ class FrameEncodeSettingsBuilderForTest : public FrameEncodeSettingsBuilder {
     FrameEncodeSettingsBuilder::EffortLevel(effort_level);
     return *this;
   }
+  FrameEncodeSettingsBuilderForTest& GeneratePsnr(bool generate_psnr) {
+    FrameEncodeSettingsBuilder::GeneratePsnr(generate_psnr);
+    return *this;
+  }
   FrameEncodeSettingsBuilderForTest& FrameOutput(
       std::unique_ptr<VideoEncoderInterface::FrameOutput> frame_output) {
     FrameEncodeSettingsBuilder::FrameOutput(std::move(frame_output));
@@ -90,6 +94,7 @@ class FrameEncodeSettingsBuilderForTest : public FrameEncodeSettingsBuilder {
   FrameEncodeSettingsBuilderForTest& Cqp(int target_qp);
   FrameEncodeSettingsBuilderForTest& S(int spatial_id);
   FrameEncodeSettingsBuilderForTest& T(int temporal_id);
+  FrameEncodeSettingsBuilderForTest& Res(webrtc::Resolution resolution);
   FrameEncodeSettingsBuilderForTest& Res(int width, int height);
   FrameEncodeSettingsBuilderForTest& Upd(std::optional<int> update_buffer);
   FrameEncodeSettingsBuilderForTest& Ref(std::vector<int> reference_buffers);
@@ -97,6 +102,7 @@ class FrameEncodeSettingsBuilderForTest : public FrameEncodeSettingsBuilder {
   FrameEncodeSettingsBuilderForTest& Start();
   FrameEncodeSettingsBuilderForTest& Delta();
   FrameEncodeSettingsBuilderForTest& Effort(int effort_level);
+  FrameEncodeSettingsBuilderForTest& WithPsnr(bool generate_psnr = true);
   FrameEncodeSettingsBuilderForTest& Out(TestEncodedOutput& out);
 };
 

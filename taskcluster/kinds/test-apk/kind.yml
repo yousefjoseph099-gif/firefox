@@ -13,15 +13,15 @@ transforms:
 
 kind-dependencies:
     - toolchain
-    - build-fat-aar
+    - build
 
 task-defaults:
-    run-on-repo-type: [hg]
+    use-gradle-cache: true
     attributes:
         build_platform: android
         retrigger: true
     dependencies:
-        build-fat-aar: build-fat-aar-android-geckoview-fat-aar/opt
+        geckoview: build-android-x86_64/opt
     fetches:
         toolchain:
             - android-sdk-linux
@@ -29,10 +29,10 @@ task-defaults:
             - linux64-nimbus-fml
             - android-gradle-dependencies
             - linux64-jdk
-        build-fat-aar:
+            - android-robolectric-jars
+        geckoview:
             - target.maven.zip
     run:
-        clone-with: hg
         using: gradlew
     treeherder:
         kind: test
@@ -47,7 +47,6 @@ tasks:
         attributes:
             build-type: focus-debug
         run:
-            clone-with: hg
             pre-gradlew:
                 - ["cd", "mobile/android/focus-android"]
             gradlew: ['clean', 'test']
@@ -69,23 +68,26 @@ tasks:
         attributes:
             build-type: fenix-debug
         run:
-            clone-with: hg
             pre-gradlew:
                 - ["cd", "mobile/android/fenix"]
                 - ['java', '-version']
-            gradlew: ['clean', 'testDebugUnitTest']
+            gradlew: ['clean', 'testDebugUnitTest', '-PtestForks=3']
         treeherder:
             platform: 'fenix-android-all/opt'
             symbol: fenix-debug(T)
             tier: 1
+        worker-type: b-linux
         worker:
             artifacts:
                 - name: public/reports/test-reports.zip
                   path: /builds/worker/workspace/obj-build/gradle/build/mobile/android/fenix/app/reports/test-reports.zip
                   type: file
         task-context:
+            from-custom:
+                - source-url
             from-parameters:
                 level: level
+                repository_type: repository_type
             substitution-fields:
                 - routes
                 - scopes
@@ -135,7 +137,7 @@ tasks:
                                 "type": "section",
                                 "text": {{
                                   "type": "mrkdwn",
-                                  "text": "*Source*: <${{task.payload.env.GECKO_HEAD_REPOSITORY}}/rev/${{task.payload.env.GECKO_HEAD_REV}}|Commit> :hg:"
+                                  "text": "*Source*: <{source_url}|Commit> :{repository_type}:"
                                 }}
                               }},
                               {{

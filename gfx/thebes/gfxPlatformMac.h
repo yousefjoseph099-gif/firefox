@@ -19,7 +19,7 @@ class VsyncSource;
 class gfxPlatformMac : public gfxPlatform {
  public:
   gfxPlatformMac();
-  virtual ~gfxPlatformMac();
+  virtual ~gfxPlatformMac() {}
 
   struct SupplementalFontThread {
     ~SupplementalFontThread() { WaitForFontRegistration(); }
@@ -40,9 +40,6 @@ class gfxPlatformMac : public gfxPlatform {
   static gfxPlatformMac* GetPlatform() {
     return (gfxPlatformMac*)gfxPlatform::GetPlatform();
   }
-
-  already_AddRefed<gfxASurface> CreateOffscreenSurface(
-      const IntSize& aSize, gfxImageFormat aFormat) override;
 
   bool CreatePlatformFontList() override;
 
@@ -79,6 +76,7 @@ class gfxPlatformMac : public gfxPlatform {
   uint32_t GetAntiAliasingThreshold() { return mFontAntiAliasingThreshold; }
 
   static bool CheckVariationFontSupport();
+  static bool CheckAvar2Support();
 
  protected:
   bool AccelerateLayersByDefault() override;

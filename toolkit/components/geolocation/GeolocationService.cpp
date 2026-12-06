@@ -52,9 +52,16 @@ NS_INTERFACE_MAP_END
 NS_IMPL_ADDREF(GeolocationService)
 NS_IMPL_RELEASE(GeolocationService)
 
-nsresult GeolocationService::Init() {
+nsresult GeolocationService::Init(bool aIsOverride) {
   if (!StaticPrefs::geo_enabled()) {
     return NS_ERROR_FAILURE;
+  }
+
+  mIsOverride = aIsOverride;
+  if (mIsOverride) {
+    // Positions come from SetGeolocationServiceOverride, so there is no
+    // platform provider to set up.
+    return NS_OK;
   }
 
   if (XRE_IsContentProcess()) {
@@ -85,19 +92,12 @@ nsresult GeolocationService::Init() {
   }
 
   if (!mProvider && StaticPrefs::geo_provider_use_geoclue()) {
-    nsCOMPtr<nsIGeolocationProvider> gcProvider = new GeoclueLocationProvider();
+    // Don't probe GeoClue here: connecting to it can D-Bus-activate the
+    // daemon and block the main thread until the D-Bus timeout. The provider
+    // connects asynchronously and falls back to MLS if GeoClue is missing.
+    mProvider = new GeoclueLocationProvider();
     MOZ_LOG(gGeolocationLog, LogLevel::Debug,
-            ("Checking GeoclueLocationProvider"));
-    // The Startup() method will only succeed if Geoclue is available on D-Bus
-    if (NS_SUCCEEDED(gcProvider->Startup())) {
-      gcProvider->Shutdown();
-      mProvider = std::move(gcProvider);
-      MOZ_LOG(gGeolocationLog, LogLevel::Debug,
-              ("Selected GeoclueLocationProvider"));
-      glean::geolocation::linux_provider
-          .EnumGet(glean::geolocation::LinuxProviderLabel::eGeoclue)
-          .Set(true);
-    }
+            ("Selected GeoclueLocationProvider"));
   }
 #  endif
 #endif
@@ -213,6 +213,10 @@ nsresult GeolocationService::StartDevice() {
     return NS_ERROR_NOT_AVAILABLE;
   }
 
+  if (mIsOverride) {
+    return NS_OK;
+  }
+
   // We do not want to keep the geolocation devices online
   // indefinitely.
   // Close them down after a reasonable period of inactivity.
@@ -277,6 +281,10 @@ bool GeolocationService::HighAccuracyRequested() {
 }
 
 void GeolocationService::UpdateAccuracy(bool aForceHigh) {
+  if (mIsOverride) {
+    return;
+  }
+
   bool highRequired = aForceHigh || HighAccuracyRequested();
 
   if (XRE_IsContentProcess()) {

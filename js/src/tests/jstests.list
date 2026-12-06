@@ -674,9 +674,6 @@ skip script test262/language/statements/with/set-mutable-binding-idref-with-prox
 skip script test262/language/statements/with/get-binding-value-idref-with-proxy-env.js
 skip script test262/language/statements/with/set-mutable-binding-idref-compound-assign-with-proxy-env.js
 
-# See https://bugzilla.mozilla.org/show_bug.cgi?id=1983837
-skip script test262/staging/top-level-await/tla-hang-entry.js
-
 # Before Hijri era not implemented in ICU: <https://unicode-org.atlassian.net/browse/ICU-23327>
 # Missing localizations for Before Hijri era: <https://unicode-org.atlassian.net/browse/CLDR-19320>
 skip script test262/intl402/DateTimeFormat/prototype/formatToParts/era.js
@@ -685,6 +682,9 @@ skip script test262/intl402/DateTimeFormat/prototype/formatToParts/era.js
 skip script test262/language/module-code/ambiguous-export-bindings/namespace-unambiguous-if-import-source-and-export.js
 skip script test262/language/module-code/source-phase-import/reexport-source-binding-namespace-get.js
 skip script test262/language/module-code/source-phase-import/reexport-source-binding-named-import.js
+
+# Bug 2062664 (Source phase imports prototype chain)
+skip script test262/staging/source-phase-imports/module-source-prototype-chain.js
 
 # Bug 2057270 (asyncDispose regression)
 skip script test262/built-ins/AsyncIteratorPrototype/Symbol.asyncDispose/invokes-return.js
@@ -710,6 +710,21 @@ skip script test262/built-ins/Error/prototype/stack/setter-receiver-is-proxy.js
 skip script test262/built-ins/Error/prototype/stack/getter-receiver-is-proxy.js
 skip script test262/built-ins/Error/prototype/stack/getter-error-prototype.js
 skip script test262/built-ins/Error/prototype/stack/getter-cross-realm.js
+
+# Bug 2088768 (DataView getters for detached or out-of-bounds views)
+skip script test262/built-ins/DataView/prototype/byteLength/detached-buffer.js
+skip script test262/built-ins/DataView/prototype/byteLength/resizable-array-buffer-auto.js
+skip script test262/built-ins/DataView/prototype/byteLength/resizable-array-buffer-fixed.js
+skip script test262/built-ins/DataView/prototype/byteOffset/detached-buffer.js
+skip script test262/built-ins/DataView/prototype/byteOffset/resizable-array-buffer-auto.js
+skip script test262/built-ins/DataView/prototype/byteOffset/resizable-array-buffer-fixed.js
+
+# Bug 2088767 (arguments labels in class static blocks and field initializers)
+skip script test262/language/statements/class/elements/arrow-body-arguments-label.js
+skip script test262/language/statements/class/static-init-arguments-label.js
+
+# Bug 2096666 (The shell parses the deferred JSON module as JavaScript)
+fails script test262/language/import/import-defer/deferred-namespace-object/json-module.js
 
 ###########################################################
 # Tests disabled due to issues in test262 importer script #
@@ -744,6 +759,9 @@ skip script test262/staging/sm/TypedArray/getter-name.js
 skip script test262/language/statements/class/decorator/syntax/class-valid/decorator-member-expr-private-identifier.js
 skip script test262/language/expressions/class/decorator/syntax/class-valid/decorator-member-expr-private-identifier.js
 
+# This will be fixed in https://github.com/tc39/test262/pull/4975
+skip script test262/staging/sm/RegExp/unicode-disallow-extended.js
+skip script test262/built-ins/RegExp/unicode_restricted_identity_escape_alpha.js
 
 ##############################################
 # Enable Iterator Helpers tests in the shell #

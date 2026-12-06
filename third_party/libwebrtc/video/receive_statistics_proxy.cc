@@ -70,6 +70,16 @@ const char* UmaPrefixForContentType(VideoContentType content_type) {
   return "WebRTC.Video";
 }
 
+// Bitmask flags for the `WebRTC.Video.PlayoutDelayMode` histogram.
+// Combinations of these flags yield values in [1, 15].
+enum PlayoutDelayModeBitmask {
+  kPlayoutDelayDefault = 1 << 0,
+  kPlayoutDelayZeroZero = 1 << 1,
+  kPlayoutDelayZeroMax = 1 << 2,
+  kPlayoutDelayMinMax = 1 << 3,
+  kPlayoutDelayModeBoundary = 1 << 4,
+};
+
 }  // namespace
 
 ReceiveStatisticsProxy::ReceiveStatisticsProxy(uint32_t remote_ssrc,
@@ -112,12 +122,20 @@ void ReceiveStatisticsProxy::UpdateHistograms(
   Timestamp now = clock_->CurrentTime();
   TimeDelta stream_duration = now - start_;
 
-  if (stats_.frame_counts.key_frames > 0 ||
-      stats_.frame_counts.delta_frames > 0) {
+  if (stats_.received_frame_counts.key_frames > 0 ||
+      stats_.received_frame_counts.delta_frames > 0) {
     RTC_HISTOGRAM_COUNTS_100000("WebRTC.Video.ReceiveStreamLifetimeInSeconds",
                                 stream_duration.seconds());
     log_stream << "WebRTC.Video.ReceiveStreamLifetimeInSeconds "
                << stream_duration.seconds() << '\n';
+  }
+
+  if (playout_delay_mode_bitmask_ > 0) {
+    RTC_HISTOGRAM_ENUMERATION("WebRTC.Video.PlayoutDelayMode",
+                              playout_delay_mode_bitmask_,
+                              kPlayoutDelayModeBoundary);
+    log_stream << "WebRTC.Video.PlayoutDelayMode "
+               << playout_delay_mode_bitmask_ << '\n';
   }
 
   log_stream << "Frames decoded " << stats_.frames_decoded << '\n';
@@ -191,10 +209,10 @@ void ReceiveStatisticsProxy::UpdateHistograms(
                << freq_offset_stats.ToString() << '\n';
   }
 
-  int num_total_frames =
-      stats_.frame_counts.key_frames + stats_.frame_counts.delta_frames;
+  int num_total_frames = stats_.received_frame_counts.key_frames +
+                         stats_.received_frame_counts.delta_frames;
   if (num_total_frames >= kMinRequiredSamples) {
-    int num_key_frames = stats_.frame_counts.key_frames;
+    int num_key_frames = stats_.received_frame_counts.key_frames;
     int key_frames_permille =
         (num_key_frames * 1000 + num_total_frames / 2) / num_total_frames;
     RTC_HISTOGRAM_COUNTS_1000("WebRTC.Video.KeyFramesReceivedInPermille",
@@ -535,6 +553,24 @@ void ReceiveStatisticsProxy::OnUniqueFramesCounted(int num_unique_frames) {
   num_unique_frames_.emplace(num_unique_frames);
 }
 
+void ReceiveStatisticsProxy::OnPlayoutDelay(
+    std::optional<VideoPlayoutDelay> playout_delay) {
+  RTC_DCHECK_RUN_ON(&main_thread_);
+  if (!playout_delay.has_value()) {
+    if (playout_delay_mode_bitmask_ == 0) {
+      playout_delay_mode_bitmask_ = kPlayoutDelayDefault;
+    }
+    return;
+  }
+  if (playout_delay->min().IsZero() && playout_delay->max().IsZero()) {
+    playout_delay_mode_bitmask_ |= kPlayoutDelayZeroZero;
+  } else if (playout_delay->min().IsZero()) {
+    playout_delay_mode_bitmask_ |= kPlayoutDelayZeroMax;
+  } else {
+    playout_delay_mode_bitmask_ |= kPlayoutDelayMinMax;
+  }
+}
+
 void ReceiveStatisticsProxy::OnTimingFrameInfoUpdated(
     const TimingFrameInfo& info) {
   RTC_DCHECK_RUN_ON(&main_thread_);
@@ -560,25 +596,6 @@ void ReceiveStatisticsProxy::RtcpPacketTypesCounterUpdated(
     const RtcpPacketTypeCounter& packet_counter) {
   if (ssrc != remote_ssrc_)
     return;
-
-  if (!worker_thread_->IsCurrent()) {
-    // RtpRtcpInterface::Configuration has a single
-    // RtcpPacketTypeCounterObserver and that same configuration may be used for
-    // both receiver and sender (see ModuleRtpRtcpImpl::ModuleRtpRtcpImpl). The
-    // RTCPSender implementation currently makes calls to this function on a
-    // process thread whereas the RTCPReceiver implementation calls back on the
-    // [main] worker thread.
-    // So until the sender implementation has been updated, we work around this
-    // here by posting the update to the expected thread. We make a by value
-    // copy of the `task_safety_` to handle the case if the queued task
-    // runs after the `ReceiveStatisticsProxy` has been deleted. In such a
-    // case the packet_counter update won't be recorded.
-    worker_thread_->PostTask(
-        SafeTask(task_safety_.flag(), [ssrc, packet_counter, this]() {
-          RtcpPacketTypesCounterUpdated(ssrc, packet_counter);
-        }));
-    return;
-  }
 
   RTC_DCHECK_RUN_ON(&main_thread_);
   stats_.rtcp_packet_type_counts = packet_counter;
@@ -662,6 +679,9 @@ void ReceiveStatisticsProxy::OnDecodedFrame(
       &content_specific_stats_[content_type];
 
   ++stats_.frames_decoded;
+  if (frame_type == VideoFrameType::kVideoFrameKey) {
+    ++stats_.key_frames_decoded;
+  }
   if (qp) {
     if (!stats_.qp_sum) {
       if (stats_.frames_decoded != 1) {
@@ -776,9 +796,9 @@ void ReceiveStatisticsProxy::OnCompleteFrame(bool is_keyframe,
                "remote_ssrc", remote_ssrc_, "is_keyframe", is_keyframe);
 
   if (is_keyframe) {
-    ++stats_.frame_counts.key_frames;
+    ++stats_.received_frame_counts.key_frames;
   } else {
-    ++stats_.frame_counts.delta_frames;
+    ++stats_.received_frame_counts.delta_frames;
   }
 
   // Content type extension is set only for keyframes and should be propagated
@@ -804,10 +824,15 @@ void ReceiveStatisticsProxy::OnCompleteFrame(bool is_keyframe,
 }
 
 void ReceiveStatisticsProxy::OnDroppedFrames(uint32_t frames_dropped) {
-  // Can be called on either the decode queue or the worker thread
-  // See FrameBuffer2 for more details.
+  // Called on `worker_thread_` by VideoStreamBufferController and on the decode
+  // queue by VideoStreamDecoder.
   TRACE_EVENT2("webrtc", "ReceiveStatisticsProxy::OnDroppedFrames",
                "remote_ssrc", remote_ssrc_, "frames_dropped", frames_dropped);
+  if (worker_thread_->IsCurrent()) {
+    RTC_DCHECK_RUN_ON(&main_thread_);
+    stats_.frames_dropped += frames_dropped;
+    return;
+  }
   worker_thread_->PostTask(
       SafeTask(task_safety_.flag(), [frames_dropped, this]() {
         RTC_DCHECK_RUN_ON(&main_thread_);
@@ -889,21 +914,6 @@ ReceiveStatisticsProxy::ContentSpecificStats::ContentSpecificStats()
     : interframe_delay_percentiles(kMaxCommonInterframeDelayMs) {}
 
 ReceiveStatisticsProxy::ContentSpecificStats::~ContentSpecificStats() = default;
-
-void ReceiveStatisticsProxy::ContentSpecificStats::Add(
-    const ContentSpecificStats& other) {
-  e2e_delay_counter.Add(other.e2e_delay_counter);
-  interframe_delay_counter.Add(other.interframe_delay_counter);
-  flow_duration_ms += other.flow_duration_ms;
-  total_media_bytes += other.total_media_bytes;
-  received_height.Add(other.received_height);
-  received_width.Add(other.received_width);
-  qp_counter.Add(other.qp_counter);
-  frame_counts.key_frames += other.frame_counts.key_frames;
-  frame_counts.delta_frames += other.frame_counts.delta_frames;
-  interframe_delay_percentiles.Add(other.interframe_delay_percentiles);
-  corruption_score.MergeStatistics(other.corruption_score);
-}
 
 }  // namespace internal
 }  // namespace webrtc

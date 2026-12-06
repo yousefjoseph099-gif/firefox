@@ -67,7 +67,7 @@ class WallpaperOnboardingDialogFragment : BottomSheetDialogFragment() {
 
         val currentWallpaper = requireContext().components.appStore.state.wallpaperState.currentWallpaper
         Wallpapers.onboardingClosed.record(
-            Wallpapers.OnboardingClosedExtra(isSelected = currentWallpaper.name != Wallpaper.DEFAULT)
+            Wallpapers.OnboardingClosedExtra(isSelected = currentWallpaper.name != Wallpaper.SOLID)
         )
     }
 
@@ -109,7 +109,7 @@ class WallpaperOnboardingDialogFragment : BottomSheetDialogFragment() {
                         findNavController().navigate(directions)
                         Wallpapers.onboardingExploreMoreClick.record(NoExtras())
                     },
-                    loadWallpaperResource = { wallpaperUseCases.loadThumbnail(it) },
+                    loadWallpaperResource = { wallpaper, size -> wallpaperUseCases.loadThumbnail(wallpaper, size) },
                     onSelectWallpaper = {
                         coroutineScope.launch {
                             val result = wallpaperUseCases.selectWallpaper(it)

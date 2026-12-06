@@ -6,8 +6,9 @@
 
 use std::ops::Deref;
 
-use neqo_common::{Buffer, Decoder, Encoder, qdebug};
+use neqo_common::{Buffer, Decoder, Encoder};
 use nss::{ZeroRttCheckResult, ZeroRttChecker};
+use tracing::debug;
 
 use crate::{Error, Http3Parameters, Res};
 
@@ -205,7 +206,7 @@ impl HSettings {
                         .push(HSetting::new(HSettingType::EnableConnect, value));
                 }
                 (Some(t), Some(v)) => {
-                    qdebug!("Ignoring unknown setting type {t} with value {v}");
+                    debug!("Ignoring unknown setting type {t} with value {v}");
                 }
                 _ => return Err(Error::NotEnoughData),
             }
@@ -235,7 +236,7 @@ impl From<&Http3Parameters> for HSettings {
                 },
                 HSetting {
                     setting_type: HSettingType::EnableWebTransport,
-                    value: u64::from(conn_param.get_webtransport()),
+                    value: u64::from(conn_param.webtransport_enabled()),
                 },
                 HSetting {
                     setting_type: HSettingType::EnableH3Datagram,
@@ -243,7 +244,7 @@ impl From<&Http3Parameters> for HSettings {
                 },
                 HSetting {
                     setting_type: HSettingType::EnableConnect,
-                    value: u64::from(conn_param.get_connect()),
+                    value: u64::from(conn_param.connect_enabled()),
                 },
             ],
         }
@@ -271,7 +272,7 @@ impl HttpZeroRttChecker {
             .encode_varint(settings.get_max_table_size_decoder())
             .encode_varint(SETTINGS_QPACK_BLOCKED_STREAMS)
             .encode_varint(settings.get_max_blocked_streams());
-        if settings.get_webtransport() {
+        if settings.webtransport_enabled() {
             enc.encode_varint(SETTINGS_ENABLE_WEB_TRANSPORT)
                 .encode_varint(true);
         }
@@ -307,27 +308,12 @@ impl ZeroRttChecker for HttpZeroRttChecker {
             HSettingType::MaxTableCapacity => {
                 self.settings.get_max_table_size_decoder() >= setting.value
             }
-            HSettingType::EnableWebTransport => {
-                if setting.value > 1 {
-                    return false;
-                }
-                let value = setting.value == 1;
-                self.settings.get_webtransport() || !value
-            }
-            HSettingType::EnableH3Datagram => {
-                if setting.value > 1 {
-                    return false;
-                }
-                let value = setting.value == 1;
-                self.settings.get_http3_datagram() || !value
-            }
-            HSettingType::EnableConnect => {
-                if setting.value > 1 {
-                    return false;
-                }
-                let value = setting.value == 1;
-                self.settings.get_connect() || !value
-            }
+            HSettingType::EnableWebTransport => bool::try_from(setting.value)
+                .is_ok_and(|value| self.settings.webtransport_enabled() || !value),
+            HSettingType::EnableH3Datagram => bool::try_from(setting.value)
+                .is_ok_and(|value| self.settings.get_http3_datagram() || !value),
+            HSettingType::EnableConnect => bool::try_from(setting.value)
+                .is_ok_and(|value| self.settings.connect_enabled() || !value),
             HSettingType::MaxHeaderListSize => true,
         }) {
             ZeroRttCheckResult::Accept

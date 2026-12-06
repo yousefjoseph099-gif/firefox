@@ -71,16 +71,6 @@ bool ScaledFontFontconfig::MayUseBitmaps() {
          !FT_IS_SCALABLE(mFace->GetFace());
 }
 
-cairo_font_face_t* ScaledFontFontconfig::CreateCairoFontFace(
-    cairo_font_options_t* aFontOptions) {
-  int loadFlags;
-  unsigned int synthFlags;
-  mInstanceData.SetupFontOptions(aFontOptions, &loadFlags, &synthFlags);
-
-  return cairo_ft_font_face_create_for_ft_face(mFace->GetFace(), loadFlags,
-                                               synthFlags, mFace.get());
-}
-
 AntialiasMode ScaledFontFontconfig::GetDefaultAAMode() {
   return mInstanceData.mAntialias;
 }
@@ -288,105 +278,21 @@ ScaledFontFontconfig::InstanceData::InstanceData(
   }
 }
 
-void ScaledFontFontconfig::InstanceData::SetupFontOptions(
-    cairo_font_options_t* aFontOptions, int* aOutLoadFlags,
-    unsigned int* aOutSynthFlags) const {
-  // For regular (non-printer) fonts, enable hint metrics as well as hinting
-  // and (possibly subpixel) antialiasing.
-  cairo_font_options_set_hint_metrics(
-      aFontOptions,
-      mFlags & HINT_METRICS ? CAIRO_HINT_METRICS_ON : CAIRO_HINT_METRICS_OFF);
-
-  cairo_hint_style_t hinting;
-  switch (mHinting) {
-    case FontHinting::NONE:
-      hinting = CAIRO_HINT_STYLE_NONE;
-      break;
-    case FontHinting::LIGHT:
-      hinting = CAIRO_HINT_STYLE_SLIGHT;
-      break;
-    case FontHinting::NORMAL:
-      hinting = CAIRO_HINT_STYLE_MEDIUM;
-      break;
-    case FontHinting::FULL:
-      hinting = CAIRO_HINT_STYLE_FULL;
-      break;
-  }
-  cairo_font_options_set_hint_style(aFontOptions, hinting);
-
-  switch (mAntialias) {
-    case AntialiasMode::NONE:
-      cairo_font_options_set_antialias(aFontOptions, CAIRO_ANTIALIAS_NONE);
-      break;
-    case AntialiasMode::GRAY:
-    default:
-      cairo_font_options_set_antialias(aFontOptions, CAIRO_ANTIALIAS_GRAY);
-      break;
-    case AntialiasMode::SUBPIXEL: {
-      cairo_font_options_set_antialias(aFontOptions, CAIRO_ANTIALIAS_SUBPIXEL);
-      cairo_font_options_set_subpixel_order(
-          aFontOptions,
-          mFlags & SUBPIXEL_BGR
-              ? (mFlags & LCD_VERTICAL ? CAIRO_SUBPIXEL_ORDER_VBGR
-                                       : CAIRO_SUBPIXEL_ORDER_BGR)
-              : (mFlags & LCD_VERTICAL ? CAIRO_SUBPIXEL_ORDER_VRGB
-                                       : CAIRO_SUBPIXEL_ORDER_RGB));
-      cairo_lcd_filter_t lcdFilter = CAIRO_LCD_FILTER_DEFAULT;
-      switch (mLcdFilter) {
-        case FT_LCD_FILTER_NONE:
-          lcdFilter = CAIRO_LCD_FILTER_NONE;
-          break;
-        case FT_LCD_FILTER_DEFAULT:
-          lcdFilter = CAIRO_LCD_FILTER_FIR5;
-          break;
-        case FT_LCD_FILTER_LIGHT:
-          lcdFilter = CAIRO_LCD_FILTER_FIR3;
-          break;
-        case FT_LCD_FILTER_LEGACY:
-          lcdFilter = CAIRO_LCD_FILTER_INTRA_PIXEL;
-          break;
-      }
-      cairo_font_options_set_lcd_filter(aFontOptions, lcdFilter);
-      break;
-    }
-  }
-
-  // Try to build a sane initial set of Cairo font options based on the
-  // Fontconfig pattern.
-  int loadFlags = FT_LOAD_DEFAULT;
-  unsigned int synthFlags = 0;
-
-  if (!(mFlags & EMBEDDED_BITMAP)) {
-    loadFlags |= FT_LOAD_NO_BITMAP;
-  }
-  if (mFlags & AUTOHINT) {
-    loadFlags |= FT_LOAD_FORCE_AUTOHINT;
-  }
-  if (mFlags & EMBOLDEN) {
-    synthFlags |= CAIRO_FT_SYNTHESIZE_BOLD;
-  }
-
-  *aOutLoadFlags = loadFlags;
-  *aOutSynthFlags = synthFlags;
-}
-
 bool ScaledFontFontconfig::GetFontInstanceData(FontInstanceDataOutput aCb,
                                                void* aBaton) {
-  std::vector<FontVariation> variations;
+  std::vector<wr::FontVariation> variations;
   if (HasVariationSettings()) {
-    UnscaledFontFreeType::GetVariationSettingsFromFace(&variations,
-                                                       mFace->GetFace());
+    UnscaledFontFreeType::GetVariationSettingsFromFace(&variations, mFace);
   }
 
-  aCb(reinterpret_cast<uint8_t*>(&mInstanceData), sizeof(mInstanceData),
-      variations.data(), variations.size(), aBaton);
-  return true;
+  return aCb(reinterpret_cast<uint8_t*>(&mInstanceData), sizeof(mInstanceData),
+             variations.data(), variations.size(), aBaton);
 }
 
 bool ScaledFontFontconfig::GetWRFontInstanceOptions(
     Maybe<wr::FontInstanceOptions>* aOutOptions,
     Maybe<wr::FontInstancePlatformOptions>* aOutPlatformOptions,
-    std::vector<FontVariation>* aOutVariations) {
+    std::vector<wr::FontVariation>* aOutVariations) {
   wr::FontInstanceOptions options = {};
   options.render_mode = wr::FontRenderMode::Alpha;
   options.flags = wr::FontInstanceFlags{0};
@@ -471,8 +377,7 @@ bool ScaledFontFontconfig::GetWRFontInstanceOptions(
   *aOutPlatformOptions = Some(platformOptions);
 
   if (HasVariationSettings()) {
-    UnscaledFontFreeType::GetVariationSettingsFromFace(aOutVariations,
-                                                       mFace->GetFace());
+    UnscaledFontFreeType::GetVariationSettingsFromFace(aOutVariations, mFace);
   }
 
   return true;
@@ -480,7 +385,7 @@ bool ScaledFontFontconfig::GetWRFontInstanceOptions(
 
 already_AddRefed<ScaledFont> UnscaledFontFontconfig::CreateScaledFont(
     Float aSize, const uint8_t* aInstanceData, uint32_t aInstanceDataLength,
-    const FontVariation* aVariations, uint32_t aNumVariations) {
+    const wr::FontVariation* aVariations, uint32_t aNumVariations) {
   if (aInstanceDataLength < sizeof(ScaledFontFontconfig::InstanceData)) {
     gfxWarning() << "Fontconfig scaled font instance data is truncated.";
     return nullptr;
@@ -496,15 +401,14 @@ already_AddRefed<ScaledFont> UnscaledFontFontconfig::CreateScaledFont(
     return nullptr;
   }
 
-  if (aNumVariations > 0 && face->GetData()) {
-    if (RefPtr<SharedFTFace> varFace = face->GetData()->CloneFace()) {
+  if (aNumVariations > 0) {
+    if (RefPtr<SharedFTFace> varFace = face->CloneFace()) {
       face = varFace;
     }
-  }
-
-  // Only apply variations if we have an explicitly cloned face.
-  if (aNumVariations > 0 && face != GetFace()) {
-    ApplyVariationsToFace(aVariations, aNumVariations, face->GetFace());
+    // Only apply variations if we have an explicitly cloned face.
+    if (face != GetFace()) {
+      ApplyVariationsToFace(aVariations, aNumVariations, face->GetFace());
+    }
   }
 
   RefPtr<ScaledFontFontconfig> scaledFont =
@@ -516,7 +420,7 @@ already_AddRefed<ScaledFont> UnscaledFontFontconfig::CreateScaledFont(
 already_AddRefed<ScaledFont> UnscaledFontFontconfig::CreateScaledFontFromWRFont(
     Float aGlyphSize, const wr::FontInstanceOptions* aOptions,
     const wr::FontInstancePlatformOptions* aPlatformOptions,
-    const FontVariation* aVariations, uint32_t aNumVariations) {
+    const wr::FontVariation* aVariations, uint32_t aNumVariations) {
   ScaledFontFontconfig::InstanceData instanceData(aOptions, aPlatformOptions);
   return CreateScaledFont(aGlyphSize, reinterpret_cast<uint8_t*>(&instanceData),
                           sizeof(instanceData), aVariations, aNumVariations);
@@ -530,18 +434,21 @@ bool ScaledFontFontconfig::HasVariationSettings() {
                       ->GetFace();
 }
 
-already_AddRefed<UnscaledFont> UnscaledFontFontconfig::CreateFromFontDescriptor(
-    const uint8_t* aData, uint32_t aDataLength, uint32_t aIndex) {
-  if (aDataLength == 0) {
+bool UnscaledFontFontconfig::ValidateFontDescriptor(const uint8_t* aName,
+                                                    size_t aNameLength,
+                                                    std::string& aResultName,
+                                                    uint32_t& aIndex) {
+  if (aNameLength == 0) {
     gfxWarning() << "Fontconfig font descriptor is truncated.";
-    return nullptr;
+    return false;
   }
-  nsCString path((const char*)aData, aDataLength);
+
+  std::string path((const char*)aName, aNameLength);
 
   // Use the given pathname/index in a fontconfig lookup to confirm this is a
-  // known font; if not, we'll use whatever fallback it provides instead.
+  // known font file; if not, we'll use whatever fallback it provides instead.
   FcPattern* pattern = FcPatternCreate();
-  FcPatternAddString(pattern, FC_FILE, (const FcChar8*)path.BeginReading());
+  FcPatternAddString(pattern, FC_FILE, (const FcChar8*)path.c_str());
   FcPatternAddInteger(pattern, FC_INDEX, aIndex);
   FcConfigSubstitute(nullptr, pattern, FcMatchPattern);
   FcDefaultSubstitute(pattern);
@@ -549,29 +456,39 @@ already_AddRefed<UnscaledFont> UnscaledFontFontconfig::CreateFromFontDescriptor(
   FcPattern* match = FcFontMatch(nullptr, pattern, &result);
   FcPatternDestroy(pattern);
   if (!match || result != FcResultMatch) {
+    FcPatternDestroy(match);
     gfxWarning() << "FcFontMatch failed.";
+    return false;
+  }
+
+  // Get the file that fontconfig returned.
+  // If it didn't use the requested file, log a warning and update path/index.
+  char* file = nullptr;
+  result = FcPatternGetString(match, FC_FILE, 0, (FcChar8**)&file);
+  if (result == FcResultMatch && path != file) {
+    gfxWarning() << "Font path " << path << " invalid, using " << file;
+    path = file;
+    int index = 0;
+    result = FcPatternGetInteger(match, FC_INDEX, 0, &index);
+    if (result == FcResultMatch) {
+      // Mask out possible variation-instance index stashed by fontconfig; we
+      // just want the face index within a collection file.
+      aIndex = index & 0xffff;
+    }
+  }
+  FcPatternDestroy(match);
+
+  aResultName = std::move(path);
+  return true;
+}
+
+already_AddRefed<UnscaledFont> UnscaledFontFontconfig::CreateFromFontDescriptor(
+    const uint8_t* aData, uint32_t aDataLength, uint32_t aIndex) {
+  std::string path;
+  if (!ValidateFontDescriptor(aData, aDataLength, path, aIndex)) {
     return nullptr;
   }
-
-  // Get the file and index that fontconfig returned, logging a warning if they
-  // are not the expected values.
-  char* file = nullptr;
-  int index = 0;
-  result = FcPatternGetString(match, FC_FILE, 0, (FcChar8**)&file);
-  if (result == FcResultMatch && !path.Equals(file)) {
-    gfxWarning() << "Font path " << path.get() << " invalid, using " << file;
-    path = file;
-  }
-  result = FcPatternGetInteger(match, FC_INDEX, 0, &index);
-  // We compare just the low 16 bits of aIndex, as the upper 16 bits appear
-  // to be used to indicate variable-font instances rather than a collection
-  // index.
-  if (result == FcResultMatch && (uint32_t)index != (aIndex & 0xffff)) {
-    gfxWarning() << "Font index " << aIndex << " invalid, using " << index;
-    aIndex = index;
-  }
-
-  return MakeAndAddRef<UnscaledFontFontconfig>(path.BeginReading(), aIndex);
+  return MakeAndAddRef<UnscaledFontFontconfig>(std::move(path), aIndex);
 }
 
 }  // namespace mozilla::gfx

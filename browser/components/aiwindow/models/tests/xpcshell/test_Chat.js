@@ -15,6 +15,9 @@ const { Chat, executeToolByName } = ChromeUtils.importESModule(
 const { RunSearch, GetPageContent, toolFns } = ChromeUtils.importESModule(
   "moz-src:///browser/components/aiwindow/models/Tools.sys.mjs"
 );
+const { AuthProvider } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/aiwindow/models/AuthProvider.sys.mjs"
+);
 const {
   MODEL_FEATURES,
   openAIEngine,
@@ -43,6 +46,7 @@ const { sinon } = ChromeUtils.importESModule(
 // Prefs for aiwindow
 const PREF_API_KEY = "browser.smartwindow.apiKey";
 const PREF_ENDPOINT = "browser.smartwindow.endpoint";
+const SEARCH_ENDPOINT_PREF = "browser.smartwindow.searchQuery.endpointURL";
 const PREF_CUSTOM_ENDPOINT = "browser.smartwindow.customEndpoint";
 const PREF_MODEL = "browser.smartwindow.model";
 const PREF_MODEL_CHOICE = "browser.smartwindow.firstrun.modelChoice";
@@ -74,11 +78,14 @@ function setupConversationForChat(
   conversation.parameters = parameters ?? {};
 }
 
+function getAssistantTextMessages(conversation) {
+  return conversation.messages.filter(
+    m => m.role == MESSAGE_ROLE.ASSISTANT && m.content.type === "text"
+  );
+}
+
 function getLastAssistantResponse(conversation) {
-  return conversation.messages
-    .filter(m => m.role == MESSAGE_ROLE.ASSISTANT)
-    .filter(m => m.content.type === "text")
-    .at(-1);
+  return getAssistantTextMessages(conversation).at(-1);
 }
 
 add_task(async function test_Chat_real_tools_are_registered() {
@@ -200,7 +207,7 @@ add_task(async function test_Chat_fetchWithHistory_streams_and_forwards_args() {
       },
     };
 
-    sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+    sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
     const conversation = new ChatConversation({
       title: "chat title",
@@ -283,7 +290,7 @@ add_task(async function test_Chat_fetchWithHistory_sends_compacted_args() {
         return {};
       },
     };
-    sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+    sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
     const conversation = new ChatConversation({
       title: "t",
@@ -362,7 +369,7 @@ add_task(async function test_Chat_fetchWithHistory_handles_tool_calls() {
       .stub(toolFns, "searchBrowsingHistory")
       .resolves("tool result");
 
-    sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+    sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
     const conversation = new ChatConversation({
       title: "chat title",
@@ -391,10 +398,10 @@ add_task(async function test_Chat_fetchWithHistory_handles_tool_calls() {
         message?.content?.type === "function"
     );
 
-    Assert.equal(
-      getLastAssistantResponse(conversation).content.body,
-      "I'll help you with that. \n\nTool executed successfully!",
-      "Should yield text from both model calls"
+    Assert.deepEqual(
+      getAssistantTextMessages(conversation).map(m => m.content.body),
+      ["I'll help you with that. ", "Tool executed successfully!"],
+      "Should store the text from before and after the tool call in order"
     );
     Assert.equal(toolCalls.length, 1, "Should have one tool call");
     Assert.ok(
@@ -433,6 +440,166 @@ add_task(async function test_Chat_fetchWithHistory_handles_tool_calls() {
   }
 });
 
+function makeScriptedEngine(responses, capturedArgs) {
+  return {
+    runWithGenerator(options) {
+      capturedArgs.push(options.args);
+      const chunks = responses[capturedArgs.length - 1];
+      return (async function* () {
+        yield* chunks;
+      })();
+    },
+    getConfig() {
+      return {};
+    },
+  };
+}
+
+const HISTORY_TOOL_CALL = {
+  toolCalls: [
+    {
+      id: "call_1",
+      function: {
+        name: "search_browsing_history",
+        arguments: JSON.stringify({ searchTerm: "recipes" }),
+      },
+    },
+  ],
+};
+
+async function runToolTurn(responses, followUp) {
+  const capturedArgs = [];
+  const conversation = new ChatConversation({
+    title: "chat title",
+    description: "chat desc",
+    pageUrl: new URL("https://www.firefox.com"),
+    pageMeta: {},
+  });
+  setupConversationForChat(conversation, {
+    model: TEST_MODEL,
+    engine: makeScriptedEngine(responses, capturedArgs),
+  });
+
+  conversation.addUserMessage("Find my recipe page");
+  conversation.addAssistantMessage("text", "");
+  await Chat.fetchWithHistory({ conversation });
+
+  if (followUp) {
+    conversation.addUserMessage(followUp);
+    conversation.addAssistantMessage("text", "");
+    await Chat.fetchWithHistory({ conversation });
+  }
+  return { conversation, capturedArgs };
+}
+
+add_task(
+  async function test_Chat_fetchWithHistory_stores_reply_after_tool_results() {
+    const sb = sinon.createSandbox();
+    try {
+      sb.stub(toolFns, "searchBrowsingHistory").resolves("tool result");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
+
+      const { conversation, capturedArgs } = await runToolTurn(
+        [
+          [{ text: "Let me look." }, HISTORY_TOOL_CALL],
+          [{ text: "Found a recipe page. Want me to open it?" }],
+          [{ text: "Opening it." }],
+        ],
+        "yes"
+      );
+
+      Assert.deepEqual(
+        conversation.messages
+          .slice(0, 5)
+          .map(({ role, content }) => [
+            role,
+            content.type,
+            typeof content.body === "string" ? content.body : "",
+          ]),
+        [
+          [MESSAGE_ROLE.USER, "text", "Find my recipe page"],
+          [MESSAGE_ROLE.ASSISTANT, "text", "Let me look."],
+          [MESSAGE_ROLE.ASSISTANT, "function", ""],
+          [MESSAGE_ROLE.TOOL, undefined, "tool result"],
+          [
+            MESSAGE_ROLE.ASSISTANT,
+            "text",
+            "Found a recipe page. Want me to open it?",
+          ],
+        ],
+        "The turn is stored in the order it happened"
+      );
+      Assert.equal(
+        capturedArgs[1].at(-1).role,
+        "tool",
+        "The request continuing the turn ends on the tool result"
+      );
+
+      const followUpArgs = capturedArgs[2];
+      Assert.deepEqual(
+        followUpArgs.map(({ role, content, tool_calls, tool_call_id }) => ({
+          role,
+          content,
+          ...(tool_calls && { toolCallId: tool_calls[0].id }),
+          ...(tool_call_id && { toolCallId: tool_call_id }),
+        })),
+        [
+          { role: "user", content: "Find my recipe page" },
+          { role: "assistant", content: "Let me look." },
+          { role: "assistant", content: "", toolCallId: "call_1" },
+          { role: "tool", content: '"tool result"', toolCallId: "call_1" },
+          {
+            role: "assistant",
+            content: "Found a recipe page. Want me to open it?",
+          },
+          { role: "user", content: "yes" },
+        ],
+        "The follow-up request has the prior turn in the order it happened"
+      );
+    } finally {
+      sb.restore();
+    }
+  }
+);
+
+add_task(
+  async function test_Chat_fetchWithHistory_straight_to_tool_leaves_empty_anchor() {
+    const sb = sinon.createSandbox();
+    try {
+      sb.stub(toolFns, "searchBrowsingHistory").resolves("tool result");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
+
+      const { conversation, capturedArgs } = await runToolTurn([
+        [HISTORY_TOOL_CALL],
+        [{ text: "Found a recipe page." }],
+      ]);
+
+      Assert.deepEqual(
+        conversation.messages.map(({ role, content }) => [
+          role,
+          content.type,
+          typeof content.body === "string" ? content.body : "",
+        ]),
+        [
+          [MESSAGE_ROLE.USER, "text", "Find my recipe page"],
+          [MESSAGE_ROLE.ASSISTANT, "text", ""],
+          [MESSAGE_ROLE.ASSISTANT, "function", ""],
+          [MESSAGE_ROLE.TOOL, undefined, "tool result"],
+          [MESSAGE_ROLE.ASSISTANT, "text", "Found a recipe page."],
+        ],
+        "The reply follows the tool results and the empty anchor stays"
+      );
+      Assert.deepEqual(
+        capturedArgs[1].map(({ role }) => role),
+        ["user", "assistant", "tool"],
+        "The empty anchor is left out of the request"
+      );
+    } finally {
+      sb.restore();
+    }
+  }
+);
+
 add_task(
   async function test_Chat_fetchWithHistory_propagates_engine_build_error() {
     const sb = sinon.createSandbox();
@@ -447,7 +614,7 @@ add_task(
         },
       };
 
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const conversation = new ChatConversation({
         title: "chat title",
@@ -518,7 +685,7 @@ add_task(
         .stub(toolFns, "searchBrowsingHistory")
         .resolves("should not be called");
 
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const conversation = new ChatConversation({
         title: "chat title",
@@ -541,10 +708,10 @@ add_task(
         conversation,
       });
 
-      Assert.equal(
-        getLastAssistantResponse(conversation).content.body,
-        "Using tool with bad args: \n\nDone.",
-        "Should yield text from both calls"
+      Assert.deepEqual(
+        getAssistantTextMessages(conversation).map(m => m.content.body),
+        ["Using tool with bad args: ", "Done."],
+        "Should store the text from before and after the tool call in order"
       );
       Assert.ok(
         toolStub.notCalled,
@@ -592,7 +759,7 @@ add_task(
       };
 
       sb.stub(toolFns, "getOpenTabs").resolves([]);
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const conversation = new ChatConversation({
         title: "chat title",
@@ -636,10 +803,10 @@ add_task(
         toolFns.getOpenTabs.calledOnce,
         "Tool should be called once by the tool call"
       );
-      Assert.equal(
-        getLastAssistantResponse(conversation).content.body,
-        "Calling tool with no args: \n\nTool completed.",
-        "Should yield text from both calls"
+      Assert.deepEqual(
+        getAssistantTextMessages(conversation).map(m => m.content.body),
+        ["Calling tool with no args: ", "Tool completed."],
+        "Should store the text from before and after the tool call in order"
       );
     } finally {
       sb.restore();
@@ -697,14 +864,18 @@ add_task(
           const secProps = conversation.securityProperties;
           if (secProps.untrustedInput && secProps.privateData) {
             return [
-              `get_page_content is not available for ${_params?.url} when the conversation involves both untrusted input and private data.`,
+              {
+                url: _params?.url,
+                ok: false,
+                content: `get_page_content is not available for ${_params?.url} when the conversation involves both untrusted input and private data.`,
+              },
             ];
           }
           secProps.setUntrustedInput();
           secProps.setPrivateData();
-          return ["page content"];
+          return [{ url: _params?.url, ok: true, content: "page content" }];
         });
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const conversation = new ChatConversation({
         title: "flags test",
@@ -807,7 +978,7 @@ add_task(async function test_Chat_fetchWithHistory_uses_modelId_from_pref() {
     const createEngineStub = sb
       .stub(openAIEngine, "_createEngine")
       .resolves(fakeEngineInstance);
-    sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+    sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
     const conversation = new ChatConversation({
       title: "chat title",
@@ -848,12 +1019,14 @@ add_task(async function test_Chat_fetchWithHistory_uses_modelId_from_pref() {
 });
 
 add_task(
-  async function test_Chat_fetchWithHistory_search_the_web_escalates_to_handoff() {
-    // A repeat search_the_web in the same turn escalates: runSearchTheWeb
-    // returns { requiresSearchHandoff: true }, the Chat loop reroutes to
-    // executeToolByName(RUN_SEARCH), fires the handoff, and ends the turn —
-    // while the tool-result stays labeled search_the_web.
+  async function test_Chat_fetchWithHistory_search_the_web_failure_hands_off() {
+    // A search_the_web call whose search provider fails hands off:
+    // runSearchTheWeb returns { requiresSearchHandoff: true }, the Chat loop
+    // reroutes to executeToolByName(RUN_SEARCH), fires the handoff, and ends
+    // the turn — while the tool-result stays labeled search_the_web.
     const sb = sinon.createSandbox();
+    Services.fog.initializeFOG();
+    Services.fog.testResetFOG();
     try {
       let callCount = 0;
       const fakeEngine = {
@@ -887,7 +1060,7 @@ add_task(
       const runSearchStub = sb
         .stub(RunSearch, "runSearch")
         .resolves("search result");
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const mockBrowser = {
         documentGlobal: {
@@ -928,9 +1101,9 @@ add_task(
         engine: fakeEngine,
       });
 
-      // A grounded search_the_web has already run this turn, so the model's
-      // next search_the_web call escalates (HANDOFF returns before retrieval).
-      conversation._searchTheWebTurn = conversation.currentTurnIndex();
+      // With no search endpoint configured, the search provider fails before
+      // any request is made, which hands the search off.
+      Services.prefs.setStringPref(SEARCH_ENDPOINT_PREF, "");
 
       await Chat.fetchWithHistory({
         conversation,
@@ -951,8 +1124,24 @@ add_task(
         "The turn ends at the handoff — the model is not re-invoked"
       );
 
+      // Only a failed search hands off, so the search is still recorded as a
+      // failed tool call.
+      const toolCalls = Glean.smartWindow.toolCall.testGetValue();
+      Assert.equal(toolCalls?.length, 1, "One tool_call event is recorded");
+      Assert.equal(
+        toolCalls[0].extra.error,
+        "execution_failed",
+        "The search that handed off is reported as failed"
+      );
+      Assert.equal(
+        Glean.smartWindow.searchHandoff.testGetValue()?.[0]?.extra.reason,
+        "search_failed",
+        "The handoff is recorded as caused by the failed search"
+      );
+
       origLazy.AIWindow.openSidebarAndContinue = origOpenSidebar;
     } finally {
+      Services.prefs.clearUserPref(SEARCH_ENDPOINT_PREF);
       sb.restore();
     }
   }
@@ -1016,7 +1205,7 @@ add_task(
         };
         return Promise.resolve("search result");
       });
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const mockBrowser = {
         documentGlobal: {
@@ -1045,8 +1234,9 @@ add_task(
         engine: fakeEngine,
       });
 
-      // Force the handoff path so run_search (our probe) is invoked.
-      conversation._searchTheWebTurn = conversation.currentTurnIndex();
+      // Fail the search provider so the handoff path, and run_search (our
+      // probe), is invoked.
+      Services.prefs.setStringPref(SEARCH_ENDPOINT_PREF, "");
 
       await Chat.fetchWithHistory({
         conversation,
@@ -1090,6 +1280,7 @@ add_task(
 
       origLazy.AIWindow.openSidebarAndContinue = origOpenSidebar;
     } finally {
+      Services.prefs.clearUserPref(SEARCH_ENDPOINT_PREF);
       sb.restore();
     }
   }
@@ -1134,7 +1325,7 @@ add_task(
       };
 
       sb.stub(toolFns, "getUserMemories").rejects(new Error("boom"));
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const conversation = new ChatConversation({
         title: "failed tool",
@@ -1214,7 +1405,7 @@ add_task(
       };
 
       sb.stub(toolFns, "getUserMemories").resolves("list of memories");
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const conversation = new ChatConversation({
         title: "memories are enabled",
@@ -1292,7 +1483,7 @@ add_task(
       };
 
       sb.stub(toolFns, "getUserMemories").resolves("list of memories");
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const conversation = new ChatConversation({
         title: "memories are enabled",
@@ -1357,7 +1548,7 @@ add_task(
         },
       };
 
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const conversation = new ChatConversation({
         title: "chat title",
@@ -1430,7 +1621,7 @@ add_task(
         abortController.abort();
         return "tool result";
       });
-      sb.stub(openAIEngine, "getFxAccountToken").resolves("mock_token");
+      sb.stub(AuthProvider, "getToken").resolves("mock_token");
 
       const conversation = new ChatConversation({
         title: "chat title",
@@ -1461,6 +1652,42 @@ add_task(
     }
   }
 );
+
+add_task(async function test_Chat_executeToolByName_direct_run_search_reason() {
+  // A run_search call that does not come from a search_the_web handoff was
+  // requested by the model directly, and is recorded as such.
+  const sb = sinon.createSandbox();
+  Services.fog.initializeFOG();
+  Services.fog.testResetFOG();
+  try {
+    sb.stub(RunSearch, "runSearch").resolves("search result");
+    const conversation = new ChatConversation({
+      title: "direct run_search test",
+      description: "desc",
+      pageUrl: new URL("https://www.firefox.com"),
+      pageMeta: {},
+    });
+
+    await executeToolByName(
+      "run_search",
+      { query: "test query" },
+      "tool-call-id",
+      conversation,
+      /* browsingContext */ null,
+      "fullpage"
+    );
+
+    const handoffEvents = Glean.smartWindow.searchHandoff.testGetValue();
+    Assert.equal(handoffEvents?.length, 1, "The handoff is recorded once");
+    Assert.equal(
+      handoffEvents[0].extra.reason,
+      "model_request",
+      "A direct run_search is recorded as requested by the model"
+    );
+  } finally {
+    sb.restore();
+  }
+});
 
 add_task(
   async function test_Chat_executeToolByName_throws_unknownTool_clientReason() {

@@ -2,8 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+/// <reference path="./moz-box-group.tagmap.d.ts" />
+
 import { html, ifDefined, staticHtml, literal } from "../vendor/lit.all.mjs";
-import { MozLitElement } from "../lit-utils.mjs";
+import { MozLitElement, hasModifierKey } from "../lit-utils.mjs";
+import { MozBoxItem } from "chrome://global/content/elements/moz-box-item.mjs";
 
 export const GROUP_TYPES = {
   list: "list",
@@ -15,9 +18,6 @@ export const GROUP_TYPES = {
  * moz-box-button elements and provide the expected styles.
  *
  * @tagname moz-box-group
- * @property {string} type
- *   The type of the group, either "list", "reorderable-list", or undefined.
- *   Note that "reorderable-list" only works with moz-box-item elements for now.
  * @slot default - Slot for rendering various moz-box-* elements.
  * @slot static - Slot for rendering non-reorderable moz-box-item elements.
  * @slot <index> - Slots used to assign moz-box-* elements to <li> elements when
@@ -34,11 +34,12 @@ export const GROUP_TYPES = {
  *  cross the shadow boundary.
  */
 
-export default class MozBoxGroup extends MozLitElement {
+export class MozBoxGroup extends MozLitElement {
   #tabbable = true;
 
   static properties = {
     type: { type: String },
+    ariaLabel: { type: String, fluent: true, mapped: true },
     listItems: { type: Array, state: true },
     staticItems: { type: Array, state: true },
   };
@@ -51,10 +52,37 @@ export default class MozBoxGroup extends MozLitElement {
 
   constructor() {
     super();
-    /** @type {Element[]} */
+
+    /**
+     * The type of the group. Note that "reorderable-list" only works with
+     * moz-box-item elements for now.
+     *
+     * @type {"list" | "reorderable-list" | undefined}
+     */
+    this.type = undefined;
+
+    /**
+     * Accessible name for the reorderable listbox.
+     *
+     * @type {string | undefined}
+     */
+    this.ariaLabel = undefined;
+
+    /**
+     * Visible children assigned to the default slot.
+     *
+     * @type {Element[]}
+     */
     this.listItems = [];
-    /** @type {Element[]} */
+
+    /**
+     * Visible children assigned to the static slots.
+     *
+     * @type {Element[]}
+     */
     this.staticItems = [];
+
+    /** @internal */
     this.listMutationObserver = new MutationObserver(
       this.updateItems.bind(this)
     );
@@ -83,6 +111,7 @@ export default class MozBoxGroup extends MozLitElement {
   /**
    * Whether this group renders its items as a list.
    *
+   * @internal
    * @returns {boolean}
    */
   get isListType() {
@@ -112,6 +141,7 @@ export default class MozBoxGroup extends MozLitElement {
       return staticHtml`<${listTag}
           tabindex="-1"
           role=${ifDefined(isReorderable ? "listbox" : undefined)}
+          aria-label=${ifDefined(isReorderable ? this.ariaLabel : undefined)}
           class="list scroll-container"
           aria-orientation="vertical"
           @keydown=${this.handleKeydown}
@@ -245,7 +275,24 @@ export default class MozBoxGroup extends MozLitElement {
      */
     requestAnimationFrame(() => {
       this.listItems[targetIndex]?.focus();
+      this.announceReorder(targetIndex);
     });
+  }
+
+  /**
+   * Announces the new position of a reordered item to assistive technology.
+   *
+   * @param {number} index - The index the item was moved to.
+   */
+  async announceReorder(index) {
+    let message = await this.ownerDocument.l10n.formatValue(
+      "moz-box-group-reorder-announcement",
+      {
+        position: index + 1,
+        total: this.listItems.length + this.staticItems.length,
+      }
+    );
+    this.ownerDocument.ariaNotify(message);
   }
 
   handleKeydown(event) {
@@ -262,7 +309,7 @@ export default class MozBoxGroup extends MozLitElement {
 
     // Plain arrows are for navigation between rows. Any modifier
     // means this isn't a navigation key.
-    if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) {
+    if (hasModifierKey(event)) {
       return;
     }
 
@@ -283,16 +330,28 @@ export default class MozBoxGroup extends MozLitElement {
       case "ArrowDown": {
         event.preventDefault();
         let nextItem = allItems[currentPosition + 1];
-        nextItem?.focus(event);
+        this.#focusItem(nextItem, event);
         break;
       }
       case "Up":
       case "ArrowUp": {
         event.preventDefault();
         let prevItem = allItems[currentPosition - 1];
-        prevItem?.focus(event);
+        this.#focusItem(prevItem, event);
         break;
       }
+    }
+  }
+
+  /**
+   * @param {Element | undefined} item
+   * @param {KeyboardEvent} event
+   */
+  #focusItem(item, event) {
+    if (item instanceof MozBoxItem) {
+      item.focusFromEvent(event);
+    } else if (item instanceof HTMLElement) {
+      item.focus();
     }
   }
 

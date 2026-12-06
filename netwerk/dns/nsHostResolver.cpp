@@ -13,6 +13,7 @@
 
 #include <stdlib.h>
 
+#include <algorithm>
 #include <ctime>
 
 #include "GetAddrInfo.h"
@@ -61,10 +62,6 @@
 
 using namespace mozilla;
 using namespace mozilla::net;
-
-// None of our implementations expose a TTL for negative responses, so we use a
-// constant always.
-static const unsigned int NEGATIVE_RECORD_LIFETIME = 60;
 
 //----------------------------------------------------------------------------
 
@@ -117,7 +114,10 @@ nsHostResolver::~nsHostResolver() = default;
 void nsHostResolver::FireCallbacks(const CallbackArray& aCallbacks,
                                    nsHostRecord* aRec, nsresult aStatus) {
   for (const auto& cb : aCallbacks) {
-    cb->OnResolveHostComplete(this, aRec, aStatus);
+    // A completed lookup always delivers a freshly resolved answer, never a
+    // stale (grace-period) cache serve.
+    cb->OnResolveHostComplete(this, aRec, aStatus,
+                              /* aFromStaleCache = */ false);
   }
 }
 
@@ -176,10 +176,10 @@ nsresult nsHostResolver::Init() MOZ_NO_THREAD_SAFETY_ANALYSIS {
 #elif defined(MOZ_WIDGET_ANDROID)
   // android_res_nquery only got added in API level 29
   sNativeHTTPSSupported = jni::GetAPIVersion() >= 29;
-#elif defined(XP_LINUX) || defined(XP_MACOSX)
+#elif defined(XP_LINUX) || defined(XP_MACOSX) || defined(XP_FREEBSD)
   sNativeHTTPSSupported = true;
 #endif
-  LOG(("Native HTTPS records supported=%d", bool(sNativeHTTPSSupported)));
+  LOG(("Native HTTPS records supported=%d", sNativeHTTPSSupported.load()));
 
   nsCOMPtr<nsIThreadPool> threadPool = new nsThreadPool();
   MOZ_ALWAYS_SUCCEEDS(threadPool->SetThreadLimit(MaxResolverThreads()));
@@ -225,6 +225,8 @@ void nsHostResolver::ClearPendingQueue(
 // right now, so we need to mark them to get re-resolved on completion!
 
 void nsHostResolver::FlushCache(bool aTrrToo, bool aFlushEvictionQueue) {
+  DNSNetworkChanged();
+
   MutexAutoLock dbLock(mDBLock);
   MutexAutoLock queueLock(mQueue.mLock);
 
@@ -488,6 +490,11 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
   // if result is set inside the lock, then we need to issue the
   // callback before returning.
   RefPtr<nsHostRecord> result;
+  // Whether |result| was served from a stale (grace-period) cache entry. Only
+  // FromCache sets it; every other way of producing |result| (literal, unspec,
+  // fresh lookup) is not stale. Captured under the lock and passed to the
+  // callback so it describes this specific answer.
+  bool fromStaleCache = false;
   nsresult status = NS_OK, rv = NS_OK;
   {
     MutexAutoLock dbLock(mDBLock);
@@ -578,7 +585,7 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
 
       if (!(flags & nsIDNSService::RESOLVE_BYPASS_CACHE) &&
           rec->HasUsableResult(now, flags)) {
-        result = FromCache(rec, host, type, status);
+        result = FromCache(rec, host, type, status, fromStaleCache);
       } else if (addrRec && addrRec->addr) {
         // if the host name is an IP address literal and has been
         // parsed, go ahead and use it.
@@ -611,9 +618,9 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
         // A/AAAA request can check for an alternative entry like AF_UNSPEC.
         // Otherwise we need to start a new query.
       } else if (!rec->mResolving) {
-        result =
-            FromUnspecEntry(rec, host, aTrrServer, originSuffix, type, flags,
-                            af, aOriginAttributes.IsPrivateBrowsing(), status);
+        result = FromUnspecEntry(
+            rec, host, aTrrServer, originSuffix, type, flags, af,
+            aOriginAttributes.IsPrivateBrowsing(), status, fromStaleCache);
         // If this is a by-type request or if no valid record was found
         // in the cache or this is an AF_UNSPEC request, then start a
         // new lookup.
@@ -633,6 +640,21 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
             glean::dns::lookup_method.AccumulateSingleSample(
                 METHOD_NETWORK_FIRST);
           }
+          // Record why the cache could not serve this lookup (A/AAAA or by-type
+          // such as HTTPS), keyed by family:
+          //   absent  - no entry existed (never cached, or previously evicted);
+          //   expired - an entry existed and its TTL had lapsed (a longer TTL
+          //             would have turned this into a hit);
+          //   refresh - an entry existed and was still valid, but we bypassed
+          //             it (RESOLVE_BYPASS_CACHE / *REFRESH* flags, incl. Happy
+          //             Eyeballs' negative-cache refresh).
+          nsLiteralCString missReason =
+              rec->mValidStart.IsNull() ? "absent"_ns
+              : (rec->CheckExpiration(now) == nsHostRecord::EXP_EXPIRED)
+                  ? "expired"_ns
+                  : "refresh"_ns;
+          glean::dns::cache_miss_reason.Get(RecordFamilyLabel(rec), missReason)
+              .Add(1);
           if (NS_FAILED(rv) && callback->isInList()) {
             callback->remove();
           } else {
@@ -680,7 +702,7 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
   }  // lock
 
   if (result) {
-    callback->OnResolveHostComplete(this, result, status);
+    callback->OnResolveHostComplete(this, result, status, fromStaleCache);
   }
 
   return rv;
@@ -688,14 +710,17 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
 
 already_AddRefed<nsHostRecord> nsHostResolver::FromCache(
     nsHostRecord* aRec, const nsACString& aHost, uint16_t aType,
-    nsresult& aStatus) {
+    nsresult& aStatus, bool& aFromStaleCache) {
   LOG(("  Using cached record for host [%s].\n",
        nsPromiseFlatCString(aHost).get()));
 
   // put reference to host record on stack...
   RefPtr<nsHostRecord> result = aRec;
 
-  aRec->mFromStaleCache =
+  // Whether *this* answer is stale is a property of the delivered result, so
+  // report it back to the caller rather than storing it on the shared record
+  // (which any concurrent resolver could overwrite before the callback runs).
+  aFromStaleCache =
       aRec->CheckExpiration(TimeStamp::NowLoRes()) == nsHostRecord::EXP_GRACE;
 
   // For cached entries that are in the grace period or negative, use the cache
@@ -726,7 +751,7 @@ already_AddRefed<nsHostRecord> nsHostResolver::FromIPLiteral(
     AddrHostRecord* aAddrRec, const NetAddr& aAddr) {
   // ok, just copy the result into the host record, and be
   // done with it! ;-)
-  aAddrRec->addr = MakeUnique<NetAddr>(aAddr);
+  aAddrRec->addr = std::make_unique<NetAddr>(aAddr);
   glean::dns::lookup_method.AccumulateSingleSample(METHOD_LITERAL);
   // put reference to host record on stack...
   RefPtr<nsHostRecord> result = aAddrRec;
@@ -760,7 +785,8 @@ bool nsHostResolver::OtherFamilyHasUsablePositiveResult(
 already_AddRefed<nsHostRecord> nsHostResolver::FromUnspecEntry(
     nsHostRecord* aRec, const nsACString& aHost, const nsACString& aTrrServer,
     const nsACString& aOriginSuffix, uint16_t aType,
-    nsIDNSService::DNSFlags aFlags, uint16_t af, bool aPb, nsresult& aStatus) {
+    nsIDNSService::DNSFlags aFlags, uint16_t af, bool aPb, nsresult& aStatus,
+    bool& aFromStaleCache) {
   RefPtr<nsHostRecord> result = nullptr;
   // If this is an IPV4 or IPV6 specific request, check if there is
   // an AF_UNSPEC entry we can use. Otherwise, hit the resolver...
@@ -830,6 +856,10 @@ already_AddRefed<nsHostRecord> nsHostResolver::FromUnspecEntry(
       // Now check if we have a new record.
       if (aRec->HasUsableResult(now, aFlags)) {
         result = aRec;
+        // aRec inherited the AF_UNSPEC entry's expiration above, so this is a
+        // stale serve when that entry is in its grace period (same rule as
+        // FromCache). ConditionallyRefreshRecord kicks the background refresh.
+        aFromStaleCache = aRec->CheckExpiration(now) == nsHostRecord::EXP_GRACE;
         if (aRec->negative) {
           aStatus = NS_ERROR_UNKNOWN_HOST;
         }
@@ -890,7 +920,8 @@ void nsHostResolver::DetachCallback(
   // complete callback with the given status code; this would only be done if
   // the record was in the process of being resolved.
   if (rec) {
-    callback->OnResolveHostComplete(this, rec, status);
+    callback->OnResolveHostComplete(this, rec, status,
+                                    /* aFromStaleCache = */ false);
   }
 }
 
@@ -1068,7 +1099,8 @@ nsresult nsHostResolver::NativeLookup(nsHostRecord* aRec) {
   }
   LOG(("NativeLookup host:%s af:%" PRId16, aRec->host.get(), aRec->af));
 
-  // If this is not a A/AAAA request, make sure native HTTPS is enabled.
+  // If this is not a A/AAAA request, make sure native by-type resolution is
+  // enabled.
   MOZ_ASSERT(aRec->IsAddrRecord() || IsNativeHTTPSEnabled());
   mQueue.mLock.AssertCurrentThreadOwns();
 
@@ -1220,8 +1252,7 @@ nsresult nsHostResolver::NameLookup(nsHostRecord* rec) {
   }
 
   LOG(("NameLookup: %s effectiveTRRmode: %d flags: %X", rec->host.get(),
-       static_cast<nsIRequest::TRRMode>(rec->mEffectiveTRRMode),
-       static_cast<uint32_t>(rec->flags)));
+       rec->mEffectiveTRRMode.load(), static_cast<uint32_t>(rec->flags)));
 
   if (rec->flags & nsIDNSService::RESOLVE_DISABLE_TRR) {
     rec->RecordReason(TRRSkippedReason::TRR_DISABLED_FLAG);
@@ -1301,9 +1332,16 @@ void nsHostResolver::PrepareRecordExpirationAddrRecord(
   MOZ_ASSERT(((bool)rec->addr_info) != rec->negative);
   mQueue.mLock.AssertCurrentThreadOwns();
   if (!rec->addr_info) {
-    rec->SetExpiration(TimeStamp::NowLoRes(), NEGATIVE_RECORD_LIFETIME, 0);
-    LOG(("Caching host [%s] negative record for %u seconds.\n", rec->host.get(),
-         NEGATIVE_RECORD_LIFETIME));
+    // None of our implementations expose a TTL for negative responses, so we
+    // use a configurable constant lifetime. A grace period lets the expired
+    // negative entry be served optimistically while a background refresh runs.
+    unsigned int negativeLifetime =
+        StaticPrefs::network_dnsNegativeCacheExpiration();
+    unsigned int negativeGrace =
+        StaticPrefs::network_dnsNegativeCacheExpirationGracePeriod();
+    rec->SetExpiration(TimeStamp::NowLoRes(), negativeLifetime, negativeGrace);
+    LOG(("Caching host [%s] negative record for %u seconds (grace %u).\n",
+         rec->host.get(), negativeLifetime, negativeGrace));
     return;
   }
 
@@ -1339,12 +1377,9 @@ static bool different_rrset(AddrInfo* rrset1, AddrInfo* rrset2) {
     return true;
   }
 
-  nsTArray<NetAddr> orderedSet1 = rrset1->Addresses().Clone();
-  nsTArray<NetAddr> orderedSet2 = rrset2->Addresses().Clone();
-  orderedSet1.Sort();
-  orderedSet2.Sort();
-
-  bool eq = orderedSet1 == orderedSet2;
+  bool eq = std::is_permutation(
+      rrset1->Addresses().begin(), rrset1->Addresses().end(),
+      rrset2->Addresses().begin(), rrset2->Addresses().end());
   if (!eq) {
     LOG(("different_rrset true due to content change\n"));
   } else {
@@ -1475,8 +1510,6 @@ nsHostResolver::LookupStatus nsHostResolver::CompleteLookupLocked(
   MOZ_ASSERT(rec->pb == pb);
   MOZ_ASSERT(rec->IsAddrRecord());
 
-  rec->mFromStaleCache = false;
-
   RefPtr<AddrHostRecord> addrRec = do_QueryObject(rec);
   MOZ_ASSERT(addrRec);
 
@@ -1503,7 +1536,7 @@ nsHostResolver::LookupStatus nsHostResolver::CompleteLookupLocked(
   LOG((
       "nsHostResolver::CompleteLookup %s %p %X resolver=%d stillResolving=%d\n",
       addrRec->host.get(), aNewRRSet, (unsigned int)status, (int)type,
-      int(addrRec->mResolving)));
+      addrRec->mResolving.load()));
 
   if (type != DNSResolverType::Native) {
     if (NS_FAILED(status) && status != NS_ERROR_UNKNOWN_HOST &&
@@ -1671,8 +1704,6 @@ nsHostResolver::LookupStatus nsHostResolver::CompleteLookupByTypeLocked(
   MOZ_ASSERT(rec->pb == pb);
   MOZ_ASSERT(!rec->IsAddrRecord());
 
-  rec->mFromStaleCache = false;
-
   if (rec->LoadNative()) {
     // If this was resolved using the native resolver
     // we also need to update the global count.
@@ -1699,12 +1730,22 @@ nsHostResolver::LookupStatus nsHostResolver::CompleteLookupByTypeLocked(
     }
     LOG(("nsHostResolver::CompleteLookupByType record %p [%s] status %x\n",
          typeRec.get(), typeRec->host.get(), (unsigned int)status));
+    // A grace period lets the expired negative entry be served optimistically.
+    // Unlike address records, by-type records don't refresh a negative in the
+    // background (TypeHostRecord::RefreshForNegativeResponse() is false), so
+    // this only extends the serve-stale window; revalidation happens on the
+    // consumer side (e.g. Happy Eyeballs' cache-bypassing refresh query).
     typeRec->SetExpiration(
         TimeStamp::NowLoRes(),
-        StaticPrefs::network_dns_negative_ttl_for_type_record(), 0);
+        StaticPrefs::network_dns_negative_ttl_for_type_record(),
+        StaticPrefs::network_dnsNegativeCacheExpirationGracePeriod());
     MOZ_ASSERT(aResult.is<TypeRecordEmpty>());
     status = NS_ERROR_UNKNOWN_HOST;
     typeRec->negative = true;
+    {
+      MutexAutoLock typeLock(typeRec->mResultsLock);
+      typeRec->mResolverAddrs.Clear();
+    }
     if (aReason != TRRSkippedReason::TRR_UNSET) {
       typeRec->RecordReason(aReason);
     } else {
@@ -1724,6 +1765,9 @@ nsHostResolver::LookupStatus nsHostResolver::CompleteLookupByTypeLocked(
          typeRec.get(), typeRec->host.get(), recordCount));
     MutexAutoLock typeLock(typeRec->mResultsLock);
     typeRec->mResults = aResult;
+    if (!rec->LoadNative()) {
+      typeRec->mResolverAddrs.Clear();
+    }
     typeRec->SetExpiration(
         TimeStamp::NowLoRes(), aTtl,
         StaticPrefs::network_dnsCacheExpirationGracePeriod());
@@ -1848,12 +1892,31 @@ void nsHostResolver::ResolveHostTask() {
       LOG(("byType on DNS thread"));
       TypeRecordResultType result = AsVariant(mozilla::Nothing());
       uint32_t ttl = UINT32_MAX;
-      nsresult status = ResolveHTTPSRecord(rec->host, rec->flags, result, ttl);
-      mozilla::glean::networking::dns_native_count
-          .EnumGet(rec->pb
-                       ? glean::networking::DnsNativeCountLabel::eHttpsPrivate
-                       : glean::networking::DnsNativeCountLabel::eHttpsRegular)
-          .Add(1);
+      Maybe<nsCString> originHost;
+      RefPtr<TypeHostRecord> typeRec = do_QueryObject(rec);
+      if (typeRec) {
+        MutexAutoLock lock(typeRec->mResultsLock);
+        originHost = typeRec->mOriginHost;
+      }
+      // Only HTTPS and SVCB can be resolved natively.
+      bool isSVCB = rec->type == nsIDNSService::RESOLVE_TYPE_SVCB;
+      nsTArray<NetAddr> resolverAddrs;
+      nsresult status =
+          ResolveHTTPSRecord(rec->host, rec->flags, result, ttl, originHost,
+                             isSVCB ? nsIDNSService::RESOLVE_TYPE_SVCB
+                                    : nsIDNSService::RESOLVE_TYPE_HTTPSSVC,
+                             isSVCB ? &resolverAddrs : nullptr);
+      if (typeRec) {
+        MutexAutoLock lock(typeRec->mResultsLock);
+        typeRec->mResolverAddrs = std::move(resolverAddrs);
+      }
+      if (!isSVCB) {
+        mozilla::glean::networking::dns_native_count
+            .EnumGet(
+                rec->pb ? glean::networking::DnsNativeCountLabel::eHttpsPrivate
+                        : glean::networking::DnsNativeCountLabel::eHttpsRegular)
+            .Add(1);
+      }
       // Capture native success/duration; ResolveComplete records it as the
       // HTTPS RR lookup time (keyed "native").
       rec->mNativeSuccess = NS_SUCCEEDED(status);
@@ -1925,7 +1988,7 @@ void nsHostResolver::GetDNSCacheEntries(nsTArray<DNSCacheEntries>* args) {
   for (const auto& recordEntry : mRecordDB) {
     // We don't pay attention to address literals, only resolved domains.
     // Also require a host.
-    nsHostRecord* rec = recordEntry.GetWeak();
+    nsHostRecord* rec = recordEntry.GetRawPtr();
     MOZ_ASSERT(rec, "rec should never be null here!");
 
     if (!rec) {

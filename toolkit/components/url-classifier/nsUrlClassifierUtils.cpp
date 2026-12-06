@@ -657,6 +657,7 @@ nsUrlClassifierUtils::MakeFindFullHashRequestV4(
   for (const nsCString& prefix : aPrefixesBase64) {
     nsCString prefixBinary;
     rv = Base64Decode(prefix, prefixBinary);
+    NS_ENSURE_SUCCESS(rv, rv);
     threatInfo->add_threat_entries()->set_hash(prefixBinary.get(),
                                                prefixBinary.Length());
   }
@@ -1099,7 +1100,8 @@ nsresult nsUrlClassifierUtils::ReadProvidersFromPrefs(ProviderDictType& aDict) {
       if (!isGoogle5Enabled && providerToUse.EqualsLiteral("google5")) {
         providerToUse.AssignLiteral("google4");
       }
-      aDict.InsertOrUpdate(tableName, MakeUnique<nsCString>(providerToUse));
+      aDict.InsertOrUpdate(tableName,
+                           std::make_unique<nsCString>(providerToUse));
     }
   }
 

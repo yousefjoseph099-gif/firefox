@@ -20,7 +20,7 @@ const PREF_STRIP_IS_TEST =
 
 ChromeUtils.defineLazyGetter(lazy, "logger", () => {
   return console.createInstance({
-    prefix: "URLQueryStrippingListService",
+    logModule: "URLQueryStrippingListService",
     maxLogLevelPref: "privacy.query_stripping.listService.logLevel",
   });
 });
@@ -69,11 +69,11 @@ function combineAndParseLists(mainList, arrOfLists) {
       if (Object.hasOwn(mainList, key)) {
         mainList[key].queryParams.push(...additionalList[key].queryParams);
 
-        // Ensure empty origins in global rules function as intended
-        mainList[key].origins ??= [];
-        additionalList[key].origins ??= [];
+        // Ensure empty hosts in global rules function as intended
+        mainList[key].hosts ??= [];
+        additionalList[key].hosts ??= [];
 
-        mainList[key].origins.push(...additionalList[key].origins);
+        mainList[key].hosts.push(...additionalList[key].hosts);
 
         mainList[key].schemelessSites ??= [];
         additionalList[key].schemelessSites ??= [];
@@ -91,16 +91,16 @@ function combineAndParseLists(mainList, arrOfLists) {
       param.toLowerCase()
     );
 
-    // Origins can be missing for global rules (isGlobal: true) and for any bad input.
-    mainList[key].origins = (mainList[key].origins ?? []).map(origin =>
-      origin.toLowerCase()
+    // Hosts can be missing for global rules (isGlobal: true) and for any bad input.
+    mainList[key].hosts = (mainList[key].hosts ?? []).map(host =>
+      host.toLowerCase()
     );
     mainList[key].schemelessSites = (mainList[key].schemelessSites ?? []).map(
       schemelessSites => schemelessSites.toLowerCase()
     );
 
-    // Removes duplicate origins
-    mainList[key].origins = [...new Set(mainList[key].origins)];
+    // Removes duplicate hosts
+    mainList[key].hosts = [...new Set(mainList[key].hosts)];
     mainList[key].schemelessSites = [...new Set(mainList[key].schemelessSites)];
 
     // Removes duplicate queryParams
@@ -393,9 +393,14 @@ export class URLQueryStrippingListService {
       pendingInit: this.#pendingInit,
     });
 
-    await this.#init();
+    // Add the observer before awaiting init so that an unregisterObserver call
+    // arriving while init is pending removes it and shuts the service down.
+    // The observer also gets the partial list updates made during init.
     this.observers.add(observer);
-    this._notifyObservers(observer);
+    await this.#init();
+    if (this.observers.has(observer)) {
+      this._notifyObservers(observer);
+    }
   }
 
   async registerAndRunObserverStripOnShare(observer) {
@@ -404,13 +409,19 @@ export class URLQueryStrippingListService {
       pendingInit: this.#pendingInit,
     });
 
-    await this.#init();
     this.stripOnShareObservers.add(observer);
-    await this._notifyStripOnShareObservers(observer);
+    await this.#init();
+    if (this.stripOnShareObservers.has(observer)) {
+      await this._notifyStripOnShareObservers(observer);
+    }
   }
 
   async unregisterObserver(observer) {
     this.observers.delete(observer);
+    // An observer may register again while init is pending.
+    if (this.#pendingInit) {
+      await this.#pendingInit;
+    }
 
     if (this.hasObservers) {
       lazy.logger.debug("Last observer unregistered, shutting down...");
@@ -420,6 +431,10 @@ export class URLQueryStrippingListService {
 
   async unregisterStripOnShareObserver(observer) {
     this.stripOnShareObservers.delete(observer);
+    // An observer may register again while init is pending.
+    if (this.#pendingInit) {
+      await this.#pendingInit;
+    }
 
     if (this.hasObservers) {
       lazy.logger.debug("Last observer unregistered, shutting down...");

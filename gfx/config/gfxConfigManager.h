@@ -7,8 +7,8 @@
 #include "gfxFeature.h"
 #include "gfxTypes.h"
 #include "nsCOMPtr.h"
-
-class nsIGfxInfo;
+#include "nsIGfxInfo.h"
+#include "nsTArray.h"
 
 namespace mozilla {
 namespace gfx {
@@ -27,13 +27,15 @@ class gfxConfigManager {
         mFeatureHwCompositing(nullptr),
         mFeatureD3D11HwAngle(nullptr),
         mFeatureMetalAngle(nullptr),
-        mFeatureWrAngleBackend(nullptr),
+        mFeatureGlAngle(nullptr),
+        mFeatureVulkanAngle(nullptr),
         mFeatureD3D11Compositing(nullptr),
         mFeatureGPUProcess(nullptr),
         mFeatureGLNorm16Textures(nullptr),
         mWrForceEnabled(false),
         mWrSoftwareForceEnabled(false),
         mWrCompositorForceEnabled(false),
+        mWrLayerCompositorEnabled(false),
         mWrRequireAngle(false),
         mWrDCompWinEnabled(false),
         mWrCompositorDCompRequired(false),
@@ -46,7 +48,6 @@ class gfxConfigManager {
         mScaledResolution(false),
         mDisableHwCompositingNoWr(false),
         mIsNightly(false),
-        mIsEarlyBetaOrEarlier(false),
         mSafeMode(false) {}
 
   void Init();
@@ -72,7 +73,9 @@ class gfxConfigManager {
   FeatureState* mFeatureHwCompositing;
   FeatureState* mFeatureD3D11HwAngle;
   FeatureState* mFeatureMetalAngle;
-  FeatureState* mFeatureWrAngleBackend;
+  FeatureState* mFeatureGlAngle;
+  FeatureState* mFeatureVulkanAngle;
+  AutoTArray<FeatureState*, 2> mFeatureWrAngleBackends;
   FeatureState* mFeatureD3D11Compositing;
   FeatureState* mFeatureGPUProcess;
   FeatureState* mFeatureGLNorm16Textures;
@@ -82,9 +85,11 @@ class gfxConfigManager {
    */
   Maybe<bool> mWrCompositorEnabled;
   Maybe<bool> mWrAngleEnabled;
+  Maybe<bool> mAngleVulkanEnabled;
   bool mWrForceEnabled;
   bool mWrSoftwareForceEnabled;
   bool mWrCompositorForceEnabled;
+  bool mWrLayerCompositorEnabled;
   bool mWrRequireAngle;
   bool mWrDCompWinEnabled;
   bool mWrCompositorDCompRequired;
@@ -107,7 +112,6 @@ class gfxConfigManager {
   bool mScaledResolution;
   bool mDisableHwCompositingNoWr;
   bool mIsNightly;
-  bool mIsEarlyBetaOrEarlier;
   bool mSafeMode;
 };
 

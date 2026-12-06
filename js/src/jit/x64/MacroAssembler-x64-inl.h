@@ -75,6 +75,10 @@ void MacroAssembler::load32SignExtendToPtr(const Address& src, Register dest) {
   movslq(Operand(src), dest);
 }
 
+void MacroAssembler::load32ZeroExtendToPtr(const Address& src, Register dest) {
+  load32(src, dest);
+}
+
 // ===============================================================
 // Logical instructions
 
@@ -102,7 +106,7 @@ void MacroAssembler::andPtr(Imm32 imm, const Address& dest) {
 }
 
 void MacroAssembler::and64(Imm64 imm, Register64 dest) {
-  if (INT32_MIN <= int64_t(imm.value) && int64_t(imm.value) <= INT32_MAX) {
+  if (INT32_MIN <= imm.value && imm.value <= INT32_MAX) {
     if (int32_t(imm.value) >= 0) {
       andl(Imm32(imm.value), dest.reg);
     } else {
@@ -116,7 +120,7 @@ void MacroAssembler::and64(Imm64 imm, Register64 dest) {
 }
 
 void MacroAssembler::or64(Imm64 imm, Register64 dest) {
-  if (INT32_MIN <= int64_t(imm.value) && int64_t(imm.value) <= INT32_MAX) {
+  if (INT32_MIN <= imm.value && imm.value <= INT32_MAX) {
     orq(Imm32(imm.value), dest.reg);
   } else {
     ScratchRegisterScope scratch(*this);
@@ -126,7 +130,7 @@ void MacroAssembler::or64(Imm64 imm, Register64 dest) {
 }
 
 void MacroAssembler::xor64(Imm64 imm, Register64 dest) {
-  if (INT32_MIN <= int64_t(imm.value) && int64_t(imm.value) <= INT32_MAX) {
+  if (INT32_MIN <= imm.value && imm.value <= INT32_MAX) {
     xorq(Imm32(imm.value), dest.reg);
   } else {
     ScratchRegisterScope scratch(*this);
@@ -179,6 +183,11 @@ void MacroAssembler::or64(const Operand& src, Register64 dest) {
 
 void MacroAssembler::xor64(const Operand& src, Register64 dest) {
   xorq(src, dest.reg);
+}
+
+void MacroAssembler::andNot64(Register64 lhs, Register64 rhs, Register64 dest) {
+  MOZ_ASSERT(Assembler::HasBMI1());
+  andnq(rhs.reg, lhs.reg, dest.reg);
 }
 
 // ===============================================================
@@ -317,8 +326,8 @@ void MacroAssembler::mul64(Imm64 imm, const Register64& dest,
 }
 
 void MacroAssembler::mul64(Imm64 imm, const Register64& dest) {
-  if (INT32_MIN <= int64_t(imm.value) && int64_t(imm.value) <= INT32_MAX) {
-    imulq(Imm32((int32_t)imm.value), dest.reg, dest.reg);
+  if (INT32_MIN <= imm.value && imm.value <= INT32_MAX) {
+    imulq(Imm32(imm.value), dest.reg, dest.reg);
   } else {
     movq(ImmWord(uintptr_t(imm.value)), ScratchReg);
     imulq(ScratchReg, dest.reg);
@@ -973,6 +982,21 @@ void MacroAssembler::branchTestMagic(Condition cond, const BaseIndex& valaddr,
   j(cond, label);
 }
 
+void MacroAssembler::branchTestNullOrUndefined(Condition cond,
+                                               const ValueOperand& value,
+                                               Label* label) {
+  MOZ_ASSERT(cond == Equal || cond == NotEqual);
+  ScratchRegisterScope scratch(*this);
+  movq(value.valueReg(), scratch);
+  // Shift arithmetically so that the bits fit an 8-bit immediate, as in
+  // ImmTag.
+  sarq(Imm32(JS::detail::ValueNullOrUndefinedShift), scratch);
+  cmp32(scratch,
+        Imm32(SignExtendTagBits(JS::detail::ValueNullOrUndefinedBits,
+                                64 - JS::detail::ValueNullOrUndefinedShift)));
+  j(cond, label);
+}
+
 template <typename T>
 void MacroAssembler::branchTestValue(Condition cond, const T& lhs,
                                      const ValueOperand& rhs, Label* label) {
@@ -1321,7 +1345,8 @@ void MacroAssemblerX64::fallibleUnboxPtrImpl(const Operand& src, Register dest,
   //
   // Note: src and dest can be the same register.
   ScratchRegisterScope scratch(asMasm());
-  mov(ImmShiftedTag(type), scratch);
+  MOZ_ASSERT(!src.containsReg(scratch));
+  movShiftedTag(type, scratch);
   xorq(src, scratch);
   mov(scratch, dest);
   shrq(Imm32(JSVAL_TAG_SHIFT), scratch);

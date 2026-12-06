@@ -9,7 +9,6 @@
 #include <algorithm>
 
 #include "TextDrawTarget.h"
-#include "cairo.h"
 #include "gfx2DGlue.h"
 #include "gfxMatrix.h"
 #include "gfxPattern.h"
@@ -53,7 +52,7 @@ UniquePtr<gfxContext> gfxContext::CreateOrNull(DrawTarget* aTarget) {
     return nullptr;
   }
 
-  return MakeUnique<gfxContext>(aTarget);
+  return std::make_unique<gfxContext>(aTarget);
 }
 
 gfxContext::~gfxContext() {

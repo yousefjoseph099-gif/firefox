@@ -19,6 +19,7 @@
 #include "mozilla/dom/HTMLInputElement.h"
 #include "mozilla/dom/HTMLMeterElement.h"
 #include "mozilla/dom/HTMLTextAreaElement.h"
+#include "mozilla/intl/FluentArg.h"
 #include "nsAccUtils.h"
 #include "nsEventShell.h"
 #include "nsIFormControl.h"
@@ -122,14 +123,14 @@ Relation HTMLRadioButtonAccessible::ComputeGroupAttributes(
   }
   NS_ENSURE_TRUE(inputElms, rel);
 
-  uint32_t inputCount = inputElms->Length(false);
+  uint32_t inputCount = inputElms->Length();
 
   // Compute posinset and setsize.
   int32_t indexOf = 0;
   int32_t count = 0;
 
   for (uint32_t index = 0; index < inputCount; index++) {
-    nsIContent* inputElm = inputElms->Item(index, false);
+    nsIContent* inputElm = inputElms->Item(index);
     if (inputElm->AsElement()->AttrValueIs(kNameSpaceID_None, nsGkAtoms::type,
                                            type, eCaseMatters) &&
         inputElm->AsElement()->AttrValueIs(kNameSpaceID_None, nsGkAtoms::name,
@@ -179,15 +180,15 @@ void HTMLButtonAccessible::Value(nsString& aValue) const {
       Maybe<nscolor> maybeColor = HTMLInputElement::ParseSimpleColor(value);
       if (maybeColor) {
         const nscolor& color = maybeColor.ref();
-        Decimal r(static_cast<int>(NS_GET_R(color) / 2.55f)),
-            g(static_cast<int>(NS_GET_G(color) / 2.55f)),
-            b(static_cast<int>(NS_GET_B(color) / 2.55f));
-        nsAutoString rs(NS_ConvertUTF8toUTF16(r.toString()));
-        nsAutoString gs(NS_ConvertUTF8toUTF16(g.toString()));
-        nsAutoString bs(NS_ConvertUTF8toUTF16(b.toString()));
         Accessible::TranslateString(
-            u"inputColorValue"_ns, aValue,
-            {std::move(rs), std::move(gs), std::move(bs)});
+            "a11y-input-color-value"_ns,
+            {intl::FluentArg("red"_ns,
+                             static_cast<int>(NS_GET_R(color) / 2.55f)),
+             intl::FluentArg("green"_ns,
+                             static_cast<int>(NS_GET_G(color) / 2.55f)),
+             intl::FluentArg("blue"_ns,
+                             static_cast<int>(NS_GET_B(color) / 2.55f))},
+            aValue);
         return;
       }
     }
@@ -861,7 +862,7 @@ double HTMLProgressAccessible::CurValue() const {
   return NS_FAILED(error) ? UnspecifiedNaN<double>() : value;
 }
 
-bool HTMLProgressAccessible::SetCurValue(double aValue) {
+bool HTMLProgressAccessible::SetCurValue(double /*aValue*/) {
   return false;  // progress meters are readonly.
 }
 
@@ -988,7 +989,7 @@ double HTMLMeterAccessible::CurValue() const {
   return value;
 }
 
-bool HTMLMeterAccessible::SetCurValue(double aValue) {
+bool HTMLMeterAccessible::SetCurValue(double /*aValue*/) {
   return false;  // meters are readonly.
 }
 

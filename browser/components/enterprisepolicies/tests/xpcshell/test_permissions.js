@@ -50,6 +50,12 @@ add_task(async function test_setup_preexisting_permissions() {
     Ci.nsIPermissionManager.ALLOW_ACTION,
     Ci.nsIPermissionManager.EXPIRE_SESSION
   );
+  PermissionTestUtils.add(
+    "https://www.pre-existing-allow.com",
+    "clipboard-read",
+    Ci.nsIPermissionManager.ALLOW_ACTION,
+    Ci.nsIPermissionManager.EXPIRE_SESSION
+  );
 
   // Pre-existing DENY permissions that should be overridden
   // with ALLOW.
@@ -90,6 +96,12 @@ add_task(async function test_setup_preexisting_permissions() {
     Ci.nsIPermissionManager.DENY_ACTION,
     Ci.nsIPermissionManager.EXPIRE_SESSION
   );
+  PermissionTestUtils.add(
+    "https://www.pre-existing-deny.com",
+    "clipboard-read",
+    Ci.nsIPermissionManager.DENY_ACTION,
+    Ci.nsIPermissionManager.EXPIRE_SESSION
+  );
 });
 
 add_task(async function test_setup_activate_policies() {
@@ -121,6 +133,10 @@ add_task(async function test_setup_activate_policies() {
           Block: ["https://www.deny.com", "https://www.pre-existing-allow.com"],
         },
         ScreenShare: {
+          Allow: ["https://www.allow.com", "https://www.pre-existing-deny.com"],
+          Block: ["https://www.deny.com", "https://www.pre-existing-allow.com"],
+        },
+        Clipboard: {
           Allow: ["https://www.allow.com", "https://www.pre-existing-deny.com"],
           Block: ["https://www.deny.com", "https://www.pre-existing-allow.com"],
         },
@@ -194,6 +210,10 @@ add_task(async function test_xr_policy() {
   checkAllPermissionsForType("xr");
 });
 
+add_task(async function test_clipboard_policy() {
+  checkAllPermissionsForType("clipboard-read");
+});
+
 add_task(async function test_change_permission() {
   // Checks that changing a permission will still retain the
   // value set through the engine.
@@ -239,6 +259,12 @@ add_task(async function test_change_permission() {
     Ci.nsIPermissionManager.DENY_ACTION,
     Ci.nsIPermissionManager.EXPIRE_SESSION
   );
+  PermissionTestUtils.add(
+    "https://www.allow.com",
+    "clipboard-read",
+    Ci.nsIPermissionManager.DENY_ACTION,
+    Ci.nsIPermissionManager.EXPIRE_SESSION
+  );
 
   checkPermission("allow.com", "ALLOW", "camera");
   checkPermission("allow.com", "ALLOW", "microphone");
@@ -247,6 +273,7 @@ add_task(async function test_change_permission() {
   checkPermission("allow.com", "ALLOW", "autoplay-media");
   checkPermission("allow.com", "ALLOW", "xr");
   checkPermission("allow.com", "ALLOW", "screen");
+  checkPermission("allow.com", "ALLOW", "clipboard-read");
 
   // Also change one un-managed permission to make sure it doesn't
   // cause any problems to the policy engine or the permission manager.
@@ -289,6 +316,12 @@ add_task(async function test_change_permission() {
   PermissionTestUtils.add(
     "https://www.unmanaged.com",
     "screen",
+    Ci.nsIPermissionManager.DENY_ACTION,
+    Ci.nsIPermissionManager.EXPIRE_SESSION
+  );
+  PermissionTestUtils.add(
+    "https://www.unmanaged.com",
+    "clipboard-read",
     Ci.nsIPermissionManager.DENY_ACTION,
     Ci.nsIPermissionManager.EXPIRE_SESSION
   );
@@ -495,4 +528,65 @@ add_task(async function test_cookies_allow_no_persist_when_exceptions_set() {
     Ci.nsIPermissionManager.ALLOW_ACTION,
     "SanitizeOnShutdown.Exceptions sets persist-data-on-shutdown"
   );
+});
+
+// A host and its trailing dot form are distinct permission origins.
+add_task(async function test_trailing_dot_host() {
+  await setupPolicyEngineWithJson({
+    policies: {
+      Permissions: {
+        Notifications: {
+          Allow: ["https://dot-allow.example.com."],
+          Block: ["https://dot-block.example.com"],
+        },
+        Camera: {
+          Block: ["https://127.0.0.1"],
+        },
+      },
+    },
+  });
+
+  equal(
+    PermissionTestUtils.testPermission(
+      URI("https://dot-block.example.com."),
+      "desktop-notification"
+    ),
+    Ci.nsIPermissionManager.DENY_ACTION,
+    "A blocked bare host is also denied on its trailing dot form"
+  );
+
+  equal(
+    PermissionTestUtils.testPermission(
+      URI("https://dot-allow.example.com"),
+      "desktop-notification"
+    ),
+    Ci.nsIPermissionManager.ALLOW_ACTION,
+    "An allowed trailing dot host is also allowed on its bare form"
+  );
+
+  equal(
+    PermissionTestUtils.testPermission(URI("https://127.0.0.1"), "camera"),
+    Ci.nsIPermissionManager.DENY_ACTION,
+    "An IP address site list entry still gets its permission"
+  );
+
+  let { isTrailingDotPolicyDuplicate } = ChromeUtils.importESModule(
+    "resource://gre/modules/PoliciesHelpers.sys.mjs"
+  );
+  for (let [origin, expected] of [
+    ["https://dot-block.example.com.", true],
+    ["https://dot-block.example.com", false],
+  ]) {
+    equal(
+      isTrailingDotPolicyDuplicate(
+        PermissionTestUtils.getPermissionObject(
+          URI(origin),
+          "desktop-notification",
+          true
+        )
+      ),
+      expected,
+      `A permission list skips ${origin}: ${expected}`
+    );
+  }
 });

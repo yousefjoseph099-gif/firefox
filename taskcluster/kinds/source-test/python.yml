@@ -12,6 +12,7 @@ task-defaults:
         by-platform:
             linux2404-64.*: t-linux-docker-amd
             macosx1470-64.*: t-osx-1400-r8
+            macosx1500-aarch64-vms.*: t-osx-1500-m-vms
             windows11-64.*: win11-64-25h2-source
     worker:
         by-platform:
@@ -37,7 +38,6 @@ task-defaults:
         kind: test
         tier: 1
     run:
-        clone-with: hg
         using: mach
         use-caches: [checkout, pip, uv]
     when:
@@ -45,13 +45,32 @@ task-defaults:
             - 'config/mozunit/**'
             - 'python/mach_commands.py'
 
+desktop-theme:
+    description: toolkit/themes/tools unit tests
+    platform:
+        - linux2404-64/opt
+    treeherder:
+        symbol: theme
+    run:
+        using: python-test
+        subsuite: desktop-theme
+    when:
+        files-changed:
+            - 'toolkit/themes/shared/design-system/**'
+            - 'toolkit/themes/tools/**'
+            - 'browser/**/*.tokens.css'
+            - 'toolkit/**/*.tokens.css'
+            - 'python/sites/**'
+
 firefox-ci:
     description: taskcluster/gecko_taskgraph unit tests
     always-target: false
     treeherder:
         symbol: ci
+    # The ci subsuite peaks near the 32 GB of the test workers and gets killed
+    # there from a git checkout, so it runs on the 64 GB build workers.
+    worker-type: b-linux-docker-amd
     run:
-        clone-with: hg
         using: python-test
         subsuite: ci
     when:
@@ -71,7 +90,6 @@ fog:
     treeherder:
         symbol: fp
     run:
-        clone-with: hg
         using: python-test
         subsuite: fog
     when:
@@ -88,7 +106,6 @@ mach:
     treeherder:
         symbol: mach
     run:
-        clone-with: hg
         using: python-test
         subsuite: mach
     when:
@@ -104,7 +121,6 @@ marionette-harness:
     treeherder:
         symbol: mnh
     run:
-        clone-with: hg
         using: python-test
         subsuite: marionette-harness
     when:
@@ -139,7 +155,6 @@ mochitest-harness:
                 docker-image: {in-tree: "ubuntu2404-test"}
                 max-run-time: 3600
     run:
-        clone-with: hg
         using: run-task
         cwd: '{checkout}'
         command: >
@@ -168,6 +183,43 @@ mochitest-harness:
             - 'testing/profiles/**'
 
 
+newtab-trainhop:
+    description: newtab train-hop XPI registration with every shipped langpack active (bug 2049845)
+    platform: linux2404-64/opt
+    always-target: false
+    require-build:
+        by-project:
+            try:
+                linux2404-64/opt: build-linux64/opt
+            default:
+                linux2404-64/opt: build-linux64-shippable/opt
+    treeherder:
+        symbol: py3(ntm)
+        tier: 2
+    worker:
+        by-platform:
+            linux2404-64.*:
+                docker-image: {in-tree: "ubuntu2404-test"}
+                max-run-time: 1800
+    run:
+        using: run-task
+        cwd: '{checkout}'
+        command: >
+            export GECKO_BINARY_PATH=$MOZ_FETCHES_DIR/firefox/firefox &&
+            ./mach python-test --subsuite newtab-trainhop
+    fetches:
+        build:
+            - target.tar.xz
+    when:
+        files-changed:
+            - 'browser/components/newtab/AboutNewTabResourceMapping.sys.mjs'
+            - 'browser/components/newtab/test/python/**'
+            - 'browser/extensions/newtab/manifest.json'
+            - 'browser/locales/shipped-locales'
+            - 'intl/l10n/**'
+            - 'intl/locale/**'
+            - 'toolkit/components/extensions/Extension.sys.mjs'
+
 mozbase:
     description: testing/mozbase unit tests
     platform:
@@ -177,19 +229,20 @@ mozbase:
     treeherder:
         symbol: mb
     run:
-        clone-with: hg
         using: python-test
         subsuite: mozbase
     when:
         files-changed:
             - 'testing/mozbase/**'
+            - 'testing/web-platform/*.py'
+            - 'testing/web-platform/python.toml'
+            - 'tools/rb/**'
 
 mozharness:
     description: mozharness integration tests
     treeherder:
         symbol: mh
     run:
-        clone-with: hg
         using: python-test
         subsuite: mozharness
     when:
@@ -206,7 +259,6 @@ mozlint:
         symbol: mozlint
         tier: 2
     run:
-        clone-with: hg
         using: python-test
         subsuite: mozlint
         prepend-env:
@@ -232,6 +284,8 @@ mozlint:
                     - win64-node
                     - win64-rust
                     - win64-mozcheck
+        fetch:
+            - pnpm
         clang-tidy:
             - artifact: clang-tidy.tar.zst
               dest: clang-tools
@@ -240,12 +294,27 @@ mozlint:
             - 'python/mozlint/**'
             - 'tools/lint/**'
 
+mozperfcommon:
+    description: testing/performance/mozperfcommon unit tests
+    platform: linux2404-64/opt
+    attributes:
+        code-review: true
+    treeherder:
+        symbol: mpc
+    run:
+        using: python-test
+        subsuite: mozperfcommon
+    when:
+        files-changed:
+            - 'testing/performance/mozperfcommon/**'
+            - 'testing/raptor/**'
+            - 'testing/performance/common/expected_changes.yml'
+
 mozrelease:
     description: python/mozrelease unit tests
     treeherder:
         symbol: release
     run:
-        clone-with: hg
         using: python-test
         subsuite: mozrelease
     when:
@@ -260,7 +329,6 @@ mozterm:
     treeherder:
         symbol: term
     run:
-        clone-with: hg
         using: python-test
         subsuite: mozterm
     when:
@@ -276,7 +344,6 @@ mozversioncontrol:
     treeherder:
         symbol: vcs
     run:
-        clone-with: hg
         using: python-test
         subsuite: mozversioncontrol
     fetches:
@@ -296,16 +363,16 @@ raptor:
     description: testing/raptor unit tests
     platform:
         - linux2404-64/opt
-        - macosx1470-64/opt
+        - macosx1500-aarch64-vms/opt
         - windows11-64/opt
     treeherder:
         symbol: rap
     run:
-        clone-with: hg
         using: python-test
         subsuite: raptor
     when:
         files-changed:
+            - 'testing/performance/mozperfcommon/**'
             - 'testing/raptor/**'
 
 reftest-harness:
@@ -333,7 +400,6 @@ reftest-harness:
                 docker-image: {in-tree: "ubuntu2404-test"}
                 max-run-time: 3600
     run:
-        clone-with: hg
         using: run-task
         cwd: '{checkout}'
         command: >
@@ -365,11 +431,11 @@ taskgraph-tests:
     treeherder:
         symbol: tg
     run:
-        clone-with: hg
         using: python-test
         subsuite: taskgraph
     when:
         files-changed:
+            - 'build/sparse-profiles/**'
             - 'python/mach/**/*.py'
             - 'taskcluster/**/*.py'
             - 'taskcluster/requirements.txt'
@@ -382,7 +448,6 @@ tryselect:
     treeherder:
         symbol: try
     run:
-        clone-with: hg
         using: python-test
         subsuite: try
     when:
@@ -393,6 +458,22 @@ tryselect:
             - 'taskcluster/requirements.txt'
             - 'tools/tryselect/**'
 
+ts:
+    description: tools/ts unit tests
+    platform:
+        - linux2404-64/opt
+    treeherder:
+        symbol: ts
+    run:
+        using: python-test
+        subsuite: ts
+    when:
+        files-changed:
+            - 'tools/ts/*.py'
+            - 'tools/ts/test/python/**'
+            - 'xpcom/components/gen_static_components.py'
+            - 'xpcom/idl-parser/**'
+
 update-packaging:
     description: tools/update-packaging unit tests
     platform:
@@ -400,7 +481,6 @@ update-packaging:
     treeherder:
         symbol: update-packaging
     run:
-        clone-with: hg
         using: python-test
         subsuite: update-packaging
     when:
@@ -409,7 +489,7 @@ update-packaging:
 
 mozbuild:
     matrix:
-        python: ['3.9', '3.11']
+        python: ['3.10', '3.11']
     description: mozbuild unit tests (python{matrix[python]})
     platform:
         - linux2404-64/opt
@@ -419,7 +499,6 @@ mozbuild:
         symbol: mbu{matrix[python]}
     use-python: "{matrix[python]}"
     run:
-        clone-with: hg
         using: python-test
         subsuite: mozbuild
     fetches:
@@ -439,8 +518,12 @@ mozbuild:
         files-changed:
             - '**/moz.configure'
             - 'build/moz.configure/**'
+            - 'build/test/python/test_gradle_jvmargs.py'
+            - 'build/test/python/test_gradle_user_home_seed.py'
+            - 'build/test/python/unit.toml'
             - 'config/tests/**'
             - 'dom/bindings/mozwebidlcodegen/**'
+            - 'mobile/android/gradle.py'
             - 'modules/libpref/init/**'
             - 'modules/libpref/test/**'
             - 'python/mach/**'
@@ -457,7 +540,6 @@ coverage:
         symbol: cov
         tier: 2
     run:
-        clone-with: hg
         using: python-test
         subsuite: coverage
     fetches:
@@ -472,12 +554,11 @@ mozperftest:
     description: mozperftest unit tests
     platform:
         - linux2404-64/opt
-        - macosx1470-64/opt
+        - macosx1500-aarch64-vms/opt
         - windows11-64/opt
     treeherder:
         symbol: mpu
     run:
-        clone-with: hg
         mach: perftest-test
     fetches:
         toolchain:
@@ -485,8 +566,8 @@ mozperftest:
                 linux2404-64/opt:
                     - linux64-node
                     - browsertime
-                macosx1470-64/opt:
-                    - macosx64-node
+                macosx1500-aarch64-vms/opt:
+                    - macosx64-aarch64-node
                     - browsertime
                 windows11-64/opt:
                     - win64-node
@@ -523,7 +604,6 @@ nimbus:
                 docker-image: {in-tree: "ubuntu2404-test"}
                 max-run-time: 3600
     run:
-        clone-with: hg
         using: run-task
         cwd: '{checkout}'
         command: >
@@ -565,25 +645,39 @@ fxms-schemas:
                 docker-image: {in-tree: "ubuntu2404-test"}
                 max-run-time: 3600
     run:
-        clone-with: hg
         using: run-task
         cwd: '{checkout}'
         command: >
-            cd browser/components/asrouter/content-src/schemas &&
-            env LD_LIBRARY_PATH=${MOZ_FETCHES_DIR}/firefox \
-                ${MOZ_FETCHES_DIR}/bin/xpcshell \
-                    -g ${MOZ_FETCHES_DIR}/firefox \
-                    -a ${MOZ_FETCHES_DIR}/firefox/browser \
-                    extract-test-corpus.js
-            ../../../../../mach python -- make-schemas.py --check
+            ./mach python -- browser/components/asrouter/content-src/schemas/make_schemas.py \
+                --check \
+                --xpcshell ${MOZ_FETCHES_DIR}/bin/xpcshell \
+                --gre-dir ${MOZ_FETCHES_DIR}/firefox &&
+            ./mach python-test --subsuite fxms
     when:
         files-changed:
             - 'browser/components/asrouter/content-src/schemas/extract-test-corpus.js'
-            - 'browser/components/asrouter/content-src/schemas/make-schemas.py'
+            - 'browser/components/asrouter/content-src/schemas/make_schemas.py'
+            - 'browser/components/asrouter/content-src/schemas/test/**'
             - 'browser/components/asrouter/content-src/**/*.schema.json'
-            - 'browser/components/asrouter/modules/CFRMessageProvider.sys.mjs'
+            - 'browser/components/asrouter/modules/FeatureCalloutMessages.sys.mjs'
             - 'browser/components/asrouter/modules/OnboardingMessageProvider.sys.mjs'
             - 'browser/components/asrouter/modules/PanelTestProvider.sys.mjs'
+            - 'toolkit/components/messaging-system/schemas/MultiStageProtonScreenSchemas/MultiStageProtonScreenSchemas.json'
+
+awsy:
+    description: testing/awsy unit tests
+    platform:
+        - linux2404-64/opt
+        - macosx1470-64/opt
+        - windows11-64/opt
+    treeherder:
+        symbol: awsy
+    run:
+        using: python-test
+        subsuite: awsy
+    when:
+        files-changed:
+            - 'testing/awsy/**'
 
 condprof:
     description: testing/condprofile unit tests
@@ -594,7 +688,6 @@ condprof:
     treeherder:
         symbol: condprof
     run:
-        clone-with: hg
         using: python-test
         subsuite: condprof
     when:
@@ -609,7 +702,6 @@ manifest:
     treeherder:
         symbol: mf
     run:
-        clone-with: hg
         using: python-test
         subsuite: manifest
     when:
@@ -622,7 +714,6 @@ talos:
     treeherder:
         symbol: tal
     run:
-        clone-with: hg
         using: python-test
         subsuite: talos
     when:
@@ -638,7 +729,6 @@ telemetry-python:
     treeherder:
         symbol: tp
     run:
-        clone-with: hg
         using: python-test
         subsuite: telemetry-python
     fetches:
@@ -663,7 +753,6 @@ verify-decision:
         platform: gecko-decision/opt
         symbol: verify
     run:
-        clone-with: hg
         using: python-test
         subsuite: decision
     when:
@@ -680,7 +769,6 @@ webext:
         symbol: webext-py
         tier: 2
     run:
-        clone-with: hg
         using: python-test
         subsuite: webext-python
     when:
@@ -697,7 +785,6 @@ xpcom:
     treeherder:
         symbol: xpcom
     run:
-        clone-with: hg
         using: python-test
         subsuite: xpcom
     when:

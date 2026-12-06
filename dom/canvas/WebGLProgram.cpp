@@ -13,6 +13,7 @@
 #include "WebGLTransformFeedback.h"
 #include "WebGLValidateStrings.h"
 #include "WebGLVertexArray.h"
+#include "fmt/format.h"
 #include "mozilla/CheckedInt.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/dom/WebGL2RenderingContextBinding.h"
@@ -435,7 +436,7 @@ RefPtr<const webgl::LinkedProgramInfo> QueryProgramInfo(WebGLProgram* prog,
   }
 
   info->active =
-      GetLinkActiveInfo(*gl, prog->mGLName, webgl->IsWebGL2(), nameUnmap);
+      GetLinkActiveInfo(*webgl, prog->mGLName, webgl->IsWebGL2(), nameUnmap);
 
   // -
 
@@ -643,46 +644,59 @@ webgl::LinkedProgramInfo::GetDrawFetchLimits() const {
     if (loc == -1) continue;
     hasActiveAttrib |= true;
 
-    const auto& binding = vao->AttribBinding(loc);
-    const auto& buffer = binding.buffer;
-    const auto& layout = binding.layout;
-    hasActiveDivisor0 |= (layout.divisor == 0);
+    const auto numUsedLocs = NumUsedLocationsByElemType(progAttrib.elemType);
+    for (uint8_t locOffset = 0; locOffset < numUsedLocs; locOffset++) {
+      const auto usedLoc = static_cast<uint32_t>(loc) + locOffset;
 
-    webgl::AttribBaseType attribDataBaseType;
-    if (layout.isArray) {
-      MOZ_ASSERT(buffer);
-      fetchLimits.usedBuffers.push_back(
-          {buffer.get(), static_cast<uint32_t>(loc)});
+      const auto& binding = vao->AttribBinding(usedLoc);
+      const auto& buffer = binding.buffer;
+      const auto& layout = binding.layout;
+      hasActiveDivisor0 |= (layout.divisor == 0);
 
-      attribDataBaseType = layout.baseType;
+      webgl::AttribBaseType attribDataBaseType;
+      if (layout.isArray) {
+        MOZ_ASSERT(buffer);
+        fetchLimits.usedBuffers.push_back({buffer.get(), usedLoc});
 
-      const auto availBytes = buffer->ByteLength();
-      const auto availElems = AvailGroups(availBytes, layout.byteOffset,
-                                          layout.byteSize, layout.byteStride);
-      if (layout.divisor) {
-        const auto availInstances =
-            CheckedInt<uint64_t>(availElems) * layout.divisor;
-        if (availInstances.isValid()) {
-          fetchLimits.maxInstances =
-              std::min(fetchLimits.maxInstances, availInstances.value());
-        }  // If not valid, it overflowed too large, so we're super safe.
+        attribDataBaseType = layout.baseType;
+
+        const auto availBytes = buffer->ByteLength();
+        const auto availElems = AvailGroups(availBytes, layout.byteOffset,
+                                            layout.byteSize, layout.byteStride);
+        if (layout.divisor) {
+          const auto availInstances =
+              CheckedInt<uint64_t>(availElems) * layout.divisor;
+          if (availInstances.isValid()) {
+            fetchLimits.maxInstances =
+                std::min(fetchLimits.maxInstances, availInstances.value());
+          }  // If not valid, it overflowed too large, so we're super safe.
+        } else {
+          fetchLimits.maxVerts = std::min(fetchLimits.maxVerts, availElems);
+        }
       } else {
-        fetchLimits.maxVerts = std::min(fetchLimits.maxVerts, availElems);
-      }
-    } else {
-      attribDataBaseType = webgl->mGenericVertexAttribTypes[loc];
-    }
+        bool locationValid = usedLoc < webgl->mGenericVertexAttribTypes.size();
+        if (!locationValid) {
+          webgl->ErrorInvalidOperation(
+              "Vertex Shader Attribute location %zu is not valid. Greater than "
+              "allowed %u",
+              usedLoc, webgl->mGenericVertexAttribTypes.size());
+          return nullptr;
+        }
 
-    const auto& progBaseType = progAttrib.baseType;
-    if ((attribDataBaseType != progBaseType) &&
-        (progBaseType != webgl::AttribBaseType::Boolean)) {
-      const auto& dataType = ToString(attribDataBaseType);
-      const auto& progType = ToString(progBaseType);
-      webgl->ErrorInvalidOperation(
-          "Vertex attrib %u requires data of type %s,"
-          " but is being supplied with type %s.",
-          loc, progType, dataType);
-      return nullptr;
+        attribDataBaseType = webgl->mGenericVertexAttribTypes[usedLoc];
+      }
+
+      const auto& progBaseType = progAttrib.baseType;
+      if ((attribDataBaseType != progBaseType) &&
+          (progBaseType != webgl::AttribBaseType::Boolean)) {
+        const auto& dataType = ToString(attribDataBaseType);
+        const auto& progType = ToString(progBaseType);
+        webgl->ErrorInvalidOperation(
+            "Vertex attrib %u requires data of type %s,"
+            " but is being supplied with type %s.",
+            usedLoc, progType, dataType);
+        return nullptr;
+      }
     }
   }
 
@@ -752,7 +766,7 @@ void WebGLProgram::BindAttribLocation(GLuint loc, const std::string& name) {
     return;
   }
 
-  if (name.find("gl_") == 0) {
+  if (name.starts_with("gl_")) {
     mContext->ErrorInvalidOperation(
         "Can't set the location of a"
         " name that starts with 'gl_'.");
@@ -848,17 +862,21 @@ bool WebGLProgram::ValidateForLink() {
     return false;
   }
 
-  const auto& gl = mContext->gl;
-
-  if (gl->WorkAroundDriverBugs() && mContext->mIsMesa) {
-    // Bug 1203135: Mesa crashes internally if we exceed the reported maximum
-    // attribute count.
-    if (mVertShader->NumAttributes() > mContext->MaxVertexAttribs()) {
-      mLinkLog =
-          "Number of attributes exceeds Mesa's reported max"
-          " attribute count.";
-      return false;
-    }
+  // validate that the number of attributes don't exceed what the context
+  // supports
+  size_t maxLocationIndex = mVertShader->CalculateAttributeMaxLocationIndex();
+  bool maxLocationIndexValid = maxLocationIndex < mContext->MaxVertexAttribs();
+  if (!maxLocationIndexValid) {
+    mLinkLog = fmt::format(
+        "The maximum attribute index requested is: {}. "
+        "This exceeds the reported max attribute count supported by the "
+        "context: {}. "
+        "Keep in mind that matrices use more than one index slot, so while "
+        "your base location might be inside the allowed range, when summing up "
+        "the indices needed, "
+        "it will exceed the limit.",
+        maxLocationIndex, mContext->MaxVertexAttribs());
+    return false;
   }
 
   return true;
@@ -948,7 +966,7 @@ void WebGLProgram::LinkProgram() {
   }
 }
 
-static uint8_t NumUsedLocationsByElemType(GLenum elemType) {
+uint8_t NumUsedLocationsByElemType(GLenum elemType) {
   // GLES 3.0.4 p55
 
   switch (elemType) {
@@ -970,6 +988,10 @@ static uint8_t NumUsedLocationsByElemType(GLenum elemType) {
     default:
       return 1;
   }
+}
+
+uint8_t MaxLocationIndexOffsetByElemType(GLenum elemType) {
+  return NumUsedLocationsByElemType(elemType) - 1;
 }
 
 uint8_t ElemTypeComponents(const GLenum elemType) {
@@ -1104,9 +1126,16 @@ bool WebGLProgram::ValidateAfterTentativeLink(
         componentsPerVert.push_back(0);
       }
 
-      size_t varyingComponents = ElemTypeComponents(cur.elemType);
-      MOZ_ASSERT(varyingComponents);
-      varyingComponents *= cur.elemCount;
+      const size_t varyingComponents =
+          ElemTypeComponents(cur.elemType) * cur.elemCount;
+      if (!varyingComponents) {
+        *out_linkLog = nsPrintfCString(
+                           "Transform feedback varying \"%s\" has an"
+                           " unsupported type.",
+                           cur.name.c_str())
+                           .get();
+        return false;
+      }
 
       auto& totalComponentsForIndex = *(componentsPerVert.rbegin());
       totalComponentsForIndex += varyingComponents;

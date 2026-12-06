@@ -37,17 +37,10 @@ struct PK11SlotInfoStr {
     PRBool isInternal;         /* is this slot one of our internal PKCS #11 devices */
     PRBool disabled;           /* is this slot disabled... */
     PK11DisableReasons reason; /* Why this slot is disabled */
-    PRBool readOnly;           /* is the token in this slot read-only */
-    PRBool needLogin;          /* does the token of the type that needs
-                                * authentication (still true even if token is logged
-                                * in) */
-    PRBool hasRandom;          /* can this token generated random numbers */
     PRBool defRWSession;       /* is the default session RW (we open our default
                                 * session rw if the token can only handle one session
                                 * at a time. */
     PRBool isThreadSafe;       /* copied from the module */
-    /* The actual flags (many of which are distilled into the above PRBools) */
-    CK_FLAGS flags; /* flags from PKCS #11 token Info */
     /* a default session handle to do quick and dirty functions */
     CK_SESSION_HANDLE session;
     PRLock *sessionLock; /* lock for this session */
@@ -72,8 +65,6 @@ struct PK11SlotInfoStr {
     int askpw;           /* what our password options are */
     int timeout;         /* If we're ask_timeout, what is our timeout time is
                           * seconds */
-    int authTransact;    /* allow multiple authentications off one password if
-                          * they are all part of the same transaction */
     PRTime authTime;     /* when were we last authenticated */
     int minPassword;     /* smallest legal password */
     int maxPassword;     /* largest legal password */
@@ -104,15 +95,15 @@ struct PK11SlotInfoStr {
     PRBool hasRootTrust;
     PRBool hasRSAInfo;
     CK_FLAGS RSAInfoFlags;
-    PRBool protectedAuthPath;
     PRBool isActiveCard;
-    PRIntervalTime lastLoginCheck;
     unsigned int lastState;
-    /* for Stan */
-    NSSToken *nssToken;
+
+    /* nssTokenLock protects nssToken, lastLoginCheck, and tokenInfo */
     PRLock *nssTokenLock;
-    /* the tokeninfo struct */
+    NSSToken *nssToken;
+    PRIntervalTime lastLoginCheck;
     CK_TOKEN_INFO tokenInfo;
+
     /* fast mechanism lookup */
     char mechanismBits[256];
     CK_PROFILE_ID *profileList;

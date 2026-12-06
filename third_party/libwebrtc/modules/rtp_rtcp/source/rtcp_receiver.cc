@@ -16,7 +16,6 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -24,16 +23,12 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/attributes.h"
 #include "api/environment/environment.h"
-#include "api/field_trials_view.h"
 #include "api/sequence_checker.h"
 #include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
-#include "api/video/video_bitrate_allocation.h"
-#include "api/video/video_bitrate_allocator.h"
 #include "api/video/video_codec_constants.h"
 #include "modules/rtp_rtcp/include/report_block_data.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
@@ -45,7 +40,6 @@
 #include "modules/rtp_rtcp/source/rtcp_packet/dlrr.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/extended_reports.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/fir.h"
-#include "modules/rtp_rtcp/source/rtcp_packet/loss_notification.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/nack.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/pli.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/psfb.h"
@@ -63,6 +57,7 @@
 #include "modules/rtp_rtcp/source/tmmbr_help.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/containers/flat_map.h"
+#include "rtc_base/experiments/rfc8888_congestion_control_feedback_experiment.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/synchronization/mutex.h"
 #include "rtc_base/trace_event.h"
@@ -145,11 +140,10 @@ struct RTCPReceiver::PacketInformation {
   std::vector<ReportBlockData> report_block_datas;
   std::optional<TimeDelta> rtt;
   uint32_t receiver_estimated_max_bitrate_bps = 0;
-  std::unique_ptr<rtcp::TransportFeedback> transport_feedback;
-  std::optional<rtcp::CongestionControlFeedback> congestion_control_feedback;
-  std::optional<VideoBitrateAllocation> target_bitrate_allocation;
+  // A compound packet may contain several feedback packets of each kind.
+  std::vector<std::unique_ptr<rtcp::TransportFeedback>> transport_feedbacks;
+  std::vector<rtcp::CongestionControlFeedback> congestion_control_feedbacks;
   std::optional<NetworkStateEstimate> network_state_estimate;
-  std::unique_ptr<rtcp::LossNotification> loss_notification;
 };
 
 RTCPReceiver::RTCPReceiver(const Environment& env,
@@ -157,16 +151,14 @@ RTCPReceiver::RTCPReceiver(const Environment& env,
                            ModuleRtpRtcp* owner)
     : env_(env),
       receiver_only_(config.receiver_only),
-      enable_congestion_controller_feedback_(env_.field_trials().IsEnabled(
-          "WebRTC-RFC8888CongestionControlFeedback")),
+      enable_congestion_controller_feedback_(
+          IsRfc8888CongestionControlFeedbackEnabled(env_.field_trials())),
       rtp_rtcp_(owner),
       registered_ssrcs_(config),
       network_link_rtcp_observer_(config.network_link_rtcp_observer),
       rtcp_event_observer_(config.rtcp_event_observer),
       rtcp_intra_frame_observer_(config.intra_frame_callback),
-      rtcp_loss_notification_observer_(config.rtcp_loss_notification_observer),
       network_state_estimate_observer_(config.network_state_estimate_observer),
-      bitrate_allocation_observer_(config.bitrate_allocation_observer),
       report_interval_(config.rtcp_report_interval_ms > 0
                            ? TimeDelta::Millis(config.rtcp_report_interval_ms)
                            : (config.audio ? kDefaultAudioReportInterval
@@ -174,7 +166,6 @@ RTCPReceiver::RTCPReceiver(const Environment& env,
       // TODO(bugs.webrtc.org/10774): Remove fallback.
       remote_ssrc_(0),
       xr_rrtr_status_(config.non_sender_rtt_measurement),
-      oldest_tmmbr_info_(Timestamp::Zero()),
       cname_callback_(config.rtcp_cname_callback),
       report_block_data_observer_(config.report_block_data_observer),
       packet_type_counter_observer_(config.rtcp_packet_type_counter_observer),
@@ -197,17 +188,14 @@ void RTCPReceiver::IncomingPacket(std::span<const uint8_t> packet) {
   TriggerCallbacksFromRtcpPacket(packet_information);
 }
 
-// This method is only used by test and legacy code, so we should be able to
-// remove it soon.
-int64_t RTCPReceiver::LastReceivedReportBlockMs() const {
-  MutexLock lock(&rtcp_receiver_lock_);
-  return last_received_rb_.IsFinite() ? last_received_rb_.ms() : 0;
-}
-
 void RTCPReceiver::SetRemoteSSRC(uint32_t ssrc) {
   MutexLock lock(&rtcp_receiver_lock_);
+  if (remote_ssrc_ == ssrc) {
+    return;
+  }
   // New SSRC reset old reports.
   remote_sender_.last_arrival_ntp_timestamp.Reset();
+  non_sender_rtts_.Invalidate();
   remote_ssrc_ = ssrc;
 }
 
@@ -219,42 +207,39 @@ uint32_t RTCPReceiver::local_media_ssrc() const {
   return registered_ssrcs_.media_ssrc();
 }
 
-uint32_t RTCPReceiver::RemoteSSRC() const {
-  MutexLock lock(&rtcp_receiver_lock_);
-  return remote_ssrc_;
-}
-
 void RTCPReceiver::RttStats::AddRtt(TimeDelta rtt) {
   last_rtt_ = rtt;
   sum_rtt_ += rtt;
   ++num_rtts_;
 }
 
-std::optional<TimeDelta> RTCPReceiver::AverageRtt() const {
-  MutexLock lock(&rtcp_receiver_lock_);
-  auto it = rtts_.find(remote_ssrc_);
-  if (it == rtts_.end()) {
+std::optional<TimeDelta> RTCPReceiver::RttStats::average_rtt() const {
+  if (num_rtts_ == 0) {
     return std::nullopt;
   }
-  return it->second.average_rtt();
+  return sum_rtt_ / num_rtts_;
+}
+
+std::optional<TimeDelta> RTCPReceiver::RttStats::last_rtt() const {
+  if (num_rtts_ == 0) {
+    return std::nullopt;
+  }
+  return last_rtt_;
+}
+
+std::optional<TimeDelta> RTCPReceiver::AverageRtt() const {
+  MutexLock lock(&rtcp_receiver_lock_);
+  return rtts_.average_rtt();
 }
 
 std::optional<TimeDelta> RTCPReceiver::LastRtt() const {
   MutexLock lock(&rtcp_receiver_lock_);
-  auto it = rtts_.find(remote_ssrc_);
-  if (it == rtts_.end()) {
-    return std::nullopt;
-  }
-  return it->second.last_rtt();
+  return rtts_.last_rtt();
 }
 
 RTCPReceiver::NonSenderRttStats RTCPReceiver::GetNonSenderRTT() const {
   MutexLock lock(&rtcp_receiver_lock_);
-  auto it = non_sender_rtts_.find(remote_ssrc_);
-  if (it == non_sender_rtts_.end()) {
-    return {};
-  }
-  return it->second;
+  return non_sender_rtts_;
 }
 
 void RTCPReceiver::SetNonSenderRttMeasurement(bool enabled) {
@@ -280,15 +265,7 @@ std::optional<TimeDelta> RTCPReceiver::OnPeriodicRttUpdate(Timestamp newer_than,
     // amount of time.
     MutexLock lock(&rtcp_receiver_lock_);
     if (last_received_rb_.IsInfinite() || last_received_rb_ > newer_than) {
-      TimeDelta max_rtt = TimeDelta::MinusInfinity();
-      for (const auto& rtt_stats : rtts_) {
-        if (rtt_stats.second.last_rtt() > max_rtt) {
-          max_rtt = rtt_stats.second.last_rtt();
-        }
-      }
-      if (max_rtt.IsFinite()) {
-        rtt = max_rtt;
-      }
+      rtt = rtts_.last_rtt();
     }
 
     // Check for expired timers and if so, log and reset.
@@ -435,7 +412,7 @@ bool RTCPReceiver::ParseCompoundPacket(std::span<const uint8_t> packet,
                                                       packet_information);
               break;
             }
-            ABSL_FALLTHROUGH_INTENDED;
+            [[fallthrough]];
           default:
             ++num_skipped_packets_;
             break;
@@ -480,13 +457,10 @@ bool RTCPReceiver::ParseCompoundPacket(std::span<const uint8_t> packet,
     return false;
   }
 
-  for (const auto& rb : received_blocks) {
-    if (rb.second.sender_report && !rb.second.dlrr) {
-      auto rtt_stats = non_sender_rtts_.find(rb.first);
-      if (rtt_stats != non_sender_rtts_.end()) {
-        rtt_stats->second.Invalidate();
-      }
-    }
+  if (auto it = received_blocks.find(remote_ssrc_);
+      it != received_blocks.end() && it->second.sender_report &&
+      !it->second.dlrr) {
+    non_sender_rtts_.Invalidate();
   }
 
   if (packet_type_counter_observer_) {
@@ -507,8 +481,6 @@ bool RTCPReceiver::HandleSenderReport(const CommonHeader& rtcp_block,
   const uint32_t remote_ssrc = sender_report.sender_ssrc();
 
   packet_information->remote_ssrc = remote_ssrc;
-
-  UpdateTmmbrRemoteIsAlive(remote_ssrc);
 
   // Have I received RTP packets from this party?
   if (remote_ssrc_ == remote_ssrc) {
@@ -545,9 +517,6 @@ bool RTCPReceiver::HandleReceiverReport(const CommonHeader& rtcp_block,
   const uint32_t remote_ssrc = receiver_report.sender_ssrc();
 
   packet_information->remote_ssrc = remote_ssrc;
-
-  UpdateTmmbrRemoteIsAlive(remote_ssrc);
-
   packet_information->packet_type_flags |= kRtcpRr;
 
   for (const ReportBlock& report_block : receiver_report.report_blocks()) {
@@ -606,7 +575,7 @@ void RTCPReceiver::HandleReportBlock(const ReportBlock& report_block,
     TimeDelta rtt = CompactNtpRttToTimeDelta(rtt_ntp);
     report_block_data->AddRoundTripTimeSample(rtt);
     if (report_block.source_ssrc() == local_media_ssrc()) {
-      rtts_[remote_ssrc].AddRtt(rtt);
+      rtts_.AddRtt(rtt);
     }
 
     packet_information->rtt = rtt;
@@ -615,87 +584,10 @@ void RTCPReceiver::HandleReportBlock(const ReportBlock& report_block,
   packet_information->report_block_datas.push_back(*report_block_data);
 }
 
-RTCPReceiver::TmmbrInformation* RTCPReceiver::FindOrCreateTmmbrInfo(
-    uint32_t remote_ssrc) {
-  // Create or find receive information.
-  TmmbrInformation* tmmbr_info = &tmmbr_infos_[remote_ssrc];
-  // Update that this remote is alive.
-  tmmbr_info->last_time_received = env_.clock().CurrentTime();
-  return tmmbr_info;
-}
-
-void RTCPReceiver::UpdateTmmbrRemoteIsAlive(uint32_t remote_ssrc) {
-  auto tmmbr_it = tmmbr_infos_.find(remote_ssrc);
-  if (tmmbr_it != tmmbr_infos_.end())
-    tmmbr_it->second.last_time_received = env_.clock().CurrentTime();
-}
-
-RTCPReceiver::TmmbrInformation* RTCPReceiver::GetTmmbrInformation(
-    uint32_t remote_ssrc) {
-  auto it = tmmbr_infos_.find(remote_ssrc);
-  if (it == tmmbr_infos_.end())
-    return nullptr;
-  return &it->second;
-}
-
-// These two methods (RtcpRrTimeout and RtcpRrSequenceNumberTimeout) only exist
-// for tests and legacy code (rtp_rtcp_impl.cc). We should be able to to delete
-// the methods and require that access to the locked variables only happens on
-// the worker thread and thus no locking is needed.
-bool RTCPReceiver::RtcpRrTimeout() {
-  MutexLock lock(&rtcp_receiver_lock_);
-  return RtcpRrTimeoutLocked(env_.clock().CurrentTime());
-}
-
-bool RTCPReceiver::RtcpRrSequenceNumberTimeout() {
-  MutexLock lock(&rtcp_receiver_lock_);
-  return RtcpRrSequenceNumberTimeoutLocked(env_.clock().CurrentTime());
-}
-
-bool RTCPReceiver::UpdateTmmbrTimers() {
-  MutexLock lock(&rtcp_receiver_lock_);
-
-  Timestamp timeout = env_.clock().CurrentTime() - kTmmbrTimeoutInterval;
-
-  if (oldest_tmmbr_info_ >= timeout)
-    return false;
-
-  bool update_bounding_set = false;
-  oldest_tmmbr_info_ = Timestamp::MinusInfinity();
-  for (auto tmmbr_it = tmmbr_infos_.begin(); tmmbr_it != tmmbr_infos_.end();) {
-    TmmbrInformation* tmmbr_info = &tmmbr_it->second;
-    if (tmmbr_info->last_time_received > Timestamp::Zero()) {
-      if (tmmbr_info->last_time_received < timeout) {
-        // No rtcp packet for the last 5 regular intervals, reset limitations.
-        tmmbr_info->tmmbr.clear();
-        // Prevent that we call this over and over again.
-        tmmbr_info->last_time_received = Timestamp::Zero();
-        // Send new TMMBN to all channels using the default codec.
-        update_bounding_set = true;
-      } else if (oldest_tmmbr_info_ == Timestamp::MinusInfinity() ||
-                 tmmbr_info->last_time_received < oldest_tmmbr_info_) {
-        oldest_tmmbr_info_ = tmmbr_info->last_time_received;
-      }
-      ++tmmbr_it;
-    } else if (tmmbr_info->ready_for_delete) {
-      // When we dont have a `last_time_received` and the object is marked
-      // ready_for_delete it's removed from the map.
-      tmmbr_it = tmmbr_infos_.erase(tmmbr_it);
-    } else {
-      ++tmmbr_it;
-    }
-  }
-  return update_bounding_set;
-}
-
 std::vector<rtcp::TmmbItem> RTCPReceiver::BoundingSet(bool* tmmbr_owner) {
   MutexLock lock(&rtcp_receiver_lock_);
-  TmmbrInformation* tmmbr_info = GetTmmbrInformation(remote_ssrc_);
-  if (!tmmbr_info)
-    return std::vector<rtcp::TmmbItem>();
-
-  *tmmbr_owner = TMMBRHelp::IsOwner(tmmbr_info->tmmbn, local_media_ssrc());
-  return tmmbr_info->tmmbn;
+  *tmmbr_owner = TMMBRHelp::IsOwner(tmmbn_, local_media_ssrc());
+  return tmmbn_;
 }
 
 bool RTCPReceiver::HandleSdes(const CommonHeader& rtcp_block,
@@ -771,16 +663,12 @@ bool RTCPReceiver::HandleBye(const CommonHeader& rtcp_block) {
   }
 
   // Clear our lists.
-  rtts_.erase(bye.sender_ssrc());
+  rtts_ = {};
   EraseIf(received_report_blocks_, [&](const auto& elem) {
     return elem.second.sender_ssrc() == bye.sender_ssrc();
   });
 
-  TmmbrInformation* tmmbr_info = GetTmmbrInformation(bye.sender_ssrc());
-  if (tmmbr_info)
-    tmmbr_info->ready_for_delete = true;
-
-  last_fir_.erase(bye.sender_ssrc());
+  last_fir_ = std::nullopt;
   auto it = received_rrtrs_ssrc_it_.find(bye.sender_ssrc());
   if (it != received_rrtrs_ssrc_it_.end()) {
     received_rrtrs_.erase(it->second);
@@ -807,10 +695,6 @@ bool RTCPReceiver::HandleXr(const CommonHeader& rtcp_block,
   for (const rtcp::ReceiveTimeInfo& time_info : xr.dlrr().sub_blocks())
     HandleXrDlrrReportBlock(xr.sender_ssrc(), time_info);
 
-  if (xr.target_bitrate()) {
-    HandleXrTargetBitrate(xr.sender_ssrc(), *xr.target_bitrate(),
-                          packet_information);
-  }
   return true;
 }
 
@@ -850,9 +734,8 @@ void RTCPReceiver::HandleXrDlrrReportBlock(uint32_t sender_ssrc,
   // RFC3611, section 4.5, LRR field discription states:
   // If no such block has been received, the field is set to zero.
   if (send_time_ntp == 0) {
-    auto rtt_stats = non_sender_rtts_.find(sender_ssrc);
-    if (rtt_stats != non_sender_rtts_.end()) {
-      rtt_stats->second.Invalidate();
+    if (sender_ssrc == remote_ssrc_) {
+      non_sender_rtts_.Invalidate();
     }
     return;
   }
@@ -864,31 +747,9 @@ void RTCPReceiver::HandleXrDlrrReportBlock(uint32_t sender_ssrc,
   TimeDelta rtt = CompactNtpRttToTimeDelta(rtt_ntp);
   xr_rr_rtt_ = rtt;
 
-  non_sender_rtts_[sender_ssrc].Update(rtt);
-}
-
-void RTCPReceiver::HandleXrTargetBitrate(
-    uint32_t ssrc,
-    const rtcp::TargetBitrate& target_bitrate,
-    PacketInformation* packet_information) {
-  if (ssrc != remote_ssrc_) {
-    return;  // Not for us.
+  if (sender_ssrc == remote_ssrc_) {
+    non_sender_rtts_.Update(rtt);
   }
-
-  VideoBitrateAllocation bitrate_allocation;
-  for (const auto& item : target_bitrate.GetTargetBitrates()) {
-    if (item.spatial_layer >= kMaxSpatialLayers ||
-        item.temporal_layer >= kMaxTemporalStreams) {
-      RTC_LOG(LS_WARNING)
-          << "Invalid layer in XR target bitrate pack: spatial index "
-          << item.spatial_layer << ", temporal index " << item.temporal_layer
-          << ", dropping.";
-    } else {
-      bitrate_allocation.SetBitrate(item.spatial_layer, item.temporal_layer,
-                                    item.target_bitrate_kbps * 1000);
-    }
-  }
-  packet_information->target_bitrate_allocation.emplace(bitrate_allocation);
 }
 
 bool RTCPReceiver::HandlePli(const CommonHeader& rtcp_block,
@@ -900,6 +761,13 @@ bool RTCPReceiver::HandlePli(const CommonHeader& rtcp_block,
 
   if (local_media_ssrc() == pli.media_ssrc()) {
     ++packet_type_counter_.pli_packets;
+
+    Timestamp now = env_.clock().CurrentTime();
+    if (now - last_key_frame_request_ < kRtcpMinFrameLength) {
+      return true;
+    }
+    last_key_frame_request_ = now;
+
     // Received a signal that we need to send a new key frame.
     packet_information->packet_type_flags |= kRtcpPli;
   }
@@ -914,23 +782,24 @@ bool RTCPReceiver::HandleTmmbr(const CommonHeader& rtcp_block,
   }
 
   uint32_t sender_ssrc = tmmbr.sender_ssrc();
-  if (tmmbr.media_ssrc()) {
-    // media_ssrc() SHOULD be 0 if same as SenderSSRC.
-    // In relay mode this is a valid number.
-    sender_ssrc = tmmbr.media_ssrc();
-  }
 
   for (const rtcp::TmmbItem& request : tmmbr.requests()) {
     if (local_media_ssrc() != request.ssrc() || request.bitrate_bps() == 0)
       continue;
 
-    TmmbrInformation* tmmbr_info = FindOrCreateTmmbrInfo(tmmbr.sender_ssrc());
-    auto* entry = &tmmbr_info->tmmbr[sender_ssrc];
-    entry->tmmbr_item = rtcp::TmmbItem(sender_ssrc, request.bitrate_bps(),
-                                       request.packet_overhead());
-    // FindOrCreateTmmbrInfo always sets `last_time_received` to
-    // `clock_->CurrentTime()`.
-    entry->last_updated = tmmbr_info->last_time_received;
+    tmmbr_.remove_if([&](const TimedTmmbrItem& entry) {
+      return entry.tmmbr_item.ssrc() == sender_ssrc;
+    });
+
+    if (tmmbr_.size() >= 16) {
+      // Fresh entries are always added or moved to the back, so 1st entry
+      // is the oldest.
+      tmmbr_.pop_front();
+    }
+
+    tmmbr_.push_back({.tmmbr_item{sender_ssrc, request.bitrate_bps(),
+                                  request.packet_overhead()},
+                      .last_updated = env_.clock().CurrentTime()});
 
     packet_information->packet_type_flags |= kRtcpTmmbr;
     break;
@@ -945,11 +814,11 @@ bool RTCPReceiver::HandleTmmbn(const CommonHeader& rtcp_block,
     return false;
   }
 
-  TmmbrInformation* tmmbr_info = FindOrCreateTmmbrInfo(tmmbn.sender_ssrc());
+  if (tmmbn.sender_ssrc() == remote_ssrc_) {
+    tmmbn_ = tmmbn.items();
+  }
 
   packet_information->packet_type_flags |= kRtcpTmmbn;
-
-  tmmbr_info->tmmbn = tmmbn.items();
   return true;
 }
 
@@ -976,15 +845,6 @@ void RTCPReceiver::HandlePsfbApp(const CommonHeader& rtcp_block,
     }
   }
 
-  {
-    auto loss_notification = std::make_unique<rtcp::LossNotification>();
-    if (loss_notification->Parse(rtcp_block)) {
-      packet_information->packet_type_flags |= kRtcpLossNotification;
-      packet_information->loss_notification = std::move(loss_notification);
-      return;
-    }
-  }
-
   RTC_LOG(LS_WARNING) << "Unknown PSFB-APP packet.";
   ++num_skipped_packets_;
   // Application layer feedback message doesn't have a standard format.
@@ -998,33 +858,29 @@ bool RTCPReceiver::HandleFir(const CommonHeader& rtcp_block,
     return false;
   }
 
-  if (fir.requests().empty())
-    return true;
-
   const Timestamp now = env_.clock().CurrentTime();
   for (const rtcp::Fir::Request& fir_request : fir.requests()) {
     // Is it our sender that is requested to generate a new keyframe.
-    if (local_media_ssrc() != fir_request.ssrc)
+    if (local_media_ssrc() != fir_request.ssrc) {
       continue;
+    }
 
     ++packet_type_counter_.fir_packets;
 
-    auto [it, inserted] =
-        last_fir_.try_emplace(fir.sender_ssrc(), now, fir_request.seq_nr);
-    if (!inserted) {  // There was already an entry.
-      LastFirStatus* last_fir = &it->second;
-
-      // Check if we have reported this FIRSequenceNumber before.
-      if (fir_request.seq_nr == last_fir->sequence_number)
-        continue;
-
-      // Sanity: don't go crazy with the callbacks.
-      if (now - last_fir->request < kRtcpMinFrameLength)
-        continue;
-
-      last_fir->request = now;
-      last_fir->sequence_number = fir_request.seq_nr;
+    // Check if we have reported this FIRSequenceNumber before.
+    LastFir fir_id = {.ssrc = fir.sender_ssrc(),
+                      .sequence_number = fir_request.seq_nr};
+    if (fir_id == last_fir_) {
+      continue;
     }
+
+    // Avoid requesting a fresh key frame too often.
+    if (now - last_key_frame_request_ < kRtcpMinFrameLength) {
+      continue;
+    }
+
+    last_fir_ = fir_id;
+    last_key_frame_request_ = now;
     // Received signal that we need to send a new key frame.
     packet_information->packet_type_flags |= kRtcpFir;
   }
@@ -1047,7 +903,8 @@ void RTCPReceiver::HandleTransportFeedback(
   if (media_source_ssrc == local_media_ssrc() ||
       registered_ssrcs_.contains(media_source_ssrc)) {
     packet_information->packet_type_flags |= kRtcpTransportFeedback;
-    packet_information->transport_feedback = std::move(transport_feedback);
+    packet_information->transport_feedbacks.push_back(
+        std::move(transport_feedback));
   }
 }
 
@@ -1061,7 +918,7 @@ bool RTCPReceiver::HandleCongestionControlFeedback(
   uint32_t first_media_source_ssrc = feedback.packets()[0].ssrc;
   if (first_media_source_ssrc == local_media_ssrc() ||
       registered_ssrcs_.contains(first_media_source_ssrc)) {
-    packet_information->congestion_control_feedback.emplace(
+    packet_information->congestion_control_feedbacks.push_back(
         std::move(feedback));
   }
   return true;
@@ -1125,18 +982,6 @@ void RTCPReceiver::TriggerCallbacksFromRtcpPacket(
           local_media_ssrc());
     }
   }
-  if (rtcp_loss_notification_observer_ &&
-      (packet_information.packet_type_flags & kRtcpLossNotification)) {
-    rtcp::LossNotification* loss_notification =
-        packet_information.loss_notification.get();
-    RTC_DCHECK(loss_notification);
-    if (loss_notification->media_ssrc() == local_media_ssrc()) {
-      rtcp_loss_notification_observer_->OnReceivedLossNotification(
-          loss_notification->media_ssrc(), loss_notification->last_decoded(),
-          loss_notification->last_received(),
-          loss_notification->decodability_flag());
-    }
-  }
   // Network state estimate should be applied before other feedback since it may
   // affect how other feedback is handled.
   if (network_state_estimate_observer_ &&
@@ -1159,13 +1004,15 @@ void RTCPReceiver::TriggerCallbacksFromRtcpPacket(
     if (packet_information.rtt.has_value()) {
       network_link_rtcp_observer_->OnRttUpdate(now, *packet_information.rtt);
     }
-    if (packet_information.transport_feedback != nullptr) {
-      network_link_rtcp_observer_->OnTransportFeedback(
-          now, *packet_information.transport_feedback);
+    for (const std::unique_ptr<rtcp::TransportFeedback>& transport_feedback :
+         packet_information.transport_feedbacks) {
+      network_link_rtcp_observer_->OnTransportFeedback(now,
+                                                       *transport_feedback);
     }
-    if (packet_information.congestion_control_feedback) {
+    for (const rtcp::CongestionControlFeedback& congestion_control_feedback :
+         packet_information.congestion_control_feedbacks) {
       network_link_rtcp_observer_->OnCongestionControlFeedback(
-          now, *packet_information.congestion_control_feedback);
+          now, congestion_control_feedback);
     }
   }
 
@@ -1173,12 +1020,6 @@ void RTCPReceiver::TriggerCallbacksFromRtcpPacket(
       (packet_information.packet_type_flags & kRtcpRr)) {
     rtp_rtcp_->OnReceivedRtcpReportBlocks(
         packet_information.report_block_datas);
-  }
-
-  if (bitrate_allocation_observer_ &&
-      packet_information.target_bitrate_allocation) {
-    bitrate_allocation_observer_->OnBitrateAllocationUpdated(
-        *packet_information.target_bitrate_allocation);
   }
 
   if (!receiver_only_) {
@@ -1197,16 +1038,13 @@ std::vector<rtcp::TmmbItem> RTCPReceiver::TmmbrReceived() {
   std::vector<rtcp::TmmbItem> candidates;
 
   Timestamp now = env_.clock().CurrentTime();
-
-  for (auto& kv : tmmbr_infos_) {
-    for (auto it = kv.second.tmmbr.begin(); it != kv.second.tmmbr.end();) {
-      if (now - it->second.last_updated > kTmmbrTimeoutInterval) {
-        // Erase timeout entries.
-        it = kv.second.tmmbr.erase(it);
-      } else {
-        candidates.push_back(it->second.tmmbr_item);
-        ++it;
-      }
+  for (auto it = tmmbr_.begin(); it != tmmbr_.end();) {
+    if (now - it->last_updated > kTmmbrTimeoutInterval) {
+      // Erase timeout entries.
+      it = tmmbr_.erase(it);
+    } else {
+      candidates.push_back(it->tmmbr_item);
+      ++it;
     }
   }
   return candidates;

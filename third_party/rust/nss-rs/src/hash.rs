@@ -4,8 +4,6 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::convert::TryFrom as _;
-
 use crate::{
     Error,
     err::IntoResult as _,
@@ -17,6 +15,7 @@ use crate::{
 // Constants
 //
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum HashAlgorithm {
     SHA2_256,
     SHA2_384,
@@ -47,9 +46,8 @@ pub const fn hash_alg_to_hash_len(alg: &HashAlgorithm) -> usize {
 pub fn hash(alg: &HashAlgorithm, data: &[u8]) -> Result<Vec<u8>, Error> {
     init()?;
 
-    let data_len: i32 = match i32::try_from(data.len()) {
-        Ok(data_len) => data_len,
-        _ => return Err(Error::Internal),
+    let Ok(data_len) = i32::try_from(data.len()) else {
+        return Err(Error::Internal);
     };
     let expected_len = hash_alg_to_hash_len(alg);
     let mut digest = vec![0u8; expected_len];

@@ -5,14 +5,12 @@
 #ifndef COLR_FONTS_H
 #define COLR_FONTS_H
 
+#include "harfbuzz/hb.h"
 #include "mozilla/gfx/2D.h"
 #include "nsAtom.h"
+#include "nsColor.h"
 #include "nsTArray.h"
 #include "nsTHashtable.h"
-
-struct hb_blob_t;
-struct hb_face_t;
-struct hb_font_t;
 
 namespace mozilla {
 
@@ -28,7 +26,7 @@ class FontPaletteValueSet {
 
   struct OverrideColor {
     uint32_t mIndex = 0;
-    sRGBColor mColor;
+    nscolor mColor;
   };
 
   struct PaletteValues {
@@ -96,11 +94,14 @@ class COLRFonts {
 
   static const GlyphLayers* GetGlyphLayers(hb_blob_t* aCOLR, uint32_t aGlyphId);
 
+  // For both paint functions, *aUsedCurrentColor (if given) is set to true if
+  // the rendering depended on aCurrentColor.
   static bool PaintGlyphLayers(
       hb_blob_t* aCOLR, hb_face_t* aFace, const GlyphLayers* aLayers,
       DrawTarget* aDrawTarget, layout::TextDrawTarget* aTextDrawer,
       ScaledFont* aScaledFont, DrawOptions aDrawOptions, const Point& aPoint,
-      const sRGBColor& aCurrentColor, const nsTArray<sRGBColor>* aColors);
+      const sRGBColor& aCurrentColor, const nsTArray<hb_color_t>* aColors,
+      bool* aUsedCurrentColor = nullptr);
 
   // COLRv1 support: color glyph is represented by a directed acyclic graph of
   // paint records.
@@ -114,17 +115,26 @@ class COLRFonts {
       hb_blob_t* aCOLR, hb_font_t* aFont, const GlyphPaintGraph* aPaintGraph,
       DrawTarget* aDrawTarget, layout::TextDrawTarget* aTextDrawer,
       ScaledFont* aScaledFont, DrawOptions aDrawOptions, const Point& aPoint,
-      const sRGBColor& aCurrentColor, const nsTArray<sRGBColor>* aColors,
-      uint32_t aGlyphId, float aFontUnitsToPixels);
+      const sRGBColor& aCurrentColor, const nsTArray<hb_color_t>* aColors,
+      uint32_t aGlyphId, float aFontUnitsToPixels,
+      bool* aUsedCurrentColor = nullptr);
 
+  // Outline bounds for layout, independent of aDrawTarget's transform and of
+  // previously queried targets. Raster-cache callers
+  // must allow for hinting; painting also uses bounds with native font effects.
   static Rect GetColorGlyphBounds(hb_blob_t* aCOLR, hb_font_t* aFont,
                                   uint32_t aGlyphId, DrawTarget* aDrawTarget,
                                   ScaledFont* aScaledFont,
                                   float aFontUnitsToPixels);
 
+  // As above, but without a draw target.
+  static Rect GetColorGlyphBounds(hb_blob_t* aCOLR, hb_font_t* aFont,
+                                  uint32_t aGlyphId, ScaledFont* aScaledFont,
+                                  float aFontUnitsToPixels);
+
   static uint16_t GetColrTableVersion(hb_blob_t* aCOLR);
 
-  static nsTArray<sRGBColor> CreateColorPalette(
+  static nsTArray<hb_color_t> CreateColorPalette(
       hb_face_t* aFace, const FontPaletteValueSet* aPaletteValueSet,
       nsAtom* aFontPalette, const nsACString& aFamilyName);
 };

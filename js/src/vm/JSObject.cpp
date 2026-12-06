@@ -18,6 +18,7 @@
 #include "builtin/BigInt.h"
 #include "builtin/Date.h"
 #include "builtin/MapObject.h"
+#include "builtin/ModuleObject.h"
 #include "builtin/Number.h"
 #include "builtin/Object.h"
 #include "builtin/String.h"
@@ -1514,6 +1515,8 @@ bool js::SetPrototype(JSContext* cx, HandleObject obj, HandleObject proto,
     }
   }
 
+  MaybePreserveDOMWrapper(cx, obj);
+
   Rooted<TaggedProto> taggedProto(cx, TaggedProto(proto));
   if (!JSObject::setProtoUnchecked(cx, obj, taggedProto)) {
     return false;
@@ -1581,6 +1584,8 @@ bool js::PreventExtensions(JSContext* cx, HandleObject obj,
     // non-extensible; that's fine because these changes are not observable.
     ObjectElements::PrepareForPreventExtensions(cx, nobj);
   }
+
+  MaybePreserveDOMWrapper(cx, obj);
 
   // Finally, set the NotExtensible flag on the Shape and ObjectElements.
   if (!JSObject::setFlag(cx, obj, ObjectFlag::NotExtensible)) {
@@ -1765,10 +1770,6 @@ JS_PUBLIC_API bool js::ShouldIgnorePropertyDefinition(JSContext* cx,
   // to realize is that this is a -constructor function-, not a function
   // on the prototype; and the proto of the constructor is JSProto_Function.
   if (key == JSProto_Function) {
-    if (!JS::Prefs::experimental_error_iserror() &&
-        id == NameToId(cx->names().isError)) {
-      return true;
-    }
     if (!JS::Prefs::experimental_iterator_sequencing() &&
         id == NameToId(cx->names().concat)) {
       return true;
@@ -1786,10 +1787,6 @@ JS_PUBLIC_API bool js::ShouldIgnorePropertyDefinition(JSContext* cx,
   }
 
 #ifdef JS_HAS_INTL_API
-  if (key == JSProto_Date && !JS::Prefs::experimental_temporal() &&
-      id == NameToId(cx->names().toTemporalInstant)) {
-    return true;
-  }
   if (key == JSProto_Locale && !JS::Prefs::experimental_intl_locale_info()) {
     if (id == NameToId(cx->names().firstDayOfWeek) ||
         id == NameToId(cx->names().getTextInfo) ||
@@ -2125,6 +2122,9 @@ bool js::IsPrototypeOf(JSContext* cx, HandleObject protoObj, JSObject* obj,
 JSObject* js::PrimitiveToObject(JSContext* cx, const Value& v) {
   MOZ_ASSERT(v.isPrimitive());
 
+  // Note: if a new primitive type is added here, its constructor
+  // should also be resolved in the JSOp::FunctionThis case in
+  // WarpScriptOracle::createScriptSnapshot.
   switch (v.type()) {
     case ValueType::String: {
       Rooted<JSString*> str(cx, v.toString());
@@ -2315,6 +2315,22 @@ void GetObjectSlotNameFunctor::operator()(JS::TracingContext* tcx,
             } else if (slot == WithEnvironmentObject::thisSlot()) {
               slotname = "with_this";
             }
+          }
+        } else if (obj->is<JSFunction>()) {
+          if (slot == JSFunction::FlagsAndArgCountSlot) {
+            slotname = "flags_and_arg_count";
+          } else if (slot == JSFunction::NativeFuncOrInterpretedEnvSlot) {
+            slotname = "native_func_or_env";
+          } else if (slot == JSFunction::NativeJitInfoOrInterpretedScriptSlot) {
+            slotname = "native_jit_info_or_script";
+          } else if (slot == JSFunction::AtomSlot) {
+            slotname = "atom";
+          } else if (slot == FunctionExtended::FirstExtendedSlot) {
+            slotname = "extended_slot_0";
+          } else if (slot == FunctionExtended::SecondExtendedSlot) {
+            slotname = "extended_slot_1";
+          } else if (slot == FunctionExtended::ThirdExtendedSlot) {
+            slotname = "extended_slot_2";
           }
         }
       }
@@ -2803,7 +2819,7 @@ void JSObject::addSizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf,
   // Other things may be measured in the future if DMD indicates it is
   // worthwhile.
   if (is<JSFunction>() || is<PlainObject>() || is<ArrayObject>() ||
-      is<CallObject>() || is<RegExpObject>() || is<ProxyObject>()) {
+      is<CallObject>() || is<RegExpObject>()) {
     // Do nothing.  But this function is hot, and we win by getting the
     // common cases out of the way early.  Some stats on the most common
     // classes, as measured during a vanilla browser session:
@@ -2812,13 +2828,17 @@ void JSObject::addSizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf,
     // - (16.9%, 88.6%): Array
     // - ( 3.9%, 92.5%): Call
     // - ( 2.8%, 95.3%): RegExp
-    // - ( 1.0%, 96.4%): Proxy
 
     // Note that any JSClass that is special cased below likely needs to
     // specify the JSCLASS_DELAY_METADATA_BUILDER flag, or else we will
     // probably crash if the object metadata callback attempts to get the
     // size of the new object (which Debugger code does) before private
     // slots are initialized.
+  } else if (is<ProxyObject>()) {
+    if (is<ModuleNamespaceObject>()) {
+      info->objectsMallocHeapMisc +=
+          as<ModuleNamespaceObject>().sizeOfMallocData(mallocSizeOf);
+    }
   } else if (is<ArgumentsObject>()) {
     info->objectsGCBufferMisc += as<ArgumentsObject>().sizeOfMisc();
   } else if (is<MapObject>()) {
@@ -2948,20 +2968,6 @@ void JSObject::traceChildren(JSTracer* trc) {
       JS::AutoTracingDetails ctx(trc, func);
       TraceRange(trc, nslots - nfixed, nobj->slots_.get(),
                  "objectDynamicSlots");
-
-#if defined(JS_GC_CONCURRENT_MARKING) && defined(DEBUG)
-      // Any unused dynamic slots that should be undefined.
-      if (nobj->hasDynamicSlots()) {
-        uint32_t nfixed = nobj->numFixedSlots();
-        uint32_t start = nslots;
-        uint32_t end = nfixed + nobj->numDynamicSlots();
-        MOZ_ASSERT(start >= nobj->numFixedSlots());
-        HeapSlot* dynamicSlots = nobj->getSlotAddressUnchecked(start);
-        for (uint32_t i = 0; i < end - start; i++) {
-          MOZ_ASSERT(dynamicSlots[i].isUndefined());
-        }
-      }
-#endif
     }
 
     TraceRange(trc, nobj->getDenseInitializedLength(),

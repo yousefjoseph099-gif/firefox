@@ -11,12 +11,14 @@
 #include "mozilla/NotNull.h"
 #include "mozilla/TaskQueue.h"
 #include "mozilla/ThreadBound.h"
+#include "mozilla/dom/FileSystemCipherKeyManager.h"
 #include "mozilla/dom/FileSystemHelpers.h"
 #include "mozilla/dom/FileSystemTypes.h"
 #include "mozilla/dom/quota/CheckedUnsafePtr.h"
 #include "mozilla/dom/quota/ClientDirectoryLockHandle.h"
 #include "mozilla/dom/quota/CommonMetadata.h"
 #include "mozilla/dom/quota/ForwardDecls.h"
+#include "mozilla/dom/quota/WriteLease.h"
 #include "nsCOMPtr.h"
 #include "nsISupportsUtils.h"
 #include "nsString.h"
@@ -53,7 +55,8 @@ Result<EntryId, QMResult> GetEntryHandle(
 
 Result<ResultConnection, QMResult> GetStorageConnection(
     const quota::OriginMetadata& aOriginMetadata,
-    const int64_t aDirectoryLockId);
+    const int64_t aDirectoryLockId,
+    const Maybe<FileSystemCipherKey>& aMaybeCipherKey);
 
 // The assertion type must be the same as the assertion type used for defining
 // FileSystemDataManagerHashKey in FileSystemDataManager.cpp!
@@ -103,6 +106,16 @@ class FileSystemDataManager
     return ToMaybeRef(mDirectoryLockHandle.get());
   }
 
+  /**
+   * Null unless the origin is private, in which case its files are encrypted
+   * with the key this manages. It is fetched from the FileSystemQuotaClient
+   * while opening, because the client only hands its managers out on the quota
+   * manager IO thread, and is safe to use from any IO target afterwards.
+   */
+  RefPtr<FileSystemCipherKeyManager> MaybeCipherKeyManager() const {
+    return mCipherKeyManager;
+  }
+
   FileSystemDatabaseManager* MutableDatabaseManagerPtr() const {
     MOZ_ASSERT(mDatabaseManager);
 
@@ -127,6 +140,10 @@ class FileSystemDataManager
 
   RefPtr<BoolPromise> OnClose();
 
+  // Called on the data-manager queue; waits only for quota IO, without yielding
+  // to later file system requests.
+  Result<quota::WriteLease, nsresult> AcquireWriteLease();
+
   Result<bool, QMResult> IsLocked(const FileId& aFileId) const;
 
   Result<bool, QMResult> IsLocked(const EntryId& aEntryId) const;
@@ -137,7 +154,8 @@ class FileSystemDataManager
 
   Result<FileId, QMResult> LockShared(const EntryId& aEntryId);
 
-  void UnlockShared(const EntryId& aEntryId, const FileId& aFileId,
+  // Returns true if abort cleanup discarded the temporary file's accounting.
+  bool UnlockShared(const EntryId& aEntryId, const FileId& aFileId,
                     bool aAbort);
 
   void DeprecateSharedLocks(const EntryId& aEntryId, const FileId& aFileId);
@@ -166,6 +184,8 @@ class FileSystemDataManager
   struct BackgroundThreadAccessible {
     nsTHashSet<FileSystemManagerParent*> mActors;
     nsTHashSet<FileSystemAccessHandle*> mAccessHandles;
+    // Held while BeginOpen initializes the database, which may write to it.
+    quota::WriteLease mOpenWriteLease;
   };
   ThreadBound<BackgroundThreadAccessible> mBackgroundThreadAccessible;
 
@@ -178,6 +198,9 @@ class FileSystemDataManager
   const NotNull<nsCOMPtr<nsISerialEventTarget>> mBackgroundTarget;
   const NotNull<nsCOMPtr<nsIEventTarget>> mIOTarget;
   const NotNull<RefPtr<TaskQueue>> mIOTaskQueue;
+  // Assigned while opening, on the quota manager IO thread, and never written
+  // again.
+  RefPtr<FileSystemCipherKeyManager> mCipherKeyManager;
   quota::ClientDirectoryLockHandle mDirectoryLockHandle;
   UniquePtr<FileSystemDatabaseManager> mDatabaseManager;
   MozPromiseHolder<BoolPromise> mOpenPromiseHolder;

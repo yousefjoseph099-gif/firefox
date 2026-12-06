@@ -23,6 +23,7 @@
 class nsCocoaWindow;
 class nsChildView;
 class nsMenuBarX;
+class nsMenuItemX;
 @class ChildView;
 
 namespace mozilla {
@@ -129,6 +130,11 @@ class TextInputHandler;
 // (and its subclasses) to find out which NSFrameView subclass to instantiate
 // to create its "frame view".
 + (Class)frameViewClassForStyleMask:(NSUInteger)styleMask;
+
+// Sanitizes a style mask before AppKit stores it. NSWindow clears the
+// non-activating panel bit here; NSPanel keeps it. Both -initWithContentRect:
+// and -setStyleMask: go through it.
++ (NSUInteger)_validateStyleMask:(NSUInteger)aStyleMask;
 
 @end
 
@@ -276,6 +282,7 @@ class nsCocoaWindow final : public nsIWidget {
       double aDeltaY, double aDeltaZ, nsIWidget::NativeModifiers aModifierFlags,
       uint32_t aAdditionalFlags,
       nsISynthesizedEventCallback* aCallback) override;
+  void DispatchDirectTouchInput(mozilla::MultiTouchInput& aInput);
   nsresult SynthesizeNativeTouchPoint(
       uint32_t aPointerId, TouchPointerState aPointerState,
       LayoutDeviceIntPoint aPoint, double aPointerPressure,
@@ -284,6 +291,11 @@ class nsCocoaWindow final : public nsIWidget {
 
   nsresult SynthesizeNativeTouchpadDoubleTap(LayoutDeviceIntPoint aPoint,
                                              uint32_t aModifierFlags) override;
+
+  nsresult SynthesizeNativeTouchpadPan(
+      TouchpadGesturePhase aEventPhase, LayoutDeviceIntPoint aPoint,
+      double aDeltaX, double aDeltaY, int32_t aModifierFlags,
+      nsISynthesizedEventCallback* aCallback) override;
 
   static bool DoHasPendingInputEvent();
   static uint32_t GetCurrentInputEventCount();
@@ -316,6 +328,8 @@ class nsCocoaWindow final : public nsIWidget {
 
   void DispatchAPZWheelInputEvent(mozilla::InputData& aEvent);
   nsEventStatus DispatchAPZInputEvent(mozilla::InputData& aEvent);
+
+  void PerformHapticFeedback(mozilla::HapticFeedbackType aType) override;
 
   void DispatchDoubleTapGesture(mozilla::TimeStamp aEventTimeStamp,
                                 LayoutDeviceIntPoint aScreenPosition,
@@ -443,6 +457,10 @@ class nsCocoaWindow final : public nsIWidget {
   void PostHandleKeyEvent(mozilla::WidgetKeyboardEvent* aEvent) override;
   nsresult ActivateNativeMenuItemAt(const nsAString& indexString) override;
   nsresult ForceUpdateNativeMenuAt(const nsAString& indexString) override;
+  nsresult GetNativeMenuItemKeyEquivalent(const nsAString& aElementId,
+                                          nsAString& aResult) override;
+  nsresult GetNativeMenuItemTitle(const nsAString& aElementId,
+                                  nsAString& aResult) override;
   [[nodiscard]] nsresult GetSelectionAsPlaintext(nsAString& aResult) override;
   TextEventDispatcherListener* GetNativeTextEventDispatcherListener() override;
   [[nodiscard]] nsresult AttachNativeKeyEvent(
@@ -457,6 +475,8 @@ class nsCocoaWindow final : public nsIWidget {
   void SetColorScheme(const mozilla::Maybe<mozilla::ColorScheme>&) override;
   bool GetSupportsNativeFullscreen();
   void SetSupportsNativeFullscreen(bool aShow) override;
+  void SetFloatsOverFullscreenApplications() override;
+  void SetPreventAppSwitching(bool aShouldPreventAppSwitching) override;
   void SetWindowAnimationType(WindowAnimationType aType) override;
   void SetHideTitlebarSeparator(bool) override;
   bool IsMacTitlebarDirectionRTL() override;
@@ -474,11 +494,18 @@ class nsCocoaWindow final : public nsIWidget {
 
   bool HasModalDescendants() const { return mNumModalDescendants > 0; }
   bool IsModal() const { return mModal; }
+  bool IsMediaPiPWindow() const {
+    return mPiPType == mozilla::widget::PiPType::MediaPiP;
+  }
+
+  bool FloatsOverFullscreenApplications() const {
+    return mFloatsOverFullscreenApplications;
+  }
 
   NSWindow* GetCocoaWindow() { return [[mWindow retain] autorelease]; }
 
   void SetMenuBar(RefPtr<nsMenuBarX>&& aMenuBar);
-  nsMenuBarX* GetMenuBar();
+  already_AddRefed<nsMenuBarX> GetMenuBar();
 
   void SetInputContext(const InputContext& aContext,
                        const InputContextAction& aAction) override;
@@ -497,6 +524,7 @@ class nsCocoaWindow final : public nsIWidget {
   void CocoaWindowWillEnterFullscreen(bool aFullscreen);
   void CocoaWindowDidEnterFullscreen(bool aFullscreen);
   void CocoaWindowDidResize();
+  void SaveRestoredBounds();
   void CocoaSendToplevelActivateEvents();
   void CocoaSendToplevelDeactivateEvents();
 
@@ -660,6 +688,7 @@ class nsCocoaWindow final : public nsIWidget {
   // period, we presume the window is visible, which prevents us from sending
   // unnecessary OcclusionStateChanged events.
   bool mHasStartedNativeFullscreen;
+  bool mIsWaitingForFullscreenVisibility = false;
 
   bool mModal = false;
   bool mIsAnimationSuppressed = false;
@@ -668,12 +697,18 @@ class nsCocoaWindow final : public nsIWidget {
   bool mInResize = false;           // true if in a call to DoResize().
   bool mWindowTransformIsIdentity = true;
   bool mAlwaysOnTop = false;
+  // Whether hiding the OS chrome for this window should also keep the user
+  // from switching to another application. Set from the window's attributes
+  // before it can go fullscreen, so a hide and its matching unhide always
+  // agree.
+  bool mShouldPreventAppSwitching = false;
   bool mAspectRatioLocked = false;
   bool mIsAlert = false;  // True if this is an non-native alert window.
   // True if this window should not auto-enter native fullscreen on its initial
   // show (e.g. a window created by detaching a tab from a fullscreen window).
   bool mIsInitialFullscreenSuppressed = false;
   bool mWasShown = false;
+  bool mFloatsOverFullscreenApplications = false;
 
   int32_t mNumModalDescendants = 0;
 
@@ -698,6 +733,12 @@ class nsCocoaWindow final : public nsIWidget {
       nullptr;
 
  private:
+  // Finds the item in this window's native menu bar that was built from the
+  // element with id aElementId. Only used by native menu test hooks.
+  nsMenuItemX* FindMenuBarItemByElementId(const nsAString& aElementId);
+
+  void ApplyFloatsOverFullscreenApplications();
+
   // This is class state for tracking which nsCocoaWindow, if any, is in the
   // middle of a native fullscreen transition.
   static nsCocoaWindow* sWindowInNativeTransition;

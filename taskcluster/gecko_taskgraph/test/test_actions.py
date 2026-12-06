@@ -3,18 +3,24 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 
+import io
+import os
+
 import pytest
 import yaml
 from mozunit import main
 from pytest_taskgraph import make_graph, make_task
+from taskcluster.exceptions import TaskclusterRestFailure
 from taskgraph import create
 from taskgraph.util import json
 from taskgraph.util.taskcluster import _task_definitions_cache
 
 from gecko_taskgraph import decision
 from gecko_taskgraph.actions import trigger_action_callback
+from gecko_taskgraph.actions.confirm_failure import confirm_modifier, get_failures
 
 ROOT_URL = "https://taskcluster.example.com"
+here = os.path.abspath(os.path.dirname(__file__))
 
 
 @pytest.fixture(autouse=True)
@@ -206,10 +212,16 @@ def test_openh264(mocker, run_action, get_artifact):
 def test_googleplay(mocker, run_action, get_artifact):
     graph = make_graph(
         make_task(
-            label="push-fenix",
-            kind="push-bundle",
-            attributes={"build-type": "fenix-nightly"},
-            task_def={"name": "push-fenix"},
+            label="push-android-google-fenix-nightly",
+            kind="push-android",
+            attributes={"build-type": "fenix-nightly", "target-store": "google"},
+            task_def={"name": "push-android-google-fenix-nightly"},
+        ),
+        make_task(
+            label="push-android-samsung-fenix-release",
+            kind="push-android",
+            attributes={"build-type": "fenix-release", "target-store": "samsung"},
+            task_def={"name": "push-android-samsung-fenix-release"},
         ),
         make_task(label="build", kind="build", task_def={"name": "build"}),
     )
@@ -219,7 +231,8 @@ def test_googleplay(mocker, run_action, get_artifact):
     run_action("googleplay", params={"project": "mozilla-central"})
 
     to_run = get_artifact("to-run.json")
-    assert "push-fenix" in to_run
+    assert "push-android-google-fenix-nightly" in to_run
+    assert "push-android-samsung-fenix-release" not in to_run
     assert "build" not in to_run
 
 
@@ -511,6 +524,128 @@ def test_confirm_failures(mocker, responses, run_action, get_artifact):
     assert "test-mochitest-cf" in to_run
 
 
+def test_get_failures_group_only_failure(mocker):
+    # Real ErrorSummaryFormatter output: dom/crashing/xpcshell.toml only fails
+    # through a shutdown crash, so it has a failing group_result but no failing
+    # test_result.
+    with open(
+        os.path.join(here, "data", "errorsummary_group_only_failure.log"), "rb"
+    ) as f:
+        errorsummary = f.read()
+    mocker.patch(
+        "gecko_taskgraph.actions.confirm_failure.list_artifacts",
+        return_value=[{"name": "public/test_info/xpcshell_errorsummary.log"}],
+    )
+    mocker.patch(
+        "gecko_taskgraph.actions.confirm_failure.get_artifact",
+        return_value=io.BytesIO(errorsummary),
+    )
+
+    failures = get_failures("task-id", {"extra": {"suite": "xpcshell"}})
+
+    assert failures == {
+        "dirs": [{"path": "", "group": "dom/crashing/xpcshell.toml"}],
+        "tests": [
+            {"path": "dom/failing/test_fail.js", "group": "dom/failing/xpcshell.toml"}
+        ],
+    }
+
+
+def test_get_failures_group_only_failure_after_many_test_failures(mocker):
+    def test_result(test, group):
+        return {
+            "action": "test_result",
+            "test": test,
+            "group": group,
+            "status": "FAIL",
+            "expected": "PASS",
+        }
+
+    records = [
+        test_result(f"dom/a/test_{i}.js", "dom/a/xpcshell.toml") for i in range(11)
+    ]
+    records.append(test_result("dom/b/test_b.js", "dom/b/xpcshell.toml"))
+    records += [
+        {"action": "group_result", "group": group, "status": status}
+        for group, status in (
+            ("dom/a/xpcshell.toml", "ERROR"),
+            ("dom/b/xpcshell.toml", "ERROR"),
+            ("dom/crashing/xpcshell.toml", "FAIL"),
+        )
+    ]
+    mocker.patch(
+        "gecko_taskgraph.actions.confirm_failure.list_artifacts",
+        return_value=[{"name": "public/test_info/xpcshell_errorsummary.log"}],
+    )
+    mocker.patch(
+        "gecko_taskgraph.actions.confirm_failure.get_artifact",
+        return_value=io.BytesIO(
+            "\n".join(json.dumps(r) for r in records).encode("utf-8")
+        ),
+    )
+
+    failures = get_failures("task-id", {"extra": {"suite": "xpcshell"}})
+
+    assert len(failures["tests"]) == 10
+    assert {t["group"] for t in failures["tests"]} == {"dom/a/xpcshell.toml"}
+    # The group of the failing test past the cap isn't a group-only failure.
+    assert failures["dirs"] == [{"path": "", "group": "dom/crashing/xpcshell.toml"}]
+
+
+def test_get_failures_caps_group_only_failures(mocker):
+    records = [
+        {
+            "action": "group_result",
+            "group": f"dom/{i:02}/xpcshell.toml",
+            "status": "FAIL",
+        }
+        for i in range(11)
+    ]
+    mocker.patch(
+        "gecko_taskgraph.actions.confirm_failure.list_artifacts",
+        return_value=[{"name": "public/test_info/xpcshell_errorsummary.log"}],
+    )
+    mocker.patch(
+        "gecko_taskgraph.actions.confirm_failure.get_artifact",
+        return_value=io.BytesIO(
+            "\n".join(json.dumps(r) for r in records).encode("utf-8")
+        ),
+    )
+
+    failures = get_failures("task-id", {"extra": {"suite": "xpcshell"}})
+
+    assert failures["dirs"] == [
+        {"path": "", "group": f"dom/{i:02}/xpcshell.toml"} for i in range(10)
+    ]
+
+
+def test_get_failures_truncated_errorsummary(mocker):
+    failure = {
+        "action": "test_result",
+        "test": "dom/a/test_a.js",
+        "group": "dom/a/xpcshell.toml",
+        "status": "FAIL",
+        "expected": "PASS",
+    }
+    mocker.patch(
+        "gecko_taskgraph.actions.confirm_failure.list_artifacts",
+        return_value=[{"name": "public/test_info/xpcshell_errorsummary.log"}],
+    )
+    mocker.patch(
+        "gecko_taskgraph.actions.confirm_failure.get_artifact",
+        return_value=io.BytesIO(
+            json.dumps(failure).encode("utf-8") + b'\n{"action": "test_res'
+        ),
+    )
+
+    failures = get_failures("task-id", {"extra": {"suite": "xpcshell"}})
+
+    assert failures == {
+        "dirs": [],
+        "tests": [{"path": "dom/a/test_a.js", "group": "dom/a/xpcshell.toml"}],
+    }
+
+
 def test_confirm_failures_retrigger(mocker, responses, run_action):
     task_id = "test-task-id"
     task_def = {
@@ -546,6 +681,71 @@ def test_confirm_failures_retrigger(mocker, responses, run_action):
     run_action("confirm-failures", task_id=task_id)
 
     retrigger_mock.assert_called_once()
+
+
+def test_confirm_modifier_tags_partial_manifests():
+    task = make_task(
+        label="test-mochitest-cf",
+        task_def={
+            "payload": {"command": ["run-tests"], "env": {}},
+            "metadata": {"name": "test-mochitest-cf"},
+            "tags": {},
+        },
+    )
+
+    confirm_modifier(
+        task,
+        input={
+            "label": "test-mochitest-cf",
+            "suite": "mochitest-plain",
+            "test_path": "dom/tests/test_example.html",
+            "test_group": "dom/tests/mochitest.toml",
+        },
+    )
+
+    assert task.task["tags"]["action"] == "confirm-failure"
+    assert task.task["tags"]["manifests"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "test_path,confirm_paths",
+    [
+        (
+            "dom/tests/test_example.html",
+            {"mochitest-plain": ["dom/tests/test_example.html"]},
+        ),
+        # A group failing without a failing test, e.g. after a shutdown crash.
+        ("", None),
+    ],
+)
+def test_confirm_modifier_paths(test_path, confirm_paths):
+    task = make_task(
+        label="test-mochitest-cf",
+        task_def={
+            "payload": {"command": ["run-tests"], "env": {}},
+            "metadata": {"name": "test-mochitest-cf"},
+            "tags": {},
+        },
+    )
+
+    confirm_modifier(
+        task,
+        input={
+            "label": "test-mochitest-cf",
+            "suite": "mochitest-plain",
+            "test_path": test_path,
+            "test_group": "dom/tests/mochitest.toml",
+        },
+    )
+
+    env = task.task["payload"]["env"]
+    assert json.loads(env["MOZHARNESS_TEST_PATHS"]) == {
+        "mochitest-plain": ["dom/tests/mochitest.toml"]
+    }
+    if confirm_paths is None:
+        assert "MOZHARNESS_CONFIRM_PATHS" not in env
+    else:
+        assert json.loads(env["MOZHARNESS_CONFIRM_PATHS"]) == confirm_paths
 
 
 def test_rerun(mocker, responses, run_action):
@@ -672,53 +872,105 @@ def test_add_all_browsertime(mocker, run_action, get_artifact):
     assert "build" not in to_run
 
 
-def test_gecko_profile(mocker, responses, run_action, get_artifact):
+@pytest.mark.parametrize(
+    "test_platform,node_toolchain,has_node",
+    (
+        pytest.param(
+            "linux2404-64-shippable/opt", "linux64-node-24", False, id="linux"
+        ),
+        pytest.param(
+            "macosx1500-aarch64-shippable/opt",
+            "macosx64-aarch64-node-24",
+            False,
+            id="macosx-aarch64",
+        ),
+        pytest.param(
+            "macosx1470-64-shippable/opt", "macosx64-node-22", False, id="macosx"
+        ),
+        pytest.param(
+            "windows11-64-24h2-shippable/opt",
+            "win64-node-24",
+            True,
+            id="windows-existing-node",
+        ),
+        # Backfilled pushes may predate the current node version.
+        pytest.param(
+            "linux2404-64-shippable/opt",
+            "linux64-node-22",
+            False,
+            id="linux-older-graph",
+        ),
+    ),
+)
+def test_gecko_profile(
+    mocker,
+    responses,
+    run_action,
+    get_artifact,
+    test_platform,
+    node_toolchain,
+    has_node,
+):
     task_id = "tid"
+    fetches = []
+    if has_node:
+        fetches.append({
+            "artifact": "public/build/node.tar.zst",
+            "extract": True,
+            "task": f"<toolchain-{node_toolchain}>",
+        })
     task_def = {
         "metadata": {"name": "test-raptor"},
         "payload": {
             "command": [["run-tests"]],
-            "env": {"MOZ_FETCHES": {"task-reference": "[]"}},
+            "env": {"MOZ_FETCHES": {"task-reference": json.dumps(fetches)}},
         },
         "extra": {
             "suite": "raptor",
             "treeherder": {"symbol": "R", "groupName": "Raptor"},
         },
     }
-    graph = make_graph(
+    toolchain_platform = node_toolchain.rsplit("-node-", 1)[0]
+    toolchain_labels = ["profiler-node-tools", f"{toolchain_platform}-samply"]
+    tasks = [
         make_task(
             label="test-raptor",
             kind="test",
-            attributes={"unittest_suite": "raptor"},
+            attributes={"unittest_suite": "raptor", "test_platform": test_platform},
             task_def={
                 "name": "test-raptor",
                 "deadline": "",
                 "payload": {
                     "command": [["run-tests"]],
-                    "env": {"MOZ_FETCHES": {"task-reference": "[]"}},
+                    "env": {"MOZ_FETCHES": {"task-reference": json.dumps(fetches)}},
                 },
                 "extra": {
                     "suite": "raptor",
                     "treeherder": {"symbol": "R", "groupName": "Raptor"},
                 },
             },
-        ),
+        )
+    ]
+    tasks.extend(
         make_task(
-            label="toolchain-linux64-samply",
+            label=f"toolchain-{name}",
             kind="toolchain",
-            task_def={"name": "toolchain-linux64-samply"},
-        ),
-        make_task(
-            label="toolchain-profiler-node-tools",
-            kind="toolchain",
-            task_def={"name": "toolchain-profiler-node-tools"},
-        ),
-        make_task(
-            label="toolchain-linux64-node-22",
-            kind="toolchain",
-            task_def={"name": "toolchain-linux64-node-22"},
-        ),
+            task_def={"name": f"toolchain-{name}"},
+        )
+        for name in toolchain_labels
     )
+    node_label = f"toolchain-{node_toolchain}"
+    tasks.append(
+        make_task(
+            label=node_label,
+            kind="toolchain",
+            attributes={"toolchain-alias": [f"{toolchain_platform}-node"]},
+            task_def={"name": node_label},
+        )
+    )
+    if has_node:
+        tasks.append(("test-raptor", node_label, node_label))
+    graph = make_graph(*tasks)
 
     responses.get(
         "http://hg.example.com/json-pushes?version=2&startID=99&endID=100",
@@ -756,6 +1008,16 @@ def test_gecko_profile(mocker, responses, run_action, get_artifact):
 
     to_run = get_artifact("to-run-100.json")
     assert "test-raptor" in to_run
+
+    result_graph = get_artifact("task-graph-100.json")
+    labels = {task_id: task["label"] for task_id, task in result_graph.items()}
+    result = next(t for t in result_graph.values() if t["label"] == "test-raptor")
+    node_fetches = [
+        labels[f["task"]]
+        for f in json.loads(result["task"]["payload"]["env"]["MOZ_FETCHES"])
+        if f["artifact"] == "public/build/node.tar.zst"
+    ]
+    assert node_fetches == [node_label]
 
 
 def test_side_by_side(mocker, responses, run_action, get_artifact):
@@ -796,6 +1058,412 @@ def test_side_by_side(mocker, responses, run_action, get_artifact):
     assert "perftest-linux-side-by-side" in to_run
 
 
+DECISION_PARAMETERS = {
+    "base_repository": "http://hg.example.com",
+    "head_repository": "http://hg.example.com",
+    "head_rev": "abcdef",
+    "project": "try",
+    "level": "1",
+    "pushlog_id": "100",
+    "release_product": "firefox",
+    "release_type": "nightly",
+}
+
+
+PARTNER_DECISION_PARAMETERS = DECISION_PARAMETERS | {"release_type": "release"}
+
+# Only en-US: fix_partner_config() intersects locales with l10n-changesets.json,
+# whose contents vary by branch and get trimmed altogether by `mach try release`.
+# en-US is the one locale it always appends.
+PARTNER_CONFIG = {
+    "release-partner-repack": {
+        "acme": {"acme-001": {"locales": ["en-US"], "platforms": ["win64-shippable"]}}
+    }
+}
+
+
+def mock_artifact(responses, task_id, name, **kwargs):
+    responses.get(
+        f"{ROOT_URL}/api/queue/v1/task/{task_id}/artifacts/public%2F{name}",
+        status=303,
+        json={"url": f"{ROOT_URL}/artifacts/{task_id}-{name}"},
+    )
+    responses.get(f"{ROOT_URL}/artifacts/{task_id}-{name}", status=200, **kwargs)
+
+
+def mock_parameters_artifact(responses, task_id, parameters):
+    mock_artifact(
+        responses,
+        task_id,
+        "parameters.yml",
+        body=yaml.dump(parameters),
+        content_type="application/x-yaml",
+    )
+
+
+def mock_full_task_graph_artifact(responses, task_id, graph=None):
+    mock_artifact(responses, task_id, "full-task-graph.json", json=graph or {})
+
+
+def mock_empty_task_group(responses, action_task_id):
+    responses.get(
+        f"{ROOT_URL}/api/queue/v1/task-group/{action_task_id}/list",
+        status=200,
+        json={
+            "tasks": [
+                {"status": {"taskId": action_task_id, "state": "running"}},
+            ]
+        },
+    )
+
+
+AB_PROFILES_LABEL = (
+    "test-windows11-64-24h2-shippable/opt-browsertime-benchmark-firefox"
+    "-speedometer3-native-profiling"
+)
+AB_PROFILES_BUILD_LABEL = "build-win64-shippable/opt"
+AB_PROFILES_BASE_REV = "ba5eba5e" * 5
+AB_PROFILES_COMMAND = [
+    "python3 -u mozharness/scripts/raptor_script.py --cfg foo "
+    "--app=firefox --browsertime-node $MOZ_FETCHES_DIR/node/node.exe"
+]
+
+
+def ab_profiles_graph():
+    return make_graph(
+        make_task(
+            label=AB_PROFILES_LABEL,
+            attributes={"supports_ab_profiles": True},
+            task_def={
+                "metadata": {"name": AB_PROFILES_LABEL, "description": "Raptor"},
+                "deadline": "2026-11-24T00:00:00.000Z",
+                "extra": {"treeherder": {"symbol": "sp3-p"}},
+                "payload": {
+                    "env": {
+                        "EXTRA_MOZHARNESS_CONFIG": {
+                            "artifact-reference": json.dumps({
+                                "installer_url": "<build/public/build/target.zip>"
+                            })
+                        },
+                        "MOZ_FETCHES": {
+                            "task-reference": json.dumps([
+                                {
+                                    "artifact": "public/build/node.tar.zst",
+                                    "task": "<build>",
+                                },
+                                {
+                                    "artifact": (
+                                        "public/build/target.crashreporter-symbols.zip"
+                                    ),
+                                    "task": "<build>",
+                                },
+                            ])
+                        },
+                    },
+                    "maxRunTime": 4200,
+                    "command": list(AB_PROFILES_COMMAND),
+                },
+            },
+        ),
+        make_task(
+            label=AB_PROFILES_BUILD_LABEL,
+            kind="build",
+            task_def={"metadata": {"name": "b", "description": "build"}},
+        ),
+        (AB_PROFILES_LABEL, AB_PROFILES_BUILD_LABEL, "build"),
+    )
+
+
+@pytest.fixture
+def ab_profiles_mocks(mocker):
+    """Stand in for the two pushes the AB profiles action reads."""
+    graph = ab_profiles_graph()
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.fetch_graph_and_labels",
+        return_value=("gid", graph, {AB_PROFILES_BUILD_LABEL: "newbuildtid"}, None),
+    )
+
+    def find_decision_task(parameters, graph_config):
+        assert parameters["head_rev"] == AB_PROFILES_BASE_REV
+        return "basedecisiontid"
+
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.find_decision_task",
+        side_effect=find_decision_task,
+    )
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.get_artifact",
+        return_value={AB_PROFILES_BUILD_LABEL: "basebuildtid"},
+    )
+
+    def get_task_definition(task_id):
+        if task_id == "tid":
+            return {"metadata": {"name": AB_PROFILES_LABEL}}
+        return {"schedulerId": "gecko-level-3"}
+
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.get_task_definition",
+        side_effect=get_task_definition,
+    )
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.status_task",
+        return_value={"state": "completed"},
+    )
+    return mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.list_artifacts",
+        return_value=[
+            {"name": "public/build/target.zip"},
+            {"name": "public/build/target.crashreporter-symbols.zip"},
+        ],
+    )
+
+
+def test_ab_profiles(ab_profiles_mocks, run_action, get_artifact):
+    label = AB_PROFILES_LABEL
+
+    run_action(
+        "ab-profiles",
+        params={"head_rev": "newrev123456789", "project": "try"},
+        input={
+            "base_revision": AB_PROFILES_BASE_REV,
+            "base_project": "try",
+            "order": "new,base",
+        },
+    )
+
+    assert label in get_artifact("to-run.json")
+
+    task_graph = get_artifact("task-graph.json")
+    task_id = get_artifact("label-to-taskid.json")[label]
+    task_def = task_graph[task_id]["task"]
+    config = json.loads(task_def["payload"]["env"]["RAPTOR_AB_CONFIG"])
+    assert config["runs"]["base"]["installer_url"] == (
+        f"{ROOT_URL}/api/queue/v1/task/basebuildtid/artifacts/public/build/target.zip"
+    )
+    assert config["runs"]["base"]["symbols_url"].endswith(
+        "basebuildtid/artifacts/public/build/target.crashreporter-symbols.zip"
+    )
+    assert config["runs"]["base"]["description"] == "ba5eba5eba5e (try)"
+    assert config["runs"]["new"]["description"] == "newrev123456 (try)"
+    assert config["order"] == ["new", "base"]
+
+    assert (
+        "AB profiles, base: ba5eba5eba5e (try)" in task_def["metadata"]["description"]
+    )
+    assert task_def["payload"]["command"] == [
+        AB_PROFILES_COMMAND[0].replace("/raptor_script.py", "/raptor_ab_script.py")
+    ]
+    assert task_def["metadata"]["name"] == f"{label}-ab"
+    assert task_def["extra"]["treeherder"]["symbol"] == "sp3-ab"
+    assert task_def["tags"]["action"] == "ab-profiles-task"
+    assert "retrigger" not in task_def["tags"]
+    assert task_def["payload"]["maxRunTime"] == 2 * 4200
+    assert {"basebuildtid", "newbuildtid"} <= set(task_def["dependencies"])
+
+
+def ab_task_def(get_artifact, label=AB_PROFILES_LABEL):
+    task_id = get_artifact("label-to-taskid.json")[label]
+    return get_artifact("task-graph.json")[task_id]["task"]
+
+
+@pytest.mark.parametrize("state", ["unscheduled", "pending", "running"])
+def test_ab_profiles_waits_for_unfinished_base_build(
+    ab_profiles_mocks, mocker, run_action, get_artifact, state
+):
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.status_task",
+        return_value={"state": state},
+    )
+    run_action(
+        "ab-profiles",
+        params={"head_rev": "newrev123456789", "project": "try"},
+        input={"base_revision": AB_PROFILES_BASE_REV},
+    )
+
+    assert "basebuildtid" in ab_task_def(get_artifact)["dependencies"]
+    # An unfinished build has no artifacts to check yet.
+    ab_profiles_mocks.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["failed", "exception"])
+def test_ab_profiles_refuses_failed_base_build(
+    ab_profiles_mocks, mocker, run_action, state
+):
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.status_task",
+        return_value={"state": state},
+    )
+    with pytest.raises(Exception, match=f"is {state}. Rerun it"):
+        run_action(
+            "ab-profiles",
+            params={"head_rev": "newrev123456789", "project": "try"},
+            input={"base_revision": AB_PROFILES_BASE_REV},
+        )
+
+
+@pytest.mark.parametrize("state", ["failed", "exception"])
+def test_ab_profiles_refuses_failed_new_build(
+    ab_profiles_mocks, mocker, run_action, state
+):
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.status_task",
+        side_effect=lambda task_id: {
+            "state": state if task_id == "newbuildtid" else "completed"
+        },
+    )
+    with pytest.raises(Exception, match=f"new build \\(newbuildtid\\) is {state}"):
+        run_action(
+            "ab-profiles",
+            params={"head_rev": "newrev123456789", "project": "try"},
+            input={"base_revision": AB_PROFILES_BASE_REV},
+        )
+
+
+def test_ab_profiles_push_action(ab_profiles_mocks, run_action, get_artifact):
+    run_action(
+        "ab-profiles-push",
+        params={"head_rev": "newrev123456789", "project": "try"},
+        task_id=None,
+        input={"tasks": [AB_PROFILES_LABEL], "base_revision": AB_PROFILES_BASE_REV},
+    )
+
+    task_def = ab_task_def(get_artifact)
+    assert task_def["metadata"]["name"] == f"{AB_PROFILES_LABEL}-ab"
+    assert {"basebuildtid", "newbuildtid"} <= set(task_def["dependencies"])
+    config = json.loads(task_def["payload"]["env"]["RAPTOR_AB_CONFIG"])
+    assert config["order"] == ["base", "new"]
+    assert "basebuildtid" in config["runs"]["base"]["installer_url"]
+
+
+def test_ab_profiles_push_action_schedules_the_new_build(
+    ab_profiles_mocks, mocker, run_action, get_artifact
+):
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.fetch_graph_and_labels",
+        return_value=("gid", ab_profiles_graph(), {}, None),
+    )
+    run_action(
+        "ab-profiles-push",
+        params={"head_rev": "newrev123456789", "project": "try"},
+        task_id=None,
+        input={"tasks": [AB_PROFILES_LABEL], "base_revision": AB_PROFILES_BASE_REV},
+    )
+
+    new_build_task_id = get_artifact("label-to-taskid.json")[AB_PROFILES_BUILD_LABEL]
+    assert new_build_task_id in get_artifact("task-graph.json")
+    assert new_build_task_id in ab_task_def(get_artifact)["dependencies"]
+
+
+def test_ab_profiles_push_action_rejects_unsupported_task(
+    ab_profiles_mocks, run_action
+):
+    with pytest.raises(
+        Exception, match=f"These tasks support AB profiles: {AB_PROFILES_LABEL}"
+    ):
+        run_action(
+            "ab-profiles-push",
+            params={"head_rev": "newrev123456789", "project": "try"},
+            task_id=None,
+            input={
+                "tasks": [AB_PROFILES_BUILD_LABEL],
+                "base_revision": AB_PROFILES_BASE_REV,
+            },
+        )
+
+
+def test_ab_profiles_requires_a_base(mocker, run_action):
+    mocker.patch("gecko_taskgraph.actions.ab_profiles.fetch_graph_and_labels")
+    with pytest.raises(Exception, match="base revision or a base build task id"):
+        run_action("ab-profiles", input={"base_project": "try"})
+
+
+def test_ab_profiles_task_id_overrides_revision(
+    ab_profiles_mocks, run_action, get_artifact
+):
+    run_action(
+        "ab-profiles",
+        params={"head_rev": "newrev123456789", "project": "try"},
+        input={
+            "base_revision": AB_PROFILES_BASE_REV,
+            "base_build_task_id": "otherbuildtid",
+        },
+    )
+
+    task_id = get_artifact("label-to-taskid.json")[AB_PROFILES_LABEL]
+    task_def = get_artifact("task-graph.json")[task_id]["task"]
+    config = json.loads(task_def["payload"]["env"]["RAPTOR_AB_CONFIG"])
+    assert config["runs"]["base"]["description"] == "task otherbuildtid"
+    assert "otherbuildtid" in config["runs"]["base"]["installer_url"]
+
+
+def test_ab_profiles_same_build_on_both_sides(
+    ab_profiles_mocks, run_action, get_artifact
+):
+    run_action(
+        "ab-profiles",
+        params={"head_rev": "newrev123456789", "project": "try"},
+        input={"base_build_task_id": "newbuildtid"},
+    )
+
+    assert ab_task_def(get_artifact)["dependencies"].count("newbuildtid") == 1
+
+
+def test_ab_profiles_short_base_revision(ab_profiles_mocks, run_action):
+    with pytest.raises(Exception, match="not a full 40-character"):
+        run_action(
+            "ab-profiles",
+            params={"head_rev": "newrev123456789", "project": "try"},
+            input={"base_revision": "baserev45678"},
+        )
+
+
+def test_ab_profiles_unknown_base_task_id(ab_profiles_mocks, mocker, run_action):
+    def status_task(task_id):
+        if task_id == "typotid":
+            raise TaskclusterRestFailure("not found", None, status_code=404)
+        return {"state": "completed"}
+
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.status_task", side_effect=status_task
+    )
+    with pytest.raises(Exception, match="Could not find the base build task typotid"):
+        run_action(
+            "ab-profiles",
+            params={"head_rev": "newrev123456789", "project": "try"},
+            input={"base_build_task_id": "typotid"},
+        )
+
+
+@pytest.mark.parametrize("scheduler_id", ["gecko-level-1", "comm-level-3"])
+def test_ab_profiles_less_trusted_base(
+    ab_profiles_mocks, mocker, run_action, scheduler_id
+):
+    mocker.patch(
+        "gecko_taskgraph.actions.ab_profiles.get_task_definition",
+        side_effect=lambda task_id: (
+            {"metadata": {"name": AB_PROFILES_LABEL}}
+            if task_id == "tid"
+            else {"schedulerId": scheduler_id}
+        ),
+    )
+    with pytest.raises(Exception, match="same or a higher trust level"):
+        run_action(
+            "ab-profiles",
+            params={"head_rev": "newrev123456789", "project": "autoland", "level": "3"},
+            input={"base_build_task_id": "basebuildtid"},
+        )
+
+
+def test_ab_profiles_expired_base_artifacts(ab_profiles_mocks, run_action):
+    ab_profiles_mocks.return_value = [{"name": "public/logs/live_backing.log"}]
+    with pytest.raises(Exception, match="may have expired"):
+        run_action(
+            "ab-profiles",
+            params={"head_rev": "newrev123456789", "project": "try"},
+            input={"base_build_task_id": "basebuildtid", "base_project": "try"},
+        )
+
+
 def test_release_promotion(
     mocker, monkeypatch, responses, run_action, parameters, graph_config
 ):
@@ -810,46 +1478,9 @@ def test_release_promotion(
         json={"taskId": "decision-task-id"},
     )
 
-    responses.get(
-        f"{ROOT_URL}/api/queue/v1/task/decision-task-id/artifacts/public%2Fparameters.yml",
-        status=303,
-        json={"url": f"{ROOT_URL}/artifacts/decision-parameters.yml"},
-    )
-    responses.get(
-        f"{ROOT_URL}/artifacts/decision-parameters.yml",
-        status=200,
-        body=yaml.dump({
-            "base_repository": "http://hg.example.com",
-            "head_repository": "http://hg.example.com",
-            "head_rev": "abcdef",
-            "project": "try",
-            "level": "1",
-            "pushlog_id": "100",
-            "release_product": "firefox",
-            "release_type": "nightly",
-        }),
-        content_type="application/x-yaml",
-    )
-    responses.get(
-        f"{ROOT_URL}/api/queue/v1/task/decision-task-id/artifacts/public%2Ffull-task-graph.json",
-        status=303,
-        json={"url": f"{ROOT_URL}/artifacts/full-task-graph.json"},
-    )
-    responses.get(
-        f"{ROOT_URL}/artifacts/full-task-graph.json",
-        status=200,
-        json={},
-    )
-
-    responses.get(
-        f"{ROOT_URL}/api/queue/v1/task-group/{action_task_id}/list",
-        status=200,
-        json={
-            "tasks": [
-                {"status": {"taskId": action_task_id, "state": "running"}},
-            ]
-        },
-    )
+    mock_parameters_artifact(responses, "decision-task-id", DECISION_PARAMETERS)
+    mock_full_task_graph_artifact(responses, "decision-task-id")
+    mock_empty_task_group(responses, action_task_id)
 
     mocker.patch(
         "gecko_taskgraph.actions.release_promotion.find_existing_tasks_from_previous_kinds",
@@ -877,6 +1508,116 @@ def test_release_promotion(
     args, kwargs = m.call_args
     assert args[0] == {"root": graph_config.root_dir}
     assert kwargs["parameters"]["target_tasks_method"] == "promote_desktop"
+
+
+def run_partner_release_promotion(
+    mocker,
+    monkeypatch,
+    responses,
+    run_action,
+    flavor,
+    previous_graph_ids,
+    previous_parameters,
+):
+    taskgraph_decision = mocker.patch(
+        "gecko_taskgraph.actions.release_promotion.taskgraph_decision"
+    )
+    mocker.patch("gecko_taskgraph.actions.release_promotion.get_token")
+    get_partner_config = mocker.patch(
+        "gecko_taskgraph.actions.release_promotion.get_partner_config",
+        return_value=PARTNER_CONFIG,
+    )
+    mocker.patch(
+        "gecko_taskgraph.actions.release_promotion.find_existing_tasks_from_previous_kinds",
+        return_value={},
+    )
+
+    action_task_id = "action-task-id"
+    monkeypatch.setenv("TASK_ID", action_task_id)
+    mock_empty_task_group(responses, action_task_id)
+
+    for graph_id in previous_graph_ids:
+        mock_full_task_graph_artifact(responses, graph_id)
+    # Only the graphs the action is expected to read: `responses` fails the test
+    # on both an unregistered request and a registered one that never fires.
+    for graph_id, extra_parameters in previous_parameters.items():
+        mock_parameters_artifact(
+            responses, graph_id, PARTNER_DECISION_PARAMETERS | extra_parameters
+        )
+
+    run_action(
+        "release-promotion",
+        params={"project": "try", "level": "1"},
+        input={
+            "release_promotion_flavor": flavor,
+            "build_number": 1,
+            "version": "",
+            "partial_updates": {},
+            "previous_graph_ids": previous_graph_ids,
+            "release_enable_partner_repack": True,
+            "release_enable_partner_attribution": False,
+            "release_enable_emefree": False,
+        },
+    )
+
+    taskgraph_decision.assert_called_once()
+    _, kwargs = taskgraph_decision.call_args
+    return get_partner_config, kwargs["parameters"]
+
+
+def test_release_promotion_reuses_previous_partner_config(
+    mocker, monkeypatch, responses, run_action, parameters
+):
+    get_partner_config, decision_parameters = run_partner_release_promotion(
+        mocker,
+        monkeypatch,
+        responses,
+        run_action,
+        flavor="push_firefox",
+        previous_graph_ids=["decision-task-id", "promote-task-id"],
+        previous_parameters={
+            "decision-task-id": {},
+            "promote-task-id": {"release_partner_config": PARTNER_CONFIG},
+        },
+    )
+
+    get_partner_config.assert_not_called()
+    assert decision_parameters["release_partner_config"] == PARTNER_CONFIG
+
+
+def test_release_promotion_looks_up_partner_config_without_a_previous_one(
+    mocker, monkeypatch, responses, run_action, parameters
+):
+    get_partner_config, decision_parameters = run_partner_release_promotion(
+        mocker,
+        monkeypatch,
+        responses,
+        run_action,
+        flavor="promote_firefox",
+        previous_graph_ids=["decision-task-id"],
+        previous_parameters={"decision-task-id": {}},
+    )
+
+    get_partner_config.assert_called_once()
+    assert decision_parameters["release_partner_config"] == PARTNER_CONFIG
+
+
+def test_release_promotion_partner_repack_flavor_refreshes_partner_config(
+    mocker, monkeypatch, responses, run_action, parameters
+):
+    # No mock for the promote graph's parameters.yml: this flavor must not read
+    # it, and `responses` refuses any request it does not recognise.
+    get_partner_config, _ = run_partner_release_promotion(
+        mocker,
+        monkeypatch,
+        responses,
+        run_action,
+        flavor="promote_firefox_partner_repack",
+        previous_graph_ids=["decision-task-id", "promote-task-id"],
+        previous_parameters={"decision-task-id": {}},
+    )
+
+    get_partner_config.assert_called_once()
 
 
 def test_backfill_standard(mocker, run_action):
@@ -1099,6 +1840,199 @@ def test_backfill_sliced_boundary_gap(mocker, run_action):
     # ensure no duplicate pushes are triggered
     assert len(called_pids) == len(set(called_pids))
     assert set(called_pids) == {"101", "103", "105"}
+
+
+def _bhr_graph(cron_sample_size):
+    return make_graph(
+        make_task(
+            label="bhr-aggregate-cron",
+            task_def={
+                "payload": {
+                    "env": {
+                        "BHR_AGGREGATE_DATE_OFFSET_DAYS": "4",
+                        "BHR_AGGREGATE_SAMPLE_SIZE": cron_sample_size,
+                    }
+                },
+                "extra": {"treeherder": {"symbol": "BHR"}},
+                "routes": [
+                    "index.gecko.v2.mozilla-central.latest.firefox.bhr-aggregate",
+                    "index.gecko.v2.mozilla-central.pushdate.2026.09.02.latest"
+                    ".firefox.bhr-aggregate",
+                    "tc-treeherder.v2.mozilla-central.abcdef",
+                ],
+            },
+        ),
+    )
+
+
+@pytest.fixture
+def run_bhr_action(mocker, run_action, get_artifact):
+    def inner(action_input, cron_sample_size="0.5"):
+        graph = _bhr_graph(cron_sample_size)
+        m = mocker.patch("gecko_taskgraph.actions.bhr_aggregate.fetch_graph_and_labels")
+        m.return_value = (
+            "gid",
+            graph,
+            {label: "tid" for label in graph.tasks.keys()},
+            None,
+        )
+        run_action("bhr-aggregate", input=action_input)
+        # task-graph.json is keyed by taskid, so find our task by its label.
+        task_graph = get_artifact("task-graph.json")
+        entries = [e for e in task_graph.values() if e["label"] == "bhr-aggregate-cron"]
+        assert len(entries) == 1
+        return entries[0]["task"]
+
+    return inner
+
+
+def test_bhr_aggregate_pins_date_and_sample_size(run_bhr_action):
+    task = run_bhr_action({"date": "20260401", "sample_size": 0.02})
+    env = task["payload"]["env"]
+    assert env["BHR_AGGREGATE_DATE"] == "20260401"
+    assert env["BHR_AGGREGATE_SAMPLE_SIZE"] == "0.02"
+    # The offset stays, but the script prefers an explicit date over it.
+    assert env["BHR_AGGREGATE_DATE_OFFSET_DAYS"] == "4"
+    assert task["extra"]["treeherder"]["symbol"] == "BHR-custom"
+
+
+def test_bhr_aggregate_empty_input_keeps_cron_defaults(run_bhr_action):
+    task = run_bhr_action({})
+    env = task["payload"]["env"]
+    assert "BHR_AGGREGATE_DATE" not in env
+    assert env["BHR_AGGREGATE_SAMPLE_SIZE"] == "0.5"
+
+
+def test_bhr_aggregate_accepts_either_field_alone(run_bhr_action):
+    env = run_bhr_action({"sample_size": 0.001})["payload"]["env"]
+    assert "BHR_AGGREGATE_DATE" not in env
+    assert env["BHR_AGGREGATE_SAMPLE_SIZE"] == "0.001"
+
+    env = run_bhr_action({"date": "20260401"})["payload"]["env"]
+    assert env["BHR_AGGREGATE_DATE"] == "20260401"
+    assert env["BHR_AGGREGATE_SAMPLE_SIZE"] == "0.5"
+
+
+def test_bhr_aggregate_publishes_under_the_build_date(run_bhr_action):
+    task = run_bhr_action({"date": "20260802"})
+    assert task["routes"] == [
+        "tc-treeherder.v2.mozilla-central.abcdef",
+        "index.gecko.v2.mozilla-central.bhr-aggregate.build.20260802",
+    ]
+
+
+def test_bhr_aggregate_never_takes_the_crons_index_routes(run_bhr_action):
+    # Without a date there is no build date to publish under, so the run is
+    # reachable by task id alone rather than displacing the day's real run.
+    task = run_bhr_action({"sample_size": 0.01})
+    assert task["routes"] == ["tc-treeherder.v2.mozilla-central.abcdef"]
+
+
+def test_bhr_aggregate_leaves_the_timeseries_alone(run_bhr_action):
+    for action_input in ({"date": "20260802"}, {"sample_size": 0.01}, {}):
+        env = run_bhr_action(action_input)["payload"]["env"]
+        assert env["BHR_SKIP_TIMESERIES"] == "1"
+
+
+def test_bhr_aggregate_refill_keeps_the_crons_routes_and_roll_up(run_bhr_action):
+    task = run_bhr_action({"refill_dates": ["20260816", "20260817"]})
+    env = task["payload"]["env"]
+    assert env["BHR_TIMESERIES_REFILL_DATES"] == "20260816,20260817"
+    assert "BHR_SKIP_TIMESERIES" not in env
+    # It replaces the day's run rather than sitting beside it, so it publishes
+    # where the dashboard and the next cron run look.
+    assert (
+        "index.gecko.v2.mozilla-central.latest.firefox.bhr-aggregate" in task["routes"]
+    )
+    assert task["extra"]["treeherder"]["symbol"] == "BHR-custom"
+
+
+def test_bhr_aggregate_passes_the_date_window(run_bhr_action):
+    task = run_bhr_action({"date": "20260830", "end_date": "20260901"})
+    env = task["payload"]["env"]
+    assert env["BHR_AGGREGATE_DATE"] == "20260830"
+    assert env["BHR_AGGREGATE_END_DATE"] == "20260901"
+    # Each day is indexed under its own build date, where the dashboard and a
+    # later refill_dates run look it up. The run itself leaves the roll-up alone.
+    assert task["routes"] == [
+        "tc-treeherder.v2.mozilla-central.abcdef",
+        "index.gecko.v2.mozilla-central.bhr-aggregate.build.20260830",
+        "index.gecko.v2.mozilla-central.bhr-aggregate.build.20260831",
+        "index.gecko.v2.mozilla-central.bhr-aggregate.build.20260901",
+    ]
+    assert env["BHR_SKIP_TIMESERIES"] == "1"
+    assert task["payload"]["maxRunTime"] == 4 * 60 * 60
+
+
+def test_bhr_aggregate_single_day_keeps_the_crons_run_time(run_bhr_action):
+    for action_input in (
+        {"date": "20260802"},
+        {"date": "20260802", "end_date": "20260802"},
+    ):
+        assert "maxRunTime" not in run_bhr_action(action_input)["payload"]
+
+
+@pytest.mark.parametrize(
+    "action_input",
+    [
+        # At the cron's sample size of 0.5.
+        {"date": "20260830", "end_date": "20260901"},
+        {"date": "20260830", "end_date": "20260901", "sample_size": 0.5},
+        {"date": "20260830", "end_date": "20260831", "sample_size": 0.75},
+        {"date": "20260830", "end_date": "20260830", "sample_size": 1},
+    ],
+)
+def test_bhr_aggregate_accepts_a_window_up_to_the_limits(run_bhr_action, action_input):
+    env = run_bhr_action(action_input)["payload"]["env"]
+    assert env["BHR_AGGREGATE_END_DATE"] == action_input["end_date"]
+
+
+@pytest.mark.parametrize(
+    "action_input, cron_sample_size, message",
+    [
+        # Within days * sample size, but past the day count.
+        (
+            {"date": "20260830", "end_date": "20260902", "sample_size": 0.25},
+            "0.5",
+            "at most 3",
+        ),
+        (
+            {"date": "20260830", "end_date": "20260901", "sample_size": 0.5001},
+            "0.5",
+            "sample size",
+        ),
+        (
+            {"date": "20260830", "end_date": "20260831", "sample_size": 0.7501},
+            "0.5",
+            "sample size",
+        ),
+        # Without a sample size of its own, the run reads at the cron's.
+        ({"date": "20260830", "end_date": "20260831"}, "1.0", "sample size"),
+    ],
+)
+def test_bhr_aggregate_rejects_a_window_past_the_limits(
+    run_bhr_action, action_input, cron_sample_size, message
+):
+    with pytest.raises(Exception, match=message):
+        run_bhr_action(action_input, cron_sample_size=cron_sample_size)
+
+
+def test_bhr_aggregate_rejects_a_bad_window(run_bhr_action):
+    with pytest.raises(Exception, match="before date"):
+        run_bhr_action({"date": "20250921", "end_date": "20250915"})
+    with pytest.raises(Exception, match="needs a date"):
+        run_bhr_action({"end_date": "20250921"})
+    with pytest.raises(Exception, match="cannot be combined"):
+        run_bhr_action({
+            "date": "20250915",
+            "end_date": "20250917",
+            "refill_dates": ["20250915"],
+        })
+
+
+def test_bhr_aggregate_refuses_a_pinned_date_with_a_refill(run_bhr_action):
+    with pytest.raises(Exception, match="cannot be combined"):
+        run_bhr_action({"date": "20260802", "refill_dates": ["20260816"]})
 
 
 if __name__ == "__main__":

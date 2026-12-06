@@ -48,6 +48,7 @@
 #include "js/ErrorReport.h"           // JSErrorBase
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #include "js/HashTable.h"
+#include "js/Prefs.h"        // JS::Prefs
 #include "js/RegExpFlags.h"  // JS::RegExpFlags
 #include "js/Stack.h"        // JS::NativeStackLimit
 #include "util/DifferentialTesting.h"
@@ -81,7 +82,6 @@ namespace js::frontend {
 using DeclaredNamePtr = ParseContext::Scope::DeclaredNamePtr;
 using AddDeclaredNamePtr = ParseContext::Scope::AddDeclaredNamePtr;
 using BindingIter = ParseContext::Scope::BindingIter;
-using UsedNamePtr = UsedNameTracker::UsedNameMap::Ptr;
 
 using ParserBindingNameVector = Vector<ParserBindingName, 6>;
 
@@ -99,6 +99,92 @@ static bool StatementKindIsBraced(StatementKind kind) {
   return kind == StatementKind::Block || kind == StatementKind::Switch ||
          kind == StatementKind::Try || kind == StatementKind::Catch ||
          kind == StatementKind::Finally;
+}
+
+static bool GetInlinableNumber(ParseNode* node, double* initialValue) {
+  bool negate = false;
+
+  if (node->isKind(ParseNodeKind::NegExpr)) {
+    node = node->as<UnaryNode>().kid();
+    negate = true;
+  }
+  if (!node->isKind(ParseNodeKind::NumberExpr)) {
+    return false;
+  }
+
+  double literalValue = node->as<NumericLiteral>().value();
+  *initialValue = negate ? -literalValue : literalValue;
+  return true;
+}
+
+// FunctionScriptEmitter::prepareForParameters() emits inlined fields before the
+// body scopes are entered, so only the function scope can hide the class name.
+static bool ConstructorDeclaresName(FunctionBox* ctorbox,
+                                    TaggedParserAtomIndex name) {
+  auto* data = ctorbox->functionScopeBindings();
+  if (!data) {
+    return false;
+  }
+  for (const auto& binding : GetScopeDataTrailingNames(data)) {
+    if (binding.name() == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool GetInlinableValue(ParseNode* node, InlinedFieldValueKind* kind,
+                              double* initialValue,
+                              TaggedParserAtomIndex className,
+                              TaggedParserAtomIndex* staticMember,
+                              bool* staticMemberIsPrivate) {
+  switch (node->getKind()) {
+    case ParseNodeKind::TrueExpr:
+      *kind = InlinedFieldValueKind::True;
+      return true;
+    case ParseNodeKind::FalseExpr:
+      *kind = InlinedFieldValueKind::False;
+      return true;
+    case ParseNodeKind::NullExpr:
+      *kind = InlinedFieldValueKind::Null;
+      return true;
+    case ParseNodeKind::RawUndefinedExpr:
+      *kind = InlinedFieldValueKind::Undefined;
+      return true;
+    case ParseNodeKind::ArrayExpr:
+      *kind = InlinedFieldValueKind::EmptyArray;
+      return node->as<ListNode>().empty();
+    case ParseNodeKind::ObjectExpr:
+      *kind = InlinedFieldValueKind::EmptyObject;
+      return node->as<ListNode>().empty();
+    case ParseNodeKind::DotExpr: {
+      auto& access = node->as<PropertyAccess>();
+      if (!className || !access.expression().isKind(ParseNodeKind::Name) ||
+          access.expression().as<NameNode>().name() != className) {
+        return false;
+      }
+
+      *kind = InlinedFieldValueKind::StaticRead;
+      *staticMember = access.name();
+      *staticMemberIsPrivate = false;
+      return true;
+    }
+    case ParseNodeKind::PrivateMemberExpr: {
+      auto& access = node->as<PrivateMemberAccess>();
+      if (!className || !access.expression().isKind(ParseNodeKind::Name) ||
+          access.expression().as<NameNode>().name() != className) {
+        return false;
+      }
+
+      *kind = InlinedFieldValueKind::StaticRead;
+      *staticMember = access.privateName().name();
+      *staticMemberIsPrivate = true;
+      return true;
+    }
+    default:
+      *kind = InlinedFieldValueKind::Number;
+      return GetInlinableNumber(node, initialValue);
+  }
 }
 
 template <class ParseHandler, typename Unit>
@@ -140,23 +226,8 @@ bool GeneralParser<ParseHandler, Unit>::mustMatchTokenInternal(
   return true;
 }
 
-ParserSharedBase::ParserSharedBase(FrontendContext* fc,
-                                   CompilationState& compilationState,
-                                   Kind kind)
-    : fc_(fc),
-      alloc_(compilationState.parserAllocScope.alloc()),
-      compilationState_(compilationState),
-      pc_(nullptr),
-      usedNames_(compilationState.usedNames) {
-  fc_->nameCollectionPool().addActiveCompilation();
-}
-
-ParserSharedBase::~ParserSharedBase() {
-  fc_->nameCollectionPool().removeActiveCompilation();
-}
-
 #if defined(DEBUG) || defined(JS_JITSPEW)
-void ParserSharedBase::dumpAtom(TaggedParserAtomIndex index) const {
+void ParserBase::dumpAtom(TaggedParserAtomIndex index) const {
   parserAtoms().dump(index);
 }
 #endif
@@ -164,7 +235,11 @@ void ParserSharedBase::dumpAtom(TaggedParserAtomIndex index) const {
 ParserBase::ParserBase(FrontendContext* fc,
                        const ReadOnlyCompileOptions& options,
                        CompilationState& compilationState)
-    : ParserSharedBase(fc, compilationState, ParserSharedBase::Kind::Parser),
+    : fc_(fc),
+      alloc_(compilationState.parserAllocScope.alloc()),
+      compilationState_(compilationState),
+      pc_(nullptr),
+      usedNames_(compilationState.usedNames),
       anyChars(fc, options, this),
       ss(nullptr),
 #ifdef DEBUG
@@ -173,6 +248,7 @@ ParserBase::ParserBase(FrontendContext* fc,
       isUnexpectedEOF_(false),
       awaitHandling_(AwaitIsName),
       inParametersOfAsyncFunction_(false) {
+  fc_->nameCollectionPool().addActiveCompilation();
 }
 
 bool ParserBase::checkOptions() {
@@ -183,7 +259,10 @@ bool ParserBase::checkOptions() {
   return anyChars.checkOptions();
 }
 
-ParserBase::~ParserBase() { MOZ_ASSERT(checkOptionsCalled_); }
+ParserBase::~ParserBase() {
+  MOZ_ASSERT(checkOptionsCalled_);
+  fc_->nameCollectionPool().removeActiveCompilation();
+}
 
 JSAtom* ParserBase::liftParserAtomToJSAtom(TaggedParserAtomIndex index) {
   JSContext* cx = fc_->maybeCurrentJSContext();
@@ -373,6 +452,10 @@ template <class ParseHandler, typename Unit>
 typename ParseHandler::ListNodeResult
 GeneralParser<ParseHandler, Unit>::parse() {
   MOZ_ASSERT(checkOptionsCalled_);
+
+  if (!this->fc_->checkCompilationCancellation()) {
+    return errorResult();
+  }
 
   SourceExtent extent = SourceExtent::makeGlobalExtent(
       /* len = */ 0, options().lineno,
@@ -927,17 +1010,16 @@ bool PerHandlerParser<ParseHandler>::
   uint32_t slotCount = 0;
   for (BindingIter bi = scope.bindings(pc_); bi; bi++) {
     bool closedOver = false;
-    if (UsedNamePtr p = usedNames_.lookup(bi.name())) {
-      p->value().noteBoundInScope(scriptId, scopeId, &closedOver);
-      if (closedOver) {
-        bi.setClosedOver();
+    usedNames_.noteBindingInScope(bi.name(), scriptId, scopeId, &closedOver);
 
-        if constexpr (isSyntaxParser) {
-          if (!pc_->closedOverBindingsForLazy().append(
-                  TrivialTaggedParserAtomIndex::from(bi.name()))) {
-            ReportOutOfMemory(fc_);
-            return false;
-          }
+    if (closedOver) {
+      bi.setClosedOver();
+
+      if constexpr (isSyntaxParser) {
+        if (!pc_->closedOverBindingsForLazy().append(
+                TrivialTaggedParserAtomIndex::from(bi.name()))) {
+          ReportOutOfMemory(fc_);
+          return false;
         }
       }
     }
@@ -1875,6 +1957,10 @@ FullParseHandler::ModuleNodeResult Parser<FullParseHandler, Unit>::moduleBody(
     ModuleSharedContext* modulesc) {
   MOZ_ASSERT(checkOptionsCalled_);
 
+  if (!fc_->checkCompilationCancellation()) {
+    return errorResult();
+  }
+
   this->compilationState_.moduleMetadata =
       fc_->getAllocator()->template new_<StencilModuleMetadata>();
   if (!this->compilationState_.moduleMetadata) {
@@ -1948,19 +2034,6 @@ FullParseHandler::ModuleNodeResult Parser<FullParseHandler, Unit>::moduleBody(
 
     p->value()->setClosedOver();
   }
-
-  // Reserve an environment slot for a "*namespace*" psuedo-binding and mark as
-  // closed-over. We do not know until module linking if this will be used.
-  if (!noteDeclaredName(
-          TaggedParserAtomIndex::WellKnown::star_namespace_star_(),
-          DeclarationKind::Const, pos())) {
-    return errorResult();
-  }
-  modulepc.varScope()
-      .lookupDeclaredName(
-          TaggedParserAtomIndex::WellKnown::star_namespace_star_())
-      ->value()
-      ->setClosedOver();
 
   if (!CheckParseTree(this->fc_, alloc_, stmtList)) {
     return errorResult();
@@ -2991,6 +3064,10 @@ GeneralParser<ParseHandler, Unit>::functionDefinition(
     FunctionAsyncKind asyncKind, bool tryAnnexB /* = false */) {
   MOZ_ASSERT_IF(kind == FunctionSyntaxKind::Statement, funName);
 
+  if (!this->fc_->checkCompilationCancellation()) {
+    return errorResult();
+  }
+
   // If we see any inner function, note it on our current context. The bytecode
   // emitter may eliminate the function later, but we use a conservative
   // definition for consistency between lazy and full parsing.
@@ -3135,6 +3212,10 @@ bool Parser<FullParseHandler, Unit>::trySyntaxParseInnerFunction(
         yieldHandling, kind, newDirectives);
     if (syntaxNodeResult.isErr()) {
       if (syntaxParser->hadAbortedSyntaxParse()) {
+        if (!fc_->checkCompilationCancellation()) {
+          return false;
+        }
+
         // Try again with a full parse. UsedNameTracker needs to be
         // rewound to just before we tried the syntax parse for
         // correctness.
@@ -5078,16 +5159,70 @@ GeneralParser<ParseHandler, Unit>::importDeclaration() {
     return errorResult();
   }
 
+  TokenKind next = TokenKind::Eof;
+  if (options().deferImportEval() && tt == TokenKind::Defer &&
+      !tokenStream.peekToken(&next)) {
+    return errorResult();
+  }
+
   ListNodeType importSpecSet =
       MOZ_TRY(handler_.newList(ParseNodeKind::ImportSpecList, pos()));
 
   ImportPhase phase = ImportPhase::Evaluation;
-  NameNodeType importSourceBinding;
+  NameNodeType importSourceBinding = null();
   if (tt == TokenKind::String) {
+    // import ModuleSpecifier;
     // Handle the form |import 'a'| by leaving the list empty. This is
     // equivalent to |import {} from 'a'|.
     handler_.setEndPosition(importSpecSet, pos().begin);
+  } else if (options().deferImportEval() && tt == TokenKind::Defer &&
+             next == TokenKind::Mul) {
+    // import defer NameSpaceImport FromClause;
+    phase = ImportPhase::Deferred;
+    tokenStream.consumeKnownToken(TokenKind::Mul);
+
+    // Parse: as BindingIdentifier
+    if (!mustMatchToken(TokenKind::As, JSMSG_AS_AFTER_IMPORT_STAR)) {
+      return errorResult();
+    }
+    if (!mustMatchToken(TokenKindIsPossibleIdentifierName,
+                        JSMSG_NO_BINDING_NAME)) {
+      return errorResult();
+    }
+
+    uint32_t begin = pos().begin;
+    TaggedParserAtomIndex bindingAtom = importedBinding();
+    if (!bindingAtom) {
+      return errorResult();
+    }
+
+    NameNodeType bindingNameNode;
+    MOZ_TRY_VAR_OR_RETURN(bindingNameNode, newName(bindingAtom), errorResult());
+
+    // Deferred namespace imports are not indirect bindings but lexical
+    // definitions that hold a module namespace object, like regular namespace
+    // imports. They are treated as const variables initialized at module link.
+    if (!noteDeclaredName(bindingAtom, DeclarationKind::Const, pos())) {
+      return errorResult();
+    }
+
+    pc_->varScope().lookupDeclaredName(bindingAtom)->value()->setClosedOver();
+
+    // Add to importSpecSet like namespaceImport does
+    UnaryNodeType importSpec;
+    MOZ_TRY_VAR_OR_RETURN(
+        importSpec, handler_.newImportNamespaceSpec(begin, bindingNameNode),
+        errorResult());
+    handler_.addList(importSpecSet, importSpec);
+
+    if (!mustMatchToken(TokenKind::From, JSMSG_FROM_AFTER_IMPORT_CLAUSE)) {
+      return errorResult();
+    }
+    if (!mustMatchToken(TokenKind::String, JSMSG_MODULE_SPEC_AFTER_FROM)) {
+      return errorResult();
+    }
   } else {
+    // import ImportClause
     if (tt == TokenKind::LeftCurly) {
       if (!namedImports(importSpecSet)) {
         return errorResult();
@@ -5181,6 +5316,8 @@ GeneralParser<ParseHandler, Unit>::importDeclaration() {
           return errorResult();
         }
 
+        // ImportedDefaultBinding, NameSpaceImport
+        // ImportedDefaultBinding, NamedImports
         if (tt == TokenKind::Comma) {
           tokenStream.consumeKnownToken(tt);
           if (!tokenStream.getToken(&tt)) {
@@ -7686,7 +7823,7 @@ bool GeneralParser<ParseHandler, Unit>::classMember(
     FunctionNodeType initializer;
     MOZ_TRY_VAR_OR_RETURN(
         initializer,
-        fieldInitializerOpt(propNamePos, propName, propAtom,
+        fieldInitializerOpt(propNamePos, propName, propAtom, className,
                             classInitializedMembers, isStatic, hasHeritage),
         false);
 
@@ -7947,12 +8084,51 @@ bool GeneralParser<ParseHandler, Unit>::finishClassConstructor(
   bool hasPrivateBrand = classInitializedMembers.hasPrivateBrand();
   if (hasPrivateBrand || numMemberInitializers > 0) {
     // Now that we have full set of initializers, update the constructor.
+    bool hasInstanceDecorators = false;
+#ifdef ENABLE_DECORATORS
+    hasInstanceDecorators = classInitializedMembers.hasInstanceDecorators;
+#endif
+    // The names are only valid in this compilation: skip constructors that may
+    // be compiled later.
+    mozilla::Span<const InlinedField> inlinedFields;
+    if (!hasPrivateBrand && !hasInstanceDecorators &&
+        hasHeritage == HasHeritage::No && ctorbox->emitBytecode &&
+        !classInitializedMembers.inlinableFields.empty()) {
+      const auto& fields = classInitializedMembers.inlinableFields;
+      MOZ_ASSERT(fields.length() <= classInitializedMembers.instanceFields);
+
+      // A constructor binding with the same name as the class would hide the
+      // class from a static read, so stop before the first one. Inlined
+      // fields must stay a prefix: .initializers is indexed by skipping them.
+      size_t numInlined = fields.length();
+      if (ConstructorDeclaresName(ctorbox, className)) {
+        for (size_t i = 0; i < fields.length(); i++) {
+          if (fields[i].valueKind == InlinedFieldValueKind::StaticRead) {
+            numInlined = i;
+            break;
+          }
+        }
+      }
+
+      if (numInlined > 0) {
+        InlinedField* copy =
+            this->alloc_.template newArrayUninitialized<InlinedField>(
+                numInlined);
+        if (!copy) {
+          js::ReportOutOfMemory(fc_);
+          return false;
+        }
+        std::copy(fields.begin(), fields.begin() + numInlined, copy);
+        inlinedFields = mozilla::Span(copy, numInlined);
+      }
+    }
     MemberInitializers initializers(
         hasPrivateBrand,
 #ifdef ENABLE_DECORATORS
         classInitializedMembers.hasInstanceDecorators,
 #endif
-        numMemberInitializers);
+        numMemberInitializers, !inlinedFields.IsEmpty());
+    ctorbox->setInlinedFields(inlinedFields);
     ctorbox->setMemberInitializers(initializers);
 
     // Field initialization need access to `this`.
@@ -8075,6 +8251,9 @@ GeneralParser<ParseHandler, Unit>::classDefinition(
       return errorResult();
     }
 
+    classStmt.inBody = true;
+
+    ClassInitializedMembers classInitializedMembers{};
     {
       ParseContext::Statement bodyScopeStmt(pc_, StatementKind::Block);
       ParseContext::Scope bodyScope(this);
@@ -8085,7 +8264,6 @@ GeneralParser<ParseHandler, Unit>::classDefinition(
       ListNodeType classMembers =
           MOZ_TRY(handler_.newClassMemberList(pos().begin));
 
-      ClassInitializedMembers classInitializedMembers{};
       for (;;) {
         bool done;
         if (!classMember(yieldHandling, classStmt, className, classStartOffset,
@@ -8127,22 +8305,6 @@ GeneralParser<ParseHandler, Unit>::classDefinition(
         }
       }
 
-      if (classInitializedMembers.staticFields > 0) {
-        if (!noteDeclaredName(
-                TaggedParserAtomIndex::WellKnown::dot_staticInitializers_(),
-                DeclarationKind::Synthetic, namePos)) {
-          return errorResult();
-        }
-      }
-
-      if (classInitializedMembers.staticFieldKeys > 0) {
-        if (!noteDeclaredName(
-                TaggedParserAtomIndex::WellKnown::dot_staticFieldKeys_(),
-                DeclarationKind::Synthetic, namePos)) {
-          return errorResult();
-        }
-      }
-
       classEndOffset = pos().end;
       if (!finishClassConstructor(classStmt, className, hasHeritage,
                                   classStartOffset, classEndOffset,
@@ -8153,6 +8315,25 @@ GeneralParser<ParseHandler, Unit>::classDefinition(
       classBodyBlock = MOZ_TRY(finishClassBodyScope(bodyScope, classMembers));
 
       // Pop the class body scope
+    }
+
+    // Note: `.staticInitializers` and `.staticFieldKeys` are cleared after the
+    // static fields have been initialized, so we declare these as Let bindings
+    // in the class's lexical scope instead of Synthetic class body scope
+    // bindings.
+    if (classInitializedMembers.staticFields > 0) {
+      if (!noteDeclaredName(
+              TaggedParserAtomIndex::WellKnown::dot_staticInitializers_(),
+              DeclarationKind::Let, namePos)) {
+        return errorResult();
+      }
+    }
+    if (classInitializedMembers.staticFieldKeys > 0) {
+      if (!noteDeclaredName(
+              TaggedParserAtomIndex::WellKnown::dot_staticFieldKeys_(),
+              DeclarationKind::Let, namePos)) {
+        return errorResult();
+      }
     }
 
     if (className) {
@@ -8595,6 +8776,7 @@ template <class ParseHandler, typename Unit>
 typename ParseHandler::FunctionNodeResult
 GeneralParser<ParseHandler, Unit>::fieldInitializerOpt(
     TokenPos propNamePos, Node propName, TaggedParserAtomIndex propAtom,
+    TaggedParserAtomIndex className,
     ClassInitializedMembers& classInitializedMembers, bool isStatic,
     HasHeritage hasHeritage) {
   if (!abortIfSyntaxParser()) {
@@ -8655,6 +8837,41 @@ GeneralParser<ParseHandler, Unit>::fieldInitializerOpt(
     handler_.checkAndSetIsDirectRHSAnonFunction(initializerExpr);
   } else {
     initializerExpr = MOZ_TRY(handler_.newRawUndefinedLiteral(propNamePos));
+  }
+
+  if constexpr (!std::is_same_v<ParseHandler, SyntaxParseHandler>) {
+    if (!isStatic && classInitializedMembers.inlinedPrefixOpen &&
+        JS::Prefs::experimental_inline_simple_field_initializers()) {
+      // Computed names (`[expr] = 0;`) leave propAtom null. Index-like names
+      // need different bytecode than a plain InitProp.
+      uint32_t index;
+      bool isPrivate = propAtom && handler_.isPrivateName(propName);
+      bool isPlainName = propAtom && (isPrivate || !this->parserAtoms().isIndex(
+                                                       propAtom, &index));
+
+      InlinedFieldValueKind valueKind;
+      double literalValue = 0;
+      TaggedParserAtomIndex staticMember;
+      bool staticMemberIsPrivate = false;
+      bool isInlinableValue =
+          GetInlinableValue(initializerExpr, &valueKind, &literalValue,
+                            className, &staticMember, &staticMemberIsPrivate);
+      bool hasMaxInlinedFields =
+          classInitializedMembers.inlinableFields.length() >=
+          MemberInitializers::MaxInlinedFields;
+      if (isPlainName && isInlinableValue && !hasMaxInlinedFields) {
+        if (!classInitializedMembers.inlinableFields.append(
+                InlinedField{propAtom, isPrivate, valueKind, literalValue,
+                             staticMember, staticMemberIsPrivate})) {
+          js::ReportOutOfMemory(fc_);
+          return errorResult();
+        }
+      } else {
+        // Every field is parsed into its own initializer function, so this
+        // field and the ones after it can run through .initializers.
+        classInitializedMembers.inlinedPrefixOpen = false;
+      }
+    }
   }
 
   TokenPos wholeInitializerPos(propNamePos.begin, pos().end);
@@ -10681,6 +10898,21 @@ bool ParserBase::checkAndMarkSuperScope() {
   return true;
 }
 
+void ParserBase::recordSuperCallUseCounters() {
+  if (pc_->isInNestedClassBody()) {
+    compilationState_.useCounters +=
+        JSUseCounter::SUPER_CALL_IN_NESTED_CLASS_COMPUTED_KEY;
+  }
+  if (pc_->isInNestedClassHeritage()) {
+    compilationState_.useCounters +=
+        JSUseCounter::SUPER_CALL_IN_NESTED_CLASS_HERITAGE;
+  }
+  if (pc_->sc()->evalSuperCallInNestedClassBody()) {
+    compilationState_.useCounters +=
+        JSUseCounter::SUPER_CALL_IN_EVAL_IN_NESTED_CLASS_COMPUTED_KEY;
+  }
+}
+
 template <class ParseHandler, typename Unit>
 bool GeneralParser<ParseHandler, Unit>::computeErrorMetadata(
     ErrorMetadata* err, const ErrorReportMixin::ErrorOffset& offset) const {
@@ -10807,6 +11039,8 @@ typename ParseHandler::NodeResult GeneralParser<ParseHandler, Unit>::memberExpr(
         }
 
         nextMember = MOZ_TRY(memberSuperCall(lhs, yieldHandling));
+
+        this->recordSuperCallUseCounters();
 
         if (!noteUsedName(
                 TaggedParserAtomIndex::WellKnown::dot_initializers_())) {
@@ -11304,8 +11538,7 @@ PerHandlerParser<ParseHandler>::stringLiteral() {
 template <class ParseHandler>
 typename ParseHandler::NodeResult
 PerHandlerParser<ParseHandler>::noSubstitutionTaggedTemplate() {
-  if (anyChars.hasInvalidTemplateEscape()) {
-    anyChars.clearInvalidTemplateEscape();
+  if (anyChars.currentToken().hasInvalidTemplateEscape()) {
     return handler_.newRawUndefinedLiteral(pos());
   }
 
@@ -12362,10 +12595,10 @@ GeneralParser<ParseHandler, Unit>::importExpr(YieldHandling yieldHandling,
 
     if (options().sourcePhaseImports() && next == TokenKind::Source) {
       phase = ImportPhase::Source;
+    } else if (options().deferImportEval() && next == TokenKind::Defer) {
+      phase = ImportPhase::Deferred;
     } else {
-      error(JSMSG_UNEXPECTED_TOKEN,
-            options().sourcePhaseImports() ? "meta or source" : "meta",
-            TokenKindToDesc(next));
+      error(JSMSG_UNEXPECTED_TOKEN_NO_EXPECT, TokenKindToDesc(next));
       return errorResult();
     }
 

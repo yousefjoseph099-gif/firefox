@@ -56,6 +56,16 @@ struct nsTArray_RelocationStrategy<TestTArray::Movable> {
 
 namespace TestTArray {
 
+static_assert(
+    std::is_same_v<nsTArray_RelocationStrategy<std::pair<int, int>>::Type,
+                   nsTArray_RelocateUsingMemutils>);
+static_assert(std::is_same_v<
+              nsTArray_RelocationStrategy<std::pair<int, Movable>>::Type,
+              nsTArray_RelocateUsingMoveConstructor<std::pair<int, Movable>>>);
+static_assert(std::is_same_v<
+              nsTArray_RelocationStrategy<std::pair<Movable, int>>::Type,
+              nsTArray_RelocateUsingMoveConstructor<std::pair<Movable, int>>>);
+
 constexpr int dummyArrayData[] = {4, 1, 2, 8};
 
 static const nsTArray<int>& DummyArray() {
@@ -515,14 +525,14 @@ TEST(TArray, int_AssignmentOperatorSelfAssignment)
   array = *&array;
   ASSERT_EQ(DummyArray(), array);
 
-#if defined(__clang__)
-#  pragma clang diagnostic push
-#  pragma clang diagnostic ignored "-Wself-move"
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 13)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wself-move"
 #endif
   array = std::move(array);  // self-move
   ASSERT_EQ(DummyArray(), array);
-#if defined(__clang__)
-#  pragma clang diagnostic pop
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 13)
+#  pragma GCC diagnostic pop
 #endif
 }
 

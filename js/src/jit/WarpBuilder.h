@@ -266,7 +266,6 @@ class MOZ_STACK_CLASS WarpBuilder : public WarpBuilderShared {
                                     uint32_t successor, uint32_t numToPop = 0);
   [[nodiscard]] bool buildForwardGoto(BytecodeLocation target);
   [[nodiscard]] bool buildBackedge();
-  [[nodiscard]] bool buildTestBackedge(BytecodeLocation loc);
 
   [[nodiscard]] bool addIteratorLoopPhis(BytecodeLocation loopHead);
 
@@ -281,6 +280,8 @@ class MOZ_STACK_CLASS WarpBuilder : public WarpBuilderShared {
                                            CacheKind kind);
 
   [[nodiscard]] bool buildEnvironmentChain();
+  void pushConstantBinding(const WarpConstantBinding* snapshot);
+  MDefinition* aliasedVarEnvironment(BytecodeLocation loc);
   MInstruction* buildNamedLambdaEnv(MDefinition* callee, MDefinition* env,
                                     NamedLambdaObject* templateObj,
                                     gc::Heap initialHeap);

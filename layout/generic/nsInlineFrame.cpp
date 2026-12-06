@@ -13,6 +13,7 @@
 #include "mozilla/RestyleManager.h"
 #include "mozilla/SVGTextFrame.h"
 #include "mozilla/ServoStyleSet.h"
+#include "mozilla/StaticPrefs_layout.h"
 #include "nsBlockFrame.h"
 #include "nsDisplayList.h"
 #include "nsGkAtoms.h"
@@ -35,7 +36,7 @@ using namespace mozilla::layout;
 // Basic nsInlineFrame methods
 
 nsInlineFrame* NS_NewInlineFrame(PresShell* aPresShell, ComputedStyle* aStyle) {
-  return new (aPresShell) nsInlineFrame(aStyle, aPresShell->GetPresContext());
+  return new nsInlineFrame(aStyle, aPresShell->GetPresContext());
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(nsInlineFrame)
@@ -277,10 +278,6 @@ nsIFrame::SizeComputationResult nsInlineFrame::ComputeSize(
 }
 
 nsRect nsInlineFrame::ComputeTightBounds(DrawTarget* aDrawTarget) const {
-  // be conservative
-  if (Style()->HasTextDecorationLines()) {
-    return InkOverflowRect();
-  }
   return ComputeSimpleTightBounds(aDrawTarget);
 }
 
@@ -317,8 +314,7 @@ void nsInlineFrame::Reflow(nsPresContext* aPresContext,
   // Check for an overflow list with our prev-in-flow
   nsInlineFrame* prevInFlow = (nsInlineFrame*)GetPrevInFlow();
   if (prevInFlow) {
-    AutoFrameListPtr prevOverflowFrames(aPresContext,
-                                        prevInFlow->StealOverflowFrames());
+    AutoFrameListPtr prevOverflowFrames(prevInFlow->StealOverflowFrames());
     if (prevOverflowFrames) {
       // Check if we can defer setting the parent until reflow (optimization).
       // Only do it in simple cases where we're being reflowed for the
@@ -431,7 +427,7 @@ nsresult nsInlineFrame::AttributeChanged(int32_t aNameSpaceID,
 }
 
 bool nsInlineFrame::DrainSelfOverflowListInternal(bool aInFirstLine) {
-  AutoFrameListPtr overflowFrames(PresContext(), StealOverflowFrames());
+  AutoFrameListPtr overflowFrames(StealOverflowFrames());
   if (!overflowFrames || overflowFrames->IsEmpty()) {
     return false;
   }
@@ -477,9 +473,7 @@ bool nsInlineFrame::CanContinueTextRun() const {
 void nsInlineFrame::PullOverflowsFromPrevInFlow() {
   nsInlineFrame* prevInFlow = static_cast<nsInlineFrame*>(GetPrevInFlow());
   if (prevInFlow) {
-    nsPresContext* presContext = PresContext();
-    AutoFrameListPtr prevOverflowFrames(presContext,
-                                        prevInFlow->StealOverflowFrames());
+    AutoFrameListPtr prevOverflowFrames(prevInFlow->StealOverflowFrames());
     if (prevOverflowFrames) {
       mFrames.InsertFrames(this, nullptr, std::move(*prevOverflowFrames));
     }
@@ -517,6 +511,19 @@ void nsInlineFrame::ReflowFrames(nsPresContext* aPresContext,
   // Subtract off inline axis border+padding from availableISize
   availableISize -= startEdge;
   availableISize -= framePadding.IEnd(frameWM);
+
+  // A negative end margin lets the content extend past the available size. We
+  // apply it optimistically, and lay the line out again without it if it turns
+  // out that this inline doesn't end on this line.
+  const nscoord negativeMargin =
+      StaticPrefs::layout_inline_improved_negative_margins_enabled() &&
+              !FrameIsNonLastInIBSplit() &&
+              lineLayout->CanApplyNegativeMargin(this)
+          ? std::min(0,
+                     aReflowInput.ComputedLogicalMargin(frameWM).IEnd(frameWM))
+          : 0;
+  const nscoord availableISizeWithoutNegativeMargin = availableISize;
+  availableISize -= negativeMargin;
   lineLayout->BeginSpan(this, &aReflowInput, startEdge,
                         startEdge + availableISize, &mBaseline);
 
@@ -632,6 +639,12 @@ void nsInlineFrame::ReflowFrames(nsPresContext* aPresContext,
 
   NS_ASSERTION(!aStatus.IsComplete() || !GetOverflowFrames(),
                "We can't be complete AND have overflow frames!");
+
+  if (negativeMargin && aStatus.IsIncomplete() && !boxDecorationBreakClone &&
+      lineLayout->CurrentSpanCanWrap() &&
+      lineLayout->GetCurrentSpanISize() > availableISizeWithoutNegativeMargin) {
+    lineLayout->DisableNegativeMargin(this);
+  }
 
   // If after reflowing our children they take up no area then make
   // sure that we don't either.
@@ -980,8 +993,7 @@ void nsInlineFrame::UpdateStyleOfOwnedAnonBoxesForIBSplit(
 
 nsFirstLineFrame* NS_NewFirstLineFrame(PresShell* aPresShell,
                                        ComputedStyle* aStyle) {
-  return new (aPresShell)
-      nsFirstLineFrame(aStyle, aPresShell->GetPresContext());
+  return new nsFirstLineFrame(aStyle, aPresShell->GetPresContext());
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(nsFirstLineFrame)
@@ -1047,8 +1059,7 @@ void nsFirstLineFrame::Reflow(nsPresContext* aPresContext,
   // Check for an overflow list with our prev-in-flow
   nsFirstLineFrame* prevInFlow = (nsFirstLineFrame*)GetPrevInFlow();
   if (prevInFlow) {
-    AutoFrameListPtr prevOverflowFrames(aPresContext,
-                                        prevInFlow->StealOverflowFrames());
+    AutoFrameListPtr prevOverflowFrames(prevInFlow->StealOverflowFrames());
     if (prevOverflowFrames) {
       // Reparent the new frames and their ComputedStyles.
       const nsFrameList::Slice& newFrames =
@@ -1109,8 +1120,7 @@ void nsFirstLineFrame::PullOverflowsFromPrevInFlow() {
       static_cast<nsFirstLineFrame*>(GetPrevInFlow());
   if (prevInFlow) {
     nsPresContext* presContext = PresContext();
-    AutoFrameListPtr prevOverflowFrames(presContext,
-                                        prevInFlow->StealOverflowFrames());
+    AutoFrameListPtr prevOverflowFrames(prevInFlow->StealOverflowFrames());
     if (prevOverflowFrames) {
       // Assume that our prev-in-flow has the same line container that we do.
       const nsFrameList::Slice& newFrames =
@@ -1122,7 +1132,7 @@ void nsFirstLineFrame::PullOverflowsFromPrevInFlow() {
 
 /* virtual */
 bool nsFirstLineFrame::DrainSelfOverflowList() {
-  AutoFrameListPtr overflowFrames(PresContext(), StealOverflowFrames());
+  AutoFrameListPtr overflowFrames(StealOverflowFrames());
   if (overflowFrames) {
     bool result = !overflowFrames->IsEmpty();
     const nsFrameList::Slice& newFrames =

@@ -18,10 +18,7 @@ ChromeUtils.defineESModuleGetters(this, {
 add_setup(async function () {
   // Prevent network requests for remote search suggestions during testing.
   await SpecialPowers.pushPrefEnv({
-    set: [
-      ["browser.search.suggest.enabled", false],
-      ["browser.smartwindow.endpoint", "http://localhost:0/v1"],
-    ],
+    set: [["browser.search.suggest.enabled", false]],
   });
 
   const fakeIntentEngine = {
@@ -145,7 +142,7 @@ add_task(
       await assertSmartbarSuggestionsVisible(browser, true);
       await submitSmartbar(browser);
       await promiseSmartbarSuggestionsClose(browser);
-      await assertSmartbarSuggestionsVisible(browser, false);
+      await assertSmartbarSuggestionsVisible(browser, false, "top");
 
       await BrowserTestUtils.closeWindow(win);
     } finally {
@@ -210,7 +207,9 @@ add_task(async function test_smartbar_click_on_suggestion_navigates() {
     const smartbar = aiWindowElement.shadowRoot.querySelector(
       "#ai-window-smartbar"
     );
-    const loadURLStub = sb.stub(smartbar.controller, "loadURL").returns({});
+    const loadURLStub = sb
+      .stub(smartbar.parentController, "loadURL")
+      .returns({});
     const firstSuggestion = smartbar.querySelector(".urlbarView-row");
 
     EventUtils.synthesizeMouseAtCenter(
@@ -436,6 +435,9 @@ add_task(
           new content.MouseEvent("mousedown", { bubbles: true })
         );
         smartbar.inputField.focus();
+        smartbar.dispatchEvent(
+          new content.MouseEvent("mouseup", { bubbles: true })
+        );
         return smartbar.view.isOpen;
       });
 
@@ -443,6 +445,38 @@ add_task(
         !viewIsOpen,
         "Suggestions view should not open on focus when chat is active"
       );
+
+      await BrowserTestUtils.closeWindow(win);
+    } finally {
+      sb.restore();
+    }
+  }
+);
+
+add_task(
+  async function test_smartbar_shows_suggestions_above_after_new_fullpage_chat() {
+    const sb = this.sinon.createSandbox();
+
+    try {
+      sb.stub(this.Chat, "fetchWithHistory");
+      sb.stub(this.openAIEngine, "build").resolves({});
+
+      const win = await openAIWindow();
+      const browser = win.gBrowser.selectedBrowser;
+
+      await dispatchSmartbarCommit(browser, "initial prompt", "chat");
+      const aiWindowElement =
+        browser.contentWindow.document.querySelector("ai-window");
+      await TestUtils.waitForCondition(
+        () => aiWindowElement.classList.contains("chat-active"),
+        "Wait for the chat layout to be active"
+      );
+      aiWindowElement.onCreateNewChatClick();
+
+      await promiseSmartbarSuggestionsOpen(browser, () =>
+        typeInSmartbar(browser, "test")
+      );
+      await assertSmartbarSuggestionsVisible(browser, true, "top");
 
       await BrowserTestUtils.closeWindow(win);
     } finally {
@@ -504,3 +538,74 @@ add_task(
     await BrowserTestUtils.closeWindow(win);
   }
 );
+
+/**
+ * Asserts the Smartbar suggestions view position and visibility. When the
+ * view is visible, also checks that it opens on the expected side of the
+ * input and that the view and the input stay inside the window.
+ *
+ * @param {MozBrowser} browser - The browser element
+ * @param {boolean} shouldBeVisible - Whether the suggestions view should be visible
+ * @param {string} expectedPosition - The expected position
+ */
+async function assertSmartbarSuggestionsVisible(
+  browser,
+  shouldBeVisible,
+  expectedPosition = "bottom"
+) {
+  const contentWindow = browser.contentWindow;
+  const aiWindowElement = contentWindow.document.querySelector("ai-window");
+  const smartbarElement = aiWindowElement.shadowRoot.querySelector(
+    "#ai-window-smartbar"
+  );
+  const urlbarView = smartbarElement.querySelector(".urlbarView");
+
+  Assert.equal(
+    BrowserTestUtils.isVisible(urlbarView),
+    shouldBeVisible,
+    `Suggestions view element should be visible: ${shouldBeVisible}`
+  );
+  Assert.equal(
+    smartbarElement.getAttribute("suggestions-position"),
+    expectedPosition,
+    `Suggestions position should be: ${expectedPosition}`
+  );
+
+  if (!shouldBeVisible) {
+    return;
+  }
+
+  const viewRect = urlbarView.getBoundingClientRect();
+  const inputRect = smartbarElement.inputField.getBoundingClientRect();
+  // DOMRect values are only float32-precise, so edges that touch in layout
+  // can differ by a rounding error once the view holds several rows.
+  const roundingTolerance = 0.001;
+  if (expectedPosition == "top") {
+    Assert.lessOrEqual(
+      viewRect.bottom,
+      inputRect.top + roundingTolerance,
+      "Suggestions should open above the input"
+    );
+  } else {
+    Assert.greaterOrEqual(
+      viewRect.top,
+      inputRect.bottom - roundingTolerance,
+      "Suggestions should open below the input"
+    );
+  }
+  Assert.greaterOrEqual(
+    viewRect.top,
+    0,
+    "Suggestions should not be cut off by the top of the window"
+  );
+  Assert.lessOrEqual(
+    viewRect.bottom,
+    contentWindow.innerHeight,
+    "Suggestions should not be cut off by the bottom of the window"
+  );
+  Assert.lessOrEqual(
+    inputRect.bottom,
+    contentWindow.innerHeight,
+    "Input should stay inside the window when the suggestions open"
+  );
+}

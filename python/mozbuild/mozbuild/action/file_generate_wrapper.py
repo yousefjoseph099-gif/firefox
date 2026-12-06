@@ -16,14 +16,14 @@ def action(fh, script, target_dir, *args):
     os.unlink(fh.name)
 
     args = list(args)
-    objdir = Path.cwd()
+    topobjdir = Path(buildconfig.topobjdir)
     topsrcdir = Path(buildconfig.topsrcdir)
 
     def make_absolute(base_path, p):
         return Path(base_path) / Path(p.lstrip("/"))
 
     try:
-        abs_target_dir = str(make_absolute(objdir, target_dir))
+        abs_target_dir = str(make_absolute(topobjdir, target_dir))
         abs_script = make_absolute(topsrcdir, script)
         script = [str(abs_script)]
         if abs_script.suffix == ".py":
@@ -32,7 +32,6 @@ def action(fh, script, target_dir, *args):
     except Exception:
         relative = os.path.relpath(__file__, topsrcdir)
         print(
-            "%s:action caught exception. params=%s\n"
-            % (relative, json.dumps([script, target_dir] + args, indent=2))
+            f"{relative}:action caught exception. params={json.dumps([script, target_dir] + args, indent=2)}\n"
         )
         raise

@@ -8,6 +8,9 @@ import { SettingGroupManager } from "chrome://browser/content/preferences/config
 const { AppConstants } = ChromeUtils.importESModule(
   "resource://gre/modules/AppConstants.sys.mjs"
 );
+const { FullZoom } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/tabbrowser/FullZoom.sys.mjs"
+);
 
 Preferences.addAll([
   { id: "accessibility.blockautorefresh", type: "bool" },
@@ -114,15 +117,20 @@ Preferences.addSetting({
 Preferences.addSetting({
   id: "keyboardCustomkeysLink",
 });
+Preferences.addSetting({
+  id: "addressBarNavigationLink",
+  onUserClick: e => {
+    e.preventDefault();
+    window.gotoPref("paneSearch-addressBarNavigation");
+  },
+});
+Preferences.addSetting({ id: "keyboardLinksBoxGroup" });
 
 /**
  * Helper object for managing the various zoom related settings.
  */
 const ZoomHelpers = {
   win: window.browsingContext.topChromeWindow,
-  get FullZoom() {
-    return this.win.FullZoom;
-  },
   get ZoomManager() {
     return this.win.ZoomManager;
   },
@@ -144,7 +152,7 @@ const ZoomHelpers = {
      * and non-private contexts, we create a non-private context and use that
      * to set the property, regardless of our actual context.
      */
-    cps2.setGlobal(this.FullZoom.name, newZoom, nonPrivateLoadContext, {
+    cps2.setGlobal(FullZoom.CONTENT_PREF_NAME, newZoom, nonPrivateLoadContext, {
       handleCompletion: resolvers.resolve,
       handleError: resolvers.reject,
     });
@@ -604,12 +612,26 @@ SettingGroupManager.registerGroups({
         l10nId: "browsing-gtk-use-non-overlay-scrollbars",
       },
       {
-        id: "keyboardCustomkeysLink",
-        l10nId: "settings-keyboard-shortcuts-customkeys-link",
-        control: "moz-box-link",
-        controlAttrs: {
-          href: "about:keyboard",
-        },
+        id: "keyboardLinksBoxGroup",
+        control: "moz-box-group",
+        items: [
+          {
+            id: "keyboardCustomkeysLink",
+            l10nId: "settings-keyboard-shortcuts-customkeys-link",
+            control: "moz-box-link",
+            controlAttrs: {
+              href: "about:keyboard",
+            },
+          },
+          {
+            id: "addressBarNavigationLink",
+            l10nId: "settings-keyboard-shortcuts-addressbar-link",
+            control: "moz-box-link",
+            controlAttrs: {
+              href: "about:preferences#search-addressBarNavigation",
+            },
+          },
+        ],
       },
     ],
   },

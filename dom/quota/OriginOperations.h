@@ -25,6 +25,7 @@ class OriginAttributesPattern;
 namespace dom::quota {
 
 struct ClientMetadata;
+class EstimateGroupUsageParams;
 class EstimateParams;
 class GetFullOriginMetadataParams;
 class NormalOriginOperationBase;
@@ -76,6 +77,9 @@ RefPtr<ResolvableNormalOriginOp<bool>> CreatePersistentStorageInitializedOp(
     MovingNotNull<RefPtr<QuotaManager>> aQuotaManager);
 
 RefPtr<ResolvableNormalOriginOp<bool>> CreateTemporaryStorageInitializedOp(
+    MovingNotNull<RefPtr<QuotaManager>> aQuotaManager);
+
+RefPtr<ResolvableNormalOriginOp<bool>> CreateFlushDirtyOriginInfosOp(
     MovingNotNull<RefPtr<QuotaManager>> aQuotaManager);
 
 RefPtr<ResolvableNormalOriginOp<bool>> CreateTemporaryGroupInitializedOp(
@@ -184,6 +188,10 @@ RefPtr<QuotaRequestBase> CreatePersistOp(
 RefPtr<QuotaRequestBase> CreateEstimateOp(
     MovingNotNull<RefPtr<QuotaManager>> aQuotaManager,
     const EstimateParams& aParams);
+
+RefPtr<QuotaRequestBase> CreateEstimateGroupUsageOp(
+    MovingNotNull<RefPtr<QuotaManager>> aQuotaManager,
+    const EstimateGroupUsageParams& aParams);
 
 RefPtr<ResolvableNormalOriginOp<CStringArray, /* IsExclusive */ true>>
 CreateListOriginsOp(MovingNotNull<RefPtr<QuotaManager>> aQuotaManager);

@@ -4,9 +4,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::{
-    convert::TryFrom as _, marker::PhantomData, os::raw::c_uint, ptr::null_mut, slice::Iter,
-};
+use std::{marker::PhantomData, os::raw::c_uint, ptr::null_mut, slice::Iter};
 
 use crate::{Res, nss_prelude::*, null_safe_slice};
 
@@ -103,7 +101,7 @@ impl SECItem {
 
 unsafe fn destroy_secitem(item: *mut SECItem) {
     unsafe {
-        SECITEM_FreeItem(item, PRBool::from(true));
+        SECITEM_ZfreeItem(item, PRBool::from(true));
     }
 }
 scoped_ptr!(ScopedSECItem, SECItem, destroy_secitem);
@@ -164,35 +162,27 @@ impl<'a> Iterator for ScopedSECItemArrayIterator<'a> {
 /// An owned `SECItem`.
 ///
 /// The `SECItem` structure is allocated by Rust. The buffer referenced by the
-/// `SECItem` is allocated by NSS. `SECITEM_FreeItem` will be called to free the
-/// buffer when the `SECItemMut` is dropped.
+/// `SECItem` is allocated by NSS. `SECITEM_ZfreeItem` will be called to zero and
+/// free the buffer when the `SECItemMut` is dropped.
 ///
 /// This is used with NSS functions that return a variable amount of data.
 #[repr(transparent)]
+#[derive(derive_more::AsRef, derive_more::AsMut)]
 pub struct SECItemMut {
+    #[as_ref]
+    #[as_mut]
     inner: SECItem,
 }
 
 impl Drop for SECItemMut {
     fn drop(&mut self) {
-        // FreeItem unconditionally frees the buffer referenced by the SECItem.
+        // ZfreeItem unconditionally zeroes and frees the buffer referenced by
+        // the SECItem, which can hold private key material.
         // If the second argument is true, it also frees the SECItem itself,
         // which we don't want to do, because rust owns that memory.
         unsafe {
-            SECITEM_FreeItem(&raw mut self.inner, PRBool::from(false));
+            SECITEM_ZfreeItem(&raw mut self.inner, PRBool::from(false));
         }
-    }
-}
-
-impl AsRef<SECItem> for SECItemMut {
-    fn as_ref(&self) -> &SECItem {
-        &self.inner
-    }
-}
-
-impl AsMut<SECItem> for SECItemMut {
-    fn as_mut(&mut self) -> &mut SECItem {
-        &mut self.inner
     }
 }
 
@@ -225,15 +215,11 @@ impl SECItemMut {
 /// This is usually used to pass a reference to some borrowed rust memory to
 /// NSS. It is occasionally used to accept non-owned output data from NSS.
 #[repr(transparent)]
+#[derive(derive_more::AsRef)]
 pub struct SECItemBorrowed<'a> {
+    #[as_ref]
     inner: SECItem,
     phantom_data: PhantomData<&'a u8>,
-}
-
-impl AsRef<SECItem> for SECItemBorrowed<'_> {
-    fn as_ref(&self) -> &SECItem {
-        &self.inner
-    }
 }
 
 impl AsMut<SECItem> for SECItemBorrowed<'_> {

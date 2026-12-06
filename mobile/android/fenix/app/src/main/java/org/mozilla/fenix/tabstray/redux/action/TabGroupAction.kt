@@ -67,6 +67,32 @@ sealed interface TabGroupAction : TabsTrayAction {
     data class DeleteConfirmed(val group: TabsTrayItem.TabGroup) : TabGroupAction, TabsStorageAction
 
     /**
+     * Fired when the user clicks ungroup on a Tab Group. Resolved into either [UngroupConfirmationRequested] or
+     * [UngroupConfirmed] depending on whether the confirmation dialog is being skipped.
+     *
+     * @property group The [TabsTrayItem.TabGroup] to be ungrouped.
+     */
+    data class UngroupRequested(val group: TabsTrayItem.TabGroup) : TabGroupAction, TabManagerUiStateStorageAction
+
+    /**
+     * Fired when the ungroup confirmation dialog should be shown for a Tab Group.
+     *
+     * @property group The [TabsTrayItem.TabGroup] to be ungrouped.
+     */
+    data class UngroupConfirmationRequested(val group: TabsTrayItem.TabGroup) : TabGroupAction
+
+    /**
+     * Fired when the user confirms they want to ungroup a Tab Group.
+     *
+     * @property group The [TabsTrayItem.TabGroup] to be ungrouped.
+     * @property dontAskAgain Whether the user asked to suppress this confirmation in the future.
+     */
+    data class UngroupConfirmed(
+        val group: TabsTrayItem.TabGroup,
+        val dontAskAgain: Boolean,
+    ) : TabGroupAction, TabManagerUiStateStorageAction, TabsStorageAction
+
+    /**
      * Invoked when the user changes the tab group theme.
      *
      * @property theme The theme of the tab group the user has selected.
@@ -89,12 +115,32 @@ sealed interface TabGroupAction : TabsTrayAction {
     data class SelectedTabsAddedToGroup(val groupId: String) : TabGroupAction, TabsStorageAction
 
     /**
+     * Fired when the user performs an action to add a single item to a new Tab Group, such as from the menu.
+     *
+     * @property tabId The ID of the tab.
+     */
+    data class TabAddedToNewTabGroup(val tabId: String) : TabGroupAction, TabsStorageAction
+
+    /**
      * Fired when the user performs an action to add a single item to an existing Tab Group, such as a drag and drop.
      *
      * @property tabId The ID of the tab.
      * @property groupId The ID of the group the tab is being added into.
+     * @property groupTitle The title of the group, used to display a SnackBar.
      */
-    data class TabAddedToGroup(val tabId: String, val groupId: String) : TabGroupAction, TabsStorageAction
+    data class TabAddedToExistingTabGroup(val tabId: String, val groupId: String, val groupTitle: String) :
+        TabGroupAction, TabsStorageAction
+
+    /**
+     * Fired when the user picks an existing group to move a tab into. If the tab is the last one in its current group,
+     * this requests confirmation to delete that group instead of moving the tab.
+     *
+     * @property tabId The ID of the tab.
+     * @property groupId The ID of the group the tab is being added into.
+     * @property groupTitle The title of the group, used to display a SnackBar.
+     */
+    data class ExistingGroupSelectedForMove(val tabId: String, val groupId: String, val groupTitle: String) :
+        TabGroupAction, TabsStorageAction
 
     /**
      * Invoked when the user clicks to edit a tab group.
@@ -116,6 +162,13 @@ sealed interface TabGroupAction : TabsTrayAction {
      * @property group The [TabsTrayItem.TabGroup] to be closed.
      */
     data class CloseTabGroupClicked(val group: TabsTrayItem.TabGroup) : TabGroupAction, TabsStorageAction
+
+    /**
+     * Invoked when the user clicks to add a new tab to a tab group from the expanded view.
+     *
+     * @property group The [TabsTrayItem.TabGroup] the new tab is added to.
+     */
+    data class AddNewTabToGroupClicked(val group: TabsTrayItem.TabGroup) : TabGroupAction, TabsStorageAction
 
     /**
      * [TabGroupAction] fired when one [TabsTrayItem] is dropped onto another.
@@ -151,4 +204,29 @@ sealed interface TabGroupAction : TabsTrayAction {
 
     /** Invoked when a new group's animation is played. */
     data object NewGroupAnimationFinished : TabGroupAction
+
+    /** Invoked when the user dismisses the Collections to Tab Groups migration card. */
+    data object CollectionsMigrationCardDismissed : TabGroupAction
+
+    /** Invoked when back navigation is requested. */
+    data object NavigateBackInvoked : TabGroupAction
+
+    /** Pushes enriched [TabsTrayItem.TabGroup] objects from a subscription to the store */
+    data class TabGroupsUpdated(val tabGroups: List<TabsTrayItem.TabGroup>) : TabGroupAction
+
+    /**
+     * Invoked when the user confirms moving the last tab out of a group and deleting the source group.
+     *
+     * @property sourceGroupId The group the tab is moving from, which is being deleted
+     * @property destinationGroupId The group the tab is moving to.
+     * @property destinationGroupTitle The title of the destination group.
+     */
+    data class MoveTabAndDeleteGroupConfirmed(
+        val sourceGroupId: String,
+        val destinationGroupId: String,
+        val destinationGroupTitle: String,
+    ) : TabGroupAction, TabsStorageAction
+
+    /** Invoked when the user cancels moving the last tab out of a group and deleting the source group. */
+    data object MoveTabAndDeleteGroupCanceled : TabGroupAction
 }

@@ -9,13 +9,12 @@
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   AboutNewTab: "resource:///modules/AboutNewTab.sys.mjs",
   AIWindow:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+  FullZoom: "moz-src:///browser/components/tabbrowser/FullZoom.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
 });
 
@@ -143,7 +142,7 @@ export let NewTabPagePreloading = {
     window.gURLBar.getBrowserState(browser).urlbarFocused = true;
 
     // Make sure the preloaded browser is loaded with desired zoom level
-    window.FullZoom.onLocationChange(tabURI, false, browser);
+    lazy.FullZoom.onLocationChange(tabURI, false, browser);
 
     this.browserCounts[countKey]++;
   },

@@ -16,6 +16,10 @@ if CONFIG["MOZ_CODE_COVERAGE"]:
         "nsCodeCoverage.cpp",
     ]
 
+    SOURCE_HEADERS += [
+        "nsCodeCoverage.h",
+    ]
+
     XPCOM_MANIFESTS += [
         "components.conf",
     ]
@@ -33,5 +37,6 @@ if CONFIG["MOZ_CODE_COVERAGE"]:
 
     XPCSHELL_TESTS_MANIFESTS += ["tests/xpcshell/xpcshell.toml"]
     MOCHITEST_MANIFESTS += ["tests/mochitest/mochitest.toml"]
+    BROWSER_CHROME_MANIFESTS += ["tests/browser/browser.toml"]
 
     FINAL_LIBRARY = "xul"

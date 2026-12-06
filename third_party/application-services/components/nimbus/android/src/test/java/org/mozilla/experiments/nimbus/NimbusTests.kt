@@ -5,6 +5,7 @@
 package org.mozilla.experiments.nimbus
 
 import android.content.Context
+import android.content.Intent
 import android.os.Looper
 import android.util.Log
 import androidx.test.core.app.ApplicationProvider
@@ -55,6 +56,7 @@ import org.mozilla.experiments.nimbus.internal.RecordedContext
 import org.mozilla.experiments.nimbus.internal.getCalculatedAttributes
 import org.mozilla.experiments.nimbus.internal.validateEventQueries
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.shadows.ShadowLog
 import java.io.File
 import java.util.Calendar
 import java.util.concurrent.Executors
@@ -105,6 +107,11 @@ class NimbusTests {
 
     @get:Rule
     val gleanRule = GleanTestRule(context)
+
+    @Before
+    fun setupLogging() {
+        ShadowLog.setupLogging()
+    }
 
     @Before
     fun setupGlean() {
@@ -1118,6 +1125,14 @@ class NimbusTests {
         nimbus.getFeatureUpdateDispatcher()?.addCallback("foo", { calls++ })
 
         nimbus.setExperimentParticipationOnThisThread(false)
+        assertEquals(
+            0,
+            NimbusEvents.rolloutsOptOut.testGetValue("events")?.size ?: 0,
+        )
+        assertEquals(
+            1,
+            NimbusEvents.studiesOptOut.testGetValue("events")?.size ?: 0,
+        )
         assertCalls(1)
 
         // The experiment won't re-enroll so there is no change.
@@ -1125,11 +1140,70 @@ class NimbusTests {
         assertCalls(1)
 
         nimbus.setRolloutParticipationOnThisThread(false)
+        assertEquals(
+            1,
+            NimbusEvents.rolloutsOptOut.testGetValue("events")?.size ?: 0,
+        )
+        assertEquals(
+            1,
+            NimbusEvents.studiesOptOut.testGetValue("events")?.size ?: 0,
+        )
         assertCalls(2)
 
         // Rollout do re-enroll, so there is a change here.
         nimbus.setRolloutParticipationOnThisThread(true)
         assertCalls(3)
+    }
+
+    @Test
+    fun `setExperimentParticipation et al trigger telemetry`() {
+        fun getRolloutsOptOutCount() = NimbusEvents.rolloutsOptOut.testGetValue("events")?.size ?: 0
+        fun getStudiesOptOutCount() = NimbusEvents.studiesOptOut.testGetValue("events")?.size ?: 0
+
+        assertTrue(nimbus.experimentParticipation)
+        assertTrue(nimbus.rolloutParticipation)
+        assertEquals(0, getRolloutsOptOutCount())
+        assertEquals(0, getStudiesOptOutCount())
+
+        nimbus.setRolloutParticipationOnThisThread(true)
+        assertEquals(0, getRolloutsOptOutCount())
+        assertEquals(0, getStudiesOptOutCount())
+
+        nimbus.setRolloutParticipationOnThisThread(false)
+        assertEquals(1, getRolloutsOptOutCount())
+        assertEquals(0, getStudiesOptOutCount())
+
+        nimbus.setRolloutParticipationOnThisThread(false)
+        assertEquals(1, getRolloutsOptOutCount())
+        assertEquals(0, getStudiesOptOutCount())
+
+        nimbus.setRolloutParticipationOnThisThread(true)
+        assertEquals(1, getRolloutsOptOutCount())
+        assertEquals(0, getStudiesOptOutCount())
+
+        nimbus.setRolloutParticipationOnThisThread(false)
+        assertEquals(2, getRolloutsOptOutCount())
+        assertEquals(0, getStudiesOptOutCount())
+
+        nimbus.setExperimentParticipationOnThisThread(true)
+        assertEquals(2, getRolloutsOptOutCount())
+        assertEquals(0, getStudiesOptOutCount())
+
+        nimbus.setExperimentParticipationOnThisThread(false)
+        assertEquals(2, getRolloutsOptOutCount())
+        assertEquals(1, getStudiesOptOutCount())
+
+        nimbus.setExperimentParticipationOnThisThread(false)
+        assertEquals(2, getRolloutsOptOutCount())
+        assertEquals(1, getStudiesOptOutCount())
+
+        nimbus.setExperimentParticipationOnThisThread(true)
+        assertEquals(2, getRolloutsOptOutCount())
+        assertEquals(1, getStudiesOptOutCount())
+
+        nimbus.setExperimentParticipationOnThisThread(false)
+        assertEquals(2, getRolloutsOptOutCount())
+        assertEquals(2, getStudiesOptOutCount())
     }
 
     @Test
@@ -1146,6 +1220,78 @@ class NimbusTests {
 
         nimbus.resetTelemetryIdentifiersOnThisThread()
         assertCalls(1)
+    }
+
+    @Test
+    fun `initializeTooling evalJexl`() {
+        ShadowLog.clear()
+
+        val intent = createNimbusCliIntent().apply {
+            putExtra("eval-jexl", "true")
+        }
+
+        nimbus.initializeTooling(context, intent)
+
+        val logs = ShadowLog.getLogs()
+        assertEquals(1, logs.size)
+
+        assertEquals("NimbusTooling", logs[0].tag)
+        assertTrue(logs[0].msg.startsWith("JEXL_RESULT: "))
+
+        val json = logs[0].msg.removePrefix("JEXL_RESULT: ")
+        val result = JSONObject(json)
+
+        assertTrue(result.getBoolean("success"))
+        assertTrue(result.getBoolean("result"))
+    }
+
+    @Test
+    fun `initializeTooling evalJexl with non-boolean result`() {
+        ShadowLog.clear()
+
+        val intent = createNimbusCliIntent().apply {
+            putExtra("eval-jexl", "\"true\"")
+        }
+
+        nimbus.initializeTooling(context, intent)
+
+        val logs = ShadowLog.getLogs()
+        assertEquals(1, logs.size)
+        assertEquals("NimbusTooling", logs[0].tag)
+        assertTrue(logs[0].msg.startsWith("JEXL_RESULT: "))
+
+        val json = logs[0].msg.removePrefix("JEXL_RESULT: ")
+        val result = JSONObject(json)
+
+        assertTrue(result.getBoolean("success"))
+        assertEquals("true", result.getString("result"))
+    }
+
+    @Test
+    fun `initializeTooling evalJexl invalid identifier`() {
+        ShadowLog.clear()
+
+        val intent = createNimbusCliIntent().apply {
+            putExtra("eval-jexl", "bogus")
+        }
+
+        nimbus.initializeTooling(context, intent)
+
+        val logs = ShadowLog.getLogs()
+        assertEquals(1, logs.size)
+        assertEquals("NimbusTooling", logs[0].tag)
+        assertTrue(logs[0].msg.startsWith("JEXL_RESULT: "))
+
+        val json = logs[0].msg.removePrefix("JEXL_RESULT: ")
+        val result = JSONObject(json)
+
+        assertFalse(result.getBoolean("success"))
+        assertEquals("EvaluationError: Identifier 'bogus' is undefined", result.getString("error"))
+    }
+
+    private fun createNimbusCliIntent() = Intent("bogus").apply {
+        putExtra("nimbus-cli", null as String?)
+        putExtra("version", 1)
     }
 }
 

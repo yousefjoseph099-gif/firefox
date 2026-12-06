@@ -7,9 +7,10 @@ ChromeUtils.defineESModuleGetters(this, {
   MockRegistrar: "resource://testing-common/MockRegistrar.sys.mjs",
   sinon: "resource://testing-common/Sinon.sys.mjs",
   ShellService: "moz-src:///browser/components/shell/ShellService.sys.mjs",
-  TaskbarTabsPin: "resource:///modules/taskbartabs/TaskbarTabsPin.sys.mjs",
+  TaskbarTabsPin:
+    "moz-src:///browser/components/taskbartabs/TaskbarTabsPin.sys.mjs",
   TaskbarTabsRegistry:
-    "resource:///modules/taskbartabs/TaskbarTabsRegistry.sys.mjs",
+    "moz-src:///browser/components/taskbartabs/TaskbarTabsRegistry.sys.mjs",
   XPCOMUtils: "resource://gre/modules/XPCOMUtils.sys.mjs",
 });
 
@@ -26,13 +27,6 @@ sinon.stub(ShellService, "shellService").value({
 });
 sinon.stub(ShellService, "requestCreateAndPinSecondaryTile").resolves();
 sinon.stub(ShellService, "requestDeleteSecondaryTile").resolves();
-
-sinon.stub(TaskbarTabsPin, "_getLocalization").returns({
-  formatValue(msg) {
-    // Slash must also be sanitized, so it should appear as '_' in paths.
-    return `[formatValue/${msg}]`;
-  },
-});
 
 registerCleanupFunction(() => {
   sinon.restore();
@@ -76,9 +70,10 @@ add_task(async function test_pinCreatesDesktopEntry() {
   const parsedURI = Services.io.newURI("https://www.example.com");
   const taskbarTab = createTaskbarTab(gRegistry, parsedURI, 0);
   sinon.resetHistory();
+  await saveTaskbarTabIconFile(taskbarTab);
 
   Assert.equal(
-    await TaskbarTabsPin.pinTaskbarTab(taskbarTab),
+    (await TaskbarTabsPin.pinTaskbarTab(taskbarTab)).shortcut,
     "taskbartab-" + taskbarTab.id,
     "Correct relative path is saved to the taskbar tab"
   );
@@ -96,9 +91,10 @@ add_task(async function test_pinUnusualName() {
     },
   });
   sinon.resetHistory();
+  await saveTaskbarTabIconFile(invalidTaskbarTab);
 
   Assert.equal(
-    await TaskbarTabsPin.pinTaskbarTab(invalidTaskbarTab),
+    (await TaskbarTabsPin.pinTaskbarTab(invalidTaskbarTab)).shortcut,
     "taskbartab-" + invalidTaskbarTab.id,
     "Correct relative path is saved to the taskbar tab"
   );

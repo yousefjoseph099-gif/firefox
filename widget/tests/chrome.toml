@@ -4,6 +4,7 @@ support-files = [
   "clipboard_helper.js",
 ]
 tags = "os_integration"
+prefs = ["clipboard.readCrossOriginCustomFormats.enabled=true"]
 
 ["test_alwaysontop_focus.xhtml"]
 
@@ -12,9 +13,6 @@ tags = "os_integration"
 # Privacy relevant
 
 ["test_bug343416.xhtml"]
-skip-if = [
-  "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11' && opt", # Bug 1962438
-]
 
 ["test_bug428405.xhtml"]
 run-if = [
@@ -43,9 +41,6 @@ run-if = [
 ]
 
 ["test_bug517396.xhtml"]
-skip-if = [
-  "os == 'win' && standalone", # Bug 2026600
-]
 
 ["test_bug522217.xhtml"]
 tags = "fullscreen"
@@ -109,6 +104,20 @@ support-files = "file_test_clipboard_getDataSnapshot.js"
 support-files = ["window_composition_text_querycontent.xhtml"]
 skip-if = [
   "os == 'linux' && display == 'x11' && opt && standalone", # Bug 2026600
+]
+
+# Native IME handler tests
+
+["test_gtk_ime_basic.html"]
+support-files = ["file_gtk_im_context_emulator_base.js"]
+run-if = [
+  "os == 'linux'",
+]
+
+["test_gtk_ime_input.html"]
+support-files = ["file_gtk_im_context_emulator_base.js"]
+run-if = [
+  "os == 'linux'",
 ]
 
 ["test_ime_focus_with_multiple_contenteditable.html"]
@@ -194,10 +203,16 @@ support-files = [
 run-if = [
   "os == 'mac'", # Cocoa widget test
 ]
+skip-if = [
+  "headless", # Native menus are disabled in headless mode
+]
 
 ["test_native_context_menus.xhtml"]
 run-if = [
   "os == 'mac'", # Cocoa widget test
+]
+skip-if = [
+  "headless", # Native menus are disabled in headless mode
 ]
 
 ["test_native_key_bindings_mac.html"]
@@ -205,16 +220,16 @@ run-if = [
   "os == 'mac'", # Cocoa widget test
 ]
 
-["test_rtl_native_key_bindings_gtk.html"]
-run-if = [
-  "os == 'linux'", # GTK widget test
-]
-
 ["test_native_menus.xhtml"]
 run-if = [
   "os == 'mac'", # Cocoa widget test
 ]
 support-files = ["native_menus_window.xhtml"]
+
+["test_nested_native_loop_wakeup_mac.html"]
+run-if = [
+  "os == 'mac'", # Cocoa widget test
+]
 
 ["test_panel_mouse_coords.xhtml"]
 
@@ -226,6 +241,11 @@ skip-if = [
 ["test_position_on_resize.xhtml"]
 skip-if = [
   "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11'", # Bug 1616760
+]
+
+["test_rtl_native_key_bindings_gtk.html"]
+run-if = [
+  "os == 'linux'", # GTK widget test
 ]
 
 ["test_secure_input.html"]
@@ -267,6 +287,12 @@ skip-if = [
 
 ["test_wheeltransaction.xhtml"]
 support-files = ["window_wheeltransaction.xhtml"]
+
+["test_window_size_constraints.xhtml"]
+support-files = ["window_size_constraints.xhtml"]
+
+["test_window_size_to_content.xhtml"]
+support-files = ["window_size_to_content.xhtml"]
 
 # Windows
 # taskbar_previews.xhtml

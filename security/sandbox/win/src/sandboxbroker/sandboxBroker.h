@@ -34,11 +34,19 @@ class SandboxBroker {
 
   static void EnsureLpacPermsissionsOnDir(const nsString& aDir);
 
+  // Allows the MediaFoundation CDM process to use aDir as its store. Returns
+  // false if that could not be done.
+  static bool EnsureMFCDMDataPermissionsOnDir(const nsString& aDir);
+
+  // Gets the temporary directory of the MediaFoundation CDM process when it
+  // runs in its AppContainer. Returns false if that directory is not known.
+  static bool GetMFCDMAppContainerTempDir(nsAString& aPath);
+
   /**
-   * Do initialization that depends on parts of the Gecko machinery having been
-   * created first.
+   * Caches directory service paths for use in policy rules. This should be
+   * called once, on the main thread, after the profile has been set.
    */
-  static void GeckoDependentInitialize();
+  static void CacheGeckoDirs();
 
   Result<Ok, mozilla::ipc::LaunchError> LaunchApp(
       const wchar_t* aPath, const wchar_t* aArguments,
@@ -53,13 +61,16 @@ class SandboxBroker {
 
   void SetSecurityLevelForGPUProcess(int32_t aSandboxLevel);
   bool SetSecurityLevelForRDDProcess();
-  bool SetSecurityLevelForSocketProcess();
 
   bool SetSecurityLevelForGMPlugin(GMPSandboxKind aGMPSandboxKind);
   bool SetSecurityLevelForUtilityProcess(mozilla::ipc::SandboxingKind aSandbox);
 
   // File system permissions
   bool AllowReadFile(wchar_t const* file);
+
+  // Allow the child to load DLLs from network locations, for example a GMP in
+  // a profile on a network share.
+  void AllowRemoteImageLoads() { mAllowRemoteImageLoads = true; }
 
   /**
    * Share a HANDLE with the child process. The HANDLE will be made available
@@ -77,6 +88,8 @@ class SandboxBroker {
  private:
   static bool sRunningFromNetworkDrive;
   std::unique_ptr<sandbox::TargetPolicy> mPolicy;
+  const char* mSandboxKindLabel = "unknown";
+  bool mAllowRemoteImageLoads = false;
 };
 
 }  // namespace mozilla

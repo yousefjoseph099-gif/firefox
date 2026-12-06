@@ -8,6 +8,8 @@ import { INITIAL_STATE } from "common/Reducers.sys.mjs";
 import { WidgetMenuFooter } from "content-src/components/Widgets/WidgetMenuFooter";
 import { actionTypes as at } from "common/Actions.mjs";
 import { PREF_WIDGETS_ORDER } from "common/WidgetsRegistry.mjs";
+import { WIDGET_PLACEMENTS } from "common/PageLayoutVariants.mjs";
+import { WidgetPlacementContext } from "content-src/components/Widgets/WidgetPlacement";
 
 function renderFooter(props = {}) {
   const dispatch = jest.fn();
@@ -143,6 +145,29 @@ describe("<WidgetMenuFooter>", () => {
     expect(onAfterHide).toHaveBeenCalledTimes(1);
   });
 
+  it("turns off an extension widget through its feed", () => {
+    const { container, dispatch } = renderFooter({
+      widgetId: "generated@widget",
+      widgetName: "generated",
+      enabledPref: undefined,
+      extensionID: "generated@widget",
+    });
+    fireEvent.click(
+      container.querySelector(
+        "panel-item[data-l10n-id='newtab-widget-menu-hide']"
+      )
+    );
+
+    expect(dispatch.mock.calls[0][0]).toMatchObject({
+      type: at.WIDGETS_EXTENSIONS_SET,
+      data: { id: "generated@widget", enabled: false },
+    });
+    expect(dispatch.mock.calls[1][0]).toMatchObject({
+      type: at.WIDGETS_ENABLED,
+      data: { widget_name: "generated", enabled: false },
+    });
+  });
+
   it("opens Learn more in a new tab and runs onLearnMore after it", () => {
     const onLearnMore = jest.fn();
     const { container, dispatch } = renderFooter({ onLearnMore });
@@ -158,5 +183,35 @@ describe("<WidgetMenuFooter>", () => {
       data: { where: "tab" },
     });
     expect(onLearnMore).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers Move > Home alongside Hide in the widget library", () => {
+    const dispatch = jest.fn();
+    const { container } = render(
+      <WrapWithProvider>
+        <WidgetPlacementContext.Provider value={WIDGET_PLACEMENTS.LIBRARY}>
+          <panel-list>
+            <WidgetMenuFooter
+              dispatch={dispatch}
+              widgetId="clocks"
+              widgetName="clocks"
+              enabledPref="widgets.clocks.enabled"
+              widgetSize="large"
+              learnMoreL10nId="newtab-clock-widget-menu-learn-more"
+            />
+          </panel-list>
+        </WidgetPlacementContext.Provider>
+      </WrapWithProvider>
+    );
+    expect(
+      container.querySelector(
+        "panel-item[data-l10n-id='newtab-widget-menu-move-to-home']"
+      )
+    ).toBeInTheDocument();
+    expect(
+      container.querySelector(
+        "panel-item[data-l10n-id='newtab-widget-menu-hide']"
+      )
+    ).toBeInTheDocument();
   });
 });

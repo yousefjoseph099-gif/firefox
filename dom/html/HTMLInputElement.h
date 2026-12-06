@@ -100,8 +100,8 @@ class UploadLastDir final : public nsIObserver, public nsSupportsWeakReference {
     NS_DECL_ISUPPORTS
     NS_DECL_NSICONTENTPREFCALLBACK2
 
-    nsCOMPtr<nsIFilePicker> mFilePicker;
-    nsCOMPtr<nsIFilePickerShownCallback> mFpCallback;
+    MOZ_KNOWN_LIVE const nsCOMPtr<nsIFilePicker> mFilePicker;
+    MOZ_KNOWN_LIVE const nsCOMPtr<nsIFilePickerShownCallback> mFpCallback;
     nsCOMPtr<nsIContentPref> mResult;
   };
 };
@@ -180,14 +180,14 @@ class HTMLInputElement final : public TextControlElement,
 
   nsChangeHint GetAttributeChangeHint(const nsAtom* aAttribute,
                                       AttrModType aModType) const override;
-  NS_IMETHOD_(bool) IsAttributeMapped(const nsAtom* aAttribute) const override;
+  bool IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const override;
   nsMapRuleToAttributesFunc GetAttributeMappingFunction() const override;
 
   void GetEventTargetParent(EventChainPreVisitor& aVisitor) override;
   void LegacyPreActivationBehavior(EventChainVisitor& aVisitor) override;
-  MOZ_CAN_RUN_SCRIPT
-  void ActivationBehavior(EventChainPostVisitor& aVisitor) override;
-  void LegacyCanceledActivationBehavior(
+  MOZ_CAN_RUN_SCRIPT void ActivationBehavior(
+      EventChainPostVisitor& aVisitor) override;
+  MOZ_CAN_RUN_SCRIPT void LegacyCanceledActivationBehavior(
       EventChainPostVisitor& aVisitor) override;
   MOZ_CAN_RUN_SCRIPT_BOUNDARY
   nsresult PreHandleEvent(EventChainVisitor& aVisitor) override;
@@ -278,7 +278,7 @@ class HTMLInputElement final : public TextControlElement,
   bool GetCheckedChanged() const { return mCheckedChanged; }
   void AddToRadioGroup();
   void RemoveFromRadioGroup();
-  void DisconnectRadioGroupContainer();
+  void DisconnectRadioGroupContainer(RadioGroupContainer* aContainer);
   void UpdateRadioGroupState();
 
   /**
@@ -324,8 +324,7 @@ class HTMLInputElement final : public TextControlElement,
   void UpdateValueMissingValidityState();
   void UpdateTypeMismatchValidityState();
   void UpdatePatternMismatchValidityState();
-  void UpdateRangeOverflowValidityState();
-  void UpdateRangeUnderflowValidityState();
+  void UpdateRangeValidityStates();
   void UpdateStepMismatchValidityState();
   void UpdateBadInputValidityState();
   void UpdatePlaceholderShownState();
@@ -399,7 +398,7 @@ class HTMLInputElement final : public TextControlElement,
    * if a change event may be fired on bluring.
    * Sets mFocusedValue to value, if a change event is fired.
    */
-  void FireChangeEventIfNeeded();
+  MOZ_CAN_RUN_SCRIPT void FireChangeEventIfNeeded();
 
   /**
    * Returns the input element's value as a Decimal.
@@ -439,6 +438,11 @@ class HTMLInputElement final : public TextControlElement,
   bool Alpha() const;
   void SetAlpha(bool aValue, ErrorResult& aRv) {
     SetHTMLBoolAttr(nsGkAtoms::alpha, aValue, aRv);
+  }
+
+  bool EyeDropper() const;
+  void SetEyeDropper(bool aValue, ErrorResult& aRv) {
+    SetHTMLBoolAttr(nsGkAtoms::eyedropper, aValue, aRv);
   }
 
   void GetAlt(nsAString& aValue) { GetHTMLAttr(nsGkAtoms::alt, aValue); }
@@ -779,8 +783,9 @@ class HTMLInputElement final : public TextControlElement,
    * The following functions are called from the datetimebox element to control
    * and update the picker.
    */
-  void OpenDateTimePicker(const DateTimeValue& aInitialValue);
-  void CloseDateTimePicker();
+  MOZ_CAN_RUN_SCRIPT void OpenDateTimePicker(
+      const DateTimeValue& aInitialValue);
+  MOZ_CAN_RUN_SCRIPT void CloseDateTimePicker();
 
   /**
    * Sets open state for the input element, depending on whether the picker is
@@ -788,7 +793,8 @@ class HTMLInputElement final : public TextControlElement,
    */
   void SetOpenState(bool aIsOpen);
 
-  void OpenColorPicker();
+  MOZ_CAN_RUN_SCRIPT void OpenColorPicker();
+  MOZ_CAN_RUN_SCRIPT void OpenEyeDropper();
 
   /*
    * Called from datetime input box binding when inner text fields are focused
@@ -828,7 +834,7 @@ class HTMLInputElement final : public TextControlElement,
 
   void StartNumberControlSpinnerSpin();
   enum SpinnerStopState { eAllowDispatchingEvents, eDisallowDispatchingEvents };
-  void StopNumberControlSpinnerSpin(
+  MOZ_CAN_RUN_SCRIPT void StopNumberControlSpinnerSpin(
       SpinnerStopState aState = eAllowDispatchingEvents);
   MOZ_CAN_RUN_SCRIPT
   void StepNumberControlForUserEvent(int32_t aDirection);
@@ -907,7 +913,10 @@ class HTMLInputElement final : public TextControlElement,
 
   // If needed, lazily sets up the shadow tree for this <input> element.
   // Returns the ShadowRoot _only if it was just created_!
-  ShadowRoot* CreateShadowTreeFromLayoutIfNeeded();
+  // NOTE: This must be called with blocking script because this uses
+  // Element::SetupShadowTreeWithDispatchingChromeEventAsync().
+  enum FromFrameConstruction : bool { No, Yes };
+  ShadowRoot* CreateShadowTreeBeforeLayoutIfNeeded(FromFrameConstruction);
 
  protected:
   MOZ_CAN_RUN_SCRIPT_BOUNDARY virtual ~HTMLInputElement();
@@ -1080,6 +1089,34 @@ class HTMLInputElement final : public TextControlElement,
   bool DoesStepApply() const { return DoesMinMaxApply(); }
 
   /**
+   * Returns whether the current type can suffer from a type mismatch, that is,
+   * whether its InputType overrides HasTypeMismatch().
+   */
+  bool DoesTypeMismatchApply() const {
+    return mType == FormControlType::InputEmail ||
+           mType == FormControlType::InputUrl;
+  }
+
+  /**
+   * Returns whether the current type can suffer from bad input, that is,
+   * whether its InputType overrides HasBadInput().
+   */
+  bool DoesBadInputApply() const {
+    switch (mType) {
+      case FormControlType::InputEmail:
+      case FormControlType::InputNumber:
+      case FormControlType::InputDate:
+      case FormControlType::InputTime:
+      case FormControlType::InputMonth:
+      case FormControlType::InputWeek:
+      case FormControlType::InputDatetimeLocal:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /**
    * Returns if stepDown and stepUp methods apply for the current type.
    */
   bool DoStepDownStepUpApply() const { return DoesStepApply(); }
@@ -1093,6 +1130,10 @@ class HTMLInputElement final : public TextControlElement,
    * Returns if autocomplete attribute applies for the current type.
    */
   bool DoesAutocompleteApply() const;
+
+  bool WasValueChangedInteractively() const {
+    return mValueChanged && mLastValueChangeWasInteractive;
+  }
 
   enum class TextControlStateDisposition : bool {
     Destroy,
@@ -1377,7 +1418,7 @@ class HTMLInputElement final : public TextControlElement,
    * this function checks if it is needed, and if so, open the corresponding
    * picker (color picker or file picker).
    */
-  nsresult MaybeInitPickers(EventChainPostVisitor& aVisitor);
+  MOZ_CAN_RUN_SCRIPT nsresult MaybeInitPickers(EventChainPostVisitor& aVisitor);
 
   /**
    * Returns all valid colors in the <datalist> for the input with type=color.
@@ -1385,8 +1426,8 @@ class HTMLInputElement final : public TextControlElement,
   nsTArray<nsString> GetColorsFromList();
 
   enum FilePickerType { FILE_PICKER_FILE, FILE_PICKER_DIRECTORY };
-  nsresult InitFilePicker(FilePickerType aType);
-  nsresult InitColorPicker();
+  MOZ_CAN_RUN_SCRIPT nsresult InitFilePicker(FilePickerType aType);
+  MOZ_CAN_RUN_SCRIPT nsresult InitColorPicker();
 
   GetFilesHelper* GetOrCreateGetFilesHelper(bool aRecursiveFlag,
                                             ErrorResult& aRv);
@@ -1556,6 +1597,9 @@ class HTMLInputElement final : public TextControlElement,
   // <input type=number>.
   // See https://bugzilla.mozilla.org/show_bug.cgi?id=2026562
   bool mIsUserInteracting : 1;
+  // Set by BeforeSetAttr when a name or type change removed this radio from
+  // its group, so that AfterSetAttr re-adds it even if not done creating.
+  bool mRemovedFromRadioGroupForAttrChange : 1 {false};
 
  private:
   Maybe<int32_t> GetNumberInputCols() const;
@@ -1630,6 +1674,12 @@ class HTMLInputElement final : public TextControlElement,
            aType == FormControlType::InputRange ||
            aType == FormControlType::InputNumber;
   }
+
+  /**
+   * This method calls AddScriptRunnerToNotifyUAWidgetSetupOrChange().
+   * Therefore, any callers need to block running script before calling this
+   * method.
+   */
   void SetupShadowTree(bool aNotify);
 
   bool CheckActivationBehaviorPreconditions(EventChainVisitor& aVisitor) const;
@@ -1655,7 +1705,7 @@ class HTMLInputElement final : public TextControlElement,
    * The radio group container containing the group the element is a part of.
    * This allows the element to only access a container it has been added to.
    */
-  RadioGroupContainer* mRadioGroupContainer;
+  RefPtr<RadioGroupContainer> mRadioGroupContainer;
 
   struct nsFilePickerFilter {
     nsFilePickerFilter() : mFilterMask(0) {}
@@ -1696,11 +1746,12 @@ class HTMLInputElement final : public TextControlElement,
                               nsIFilePicker* aFilePicker);
     NS_DECL_ISUPPORTS
 
-    NS_IMETHOD Done(nsIFilePicker::ResultCode aResult) override;
+    MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHOD
+        Done(nsIFilePicker::ResultCode) override;
 
    private:
-    nsCOMPtr<nsIFilePicker> mFilePicker;
-    const RefPtr<HTMLInputElement> mInput;
+    MOZ_KNOWN_LIVE const nsCOMPtr<nsIFilePicker> mFilePicker;
+    MOZ_KNOWN_LIVE const RefPtr<HTMLInputElement> mInput;
   };
 };
 

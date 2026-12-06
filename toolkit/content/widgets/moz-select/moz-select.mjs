@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+/// <reference path="./moz-select.tagmap.d.ts" />
+
 import {
   createRef,
   html,
@@ -21,30 +23,15 @@ import { MozBaseInputElement, MozLitElement } from "../lit-utils.mjs";
  * @property {string} [iconSrc] - The icon source URL for the option.
  * @property {boolean} [disabled] - Whether the option is disabled.
  * @property {boolean} [hidden] - Whether the option is hidden.
+ * @property {boolean} [separator] - Whether the entry is a separator instead of an option.
  */
 
 /**
  * A select dropdown with options provided via custom `moz-option` elements.
  *
  * @tagname moz-select
- * @property {string} label - The text of the label element
- * @property {string} size - The select size.
- *   Options: default, small.
- * @property {string} name - The name of the input control
- * @property {string} value - The value of the selected option
- * @property {boolean} disabled - The disabled state of the input control
- * @property {string} iconSrc - The src for an optional icon
- * @property {string} description - The text for the description element that helps describe the input control
- * @property {string} supportPage - Name of the SUMO support page to link to.
- * @property {string} ariaLabel - The aria-label text when there is no visible label.
- * @property {string} ariaDescription - The aria-description text when there is no visible description.
- * @property {SelectOption[]} options - The array of options, populated by <moz-option> children in the
- *     default slot. Do not set directly, these will be overridden by <moz-option> children.
- * @property {SelectOption} selectedOption - The currently selected option object.
- * @property {number} selectedIndex - The index of the currently selected option.
- * @property {boolean} usePanelList - Whether or not to render a panel. Depends on options using icons.
  */
-export default class MozSelect extends MozBaseInputElement {
+export class MozSelect extends MozBaseInputElement {
   static properties = {
     size: { type: String, reflect: true },
     options: { type: Array, state: true },
@@ -61,13 +48,53 @@ export default class MozSelect extends MozBaseInputElement {
 
   constructor() {
     super();
+
+    /**
+     * The select size.
+     *
+     * @type {"default" | "small"}
+     */
     this.size = "default";
-    this.value = "";
+
+    /**
+     * The array of options, populated from the moz-option children in the
+     * default slot.
+     *
+     * @type {SelectOption[]}
+     */
     this.options = [];
-    this.usePanelList = false;
+
+    /**
+     * The currently selected option object.
+     *
+     * @type {SelectOption | null}
+     */
     this.selectedOption = null;
+
+    /**
+     * The index of the currently selected option.
+     *
+     * @type {number}
+     */
     this.selectedIndex = 0;
+
+    /**
+     * Whether or not to render a panel. Depends on options using icons.
+     *
+     * @type {boolean}
+     */
+    this.usePanelList = false;
+
+    /**
+     * The value of the selected option.
+     *
+     * @type {string}
+     */
+    this.value = "";
+
+    /** @internal */
     this.slotRef = createRef();
+    /** @internal */
     this.optionsMutationObserver = new MutationObserver(
       this.populateOptions.bind(this)
     );
@@ -113,6 +140,7 @@ export default class MozSelect extends MozBaseInputElement {
   /**
    * Gets the icon source for the currently selected option.
    *
+   * @internal
    * @returns {string} The icon source URL or empty string.
    */
   get _selectedOptionIconSrc() {
@@ -133,12 +161,17 @@ export default class MozSelect extends MozBaseInputElement {
 
     for (const node of this.slotRef.value.assignedNodes()) {
       if (node.localName === "moz-option") {
+        // Read the properties, since an option that was just created has not
+        // reflected them to attributes yet (bug 2070217). The label is the
+        // exception: Fluent sets the attribute before Lit syncs it to the
+        // property, and the options MutationObserver runs in between
+        // (bug 2075787).
         options.push({
-          value: node.getAttribute("value"),
-          label: node.getAttribute("label"),
-          iconSrc: node.getAttribute("iconsrc"),
-          disabled: node.getAttribute("disabled") !== null,
-          hidden: node.getAttribute("hidden") !== null,
+          value: node.value,
+          label: node.getAttribute("label") || node.label,
+          iconSrc: node.iconSrc,
+          disabled: node.disabled,
+          hidden: node.hidden,
         });
       } else if (node.localName === "hr") {
         options.push({
@@ -329,6 +362,7 @@ export default class MozSelect extends MozBaseInputElement {
       name=${this.name}
       .value=${this.value}
       accesskey=${this.accessKey}
+      title=${ifDefined(this.title)}
       @input=${this.handleStateChange}
       @change=${this.redispatchEvent}
       ?disabled=${this.disabled || this.parentDisabled}
@@ -378,6 +412,7 @@ export default class MozSelect extends MozBaseInputElement {
       aria-haspopup="menu"
       aria-expanded=${this.panelList?.open ? "true" : "false"}
       accesskey=${ifDefined(this.accessKey)}
+      title=${ifDefined(this.title)}
       @mousedown=${this.handlePanelMousedown}
       @click=${this.handlePanelClick}
       @keydown=${this.handlePanelKeydown}
@@ -397,6 +432,7 @@ export default class MozSelect extends MozBaseInputElement {
     return html`<panel-list
       .value=${this.value}
       min-width-from-anchor
+      click-on-mouseup
       @click=${this.handlePanelChange}
       @hidden=${this.handlePanelHidden}
     >
@@ -459,11 +495,6 @@ customElements.define("moz-select", MozSelect);
  * A custom option element for use in moz-select.
  *
  * @tagname moz-option
- * @property {string} value - The value of the option
- * @property {string} label - The label of the option
- * @property {string} iconSrc - The path to the icon of the the option
- * @property {boolean} disabled - Whether the option is disabled
- * @property {boolean} hidden - Whether the option is hidden
  */
 export class MozOption extends MozLitElement {
   static properties = {
@@ -478,10 +509,40 @@ export class MozOption extends MozLitElement {
 
   constructor() {
     super();
+
+    /**
+     * The value of the option.
+     *
+     * @type {string}
+     */
     this.value = "";
+
+    /**
+     * The label of the option.
+     *
+     * @type {string}
+     */
     this.label = "";
+
+    /**
+     * The path to the icon of the option.
+     *
+     * @type {string}
+     */
     this.iconSrc = "";
+
+    /**
+     * Whether the option is disabled.
+     *
+     * @type {boolean}
+     */
     this.disabled = false;
+
+    /**
+     * Whether the option is hidden.
+     *
+     * @type {boolean}
+     */
     this.hidden = false;
   }
 

@@ -10,6 +10,7 @@
 #include "pc/sdp_munging_detector.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -26,10 +27,13 @@
 #include "api/candidate.h"
 #include "api/create_peerconnection_factory.h"
 #include "api/crypto/crypto_options.h"
+#include "api/dtls_transport_interface.h"
 #include "api/environment/force_test_environment.h"
 #include "api/field_trials.h"
+#include "api/ice_transport_interface.h"
 #include "api/jsep.h"
 #include "api/media_types.h"
+#include "api/payload_type.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtc_error.h"
 #include "api/rtp_header_extension_id.h"
@@ -52,7 +56,9 @@
 #include "media/base/codec.h"
 #include "media/base/media_constants.h"
 #include "media/base/stream_params.h"
+#include "p2p/base/connection.h"
 #include "p2p/base/p2p_constants.h"
+#include "p2p/base/p2p_transport_channel.h"
 #include "p2p/base/transport_description.h"
 #include "pc/peer_connection.h"
 #include "pc/peer_connection_wrapper.h"
@@ -63,6 +69,8 @@
 #include "pc/test/integration_test_helpers.h"
 #include "pc/test/mock_peer_connection_observers.h"
 #include "rtc_base/event.h"
+#include "rtc_base/socket_address.h"
+#include "rtc_base/ssl_stream_adapter.h"
 #include "rtc_base/strings/string_format.h"
 #include "rtc_base/thread.h"
 #include "system_wrappers/include/metrics.h"
@@ -80,11 +88,14 @@
 
 namespace webrtc {
 
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Eq;
-using ::testing::IsNull;
+using ::testing::Gt;
+using ::testing::IsEmpty;
 using ::testing::IsTrue;
 using ::testing::Not;
+using ::testing::NotNull;
 using ::testing::Pair;
 using ::testing::SizeIs;
 
@@ -118,7 +129,6 @@ class SdpMungingTest : public ::testing::Test {
       // signaling thread, so that thread handling can be tested.
       : signaling_thread_(CreateAndStartThread()),
         pc_factory_(CreatePeerConnectionFactory(
-            nullptr,
             nullptr,
             signaling_thread_.get(),
             FakeAudioCaptureModule::Create(),
@@ -162,6 +172,99 @@ class SdpMungingTest : public ::testing::Test {
         pc_factory_, result.MoveValue(), std::move(observer));
   }
 
+  void ExpectIceCandidateAddresses(
+      PeerConnectionWrapper* pc,
+      const std::vector<std::pair<const char*, bool>>& address_tests) {
+    static constexpr const char kCandidateTemplate[] =
+        "candidate:a0+B/1 1 udp 2130706432 %s typ host";
+    for (const auto& address_test : address_tests) {
+      SCOPED_TRACE(address_test.first);
+      std::optional<RTCError> result;
+      const std::string candidate = StringFormat(
+          kCandidateTemplate,
+          absl::StrReplaceAll(address_test.first, {{":", " "}}).c_str());
+
+      Event event;
+      pc->pc()->AddIceCandidate(
+          std::unique_ptr<IceCandidate>(
+              CreateIceCandidate("", 0, candidate, nullptr)),
+          [&](RTCError error) {
+            result = error;
+            event.Set();
+          });
+
+      ASSERT_TRUE(event.Wait(kDefaultTimeout));
+      ASSERT_TRUE(result.has_value());
+
+      if (address_test.second) {
+        EXPECT_TRUE(result.value().ok());
+      } else {
+        EXPECT_FALSE(result.value().ok());
+        EXPECT_EQ(result.value().type(), RTCErrorType::UNSUPPORTED_OPERATION);
+      }
+    }
+  }
+
+  void TestIceUfragRestrictedAddresses(
+      absl::string_view field_trials,
+      bool munge_ufrag,
+      const std::vector<std::pair<const char*, bool>>& address_tests) {
+    RTCConfiguration config;
+    config.certificates.push_back(
+        FakeRTCCertificateGenerator::GenerateCertificate());
+    std::unique_ptr<PeerConnectionWrapper> caller =
+        CreatePeerConnection(config, field_trials);
+    std::unique_ptr<PeerConnectionWrapper> callee = CreatePeerConnection();
+    caller->AddAudioTrack("audio_track", {});
+    std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+    if (munge_ufrag) {
+      auto& transport_infos = offer->description()->transport_infos();
+      ASSERT_EQ(transport_infos.size(), 1u);
+      transport_infos[0].description.ice_ufrag = "amungediceufrag";
+    }
+
+    ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+    ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+
+    std::unique_ptr<SessionDescriptionInterface> answer =
+        callee->CreateAnswer();
+    ASSERT_TRUE(callee->SetLocalDescription(answer->Clone()));
+    ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+
+    ExpectIceCandidateAddresses(caller.get(), address_tests);
+  }
+
+  struct IceTransportRemoteAddresses {
+    std::vector<std::string> remote_candidates;
+    std::vector<std::string> connection_remote_addresses;
+  };
+
+  IceTransportRemoteAddresses GetIceTransportRemoteAddresses(
+      PeerConnectionWrapper* pc,
+      const std::string& mid) {
+    scoped_refptr<DtlsTransportInterface> dtls_transport =
+        pc->pc()->LookupDtlsTransportByMid(mid);
+    EXPECT_THAT(dtls_transport, NotNull());
+    if (!dtls_transport) {
+      return {};
+    }
+    return pc->GetInternalPeerConnection()->network_thread()->BlockingCall(
+        [&dtls_transport]() {
+          auto* channel = static_cast<P2PTransportChannel*>(
+              dtls_transport->ice_transport()->internal());
+          IceTransportRemoteAddresses result;
+          for (const RemoteCandidate& candidate :
+               channel->remote_candidates()) {
+            result.remote_candidates.push_back(candidate.address().ToString());
+          }
+          for (const Connection* connection : channel->connections()) {
+            result.connection_remote_addresses.push_back(
+                connection->remote_candidate().address().ToString());
+          }
+          return result;
+        });
+  }
+
  protected:
   std::unique_ptr<Thread> signaling_thread_;
   scoped_refptr<PeerConnectionFactoryInterface> pc_factory_;
@@ -171,8 +274,8 @@ class SdpMungingTest : public ::testing::Test {
 };
 
 TEST_F(SdpMungingTest, DISABLED_ReportUMAMetricsWithNoMunging) {
-  auto caller = CreatePeerConnection();
-  auto callee = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> caller = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> callee = CreatePeerConnection();
 
   caller->AddTransceiver(MediaType::AUDIO);
   caller->AddTransceiver(MediaType::VIDEO);
@@ -298,7 +401,8 @@ TEST_F(SdpMungingTest, DenyWithAllowListForTesting) {
 }
 
 TEST_F(SdpMungingTest, AllowListAcceptsUnmunged) {
-  auto pc = CreatePeerConnection("WebRTC-NoSdpMangle/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-NoSdpMangle/Enabled/");
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -307,7 +411,8 @@ TEST_F(SdpMungingTest, AllowListAcceptsUnmunged) {
 }
 
 TEST_F(SdpMungingTest, DenyListAcceptsUnmunged) {
-  auto pc = CreatePeerConnection("WebRTC-NoSdpMangleAllowForTesting/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-NoSdpMangleAllowForTesting/Enabled/");
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -318,14 +423,15 @@ TEST_F(SdpMungingTest, DenyListAcceptsUnmunged) {
 TEST_F(SdpMungingTest, DenyListThrows) {
   // This test needs to use a feature that is not throwing by default.
   // kAudioCodecsFmtpOpusStereo=68 is going to stay with us for quite a while.
-  auto pc = CreatePeerConnection("WebRTC-NoSdpMangleAllowForTesting/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-NoSdpMangleAllowForTesting/Enabled/");
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   for (auto& codec : codecs) {
     if (codec.name == kOpusCodecName) {
@@ -343,7 +449,7 @@ TEST_F(SdpMungingTest, DenyListThrows) {
 TEST_F(SdpMungingTest, DenyListExceptionDoesNotThrow) {
   // This test needs to use a feature that is not throwing by default.
   // kAudioCodecsFmtpOpusStereo=68 is going to stay with us for quite a while.
-  auto pc =
+  std::unique_ptr<PeerConnectionWrapper> pc =
       CreatePeerConnection("WebRTC-NoSdpMangleAllowForTesting/Enabled,68/");
   pc->AddAudioTrack("audio_track", {});
 
@@ -351,7 +457,7 @@ TEST_F(SdpMungingTest, DenyListExceptionDoesNotThrow) {
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   for (auto& codec : codecs) {
     if (codec.name == kOpusCodecName) {
@@ -370,7 +476,8 @@ TEST_F(SdpMungingTest, InitialSetLocalDescriptionWithoutCreateOffer) {
   RTCConfiguration config;
   config.certificates.push_back(
       FakeRTCCertificateGenerator::GenerateCertificate());
-  auto pc = CreatePeerConnection(config, /*field_trials=*/"");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection(config, /*field_trials=*/"");
   std::string sdp =
       "v=0\r\n"
       "o=- 0 3 IN IP4 127.0.0.1\r\n"
@@ -394,7 +501,8 @@ TEST_F(SdpMungingTest, InitialSetLocalDescriptionWithoutCreateAnswer) {
   RTCConfiguration config;
   config.certificates.push_back(
       FakeRTCCertificateGenerator::GenerateCertificate());
-  auto pc = CreatePeerConnection(config, /*field_trials=*/"");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection(config, /*field_trials=*/"");
   std::string sdp =
       "v=0\r\n"
       "o=- 0 3 IN IP4 127.0.0.1\r\n"
@@ -427,7 +535,8 @@ TEST_F(SdpMungingTest, InitialSetLocalDescriptionWithoutCreateAnswer) {
 }
 
 TEST_F(SdpMungingTest, IceUfrag) {
-  auto pc = CreatePeerConnection("WebRTC-NoSdpMangleUfrag/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-NoSdpMangleUfrag/Enabled/");
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -450,7 +559,8 @@ TEST_F(SdpMungingTest, IceUfrag) {
 }
 
 TEST_F(SdpMungingTest, IceUfragCheckDisabledByFieldTrial) {
-  auto pc = CreatePeerConnection("WebRTC-NoSdpMangleUfrag/Disabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-NoSdpMangleUfrag/Disabled/");
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -473,7 +583,7 @@ TEST_F(SdpMungingTest, IceUfragCheckDisabledByFieldTrial) {
 }
 
 TEST_F(SdpMungingTest, IceUfragWithCheckDisabledForTesting) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->GetInternalPeerConnection()->DisableSdpMungingChecksForTesting();
   pc->AddAudioTrack("audio_track", {});
 
@@ -490,7 +600,7 @@ TEST_F(SdpMungingTest, IceUfragWithCheckDisabledForTesting) {
 }
 
 TEST_F(SdpMungingTest, Rejected) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
   pc->AddVideoTrack("video_track", {});
 
@@ -506,7 +616,8 @@ TEST_F(SdpMungingTest, Rejected) {
 }
 
 TEST_F(SdpMungingTest, IcePwdCheckDisabledByFieldTrial) {
-  auto pc = CreatePeerConnection("WebRTC-NoSdpMangleUfrag/Disabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-NoSdpMangleUfrag/Disabled/");
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -527,7 +638,8 @@ TEST_F(SdpMungingTest, IcePwdCheckDisabledByFieldTrial) {
 }
 
 TEST_F(SdpMungingTest, IcePwd) {
-  auto pc = CreatePeerConnection("WebRTC-NoSdpMangleUfrag/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-NoSdpMangleUfrag/Enabled/");
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -548,74 +660,451 @@ TEST_F(SdpMungingTest, IcePwd) {
 }
 
 TEST_F(SdpMungingTest, IceUfragRestrictedAddresses) {
+  TestIceUfragRestrictedAddresses(
+      "WebRTC-NoSdpMangleUfragRestrictedAddresses/"
+      "127.0.0.1:12345|127.0.0.*:23456|*:34567/",
+      /*munge_ufrag=*/true,
+      {
+          {"127.0.0.1:12345", false},
+          {"127.0.0.2:23456", false},
+          {"8.8.8.8:34567", false},
+          {"127.0.0.2:12345", true},
+          {"127.0.1.1:23456", true},
+          {"8.8.8.8:3456", true},
+          {"127.0.0.1:12580", true},
+      });
+}
+
+TEST_F(SdpMungingTest, IceUfragDefaultRestrictedAddresses) {
+  TestIceUfragRestrictedAddresses(
+      /*field_trials=*/"",
+      /*munge_ufrag=*/true,
+      {
+          {"127.0.0.1:12580", false},
+          {"127.0.0.1:12581", false},
+          {"127.0.0.1:12582", false},
+          {"127.0.0.1:12583", false},
+          {"127.0.0.1:12584", false},
+          {"127.0.0.1:12585", false},
+          {"127.0.0.1:12579", true},
+          {"127.0.0.1:12586", true},
+          {"127.0.0.2:12580", true},
+      });
+}
+
+TEST_F(SdpMungingTest, UnmungedIceUfragAllowsDefaultRestrictedAddresses) {
+  TestIceUfragRestrictedAddresses(/*field_trials=*/"",
+                                  /*munge_ufrag=*/false,
+                                  {{"127.0.0.1:12580", true}});
+}
+
+TEST_F(SdpMungingTest,
+       IceUfragMungedOnSecondSetLocalDescriptionRestrictsAddresses) {
   RTCConfiguration config;
   config.certificates.push_back(
       FakeRTCCertificateGenerator::GenerateCertificate());
-  auto caller =
-      CreatePeerConnection(config,
-                           "WebRTC-NoSdpMangleUfragRestrictedAddresses/"
-                           "127.0.0.1:12345|127.0.0.*:23456|*:34567/");
-  auto callee = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> caller =
+      CreatePeerConnection(config, /*field_trials=*/"");
+  std::unique_ptr<PeerConnectionWrapper> callee = CreatePeerConnection();
   caller->AddAudioTrack("audio_track", {});
+
+  // Apply the unmodified offer first, which clears last_created_offer_.
   std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+
+  // Apply a second offer with a munged ice-ufrag without calling CreateOffer.
   auto& transport_infos = offer->description()->transport_infos();
   ASSERT_EQ(transport_infos.size(), 1u);
   transport_infos[0].description.ice_ufrag = "amungediceufrag";
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
 
-  EXPECT_TRUE(caller->SetLocalDescription(offer->Clone()));
-  EXPECT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  ASSERT_TRUE(callee->SetLocalDescription(answer->Clone()));
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+
+  ExpectIceCandidateAddresses(
+      caller.get(), {{"127.0.0.1:12580", false}, {"127.0.0.2:12580", true}});
+}
+
+TEST_F(SdpMungingTest,
+       IcePwdMungedOnSecondSetLocalDescriptionRestrictsAddresses) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> caller =
+      CreatePeerConnection(config, /*field_trials=*/"");
+  std::unique_ptr<PeerConnectionWrapper> callee = CreatePeerConnection();
+  caller->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+
+  auto& transport_infos = offer->description()->transport_infos();
+  ASSERT_EQ(transport_infos.size(), 1u);
+  transport_infos[0].description.ice_pwd =
+      "amungedicepwdthisshouldberestricted";
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  ASSERT_TRUE(callee->SetLocalDescription(answer->Clone()));
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+
+  ExpectIceCandidateAddresses(caller.get(), {{"127.0.0.1:12580", false}});
+}
+
+TEST_F(SdpMungingTest,
+       IceUfragUnmungedOnSecondSetLocalDescriptionAllowsRestrictedAddresses) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> caller =
+      CreatePeerConnection(config, /*field_trials=*/"");
+  std::unique_ptr<PeerConnectionWrapper> callee = CreatePeerConnection();
+  caller->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+  // Re-apply the same unmodified offer.
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  ASSERT_TRUE(callee->SetLocalDescription(answer->Clone()));
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+
+  ExpectIceCandidateAddresses(caller.get(), {{"127.0.0.1:12580", true}});
+}
+
+TEST_F(SdpMungingTest,
+       SetLocalDescriptionWithoutCreateAnswerRestrictsAddresses) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> callee =
+      CreatePeerConnection(config, /*field_trials=*/"");
+
+  std::string sdp =
+      "v=0\r\n"
+      "o=- 0 3 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "a=fingerprint:sha-1 "
+      "D9:AB:00:AA:12:7B:62:54:CF:AD:3B:55:F7:60:BC:F3:40:A7:0B:5B\r\n"
+      "a=setup:actpass\r\n"
+      "a=ice-ufrag:ETEn\r\n"
+      "a=ice-pwd:OtSK0WpNtpUjkY4+86js7Z/l\r\n"
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=rtcp-mux\r\n"
+      "a=sendrecv\r\n"
+      "a=mid:0\r\n"
+      "a=rtpmap:111 opus/48000/2\r\n";
+  std::unique_ptr<SessionDescriptionInterface> offer =
+      CreateSessionDescription(SdpType::kOffer, sdp);
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+
+  // Apply a crafted answer directly without calling CreateAnswer().
+  std::unique_ptr<SessionDescriptionInterface> answer =
+      CreateSessionDescription(SdpType::kAnswer, sdp);
+  answer->description()->transport_infos()[0].description.connection_role =
+      CONNECTIONROLE_ACTIVE;
+  ASSERT_TRUE(callee->SetLocalDescription(std::move(answer)));
+
+  ExpectIceCandidateAddresses(callee.get(), {{"127.0.0.1:12580", false}});
+}
+
+TEST_F(SdpMungingTest, IceUfragMungedAfterRollbackRestrictsAddresses) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> caller =
+      CreatePeerConnection(config, /*field_trials=*/"");
+  std::unique_ptr<PeerConnectionWrapper> callee = CreatePeerConnection();
+  caller->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+  ASSERT_TRUE(caller->SetLocalDescription(
+      CreateSessionDescription(SdpType::kRollback, "")));
+
+  auto& transport_infos = offer->description()->transport_infos();
+  ASSERT_EQ(transport_infos.size(), 1u);
+  transport_infos[0].description.ice_ufrag = "amungediceufrag";
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  ASSERT_TRUE(callee->SetLocalDescription(answer->Clone()));
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+
+  ExpectIceCandidateAddresses(caller.get(), {{"127.0.0.1:12580", false}});
+}
+
+TEST_F(SdpMungingTest,
+       IceUfragMungedBetweenPrAnswerAndAnswerRestrictsAddresses) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> caller = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> callee =
+      CreatePeerConnection(config, /*field_trials=*/"");
+  caller->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
 
   std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
-  EXPECT_TRUE(callee->SetLocalDescription(answer->Clone()));
-  EXPECT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+  std::string answer_sdp;
+  ASSERT_TRUE(answer->ToString(&answer_sdp));
+  std::unique_ptr<SessionDescriptionInterface> pranswer =
+      CreateSessionDescription(SdpType::kPrAnswer, answer_sdp);
+  ASSERT_TRUE(callee->SetLocalDescription(std::move(pranswer)));
 
-  static constexpr const char tmpl[] =
-      "candidate:a0+B/1 1 udp 2130706432 %s typ host";
+  auto& transport_infos = answer->description()->transport_infos();
+  ASSERT_EQ(transport_infos.size(), 1u);
+  transport_infos[0].description.ice_ufrag = "amungediceufrag";
+  ASSERT_TRUE(callee->SetLocalDescription(std::move(answer)));
 
-  // Addresses to test. First field is the address in string format,
-  // second field is the expected outcome (success or failure).
-  const std::vector<std::pair<const char*, bool>> address_tests = {
-      {"127.0.0.1:12345", false}, {"127.0.0.2:23456", false},
-      {"8.8.8.8:34567", false},   {"127.0.0.2:12345", true},
-      {"127.0.1.1:23456", true},  {"8.8.8.8:3456", true},
-  };
+  ExpectIceCandidateAddresses(callee.get(), {{"127.0.0.1:12580", false}});
+}
 
-  for (const auto& address_test : address_tests) {
-    std::optional<RTCError> result;
-    const std::string candidate = StringFormat(
-        tmpl, absl::StrReplaceAll(address_test.first, {{":", " "}}).c_str());
+TEST_F(SdpMungingTest,
+       IceUfragUnmungedBetweenPrAnswerAndAnswerAllowsRestrictedAddresses) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> caller = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> callee =
+      CreatePeerConnection(config, /*field_trials=*/"");
+  caller->AddAudioTrack("audio_track", {});
 
-    Event event;
-    caller->pc()->AddIceCandidate(
-        std::unique_ptr<IceCandidate>(
-            CreateIceCandidate("", 0, candidate, nullptr)),
-        [&](RTCError error) {
-          result = error;
-          event.Set();
-        });
+  std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
 
-    ASSERT_TRUE(event.Wait(kDefaultTimeout));
-    EXPECT_TRUE(result.has_value());
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  std::string answer_sdp;
+  ASSERT_TRUE(answer->ToString(&answer_sdp));
+  std::unique_ptr<SessionDescriptionInterface> pranswer =
+      CreateSessionDescription(SdpType::kPrAnswer, answer_sdp);
+  ASSERT_TRUE(callee->SetLocalDescription(std::move(pranswer)));
+  ASSERT_TRUE(callee->SetLocalDescription(std::move(answer)));
 
-    if (address_test.second == true) {
-      EXPECT_TRUE(result.value().ok());
-    } else {
-      EXPECT_FALSE(result.value().ok());
-      EXPECT_EQ(result.value().type(), RTCErrorType::UNSUPPORTED_OPERATION);
-    }
-  }
+  ExpectIceCandidateAddresses(callee.get(), {{"127.0.0.1:12580", true}});
+}
+
+TEST_F(SdpMungingTest, PreAddedRestrictedCandidateRemovedOnMungedAnswer) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> caller = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> callee =
+      CreatePeerConnection(config, /*field_trials=*/"");
+  caller->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+
+  // Add remote candidates in have-remote-offer before SetLocalDescription.
+  ExpectIceCandidateAddresses(
+      callee.get(), {{"127.0.0.1:12580", true}, {"127.0.0.2:12580", true}});
+  IceTransportRemoteAddresses before_munging =
+      GetIceTransportRemoteAddresses(callee.get(), "0");
+  ASSERT_THAT(before_munging.remote_candidates, Contains("127.0.0.1:12580"));
+  ASSERT_THAT(before_munging.remote_candidates, Contains("127.0.0.2:12580"));
+
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  auto& transport_infos = answer->description()->transport_infos();
+  ASSERT_EQ(transport_infos.size(), 1u);
+  transport_infos[0].description.ice_ufrag = "amungediceufrag";
+  ASSERT_TRUE(callee->SetLocalDescription(std::move(answer)));
+
+  IceTransportRemoteAddresses after_munging =
+      GetIceTransportRemoteAddresses(callee.get(), "0");
+  EXPECT_THAT(after_munging.remote_candidates,
+              Not(Contains("127.0.0.1:12580")));
+  EXPECT_THAT(after_munging.remote_candidates, Contains("127.0.0.2:12580"));
+  EXPECT_THAT(after_munging.connection_remote_addresses,
+              Not(Contains("127.0.0.1:12580")));
+}
+
+TEST_F(SdpMungingTest,
+       PreAddedRestrictedCandidateRemovedOnMungedSecondSetLocalDescription) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> caller =
+      CreatePeerConnection(config, /*field_trials=*/"");
+  std::unique_ptr<PeerConnectionWrapper> callee = CreatePeerConnection();
+  caller->AddAudioTrack("audio_track", {});
+
+  // Complete an unmunged initial offer/answer exchange.
+  std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  ASSERT_TRUE(callee->SetLocalDescription(answer->Clone()));
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+
+  // Add remote candidates while ICE credentials are still unmunged.
+  ExpectIceCandidateAddresses(
+      caller.get(), {{"127.0.0.1:12580", true}, {"127.0.0.2:12580", true}});
+  IceTransportRemoteAddresses before_munging =
+      GetIceTransportRemoteAddresses(caller.get(), "0");
+  ASSERT_THAT(before_munging.remote_candidates, Contains("127.0.0.1:12580"));
+  ASSERT_THAT(before_munging.remote_candidates, Contains("127.0.0.2:12580"));
+
+  // Apply a subsequent local description with a munged ice-ufrag.
+  std::unique_ptr<SessionDescriptionInterface> reoffer = caller->CreateOffer();
+  auto& transport_infos = reoffer->description()->transport_infos();
+  ASSERT_EQ(transport_infos.size(), 1u);
+  transport_infos[0].description.ice_ufrag = "amungediceufrag";
+  ASSERT_TRUE(caller->SetLocalDescription(std::move(reoffer)));
+
+  IceTransportRemoteAddresses after_munging =
+      GetIceTransportRemoteAddresses(caller.get(), "0");
+  EXPECT_THAT(after_munging.remote_candidates,
+              Not(Contains("127.0.0.1:12580")));
+  EXPECT_THAT(after_munging.remote_candidates, Contains("127.0.0.2:12580"));
+  EXPECT_THAT(after_munging.connection_remote_addresses,
+              Not(Contains("127.0.0.1:12580")));
+}
+
+TEST_F(SdpMungingTest, PreAddedInlineRestrictedCandidateRemovedOnMungedAnswer) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> caller = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> callee =
+      CreatePeerConnection(config, /*field_trials=*/"");
+  caller->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+
+  // Embed restricted and allowed remote candidates inline in the offer SDP.
+  std::unique_ptr<IceCandidate> restricted_candidate(CreateIceCandidate(
+      "0", 0, "candidate:a0+B/1 1 udp 2130706432 127.0.0.1 12580 typ host",
+      nullptr));
+  std::unique_ptr<IceCandidate> allowed_candidate(CreateIceCandidate(
+      "0", 0, "candidate:a0+B/2 1 udp 2130706432 127.0.0.2 12580 typ host",
+      nullptr));
+  ASSERT_TRUE(offer->AddCandidate(restricted_candidate.get()));
+  ASSERT_TRUE(offer->AddCandidate(allowed_candidate.get()));
+
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+
+  // Apply an unmunged pranswer so inline remote candidates are pushed to the
+  // ICE transport.
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  std::string answer_sdp;
+  ASSERT_TRUE(answer->ToString(&answer_sdp));
+  std::unique_ptr<SessionDescriptionInterface> pranswer =
+      CreateSessionDescription(SdpType::kPrAnswer, answer_sdp);
+  ASSERT_TRUE(callee->SetLocalDescription(std::move(pranswer)));
+
+  IceTransportRemoteAddresses before_munging =
+      GetIceTransportRemoteAddresses(callee.get(), "0");
+  ASSERT_THAT(before_munging.remote_candidates, Contains("127.0.0.1:12580"));
+  ASSERT_THAT(before_munging.remote_candidates, Contains("127.0.0.2:12580"));
+
+  // Apply the final answer with a munged ice-ufrag.
+  auto& transport_infos = answer->description()->transport_infos();
+  ASSERT_EQ(transport_infos.size(), 1u);
+  transport_infos[0].description.ice_ufrag = "amungediceufrag";
+  ASSERT_TRUE(callee->SetLocalDescription(std::move(answer)));
+
+  IceTransportRemoteAddresses after_munging =
+      GetIceTransportRemoteAddresses(callee.get(), "0");
+  EXPECT_THAT(after_munging.remote_candidates,
+              Not(Contains("127.0.0.1:12580")));
+  EXPECT_THAT(after_munging.remote_candidates, Contains("127.0.0.2:12580"));
+  EXPECT_THAT(after_munging.connection_remote_addresses,
+              Not(Contains("127.0.0.1:12580")));
+}
+
+TEST_F(SdpMungingTest,
+       RejectedMungedReofferPreservesPreAddedRestrictedCandidate) {
+  RTCConfiguration config;
+  config.certificates.push_back(
+      FakeRTCCertificateGenerator::GenerateCertificate());
+  std::unique_ptr<PeerConnectionWrapper> caller =
+      CreatePeerConnection(config, "WebRTC-NoSdpMangleUfrag/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> callee = CreatePeerConnection();
+  caller->AddAudioTrack("audio_track", {});
+
+  // Complete an unmunged initial offer/answer exchange.
+  std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
+  ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
+  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
+  std::unique_ptr<SessionDescriptionInterface> answer = callee->CreateAnswer();
+  ASSERT_TRUE(callee->SetLocalDescription(answer->Clone()));
+  ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
+
+  // Add a restricted remote candidate on the established unmunged session.
+  ExpectIceCandidateAddresses(caller.get(), {{"127.0.0.1:12580", true}});
+  IceTransportRemoteAddresses before_rejected_reoffer =
+      GetIceTransportRemoteAddresses(caller.get(), "0");
+  ASSERT_THAT(before_rejected_reoffer.remote_candidates,
+              Contains("127.0.0.1:12580"));
+
+  // A munged re-offer is rejected under WebRTC-NoSdpMangleUfrag and must not
+  // tear down existing candidates/connections on the unmunged session.
+  std::unique_ptr<SessionDescriptionInterface> reoffer = caller->CreateOffer();
+  auto& transport_infos = reoffer->description()->transport_infos();
+  ASSERT_EQ(transport_infos.size(), 1u);
+  transport_infos[0].description.ice_ufrag = "amungediceufrag";
+  EXPECT_FALSE(caller->SetLocalDescription(std::move(reoffer)));
+
+  IceTransportRemoteAddresses after_rejected_reoffer =
+      GetIceTransportRemoteAddresses(caller.get(), "0");
+  EXPECT_THAT(after_rejected_reoffer.remote_candidates,
+              Contains("127.0.0.1:12580"));
+}
+
+TEST_F(SdpMungingTest, HasUfragSdpMungingNullOrMismatchedTransportInfos) {
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
+  pc->AddAudioTrack("audio_track", {});
+  std::unique_ptr<SessionDescriptionInterface> one_mline_offer =
+      pc->CreateOffer();
+  ASSERT_THAT(one_mline_offer, NotNull());
+
+  // Missing reference description fails safe.
+  EXPECT_TRUE(HasUfragSdpMunging(one_mline_offer.get(), nullptr));
+  // Identical description has no ufrag munging.
+  EXPECT_FALSE(
+      HasUfragSdpMunging(one_mline_offer.get(), one_mline_offer.get()));
+
+  // Adding a second transport info must be treated as munging even if the first
+  // matches.
+  pc->AddVideoTrack("video_track", {});
+  std::unique_ptr<SessionDescriptionInterface> two_mline_offer =
+      pc->CreateOffer();
+  ASSERT_THAT(two_mline_offer, NotNull());
+  ASSERT_EQ(two_mline_offer->description()->transport_infos().size(), 2u);
+  two_mline_offer->description()->transport_infos()[0].description.ice_ufrag =
+      one_mline_offer->description()
+          ->transport_infos()[0]
+          .description.ice_ufrag;
+  two_mline_offer->description()->transport_infos()[0].description.ice_pwd =
+      one_mline_offer->description()->transport_infos()[0].description.ice_pwd;
+  EXPECT_TRUE(HasUfragSdpMunging(two_mline_offer.get(), one_mline_offer.get()));
 }
 
 TEST_F(SdpMungingTest, IceUfragSdpRejectedAndRestrictedAddresses) {
   RTCConfiguration config;
   config.certificates.push_back(
       FakeRTCCertificateGenerator::GenerateCertificate());
-  auto caller =
+  std::unique_ptr<PeerConnectionWrapper> caller =
       CreatePeerConnection(config,
                            "WebRTC-NoSdpMangleUfragRestrictedAddresses/"
                            "127.0.0.1:12345|127.0.0.*:23456|*:34567/"
                            "WebRTC-NoSdpMangleUfrag/Enabled/");
-  auto callee = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> callee = CreatePeerConnection();
   caller->AddAudioTrack("audio_track", {});
   std::unique_ptr<SessionDescriptionInterface> offer = caller->CreateOffer();
   auto& transport_infos = offer->description()->transport_infos();
@@ -635,7 +1124,7 @@ TEST_F(SdpMungingTest, IceUfragSdpRejectedAndRestrictedAddresses) {
 }
 
 TEST_F(SdpMungingTest, IceMode) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -650,14 +1139,13 @@ TEST_F(SdpMungingTest, IceMode) {
 }
 
 TEST_F(SdpMungingTest, IceOptions) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& transport_infos = offer->description()->transport_infos();
   ASSERT_EQ(transport_infos.size(), 1u);
-  transport_infos[0].description.transport_options.push_back(
-      "something-unsupported");
+  transport_infos[0].description.AddOption("somethingunsupported");
   RTCError error;
   EXPECT_TRUE(pc->SetLocalDescription(std::move(offer), &error));
   EXPECT_THAT(
@@ -666,7 +1154,7 @@ TEST_F(SdpMungingTest, IceOptions) {
 }
 
 TEST_F(SdpMungingTest, IceOptionsRenomination) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -674,8 +1162,7 @@ TEST_F(SdpMungingTest, IceOptionsRenomination) {
   ASSERT_EQ(transport_infos.size(), 1u);
   ASSERT_THAT(transport_infos[0].description.transport_options,
               ElementsAre("trickle"));
-  transport_infos[0].description.transport_options.push_back(
-      ICE_OPTION_RENOMINATION);
+  transport_infos[0].description.AddOption(ICE_OPTION_RENOMINATION);
   RTCError error;
   EXPECT_TRUE(pc->SetLocalDescription(std::move(offer), &error));
   EXPECT_THAT(
@@ -684,7 +1171,7 @@ TEST_F(SdpMungingTest, IceOptionsRenomination) {
 }
 
 TEST_F(SdpMungingTest, IceOptionsRemovedEmpty) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   auto offer = pc->CreateOffer();
@@ -702,7 +1189,7 @@ TEST_F(SdpMungingTest, IceOptionsRemovedEmpty) {
 }
 
 TEST_F(SdpMungingTest, IceOptionsTrickle) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   auto offer = pc->CreateOffer();
@@ -719,8 +1206,58 @@ TEST_F(SdpMungingTest, IceOptionsTrickle) {
       ElementsAre(Pair(SdpMungingType::kIceOptionsTrickle, 1)));
 }
 
+TEST_F(SdpMungingTest, IceOptionsAddSpedDisallowed) {
+  auto pc = CreatePeerConnection("WebRTC-IceHandshakeDtls/Disabled/");
+  pc->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
+  auto& transport_infos = offer->description()->transport_infos();
+  ASSERT_EQ(transport_infos.size(), 1u);
+  ASSERT_THAT(transport_infos[0].description.transport_options,
+              ElementsAre("trickle"));
+  transport_infos[0].description.AddOption("sped");
+  RTCError error;
+  EXPECT_FALSE(pc->SetLocalDescription(std::move(offer), &error));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.Offer.Initial"),
+      ElementsAre(Pair(SdpMungingType::kIceOptionsSped, 1)));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.SdpOutcome.Rejected"),
+      ElementsAre(Pair(SdpMungingType::kIceOptionsSped, 1)));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.Outcome"),
+      ElementsAre(Pair(static_cast<int>(SdpMungingOutcome::kRejected), 1)));
+}
+
+TEST_F(SdpMungingTest, IceOptionsRemoveSpedDisallowed) {
+  if (!SSLStreamAdapter::IsBoringSsl()) {
+    GTEST_SKIP() << "DTLS-in-STUN requires BoringSSL.";
+  }
+  auto pc = CreatePeerConnection("WebRTC-IceHandshakeDtls/Enabled/");
+  pc->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
+  auto& transport_infos = offer->description()->transport_infos();
+  ASSERT_EQ(transport_infos.size(), 1u);
+  ASSERT_THAT(transport_infos[0].description.transport_options,
+              ElementsAre("trickle", "sped", "googspedv1"));
+  auto& options = transport_infos[0].description.transport_options;
+  options.erase(std::find(options.begin(), options.end(), "sped"));
+  RTCError error;
+  EXPECT_FALSE(pc->SetLocalDescription(std::move(offer), &error));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.Offer.Initial"),
+      ElementsAre(Pair(SdpMungingType::kIceOptionsSped, 1)));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.SdpOutcome.Rejected"),
+      ElementsAre(Pair(SdpMungingType::kIceOptionsSped, 1)));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.Outcome"),
+      ElementsAre(Pair(static_cast<int>(SdpMungingOutcome::kRejected), 1)));
+}
+
 TEST_F(SdpMungingTest, DtlsRole) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -735,7 +1272,7 @@ TEST_F(SdpMungingTest, DtlsRole) {
 }
 
 TEST_F(SdpMungingTest, RemoveContentRejected) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -763,7 +1300,7 @@ TEST_F(SdpMungingTest, RemoveContentRejected) {
 }
 
 TEST_F(SdpMungingTest, TransceiverDirection) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -771,7 +1308,7 @@ TEST_F(SdpMungingTest, TransceiverDirection) {
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto direction = media_description->direction();
   if (direction == RtpTransceiverDirection::kInactive) {
     media_description->set_direction(RtpTransceiverDirection::kSendRecv);
@@ -786,7 +1323,7 @@ TEST_F(SdpMungingTest, TransceiverDirection) {
 }
 
 TEST_F(SdpMungingTest, Mid) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -813,14 +1350,14 @@ TEST_F(SdpMungingTest, Mid) {
 }
 
 TEST_F(SdpMungingTest, LegacySimulcast) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   uint32_t ssrc = media_description->first_ssrc();
   ASSERT_EQ(media_description->streams().size(), 1u);
   const std::string& cname = media_description->streams()[0].cname;
@@ -845,14 +1382,14 @@ TEST_F(SdpMungingTest, LegacySimulcast) {
 
 #ifdef WEBRTC_USE_H264
 TEST_F(SdpMungingTest, H264SpsPpsIdrInKeyFrame) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   for (auto& codec : codecs) {
     if (codec.name == webrtc::kH264CodecName) {
@@ -871,14 +1408,14 @@ TEST_F(SdpMungingTest, H264SpsPpsIdrInKeyFrame) {
 #endif  // WEBRTC_USE_H264
 
 TEST_F(SdpMungingTest, OpusStereo) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   for (auto& codec : codecs) {
     if (codec.name == kOpusCodecName) {
@@ -894,14 +1431,14 @@ TEST_F(SdpMungingTest, OpusStereo) {
 }
 
 TEST_F(SdpMungingTest, OpusFec) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   for (auto& codec : codecs) {
     if (codec.name == kOpusCodecName) {
@@ -918,14 +1455,14 @@ TEST_F(SdpMungingTest, OpusFec) {
 }
 
 TEST_F(SdpMungingTest, OpusDtx) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   for (auto& codec : codecs) {
     if (codec.name == kOpusCodecName) {
@@ -941,14 +1478,14 @@ TEST_F(SdpMungingTest, OpusDtx) {
 }
 
 TEST_F(SdpMungingTest, OpusCbr) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   for (auto& codec : codecs) {
     if (codec.name == kOpusCodecName) {
@@ -964,14 +1501,14 @@ TEST_F(SdpMungingTest, OpusCbr) {
 }
 
 TEST_F(SdpMungingTest, AudioCodecsRemoved) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   codecs.pop_back();
   media_description->set_codecs(codecs);
@@ -983,14 +1520,14 @@ TEST_F(SdpMungingTest, AudioCodecsRemoved) {
 }
 
 TEST_F(SdpMungingTest, AudioCodecsAdded) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   auto codec = CreateAudioCodec(SdpAudioFormat("pcmu", 8000, 1, {}));
   codec.id = 19;  // IANA reserved payload type, should not conflict.
@@ -1004,14 +1541,14 @@ TEST_F(SdpMungingTest, AudioCodecsAdded) {
 }
 
 TEST_F(SdpMungingTest, VideoCodecsRemoved) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   codecs.pop_back();
   media_description->set_codecs(codecs);
@@ -1023,14 +1560,14 @@ TEST_F(SdpMungingTest, VideoCodecsRemoved) {
 }
 
 TEST_F(SdpMungingTest, VideoCodecsAdded) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   auto codec = CreateVideoCodec(SdpVideoFormat("VP8", {}));
   codec.id = 19;  // IANA reserved payload type, should not conflict.
@@ -1044,14 +1581,14 @@ TEST_F(SdpMungingTest, VideoCodecsAdded) {
 }
 
 TEST_F(SdpMungingTest, VideoCodecsAddedWithRawPacketization) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   auto codec = CreateVideoCodec(SdpVideoFormat("VP8", {}));
   codec.id = 19;  // IANA reserved payload type, should not conflict.
@@ -1067,14 +1604,14 @@ TEST_F(SdpMungingTest, VideoCodecsAddedWithRawPacketization) {
 }
 
 TEST_F(SdpMungingTest, VideoCodecsModifiedWithRawPacketization) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   ASSERT_THAT(codecs, Not(SizeIs(0)));
   codecs[0].packetization = "raw";
@@ -1088,14 +1625,15 @@ TEST_F(SdpMungingTest, VideoCodecsModifiedWithRawPacketization) {
 }
 
 TEST_F(SdpMungingTest, VideoCodecsModifiedWithRawPacketization_Redesign) {
-  auto pc = CreatePeerConnection("WebRTC-PayloadTypesInTransport/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-PayloadTypesInTransport/Enabled/");
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   ASSERT_THAT(codecs, Not(SizeIs(0)));
   codecs[0].packetization = "raw";
@@ -1109,14 +1647,14 @@ TEST_F(SdpMungingTest, VideoCodecsModifiedWithRawPacketization_Redesign) {
 }
 
 TEST_F(SdpMungingTest, MultiOpus) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   auto multiopus =
       CreateAudioCodec(SdpAudioFormat("multiopus", 48000, 4,
@@ -1134,14 +1672,14 @@ TEST_F(SdpMungingTest, MultiOpus) {
 }
 
 TEST_F(SdpMungingTest, L16) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   std::vector<Codec> codecs = media_description->codecs();
   auto l16 = CreateAudioCodec(SdpAudioFormat("L16", 48000, 2, {}));
   l16.id = 19;  // IANA reserved payload type, should not conflict.
@@ -1157,14 +1695,14 @@ TEST_F(SdpMungingTest, L16) {
 TEST_F(SdpMungingTest, AudioSsrc) {
   // Note: same applies to video but is harder to write since one needs to
   // modify the ssrc-group too.
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   ASSERT_EQ(media_description->streams().size(), 1u);
   media_description->mutable_streams()[0].ssrcs[0] = 4404;
 
@@ -1176,14 +1714,14 @@ TEST_F(SdpMungingTest, AudioSsrc) {
 }
 
 TEST_F(SdpMungingTest, MsidStream) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {"stream"});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   ASSERT_THAT(media_description->streams(), SizeIs(1));
   media_description->mutable_streams()[0].set_stream_ids({"munged"});
 
@@ -1195,14 +1733,14 @@ TEST_F(SdpMungingTest, MsidStream) {
 }
 
 TEST_F(SdpMungingTest, MsidTrack) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {"stream"});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   ASSERT_THAT(media_description->streams(), SizeIs(1));
   media_description->mutable_streams()[0].id = "mungedtrack";
 
@@ -1214,14 +1752,14 @@ TEST_F(SdpMungingTest, MsidTrack) {
 }
 
 TEST_F(SdpMungingTest, HeaderExtensionAdded) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   // VLA is off by default, id=42 should be unused.
   media_description->AddRtpHeaderExtension(RtpExtension(
       RtpExtension::kVideoLayersAllocationUri, RtpHeaderExtensionId(42)));
@@ -1234,14 +1772,14 @@ TEST_F(SdpMungingTest, HeaderExtensionAdded) {
 }
 
 TEST_F(SdpMungingTest, HeaderExtensionRemoved) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   media_description->set_rtp_header_extensions({});
 
   RTCError error;
@@ -1252,14 +1790,14 @@ TEST_F(SdpMungingTest, HeaderExtensionRemoved) {
 }
 
 TEST_F(SdpMungingTest, HeaderExtensionModified) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto extensions = media_description->rtp_header_extensions();
   ASSERT_GT(extensions.size(), 0u);
   extensions[0].id = RtpHeaderExtensionId(42);  // id=42 should be unused.
@@ -1277,7 +1815,7 @@ TEST_F(SdpMungingTest, CryptexModifiedSession) {
   config.sdp_semantics = SdpSemantics::kUnifiedPlan;
   config.crypto_options.srtp.cryptex_policy =
       CryptoOptions::Srtp::CryptexPolicy::kNegotiate;
-  auto pc = CreatePeerConnection(config, "");
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection(config, "");
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -1296,14 +1834,14 @@ TEST_F(SdpMungingTest, CryptexModifiedMedia) {
   config.sdp_semantics = SdpSemantics::kUnifiedPlan;
   config.crypto_options.srtp.cryptex_policy =
       CryptoOptions::Srtp::CryptexPolicy::kNegotiate;
-  auto pc = CreatePeerConnection(config, "");
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection(config, "");
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   EXPECT_TRUE(media_description->cryptex());
   media_description->set_cryptex_level(
       MediaContentDescription::AttributeLevel::kNone);
@@ -1316,14 +1854,14 @@ TEST_F(SdpMungingTest, CryptexModifiedMedia) {
 }
 
 TEST_F(SdpMungingTest, PayloadTypeChanged) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto codecs = media_description->codecs();
   ASSERT_GT(codecs.size(), 0u);
   codecs[0].id = 19;  // IANA reserved payload type, should not conflict.
@@ -1336,15 +1874,59 @@ TEST_F(SdpMungingTest, PayloadTypeChanged) {
       ElementsAre(Pair(SdpMungingType::kPayloadTypes, 1)));
 }
 
+// An application can swap the payload types of two codecs, which leaves the
+// RTX codecs pointing at each other's codecs. Creating a re-offer from such a
+// description adds an RTX codec to the codec list before the codec that it
+// refers to, which must not be treated as an inconsistent codec list.
+TEST_F(SdpMungingTest, PayloadTypesSwappedFollowedByReoffer) {
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
+  pc->AddVideoTrack("video_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
+  auto& contents = offer->description()->contents();
+  ASSERT_THAT(contents, SizeIs(1));
+  auto* media_description = contents[0].media_description();
+  ASSERT_THAT(media_description, NotNull());
+  std::vector<Codec> codecs = media_description->codecs();
+  // Swap the payload types of the first two media codecs, keeping the payload
+  // types of the RTX codecs, which now refer to the other codec.
+  std::vector<size_t> media_indices;
+  for (size_t i = 0; i < codecs.size(); ++i) {
+    if (codecs[i].IsMediaCodec()) {
+      media_indices.push_back(i);
+    }
+  }
+  ASSERT_THAT(media_indices.size(), Gt(1u));
+  const PayloadType first_payload_type = codecs[media_indices[0]].id;
+  const PayloadType second_payload_type = codecs[media_indices[1]].id;
+  codecs[media_indices[0]].id = second_payload_type;
+  codecs[media_indices[1]].id = first_payload_type;
+  media_description->set_codecs(codecs);
+
+  RTCError error;
+  ASSERT_TRUE(pc->SetLocalDescription(std::move(offer), &error));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.Offer.Initial"),
+      ElementsAre(Pair(SdpMungingType::kPayloadTypes, 1)));
+
+  // The re-offer keeps the payload types that the application assigned.
+  std::unique_ptr<SessionDescriptionInterface> reoffer = pc->CreateOffer();
+  ASSERT_THAT(reoffer, NotNull());
+  const std::vector<Codec>& reoffer_codecs =
+      reoffer->description()->contents()[0].media_description()->codecs();
+  EXPECT_THAT(reoffer_codecs[media_indices[0]].id, Eq(second_payload_type));
+  EXPECT_THAT(reoffer_codecs[media_indices[1]].id, Eq(first_payload_type));
+}
+
 TEST_F(SdpMungingTest, AudioCodecsReordered) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto codecs = media_description->codecs();
   ASSERT_GT(codecs.size(), 1u);
   std::swap(codecs[0], codecs[1]);
@@ -1358,14 +1940,14 @@ TEST_F(SdpMungingTest, AudioCodecsReordered) {
 }
 
 TEST_F(SdpMungingTest, VideoCodecsReordered) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto codecs = media_description->codecs();
   ASSERT_GT(codecs.size(), 1u);
   std::swap(codecs[0], codecs[1]);
@@ -1379,14 +1961,14 @@ TEST_F(SdpMungingTest, VideoCodecsReordered) {
 }
 
 TEST_F(SdpMungingTest, AudioCodecsFmtp) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto codecs = media_description->codecs();
   ASSERT_GT(codecs.size(), 0u);
   codecs[0].params["dont"] = "munge";
@@ -1400,14 +1982,14 @@ TEST_F(SdpMungingTest, AudioCodecsFmtp) {
 }
 
 TEST_F(SdpMungingTest, VideoCodecsFmtp) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto codecs = media_description->codecs();
   ASSERT_GT(codecs.size(), 0u);
   codecs[0].params["dont"] = "munge";
@@ -1421,14 +2003,14 @@ TEST_F(SdpMungingTest, VideoCodecsFmtp) {
 }
 
 TEST_F(SdpMungingTest, AudioCodecsRtcpFb) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto codecs = media_description->codecs();
   ASSERT_GT(codecs.size(), 0u);
   codecs[0].feedback_params.Add({"dont", "munge"});
@@ -1442,14 +2024,14 @@ TEST_F(SdpMungingTest, AudioCodecsRtcpFb) {
 }
 
 TEST_F(SdpMungingTest, AudioCodecsRtcpFbNack) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto codecs = media_description->codecs();
   ASSERT_GT(codecs.size(), 0u);
   codecs[0].feedback_params.Add(FeedbackParam("nack"));
@@ -1463,14 +2045,14 @@ TEST_F(SdpMungingTest, AudioCodecsRtcpFbNack) {
 }
 
 TEST_F(SdpMungingTest, AudioCodecsRtcpFbRrtr) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto codecs = media_description->codecs();
   ASSERT_GT(codecs.size(), 0u);
   codecs[0].feedback_params.Add(FeedbackParam("rrtr"));
@@ -1483,10 +2065,49 @@ TEST_F(SdpMungingTest, AudioCodecsRtcpFbRrtr) {
       ElementsAre(Pair(SdpMungingType::kAudioCodecsRtcpFbRrtr, 1)));
 }
 
+// Same as above but munging the SDP text, which is how applications do it.
+// The legacy form must keep working since it is the only way to ask a peer
+// for non-sender RTT that predates a=rtcp-xr:rcvr-rtt.
+TEST_F(SdpMungingTest, AudioCodecsRtcpFbRrtrFromSdp) {
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
+  pc->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
+  ContentInfos& contents = offer->description()->contents();
+  ASSERT_THAT(contents, SizeIs(1));
+  MediaContentDescription* media_description = contents[0].media_description();
+  ASSERT_THAT(media_description, NotNull());
+  ASSERT_THAT(media_description->codecs(), Not(IsEmpty()));
+  PayloadType payload_type = media_description->codecs()[0].id;
+
+  std::string sdp;
+  offer->ToString(&sdp);
+  sdp += "a=rtcp-fb:" + absl::StrCat(payload_type) + " rrtr\r\n";
+  std::unique_ptr<SessionDescriptionInterface> modified_offer =
+      CreateSessionDescription(SdpType::kOffer, sdp);
+  ASSERT_THAT(modified_offer, NotNull());
+  // The legacy form is kept as a codec feedback param, separate from the flag
+  // that a=rtcp-xr:rcvr-rtt maps to.
+  const MediaContentDescription* modified_media_description =
+      modified_offer->description()->contents()[0].media_description();
+  EXPECT_TRUE(modified_media_description->codecs()[0].HasFeedbackParam(
+      FeedbackParam(kRtcpFbParamRrtr, kParamValueEmpty)));
+
+  RTCError error;
+  EXPECT_TRUE(pc->SetLocalDescription(std::move(modified_offer), &error));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.Offer.Initial"),
+      ElementsAre(Pair(SdpMungingType::kAudioCodecsRtcpFbRrtr, 1)));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.Outcome"),
+      ElementsAre(Pair(static_cast<int>(SdpMungingOutcome::kAccepted), 1)));
+}
+
 TEST_F(SdpMungingTest, RtcpMux) {
   RTCConfiguration config;
   config.rtcp_mux_policy = PeerConnection::kRtcpMuxPolicyNegotiate;
-  auto pc = CreatePeerConnection(config, /*field_trials=*/"");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection(config, /*field_trials=*/"");
   // rtcp-mux is required by BUNDLE so set a remote description without BUNDLE
   // and then remove rtcp-mux from the answer.
   std::string sdp =
@@ -1513,7 +2134,7 @@ TEST_F(SdpMungingTest, RtcpMux) {
   auto& contents = answer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   EXPECT_TRUE(media_description->rtcp_mux());
   media_description->set_rtcp_mux(false);
   // BUNDLE needs to be disabled too for this to work.
@@ -1526,14 +2147,14 @@ TEST_F(SdpMungingTest, RtcpMux) {
 }
 
 TEST_F(SdpMungingTest, VideoCodecsRtcpFb) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto codecs = media_description->codecs();
   ASSERT_GT(codecs.size(), 0u);
   codecs[0].feedback_params.Add({"dont", "munge"});
@@ -1547,14 +2168,14 @@ TEST_F(SdpMungingTest, VideoCodecsRtcpFb) {
 }
 
 TEST_F(SdpMungingTest, AudioCodecsRtcpReducedSize) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   EXPECT_TRUE(media_description->rtcp_reduced_size());
   media_description->set_rtcp_reduced_size(false);
 
@@ -1566,14 +2187,14 @@ TEST_F(SdpMungingTest, AudioCodecsRtcpReducedSize) {
 }
 
 TEST_F(SdpMungingTest, VideoCodecsRtcpReducedSize) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   EXPECT_TRUE(media_description->rtcp_reduced_size());
   media_description->set_rtcp_reduced_size(false);
 
@@ -1584,8 +2205,44 @@ TEST_F(SdpMungingTest, VideoCodecsRtcpReducedSize) {
       ElementsAre(Pair(SdpMungingType::kVideoCodecsRtcpReducedSize, 1)));
 }
 
+TEST_F(SdpMungingTest, RtcpXrRcvrRttRemoved) {
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
+  pc->AddAudioTrack("audio_track", {});
+
+  std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
+  ContentInfos& contents = offer->description()->contents();
+  ASSERT_THAT(contents, SizeIs(1));
+  MediaContentDescription* media_description = contents[0].media_description();
+  ASSERT_THAT(media_description, NotNull());
+  EXPECT_TRUE(media_description->receive_non_sender_rtt());
+  media_description->set_receive_non_sender_rtt(false);
+
+  RTCError error;
+  EXPECT_FALSE(pc->SetLocalDescription(std::move(offer), &error));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.Offer.Initial"),
+      ElementsAre(Pair(SdpMungingType::kRtcpXrRcvrRtt, 1)));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.SdpOutcome.Rejected"),
+      ElementsAre(Pair(SdpMungingType::kRtcpXrRcvrRtt, 1)));
+  EXPECT_THAT(
+      metrics::Samples("WebRTC.PeerConnection.SdpMunging.Outcome"),
+      ElementsAre(Pair(static_cast<int>(SdpMungingOutcome::kRejected), 1)));
+}
+
+TEST_F(SdpMungingTest, RtcpXrRcvrRttMungingIsAlwaysRejected) {
+  EXPECT_FALSE(IsSdpMungingAllowed(SdpMungingType::kRtcpXrRcvrRtt,
+                                   CreateTestFieldTrials()));
+  EXPECT_FALSE(IsSdpMungingAllowed(
+      SdpMungingType::kRtcpXrRcvrRtt,
+      CreateTestFieldTrials("WebRTC-NoSdpMangleReject/Enabled/")));
+  EXPECT_FALSE(IsSdpMungingAllowed(
+      SdpMungingType::kRtcpXrRcvrRtt,
+      CreateTestFieldTrials("WebRTC-NoSdpMangleAllowForTesting/Enabled,44/")));
+}
+
 TEST_F(SdpMungingTest, NumberOfCandidates) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -1600,14 +2257,14 @@ TEST_F(SdpMungingTest, NumberOfCandidates) {
 }
 
 TEST_F(SdpMungingTest, Bandwidth) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   EXPECT_NE(media_description->bandwidth(), 100000);
   media_description->set_bandwidth(100000);
 
@@ -1620,7 +2277,7 @@ TEST_F(SdpMungingTest, Bandwidth) {
 
 #ifdef WEBRTC_HAVE_SCTP
 TEST_F(SdpMungingTest, NoMungingForDataChannels) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   EXPECT_TRUE(pc->CreateDataChannel("somelabel"));
   EXPECT_TRUE(pc->CreateOfferAndSetAsLocal());
   EXPECT_THAT(
@@ -1629,17 +2286,18 @@ TEST_F(SdpMungingTest, NoMungingForDataChannels) {
 }
 
 TEST_F(SdpMungingTest, SctpInit) {
-  auto pc = CreatePeerConnection("WebRTC-Sctp-Snap/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-Sctp-Snap/Enabled/");
   EXPECT_TRUE(pc->CreateDataChannel("dc"));
   auto offer = pc->CreateOffer();
-  ASSERT_THAT(offer, Not(IsNull()));
+  ASSERT_THAT(offer, NotNull());
 
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto* sctp_description = media_description->as_sctp();
-  ASSERT_THAT(sctp_description, Not(IsNull()));
+  ASSERT_THAT(sctp_description, NotNull());
   EXPECT_TRUE(sctp_description->sctp_init());
 
   std::vector<uint8_t> test_value = {
@@ -1656,10 +2314,11 @@ TEST_F(SdpMungingTest, SctpInit) {
 }
 
 TEST_F(SdpMungingTest, SctpInitAndIceUfrag) {
-  auto pc = CreatePeerConnection("WebRTC-Sctp-Snap/Enabled/");
+  std::unique_ptr<PeerConnectionWrapper> pc =
+      CreatePeerConnection("WebRTC-Sctp-Snap/Enabled/");
   EXPECT_TRUE(pc->CreateDataChannel("dc"));
   auto offer = pc->CreateOffer();
-  ASSERT_THAT(offer, Not(IsNull()));
+  ASSERT_THAT(offer, NotNull());
 
   auto& transport_infos = offer->description()->transport_infos();
   ASSERT_EQ(transport_infos.size(), 1u);
@@ -1669,9 +2328,9 @@ TEST_F(SdpMungingTest, SctpInitAndIceUfrag) {
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto* sctp_description = media_description->as_sctp();
-  ASSERT_THAT(sctp_description, Not(IsNull()));
+  ASSERT_THAT(sctp_description, NotNull());
   EXPECT_TRUE(sctp_description->sctp_init());
 
   std::vector<uint8_t> test_value = {
@@ -1688,17 +2347,17 @@ TEST_F(SdpMungingTest, SctpInitAndIceUfrag) {
 }
 
 TEST_F(SdpMungingTest, MaxMessageSize) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   EXPECT_TRUE(pc->CreateDataChannel("dc"));
   auto offer = pc->CreateOffer();
-  ASSERT_THAT(offer, Not(IsNull()));
+  ASSERT_THAT(offer, NotNull());
 
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto* sctp_description = media_description->as_sctp();
-  ASSERT_THAT(sctp_description, Not(IsNull()));
+  ASSERT_THAT(sctp_description, NotNull());
 
   sctp_description->set_max_message_size(sctp_description->max_message_size() /
                                          2);
@@ -1711,17 +2370,17 @@ TEST_F(SdpMungingTest, MaxMessageSize) {
 }
 
 TEST_F(SdpMungingTest, SctpPort) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   EXPECT_TRUE(pc->CreateDataChannel("dc"));
   auto offer = pc->CreateOffer();
-  ASSERT_THAT(offer, Not(IsNull()));
+  ASSERT_THAT(offer, NotNull());
 
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   auto* sctp_description = media_description->as_sctp();
-  ASSERT_THAT(sctp_description, Not(IsNull()));
+  ASSERT_THAT(sctp_description, NotNull());
 
   sctp_description->set_port(sctp_description->port() + 1);
 
@@ -1734,7 +2393,7 @@ TEST_F(SdpMungingTest, SctpPort) {
 #endif  // WEBRTC_HAVE_SCTP
 
 TEST_F(SdpMungingTest, MungeNumberOfBundleGroups) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video", {});
   pc->AddAudioTrack("audio", {});
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -1748,7 +2407,7 @@ TEST_F(SdpMungingTest, MungeNumberOfBundleGroups) {
 }
 
 TEST_F(SdpMungingTest, MungeBundleGroupContent) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddVideoTrack("video", {});
   pc->AddAudioTrack("audio", {});
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -1765,7 +2424,7 @@ TEST_F(SdpMungingTest, MungeBundleGroupContent) {
 }
 
 TEST_F(SdpMungingTest, SframeAttributeAdded) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   pc->AddAudioTrack("audio_track", {});
 
   std::unique_ptr<SessionDescriptionInterface> offer = pc->CreateOffer();
@@ -1773,7 +2432,7 @@ TEST_F(SdpMungingTest, SframeAttributeAdded) {
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   EXPECT_FALSE(media_description->sframe_enabled());
   media_description->set_sframe_enabled(true);
 
@@ -1791,7 +2450,7 @@ TEST_F(SdpMungingTest, SframeAttributeAdded) {
 }
 
 TEST_F(SdpMungingTest, SframeAttributeRemoved) {
-  auto pc = CreatePeerConnection();
+  std::unique_ptr<PeerConnectionWrapper> pc = CreatePeerConnection();
   auto transceiver = pc->AddTransceiver(MediaType::AUDIO);
   signaling_thread_->BlockingCall([&]() {
     static_cast<RtpTransceiverProxyWithInternal<RtpTransceiver>*>(
@@ -1805,7 +2464,7 @@ TEST_F(SdpMungingTest, SframeAttributeRemoved) {
   auto& contents = offer->description()->contents();
   ASSERT_THAT(contents, SizeIs(1));
   auto* media_description = contents[0].media_description();
-  ASSERT_THAT(media_description, Not(IsNull()));
+  ASSERT_THAT(media_description, NotNull());
   EXPECT_TRUE(media_description->sframe_enabled());
   media_description->set_sframe_enabled(false);
 

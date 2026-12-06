@@ -9,7 +9,9 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   AMBrowserExtensionsImport: "resource://gre/modules/AddonManager.sys.mjs",
+  FormHistory: "resource://gre/modules/FormHistory.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
+  NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   PlacesUIUtils: "moz-src:///browser/components/places/PlacesUIUtils.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
   Sqlite: "resource://gre/modules/Sqlite.sys.mjs",
@@ -44,91 +46,113 @@ function getL10n() {
 }
 
 const FIREFOX_REFRESH_MIGRATOR_KEYS = new Set([
-  "firefox",
-  "firefox-selectable-profile",
+  AppConstants.MOZ_APP_NAME,
+  AppConstants.MOZ_APP_NAME + "-selectable-profile",
 ]);
 
 const MIGRATOR_MODULES = Object.freeze({
   EdgeProfileMigrator: {
-    moduleURI: "resource:///modules/EdgeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/EdgeProfileMigrator.sys.mjs",
     platforms: ["win"],
   },
   FirefoxProfileMigrator: {
-    moduleURI: "resource:///modules/FirefoxProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/FirefoxProfileMigrator.sys.mjs",
     platforms: ["linux", "macosx", "win"],
   },
   FirefoxSelectableProfileMigrator: {
-    moduleURI: "resource:///modules/FirefoxSelectableProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/FirefoxSelectableProfileMigrator.sys.mjs",
     platforms: ["linux", "macosx", "win"],
   },
   SafariProfileMigrator: {
-    moduleURI: "resource:///modules/SafariProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/SafariProfileMigrator.sys.mjs",
     platforms: ["macosx"],
   },
 
   // The following migrators are all variants of the ChromeProfileMigrator
 
+  ArcProfileMigrator: {
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
+    platforms: ["macosx", "win"],
+  },
   BraveProfileMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["linux", "macosx", "win"],
   },
   CanaryProfileMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["macosx", "win"],
   },
   ChromeProfileMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["linux", "macosx", "win"],
   },
   ChromeBetaMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["linux", "win"],
   },
   ChromeDevMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["linux"],
   },
   ChromiumProfileMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["linux", "macosx", "win"],
   },
   Chromium360seMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["win"],
   },
   ChromiumEdgeMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["linux", "macosx", "win"],
   },
   ChromiumEdgeBetaMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["macosx", "win"],
   },
   OperaProfileMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["linux", "macosx", "win"],
   },
   VivaldiProfileMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["linux", "macosx", "win"],
   },
   OperaGXProfileMigrator: {
-    moduleURI: "resource:///modules/ChromeProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs",
     platforms: ["macosx", "win"],
   },
 
   InternalTestingProfileMigrator: {
-    moduleURI: "resource:///modules/InternalTestingProfileMigrator.sys.mjs",
+    moduleURI:
+      "moz-src:///browser/components/migration/InternalTestingProfileMigrator.sys.mjs",
     platforms: ["linux", "macosx", "win"],
   },
 });
 
 const FILE_MIGRATOR_MODULES = Object.freeze({
   PasswordFileMigrator: {
-    moduleURI: "resource:///modules/FileMigrators.sys.mjs",
+    moduleURI: "moz-src:///browser/components/migration/FileMigrators.sys.mjs",
   },
   BookmarksFileMigrator: {
-    moduleURI: "resource:///modules/FileMigrators.sys.mjs",
+    moduleURI: "moz-src:///browser/components/migration/FileMigrators.sys.mjs",
   },
 });
 
@@ -148,11 +172,13 @@ class MigrationUtils {
 
     ChromeUtils.registerWindowActor("MigrationWizard", {
       parent: {
-        esModuleURI: "resource:///actors/MigrationWizardParent.sys.mjs",
+        esModuleURI:
+          "moz-src:///browser/components/migration/MigrationWizardParent.sys.mjs",
       },
 
       child: {
-        esModuleURI: "resource:///actors/MigrationWizardChild.sys.mjs",
+        esModuleURI:
+          "moz-src:///browser/components/migration/MigrationWizardChild.sys.mjs",
         events: {
           "MigrationWizard:RequestState": { wantUntrusted: true },
           "MigrationWizard:BeginMigration": { wantUntrusted: true },
@@ -509,8 +535,8 @@ class MigrationUtils {
       "Internet Explorer": "ie",
       "Microsoft Edge": "edge",
       Safari: "safari",
-      Firefox: "firefox",
-      Nightly: "firefox",
+      [AppConstants.MOZ_APP_BASENAME]: AppConstants.MOZ_APP_NAME,
+      Nightly: AppConstants.MOZ_APP_NAME,
       Opera: "opera",
       Vivaldi: "vivaldi",
       "Opera GX": "opera-gx",
@@ -530,8 +556,8 @@ class MigrationUtils {
         .getApplicationDescription("http");
       key = APP_DESC_TO_KEY[browserDesc] || "";
       // Handle devedition, as well as "FirefoxNightly" on OS X.
-      if (!key && browserDesc.startsWith("Firefox")) {
-        key = "firefox";
+      if (!key && browserDesc.startsWith(AppConstants.MOZ_APP_BASENAME)) {
+        key = AppConstants.MOZ_APP_NAME;
       }
     } catch (ex) {
       console.error("Could not detect default browser: ", ex);
@@ -583,6 +609,9 @@ class MigrationUtils {
    *   True if this is a startup migration.
    * @param {boolean} [aOptions.skipSourceSelection=undefined]
    *   True if the source selection page of the wizard should be skipped.
+   * @param {boolean} [aOptions.tabModal=undefined]
+   *   True if the wizard should open as a dialog over the current tab
+   *   instead of in about:preferences.
    * @param {string} [aOptions.profileId]
    *   An identifier for the profile to use when migrating.
    * @returns {Promise<undefined>}
@@ -647,15 +676,33 @@ class MigrationUtils {
       return Promise.resolve();
     }
 
+    if (aOptions.tabModal) {
+      if (aOpener?.gBrowser) {
+        aOpener.gBrowser.getTabDialogBox(aOpener.gBrowser.selectedBrowser).open(
+          "chrome://browser/content/migration/migration-dialog-window.html",
+          {
+            features: "resizable=no",
+            modalType: Ci.nsIPrompt.MODAL_TYPE_CONTENT,
+          },
+          { options: aOptions }
+        );
+      } else {
+        openStandaloneWindow(false /* blocking */);
+      }
+      return Promise.resolve();
+    }
+
     if (aOpener?.openPreferences) {
       if (aOptions.entrypoint == this.MIGRATION_ENTRYPOINTS.NEWTAB) {
         if (aboutWelcomeBehavior == "autoclose") {
+          this.#pendingPreferencesEntrypoint = entrypoint;
           return aOpener.openPreferences("general-migrate-autoclose");
         } else if (aboutWelcomeBehavior == "standalone") {
           openStandaloneWindow(false /* blocking */);
           return Promise.resolve();
         }
       }
+      this.#pendingPreferencesEntrypoint = entrypoint;
       return aOpener.openPreferences("general-migrate");
     }
 
@@ -779,7 +826,37 @@ class MigrationUtils {
     history: 0,
     cards: 0,
     extensions: 0,
+    formdata: 0,
   };
+
+  /**
+   * The date of the oldest history visit imported during the most recent
+   * migration, or null if no visits were imported. Pseudo-private so that
+   * MigratorBase can reset it alongside _importQuantities.
+   *
+   * @type {Date|null}
+   */
+  _oldestImportedVisitDate = null;
+
+  /**
+   * The entrypoint passed to showMigrationWizard when it last opened
+   * about:preferences, until consumed by consumePendingPreferencesEntrypoint.
+   *
+   * @type {string|null}
+   */
+  #pendingPreferencesEntrypoint = null;
+
+  /**
+   * Returns and clears the entrypoint stored by showMigrationWizard when it
+   * opened the wizard in about:preferences.
+   *
+   * @returns {string|null}
+   */
+  consumePendingPreferencesEntrypoint() {
+    let entrypoint = this.#pendingPreferencesEntrypoint;
+    this.#pendingPreferencesEntrypoint = null;
+    return entrypoint;
+  }
 
   getImportedCount(type) {
     if (!this._importQuantities.hasOwnProperty(type)) {
@@ -788,6 +865,21 @@ class MigrationUtils {
       );
     }
     return this._importQuantities[type];
+  }
+
+  /**
+   * Returns the number of days of history covered by the most recent
+   * migration, based on the oldest imported visit. Falls back to
+   * HISTORY_MAX_AGE_IN_DAYS if no visits were imported.
+   *
+   * @returns {number}
+   */
+  getImportedHistoryAgeInDays() {
+    if (!this._oldestImportedVisitDate) {
+      return this.HISTORY_MAX_AGE_IN_DAYS;
+    }
+    let ageInMs = Date.now() - this._oldestImportedVisitDate.getTime();
+    return Math.max(1, Math.ceil(ageInMs / (24 * 60 * 60 * 1000)));
   }
 
   insertBookmarkWrapper(bookmark) {
@@ -811,11 +903,14 @@ class MigrationUtils {
     });
   }
 
-  insertManyBookmarksWrapper(bookmarks, parent) {
-    let insertionPromise = lazy.PlacesUtils.bookmarks.insertTree({
-      guid: parent,
-      children: bookmarks,
-    });
+  insertManyBookmarksWrapper(bookmarks, parent, options) {
+    let insertionPromise = lazy.PlacesUtils.bookmarks.insertTree(
+      {
+        guid: parent,
+        children: bookmarks,
+      },
+      options
+    );
     return insertionPromise.then(
       insertedItems => {
         this._importQuantities.bookmarks += insertedItems.length;
@@ -846,18 +941,30 @@ class MigrationUtils {
         if (visit.date && visit.date > now) {
           visit.date = now;
         }
+
+        if (
+          visit.date &&
+          (!this._oldestImportedVisitDate ||
+            visit.date < this._oldestImportedVisitDate)
+        ) {
+          this._oldestImportedVisitDate = visit.date;
+        }
       }
     }
-    this._importQuantities.history += pageInfos.length;
+
     if (gKeepUndoData) {
       this.#updateHistoryUndo(pageInfos);
     }
-    return lazy.PlacesUtils.history.insertMany(pageInfos);
+    return lazy.PlacesUtils.history.insertMany(pageInfos, () => {
+      this._importQuantities.history++;
+    });
   }
 
   async insertLoginsWrapper(logins) {
-    this._importQuantities.logins += logins.length;
     let inserted = await lazy.LoginHelper.maybeImportLogins(logins);
+    this._importQuantities.logins += inserted.filter(
+      entry => entry.result == "added"
+    ).length;
     // Note that this means that if we import a login that has a newer password
     // than we know about, we will update the login, and an undo of the import
     // will not revert this. This seems preferable over removing the login
@@ -936,7 +1043,6 @@ class MigrationUtils {
   }
 
   async insertCreditCardsWrapper(cards) {
-    this._importQuantities.cards += cards.length;
     let { formAutofillStorage } = ChromeUtils.importESModule(
       "resource://autofill/FormAutofillStorage.sys.mjs"
     );
@@ -945,10 +1051,16 @@ class MigrationUtils {
     for (let card of cards) {
       try {
         await formAutofillStorage.creditCards.add(card);
+        this._importQuantities.cards++;
       } catch (e) {
         console.error("Failed to insert credit card due to error: ", e, card);
       }
     }
+  }
+
+  async insertFormHistoryWrapper(addOps) {
+    await lazy.FormHistory.update(addOps);
+    this._importQuantities.formdata += addOps.length;
   }
 
   /**
@@ -959,18 +1071,23 @@ class MigrationUtils {
    *                             `AMBrowserExtensionsImport` as the "browser
    *                             identifier" used to match add-ons
    * @param {string[]} extensionIDs a list of extension IDs from another browser
+   * @param {object} [mappedAddons] an already fetched
+   *                                `AddonRepository.getMappedAddons` result
+   *                                for `extensionIDs`, to avoid fetching it
+   *                                again
    * @returns {(lazy.MigrationWizardConstants.PROGRESS_VALUE|string[])[]}
    *   An array whose first element is a `MigrationWizardConstants.PROGRESS_VALUE`
    *   and second element is an array of imported add-on ids.
    */
-  async installExtensionsWrapper(migratorKey, extensionIDs) {
+  async installExtensionsWrapper(migratorKey, extensionIDs, mappedAddons) {
     const totalExtensions = extensionIDs.length;
 
     let importedAddonIDs = [];
     try {
       const result = await lazy.AMBrowserExtensionsImport.stageInstalls(
         migratorKey,
-        extensionIDs
+        extensionIDs,
+        { mappedAddons }
       );
       importedAddonIDs = result.importedAddonIDs;
     } catch (e) {
@@ -1140,6 +1257,9 @@ class MigrationUtils {
 
     /** Migration is being started from about:firefoxview */
     FIREFOX_VIEW: "firefox_view",
+
+    /** Migration is being started from the wizard embedded in about:welcome */
+    ABOUTWELCOME: "aboutwelcome",
   });
 
   /**
@@ -1178,6 +1298,7 @@ class MigrationUtils {
     opera: 12,
     "opera-gx": 14,
     vivaldi: 13,
+    arc: 15,
   });
 
   getSourceIdForTelemetry(sourceName) {
@@ -1186,6 +1307,62 @@ class MigrationUtils {
 
   get HISTORY_MAX_AGE_IN_MILLISECONDS() {
     return this.HISTORY_MAX_AGE_IN_DAYS * 24 * 60 * 60 * 1000;
+  }
+
+  /**
+   * Returns the number of visits to import per history URL, read from the
+   * given pref. Places only samples the most recent
+   * places.frecency.pages.numSampledVisits visits for frecency, so importing
+   * more wouldn't change it.
+   *
+   * @param {string} prefName
+   * @param {number} limitWithoutImprovements
+   *   Returned when importImprovementsEnabled is false.
+   * @returns {number} A value between 1 and numSampledVisits, or
+   *   limitWithoutImprovements.
+   */
+  getHistoryVisitLimit(prefName, limitWithoutImprovements) {
+    if (!this.importImprovementsEnabled) {
+      return limitWithoutImprovements;
+    }
+    return Math.max(
+      1,
+      Math.min(
+        Services.prefs.getIntPref(prefName),
+        Services.prefs.getIntPref("places.frecency.pages.numSampledVisits")
+      )
+    );
+  }
+
+  /**
+   * False if this profile should keep the import experience without the
+   * user-facing improvements, such as when it is in a holdback. The
+   * improvements are on by default. It is always true during startup
+   * migrations, which run before Nimbus has loaded its enrollments.
+   *
+   * @type {boolean}
+   */
+  get importImprovementsEnabled() {
+    if (this.isStartupMigration) {
+      return true;
+    }
+    return (
+      lazy.NimbusFeatures.importImprovements.getVariable("enabled") ?? true
+    );
+  }
+
+  /**
+   * Records Nimbus exposure for the import improvements. Do not await this
+   * before importing: it waits for Nimbus, which may never finish loading.
+   *
+   * @returns {Promise<void>}
+   */
+  async recordImportImprovementsExposure() {
+    if (this.isStartupMigration) {
+      return;
+    }
+    await lazy.NimbusFeatures.importImprovements.ready();
+    lazy.NimbusFeatures.importImprovements.recordExposureEvent({ once: true });
   }
 
   /**

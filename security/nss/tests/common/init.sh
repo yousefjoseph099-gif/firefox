@@ -168,17 +168,35 @@ if [ -z "${INIT_SOURCED}" -o "${INIT_SOURCED}" != "TRUE" ]; then
         esac
     }
 
+    # Returns 0 if no core file has appeared since the last scan, 1 otherwise.
+    #
+    # Called often enough that walking ${HOSTDIR} dominates runtime in suites
+    # with many files, so the walk is rate-limited to one every
+    # NSS_CORE_SCAN_INTERVAL seconds. Pass "force" to scan regardless, for
+    # checkpoints that have to be exact.
     detect_core()
     {
-        [ ! -f $CORELIST_FILE ] && touch $CORELIST_FILE
-        mv $CORELIST_FILE ${CORELIST_FILE}.old
-        coreStr=`find $HOSTDIR -type f -name '*core*'`
-        res=0
-        if [ -n "$coreStr" ]; then
-            sum $coreStr > $CORELIST_FILE
-            res=`cat $CORELIST_FILE ${CORELIST_FILE}.old | sort | uniq -u | wc -l`
+        [ "${NSS_DETECT_CORE}" = "1" ] || return 0
+        if [ "$1" != "force" -a -n "${_core_scanned_at}" ]; then
+            [ $(( SECONDS - _core_scanned_at )) -ge ${NSS_CORE_SCAN_INTERVAL} ] || return 0
         fi
-        return $res
+        _core_scanned_at=${SECONDS}
+
+        local cores seen=
+        cores=`find ${HOSTDIR} -type f -name '*core*'`
+        if [ -z "${cores}" ]; then
+            [ -f "${CORELIST_FILE}" ] && rm -f ${CORELIST_FILE}
+            return 0
+        fi
+
+        # Checksum rather than just list the paths, so that a core overwritten
+        # in place is still reported.
+        cores=`sum ${cores}`
+        [ -f "${CORELIST_FILE}" ] && seen=`cat ${CORELIST_FILE}`
+        [ "${cores}" = "${seen}" ] && return 0
+
+        echo "${cores}" > ${CORELIST_FILE}
+        return 1
     }
 
 #html functions to give the resultfiles a consistant look
@@ -225,16 +243,23 @@ if [ -z "${INIT_SOURCED}" -o "${INIT_SOURCED}" != "TRUE" ]; then
         html "<TR><TD>#${MSG_ID}: $1 ${HTML_UNKNOWN}"
         echo "${SCRIPTNAME}: #${MSG_ID}: $* - UNKNOWN"
     }
+    # Returns 1, so that callers skip their own result line.
+    html_report_core()
+    {
+        increase_msg_id
+        html "<TR><TD>#${MSG_ID}: $* ${HTML_FAILED_CORE}"
+        echo "${SCRIPTNAME}: #${MSG_ID}: $* - Core file is detected - FAILED"
+        return 1
+    }
     html_detect_core()
     {
-        detect_core
-        if [ $? -ne 0 ]; then
-            increase_msg_id
-            html "<TR><TD>#${MSG_ID}: $* ${HTML_FAILED_CORE}"
-            echo "${SCRIPTNAME}: #${MSG_ID}: $* - Core file is detected - FAILED"
-            return 1
-        fi
-        return 0
+        detect_core || html_report_core "$@"
+    }
+    # As html_detect_core, but ignores the scan rate limit. Use where a core
+    # has to be attributed to this exact point rather than a later test.
+    html_detect_core_force()
+    {
+        detect_core force || html_report_core "$@"
     }
     html_head()
     {
@@ -437,6 +462,9 @@ NSS=trustOrder=100
     COMMON=${TEST_COMMON-$common}
     export COMMON
 
+    TSAN_SUPPRESSIONS_FILE=${COMMON}/tsan_suppressions.txt
+    export TSAN_OPTIONS="suppressions=${TSAN_SUPPRESSIONS_FILE}"
+
     DIST=${DIST-${MOZILLA_ROOT}/dist}
     TESTDIR=${TESTDIR-${MOZILLA_ROOT}/tests_results/security}
 
@@ -445,30 +473,53 @@ NSS=trustOrder=100
         . ${DIST}/${OBJDIR}/platform.cfg
     fi
 
-    # only need make if we don't already have certain variables set
-    if [ -z "${OBJDIR}" -o -z "${OS_ARCH}" -o -z "${DLL_PREFIX}" -o -z "${DLL_SUFFIX}" ]; then
-        MAKE=gmake
-        $MAKE -v >/dev/null 2>&1 || MAKE=make
-        $MAKE -v >/dev/null 2>&1 || MAKE=mozmake
-        $MAKE -v >/dev/null 2>&1 || { echo "You are missing make."; exit 5; }
-        MAKE="$MAKE --no-print-directory"
+    # Both build.sh and "make nss_build_all" record the objdir in dist/latest.
+    if [ -z "${OBJDIR}" ]; then
+        if [ ! -f ${DIST}/latest ]; then
+            echo "${DIST}/latest not found; set OBJDIR to the dist subdirectory to test."
+            exit 5
+        fi
+        OBJDIR=$(cat ${DIST}/latest)
     fi
 
-    if [ "${OBJDIR}" = "" ]; then
-        if [ -f ${DIST}/latest ]; then
-            OBJDIR=$(cat ${DIST}/latest)
-        else
-            OBJDIR=`($MAKE -s -C $COMMON objdir_name)`
+    # These mirror coreconf (arch.mk and the per-OS .mk files). Test whether
+    # each is set at all rather than non-empty: DLL_PREFIX is legitimately
+    # empty on Windows, so a value the caller set has to win.
+    if [ -z "${OS_ARCH+set}" ]; then
+        OS_ARCH=`uname -s | sed -e "s|/|_|g"`
+        case "${OS_ARCH}" in
+            Windows_NT|CYGWIN_NT*|MSYS_NT-*|MINGW32_NT-*|MINGW64_NT-*)
+                OS_ARCH=WINNT ;;
+            GNU|GNU_kFreeBSD)
+                OS_ARCH=Linux ;;
+            UNIX_System_V)
+                OS_ARCH=NEC ;;
+        esac
+        if [ "${OS_TARGET}" = "Android" ]; then
+            OS_ARCH=Android
         fi
     fi
-    if [ "${OS_ARCH}" = "" ]; then
-        OS_ARCH=`(cd $COMMON; $MAKE os_arch)`
+    if [ -z "${DLL_PREFIX+set}" ]; then
+        if [ "${OS_ARCH}" = "WINNT" ]; then
+            DLL_PREFIX=
+        else
+            DLL_PREFIX=lib
+        fi
     fi
-    if [ "${DLL_PREFIX}" = "" ]; then
-        DLL_PREFIX=`(cd $COMMON; $MAKE dll_prefix)`
-    fi
-    if [ "${DLL_SUFFIX}" = "" ]; then
-        DLL_SUFFIX=`(cd $COMMON; $MAKE dll_suffix)`
+    if [ -z "${DLL_SUFFIX+set}" ]; then
+        case "${OS_ARCH}" in
+            WINNT) DLL_SUFFIX=dll ;;
+            Darwin) DLL_SUFFIX=dylib ;;
+            OpenBSD) DLL_SUFFIX=so.1.0 ;;
+            HP-UX)
+                if [ "`uname -m`" = "ia64" ]; then
+                    DLL_SUFFIX=so
+                else
+                    DLL_SUFFIX=sl
+                fi
+                ;;
+            *) DLL_SUFFIX=so ;;
+        esac
     fi
     OS_NAME=`uname -s | sed -e "s/-[0-9.-]*//" | sed -e "s/-WOW64//"`
 
@@ -500,6 +551,78 @@ NSS=trustOrder=100
         SHLIB_PATH=${DIST}/${OBJDIR}/lib:$SHLIB_PATH
         LIBPATH=${DIST}/${OBJDIR}/lib:$LIBPATH
         DYLD_LIBRARY_PATH=${DIST}/${OBJDIR}/lib:$DYLD_LIBRARY_PATH
+    fi
+
+    # Dangling-pointer detector (sanitizer builds only). When NSS_DANGLING is
+    # set and the shim was built, preload it into every test binary. It is
+    # inert in non-ASan processes, so preloading unconditionally is harmless.
+    if [ -n "${NSS_DANGLING}" -a -f "${DIST}/${OBJDIR}/lib/libdangling.so" ]; then
+        LD_PRELOAD="${DIST}/${OBJDIR}/lib/libdangling.so${LD_PRELOAD:+:$LD_PRELOAD}"
+        export LD_PRELOAD
+        if [ -f "${QADIR}/common/dangling_suppressions.txt" ]; then
+            NSS_DANGLING_SUPPRESSIONS="${QADIR}/common/dangling_suppressions.txt"
+            export NSS_DANGLING_SUPPRESSIONS
+        fi
+        # ASan only overwrites the first 4 KB of a fresh allocation, so the
+        # tail of a large buffer keeps whatever the recycled memory held
+        # before, pointers included, and the detector would report those.
+        # Fill allocations completely instead.
+        ASAN_OPTIONS="max_malloc_fill_size=1073741824${ASAN_OPTIONS:+:$ASAN_OPTIONS}"
+        export ASAN_OPTIONS
+        # The detector decides whether a holder is an NSS object by symbolizing
+        # its allocation stack, so ASan must have a working symbolizer. Builds
+        # whose compiler-rt has no in-process symbolizer rely on an external
+        # llvm-symbolizer, which ASan only looks for under that exact name;
+        # images that ship just a versioned llvm-symbolizer-NN leave it unable
+        # to symbolize, and the detector then classifies nothing and reports
+        # nothing. Point ASan at whatever symbolizer is actually present. Only
+        # set the path to a binary that exists -- a bad ASAN_SYMBOLIZER_PATH
+        # makes ASan abort at startup.
+        if [ -z "${ASAN_SYMBOLIZER_PATH}" ]; then
+            for _sym in llvm-symbolizer llvm-symbolizer-18 llvm-symbolizer-17 \
+                        llvm-symbolizer-16 llvm-symbolizer-15 \
+                        /usr/lib/llvm-18/bin/llvm-symbolizer \
+                        /usr/lib/llvm-17/bin/llvm-symbolizer; do
+                case "${_sym}" in
+                    /*) [ -x "${_sym}" ] && _symp="${_sym}" || _symp= ;;
+                    *)  _symp=`command -v "${_sym}" 2>/dev/null` ;;
+                esac
+                if [ -n "${_symp}" ]; then
+                    ASAN_SYMBOLIZER_PATH="${_symp}"
+                    export ASAN_SYMBOLIZER_PATH
+                    break
+                fi
+            done
+        fi
+        # Every instrumented process reports how much it scanned at exit;
+        # cleanup.sh refuses to call a run clean if nothing was scanned.
+        NSS_DANGLING_STATS=1
+        export NSS_DANGLING_STATS
+        # Prove the detector is live here before trusting a clean run: a
+        # canary with a known stale pointer must be reported. The canary's
+        # holder is not an NSS object, so point the holder filter at it.
+        if [ -x "${DIST}/${OBJDIR}/bin/dangling_canary" ]; then
+            # Capture the canary's output so that on failure we can surface its
+            # diagnostics (the armed/inactive line and a self-symbolize probe
+            # enabled by NSS_DANGLING_DIAG, plus the per-exit stats line), which
+            # tell us why the detector is inert rather than just that it is.
+            _canary_out=`NSS_DANGLING_SUPPRESSIONS= NSS_DANGLING_HOLDER_RE=dangling_canary \
+               NSS_DANGLING_SCAN_EVERY=50 NSS_DANGLING_MIN_AGE=25 \
+               NSS_DANGLING_STATS=1 NSS_DANGLING_DIAG=1 \
+               "${DIST}/${OBJDIR}/bin/dangling_canary" 2>&1`
+            if echo "${_canary_out}" | grep -q "WARNING: DanglingPointer"; then
+                NSS_DANGLING_CANARY=pass
+            else
+                echo "ERROR: dangling-pointer detector canary was not reported;" \
+                     "the detector is inert in this environment" \
+                     "(ASAN_SYMBOLIZER_PATH='${ASAN_SYMBOLIZER_PATH}'). Diagnostics:"
+                echo "${_canary_out}" | sed 's/^/    canary: /'
+                NSS_DANGLING_CANARY=fail
+            fi
+        else
+            NSS_DANGLING_CANARY=missing
+        fi
+        export NSS_DANGLING_CANARY
     fi
 
     if [ ! -d "${TESTDIR}" ]; then
@@ -597,6 +720,10 @@ NSS=trustOrder=100
         HOSTDIR=${TESTDIR}/${HOST}'.'$version
 
         mkdir -p ${HOSTDIR}
+
+        # Stable path to the most recent run, so that callers do not have to
+        # sort the numbered directories themselves.
+        ln -sfn ${HOST}'.'$version ${TESTDIR}/latest 2>/dev/null
     fi
 
 #result and log file and filename init,
@@ -761,6 +888,7 @@ NSS=trustOrder=100
     export KILL PS
     export MOZILLA_ROOT DIST TESTDIR OBJDIR QADIR
     export LOGFILE SCRIPTNAME
+    export NSS_DANGLING LD_PRELOAD NSS_DANGLING_SUPPRESSIONS ASAN_SYMBOLIZER_PATH
 
 #used for the distributed stress test, the server generates certificates
 #from GLOB_MIN_CERT to GLOB_MAX_CERT
@@ -827,9 +955,16 @@ NSS=trustOrder=100
     fi
     #################################################
 
+    # Only scan for core files where we enable them; elsewhere detect_core()
+    # can never find anything. Override to force it either way.
     if [ "${OS_ARCH}" != "WINNT" -a "${OS_ARCH}" != "Android" ]; then
         ulimit -c unlimited
+        NSS_DETECT_CORE=${NSS_DETECT_CORE:-1}
+    else
+        NSS_DETECT_CORE=${NSS_DETECT_CORE:-0}
     fi
+    NSS_CORE_SCAN_INTERVAL=${NSS_CORE_SCAN_INTERVAL:-2}
+    _core_scanned_at=      # empty until the first scan, which is never skipped
 
     SCRIPTNAME=$0
     INIT_SOURCED=TRUE   #whatever one does - NEVER export this one please

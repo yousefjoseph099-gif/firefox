@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,7 +35,6 @@
 #include "call/payload_type.h"
 #include "media/base/codec.h"
 #include "media/base/media_constants.h"
-#include "media/base/media_engine.h"
 #include "media/base/rid_description.h"
 #include "media/base/stream_params.h"
 #include "p2p/base/ice_credentials_iterator.h"
@@ -50,6 +50,7 @@
 #include "pc/simulcast_description.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/experiments/field_trial_parser.h"
+#include "rtc_base/experiments/rfc8888_congestion_control_feedback_experiment.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/unique_id_generator.h"
@@ -65,23 +66,15 @@ RtpExtension RtpExtensionFromCapability(
                       capability.preferred_encrypt);
 }
 
-RtpHeaderExtensions RtpHeaderExtensionsFromCapabilities(
-    const std::vector<RtpHeaderExtensionCapability>& capabilities) {
+RtpHeaderExtensions UnstoppedRtpHeaderExtensionsFromCapabilities(
+    std::span<const RtpHeaderExtensionCapability> capabilities) {
   RtpHeaderExtensions exts;
   for (const auto& capability : capabilities) {
-    exts.push_back(RtpExtensionFromCapability(capability));
+    if (capability.direction != RtpTransceiverDirection::kStopped) {
+      exts.push_back(RtpExtensionFromCapability(capability));
+    }
   }
   return exts;
-}
-
-std::vector<RtpHeaderExtensionCapability>
-UnstoppedRtpHeaderExtensionCapabilities(
-    std::vector<RtpHeaderExtensionCapability> capabilities) {
-  std::erase_if(
-      capabilities, [](const RtpHeaderExtensionCapability& capability) {
-        return capability.direction == RtpTransceiverDirection::kStopped;
-      });
-  return capabilities;
 }
 
 bool IsCapabilityPresent(const RtpHeaderExtensionCapability& capability,
@@ -351,6 +344,46 @@ std::vector<const ContentInfo*> GetActiveContents(
   return active_contents;
 }
 
+// For a media section that a bundled re-offer adds, returns the mid of the
+// active section whose payload types and header extension IDs it has to be
+// consistent with, if any.
+std::optional<std::string> GetSharedMid(
+    const MediaDescriptionOptions& media_description_options,
+    const SessionDescription* current_description,
+    const MediaSessionOptions& session_options) {
+  // Not bundling, stopped, or the initial offer.
+  if (!session_options.bundle_enabled || media_description_options.stopped ||
+      current_description == nullptr) {
+    return std::nullopt;
+  }
+  std::vector<const ContentInfo*> active_contents =
+      GetActiveContents(*current_description, session_options);
+  // Negotiated before, keeps its own payload types.
+  if (absl::c_any_of(active_contents, [&](const ContentInfo* content) {
+        return content->mid() == media_description_options.mid;
+      })) {
+    return std::nullopt;
+  }
+  // Prefer a section of the same type.
+  auto existing =
+      absl::c_find_if(active_contents, [&](const ContentInfo* content) {
+        return IsMediaContentOfType(content, media_description_options.type);
+      });
+  // Else the BUNDLE group, so that payload types do not collide within it.
+  const ContentGroup* bundle_group =
+      current_description->GetGroupByName(GROUP_TYPE_BUNDLE);
+  if (existing == active_contents.end() && bundle_group != nullptr) {
+    existing =
+        absl::c_find_if(active_contents, [&](const ContentInfo* content) {
+          return bundle_group->HasContentName(content->mid());
+        });
+  }
+  if (existing == active_contents.end()) {
+    return std::nullopt;
+  }
+  return (*existing)->mid();
+}
+
 // Create a media content to be offered for the given `sender_options`,
 // according to the given options.rtcp_mux, session_options.is_muc, codecs,
 // secure_transport, crypto, and current_streams. If we don't currently have
@@ -429,7 +462,7 @@ void MergeRtpHdrExts(const RtpHeaderExtensions& reference_extensions,
                      PayloadTypeSuggester& suggester,
                      absl::string_view mid,
                      RtpTransceiverIdDomain id_domain) {
-  for (auto reference_extension : reference_extensions) {
+  for (const auto& reference_extension : reference_extensions) {
     if (!RtpExtension::FindHeaderExtensionByUriAndEncryption(
             *offered_extensions, reference_extension.uri,
             reference_extension.encrypt)) {
@@ -449,15 +482,16 @@ void MergeRtpHdrExts(const RtpHeaderExtensions& reference_extensions,
       } else {
         auto suggested_id = suggester.SuggestRtpHeaderExtensionId(
             mid, reference_extension, id_domain);
+        RtpExtension extension = reference_extension;
         if (suggested_id.ok()) {
-          reference_extension.id = suggested_id.value();
+          extension.id = suggested_id.value();
         } else {
           RTC_LOG(LS_ERROR)
               << "Failed to suggest RTP header extension ID for "
               << reference_extension.uri << ", error " << suggested_id.error();
         }
-        all_encountered_extensions->push_back(reference_extension);
-        offered_extensions->push_back(reference_extension);
+        all_encountered_extensions->push_back(extension);
+        offered_extensions->push_back(std::move(extension));
       }
     }
   }
@@ -639,13 +673,13 @@ bool CreateMediaContentAnswer(
   answer->set_rtp_header_extensions(negotiated_rtp_extensions);
   // Cryptex is declarative, i.e. does not depend on the offer.
   // If present in the offer we match the level (session/media)
-  // and put it at session level otherwise.
+  // and use media level otherwise.
   if (session_options.crypto_options.srtp.cryptex_policy !=
       CryptoOptions::Srtp::CryptexPolicy::kDisabled) {
     answer->set_cryptex_level(
         offer->cryptex_level() != MediaContentDescription::AttributeLevel::kNone
             ? offer->cryptex_level()
-            : MediaContentDescription::AttributeLevel::kSession);
+            : MediaContentDescription::AttributeLevel::kMedia);
   }
 
   answer->set_rtcp_mux(session_options.rtcp_mux_enabled && offer->rtcp_mux());
@@ -718,26 +752,24 @@ const TransportDescription* GetTransportDescription(
 }
 
 bool OfferRfc8888(const FieldTrialsView& field_trials) {
-  if (field_trials.IsEnabled("WebRTC-RFC8888CongestionControlFeedback")) {
-    FieldTrialParameter<bool> offer_rfc_8888("offer", false);
-    ParseFieldTrial(
-        {&offer_rfc_8888},
-        field_trials.Lookup("WebRTC-RFC8888CongestionControlFeedback"));
-    return offer_rfc_8888;
+  if (!IsRfc8888CongestionControlFeedbackEnabled(field_trials)) {
+    return false;
   }
-  return false;
+  FieldTrialParameter<bool> offer_rfc_8888("offer", false);
+  ParseFieldTrial(
+      {&offer_rfc_8888},
+      field_trials.Lookup(kRfc8888CongestionControlFeedbackFieldTrial));
+  return offer_rfc_8888;
 }
 
 bool AcceptOfferWithRfc8888(const FieldTrialsView& field_trials) {
-  return field_trials.IsEnabled("WebRTC-RFC8888CongestionControlFeedback");
+  return IsRfc8888CongestionControlFeedbackEnabled(field_trials);
 }
 
 }  // namespace
 
 MediaSessionDescriptionFactory::MediaSessionDescriptionFactory(
     const Environment& env,
-    const MediaEngineInterface* media_engine,
-    bool rtx_enabled,
     UniqueRandomIdGenerator* ssrc_generator,
     const TransportDescriptionFactory* transport_desc_factory,
     SctpTransportFactoryInterface* sctp_factory,
@@ -795,8 +827,7 @@ MediaSessionDescriptionFactory::CreateOfferOrError(
 
   AudioVideoRtpHeaderExtensions extensions_with_ids =
       GetOfferedRtpHeaderExtensionsWithIds(
-          current_active_contents, session_options.offer_extmap_allow_mixed,
-          session_options.media_description_options);
+          current_active_contents, current_description, session_options);
 
   auto offer = std::make_unique<SessionDescription>();
 
@@ -1001,16 +1032,20 @@ MediaSessionDescriptionFactory::CreateAnswerOrError(
       current_content = &current_description->contents()[msection_index];
     }
     // Don't offer the transport-cc header extension if "ack ccfb" is in use.
-    auto header_extensions_in = media_description_options.header_extensions;
+    RtpHeaderExtensions header_extensions;
     if (has_ack_ccfb) {
+      auto header_extensions_in = media_description_options.header_extensions;
       for (auto& option : header_extensions_in) {
         if (option.uri == RtpExtension::kTransportSequenceNumberUri) {
           option.direction = RtpTransceiverDirection::kStopped;
         }
       }
+      header_extensions =
+          UnstoppedRtpHeaderExtensionsFromCapabilities(header_extensions_in);
+    } else {
+      header_extensions = UnstoppedRtpHeaderExtensionsFromCapabilities(
+          media_description_options.header_extensions);
     }
-    RtpHeaderExtensions header_extensions = RtpHeaderExtensionsFromCapabilities(
-        UnstoppedRtpHeaderExtensionCapabilities(header_extensions_in));
     RTCError error;
     switch (media_description_options.type) {
       case MediaType::AUDIO:
@@ -1060,7 +1095,15 @@ MediaSessionDescriptionFactory::CreateAnswerOrError(
   //   with semantics that are understood MUST return an answer that
   //   contains an "a=group" line with the same semantics.
   if (!offer_bundles.empty()) {
-    for (const ContentGroup& answer_bundle : answer_bundles) {
+    for (size_t i = 0; i < answer_bundles.size(); ++i) {
+      // The first m= section in the order of the offer that the answer accepts
+      // is the tagged one (RFC 8843 section 7.3.1).
+      ContentGroup answer_bundle(GROUP_TYPE_BUNDLE);
+      for (const std::string& mid : offer_bundles[i]->content_names()) {
+        if (answer_bundles[i].HasContentName(mid)) {
+          answer_bundle.AddContentName(mid);
+        }
+      }
       answer->AddGroup(answer_bundle);
 
       if (answer_bundle.FirstContentName()) {
@@ -1122,9 +1165,9 @@ MediaSessionDescriptionFactory::CreateAnswerOrError(
 MediaSessionDescriptionFactory::AudioVideoRtpHeaderExtensions
 MediaSessionDescriptionFactory::GetOfferedRtpHeaderExtensionsWithIds(
     const std::vector<const ContentInfo*>& current_active_contents,
-    bool extmap_allow_mixed,
-    const std::vector<MediaDescriptionOptions>& media_description_options)
-    const {
+    const SessionDescription* current_description,
+    const MediaSessionOptions& session_options) const {
+  bool extmap_allow_mixed = session_options.offer_extmap_allow_mixed;
   // All header extensions allocated from the same range to avoid potential
   // issues when using BUNDLE.
 
@@ -1163,7 +1206,9 @@ MediaSessionDescriptionFactory::GetOfferedRtpHeaderExtensionsWithIds(
   // Add all encountered header extensions in the media description options that
   // are not in the current description.
   RTC_DCHECK(codec_lookup_helper_->PayloadTypeSuggester());
-  for (const auto& entry : media_description_options) {
+  for (const auto& entry : session_options.media_description_options) {
+    std::string mid = GetSharedMid(entry, current_description, session_options)
+                          .value_or(entry.mid);
     RtpHeaderExtensions filtered_extensions =
         filtered_rtp_header_extensions(UnstoppedOrPresentRtpHeaderExtensions(
             entry.header_extensions, all_encountered_extensions));
@@ -1171,12 +1216,12 @@ MediaSessionDescriptionFactory::GetOfferedRtpHeaderExtensionsWithIds(
       MergeRtpHdrExts(
           filtered_extensions, enable_encrypted_rtp_header_extensions_,
           &offered_extensions.audio, &all_encountered_extensions,
-          *codec_lookup_helper_->PayloadTypeSuggester(), entry.mid, id_domain);
+          *codec_lookup_helper_->PayloadTypeSuggester(), mid, id_domain);
     else if (entry.type == MediaType::VIDEO)
       MergeRtpHdrExts(
           filtered_extensions, enable_encrypted_rtp_header_extensions_,
           &offered_extensions.video, &all_encountered_extensions,
-          *codec_lookup_helper_->PayloadTypeSuggester(), entry.mid, id_domain);
+          *codec_lookup_helper_->PayloadTypeSuggester(), mid, id_domain);
   }
   return offered_extensions;
 }
@@ -1254,11 +1299,20 @@ RTCError MediaSessionDescriptionFactory::AddRtpContentForOffer(
   RTC_DCHECK(media_description_options.type == MediaType::AUDIO ||
              media_description_options.type == MediaType::VIDEO);
 
+  // A media section that shares the payload types of another one has no
+  // current content of its own.
+  std::optional<MediaDescriptionOptions> bundled_options;
+  std::optional<std::string> shared_mid = GetSharedMid(
+      media_description_options, current_description, session_options);
+  if (shared_mid) {
+    bundled_options = media_description_options;
+    bundled_options->mid = *shared_mid;
+  }
   std::vector<Codec> codecs_to_include;
-  std::string mid = media_description_options.mid;
   RTCErrorOr<std::vector<Codec>> error_or_filtered_codecs =
       codec_lookup_helper_->GetCodecVendor()->GetNegotiatedCodecsForOffer(
-          media_description_options, session_options, current_content,
+          bundled_options ? *bundled_options : media_description_options,
+          session_options, bundled_options ? nullptr : current_content,
           *codec_lookup_helper_->PayloadTypeSuggester());
   if (!error_or_filtered_codecs.ok()) {
     return error_or_filtered_codecs.MoveError();
@@ -1315,7 +1369,6 @@ RTCError MediaSessionDescriptionFactory::AddDataContentForOffer(
 
   bool secure_transport = true;
 
-  std::vector<std::string> crypto_suites;
   // Unlike SetMediaProtocol below, we need to set the protocol
   // before we call CreateMediaContentOffer. Otherwise,
   // CreateMediaContentOffer won't know this is SCTP and will
@@ -1432,6 +1485,8 @@ RTCError MediaSessionDescriptionFactory::AddRtpContentForAnswer(
       codec_lookup_helper_->GetCodecVendor()->GetNegotiatedCodecsForAnswer(
           media_description_options, session_options, offer_rtd, answer_rtd,
           current_content, offer_content_description->codecs(),
+          NegotiateSframeUsage(offer_content_description,
+                               media_description_options),
           *codec_lookup_helper_->PayloadTypeSuggester());
   if (!error_or_filtered_codecs.ok()) {
     return error_or_filtered_codecs.MoveError();

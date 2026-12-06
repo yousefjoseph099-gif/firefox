@@ -8,9 +8,6 @@ with Files("**"):
 # This cannot be named "build" because of bug 922191.
 SPHINX_TREES["buildsystem"] = "docs"
 
-with Files("docs/**"):
-    SCHEDULES.exclusive = ["docs"]
-
 if CONFIG["OS_ARCH"] == "WINNT":
     DIRS += ["win32"]
 else:
@@ -27,10 +24,12 @@ DEFINES["ACCEPTED_MAR_CHANNEL_IDS"] = CONFIG["ACCEPTED_MAR_CHANNEL_IDS"]
 PYTHON_UNITTEST_MANIFESTS += [
     "compare-mozconfig/python.toml",
     "macosx/python.toml",
+    "pgo/python.toml",
 ]
 
 PYTHON_UNITTEST_MANIFESTS += [
     "test/python/python.ini",
+    "test/python/unit.toml",
 ]
 
 if CONFIG["ENABLE_TESTS"] or CONFIG["MOZ_DMD"]:
@@ -143,3 +142,9 @@ if CONFIG["MOZ_VALGRIND"]:
         "valgrind/i386-pc-linux-gnu.sup",
         "valgrind/x86_64-pc-linux-gnu.sup",
     ]
+
+LICENSED_UNDER += ["unicode-v3"]
+LICENSED_UNDER["unicode-v3"].paths = [
+    "pgo/js-input/collator_bench.html",
+    "pgo/js-input/normalizer_bench.html",
+]

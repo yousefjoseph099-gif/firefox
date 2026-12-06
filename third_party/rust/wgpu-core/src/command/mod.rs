@@ -17,11 +17,12 @@ mod compute_command;
 mod draw;
 mod encoder;
 mod encoder_command;
-pub mod ffi;
 mod memory_init;
 mod pass;
 mod query;
 mod ray_tracing;
+mod ray_tracing_pass;
+mod ray_tracing_pass_commands;
 mod render;
 mod render_command;
 mod timestamp_writes;
@@ -54,14 +55,19 @@ pub use self::{
     },
     compute_command::ArcComputeCommand,
     draw::{DrawError, Rect, RenderCommandError},
-    encoder_command::{ArcCommand, ArcReferences, Command, IdReferences, ReferenceType},
+    encoder_command::{ArcCommand, ArcReferences, Command, ReferenceType},
     query::{QueryError, QueryUseError, ResolveError, SimplifiedQueryType},
+    ray_tracing_pass::{
+        RayTracingBasePass, RayTracingPass, RayTracingPassDescriptor, RayTracingPassError,
+        RayTracingPassErrorInner, TraceRayError,
+    },
+    ray_tracing_pass_commands::ArcRayTracingCommand,
     render::{
-        ArcRenderPassColorAttachment, AttachmentError, AttachmentErrorLocation,
-        ColorAttachmentError, ColorAttachments, LoadOp, PassChannel, RenderBasePass, RenderPass,
-        RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
-        RenderPassError, RenderPassErrorInner, ResolvedPassChannel,
-        ResolvedRenderPassDepthStencilAttachment, ResolvedRenderPassDescriptor, StoreOp,
+        AttachmentError, AttachmentErrorLocation, ColorAttachmentError, ColorAttachments, LoadOp,
+        PassChannel, RenderBasePass, RenderPass, RenderPassColorAttachment,
+        RenderPassDepthStencilAttachment, RenderPassError, RenderPassErrorInner,
+        ResolvedPassChannel, ResolvedRenderPassDepthStencilAttachment,
+        ResolvedRenderPassDescriptor, StoreOp,
     },
     render_command::ArcRenderCommand,
     transfer::{CopySide, TransferError},
@@ -73,20 +79,22 @@ pub(crate) use self::{
     memory_init::CommandBufferTextureMemoryActions,
     render::{get_dst_stride_of_indirect_args, get_src_stride_of_indirect_args, VertexState},
     transfer::{
-        extract_texture_selector, validate_linear_texture_data, validate_texture_buffer_copy,
-        validate_texture_copy_dst_format, validate_texture_copy_range,
+        validate_linear_texture_data, validate_texture_buffer_copy,
+        validate_texture_copy_dst_format, validate_texture_copy_range, CopyRange,
     },
 };
 
 pub(crate) use allocator::CommandAllocator;
 
 /// cbindgen:ignore
-pub use self::{compute_command::ComputeCommand, render_command::RenderCommand};
+pub use self::{
+    compute_command::ComputeCommand, ray_tracing_pass_commands::RayTracingCommand,
+    render_command::RenderCommand,
+};
 
-pub(crate) use timestamp_writes::ArcPassTimestampWrites;
 pub use timestamp_writes::PassTimestampWrites;
 
-use crate::binding_model::BindingError;
+use crate::binding_model::{BindGroup, BindingError};
 use crate::device::queue::TempResource;
 use crate::device::{Device, DeviceError, MissingFeatures};
 use crate::lock::{rank, Mutex};
@@ -99,19 +107,12 @@ use crate::resource::{
     ParentDevice as _, QuerySet,
 };
 use crate::track::{DeviceTracker, ResourceUsageCompatibilityError, Tracker, UsageScope};
-use crate::{api_log, global::Global, id, resource_log, Label};
+use crate::{api_log, resource_log, Label};
 use crate::{hal_label, LabelHelpers};
 
 use wgt::error::{ErrorType, WebGpuError};
 
 use thiserror::Error;
-
-/// cbindgen:ignore
-pub type TexelCopyBufferInfo = ffi::TexelCopyBufferInfo;
-/// cbindgen:ignore
-pub type TexelCopyTextureInfo = ffi::TexelCopyTextureInfo;
-/// cbindgen:ignore
-pub type CopyExternalImageDestInfo = ffi::CopyExternalImageDestInfo;
 
 pub(crate) struct EncoderErrorState {
     error: CommandEncoderError,
@@ -969,7 +970,7 @@ impl CommandEncoder {
     pub(crate) fn validate_pass_timestamp_writes<E>(
         device: &Device,
         timestamp_writes: &PassTimestampWrites<Arc<QuerySet>>,
-    ) -> Result<ArcPassTimestampWrites, E>
+    ) -> Result<PassTimestampWrites, E>
     where
         E: From<TimestampWritesError>
             + From<QueryUseError>
@@ -1008,7 +1009,7 @@ impl CommandEncoder {
             return Err(TimestampWritesError::IndicesMissing.into());
         }
 
-        Ok(ArcPassTimestampWrites {
+        Ok(PassTimestampWrites {
             query_set: query_set.clone(),
             beginning_of_pass_write_index,
             end_of_pass_write_index,
@@ -1123,6 +1124,7 @@ impl CommandEncoder {
                 ArcCommand::RunRenderPass { .. }
                     | ArcCommand::RunComputePass { .. }
                     | ArcCommand::ResolveQuerySet { .. }
+                    | ArcCommand::RunRayTracingPass { .. }
             ) {
                 // Compute passes and render passes can accept either an
                 // open or closed encoder. Resolving query sets needs to
@@ -1212,6 +1214,22 @@ impl CommandEncoder {
                             destination_offset,
                         )?;
                     }
+                    ArcCommand::RunRayTracingPass { pass } => {
+                        api_log!(
+                            "Begin encoding ray tracing pass with '{}' label",
+                            pass.label.as_deref().unwrap_or("")
+                        );
+                        let res = ray_tracing_pass::encode_ray_tracing_pass(&mut state, pass);
+                        match res.as_ref() {
+                            Err(err) => {
+                                api_log!("Finished encoding ray tracing pass ({err:?})")
+                            }
+                            Ok(_) => {
+                                api_log!("Finished encoding ray tracing pass (success)")
+                            }
+                        }
+                        res?;
+                    }
                     _ => unreachable!(),
                 }
             } else {
@@ -1296,7 +1314,8 @@ impl CommandEncoder {
                     }
                     ArcCommand::RunComputePass { .. }
                     | ArcCommand::RunRenderPass { .. }
-                    | ArcCommand::ResolveQuerySet { .. } => {
+                    | ArcCommand::ResolveQuerySet { .. }
+                    | ArcCommand::RunRayTracingPass { .. } => {
                         unreachable!()
                     }
                 }
@@ -1320,15 +1339,10 @@ impl CommandEncoder {
 
     /// Finishes a command encoder, creating a command buffer and returning errors that were
     /// deferred until now.
-    ///
-    /// The returned `String` is the label of the command encoder, supplied so that `wgpu` can
-    /// include the label when printing deferred errors without having its own copy of the label.
-    /// This is a kludge and should be replaced if we think of a better solution to propagating
-    /// labels.
-    pub fn finish(
+    fn finish_inner(
         self: &Arc<Self>,
         desc: &wgt::CommandBufferDescriptor<Label>,
-    ) -> (Arc<CommandBuffer>, Option<(String, CommandEncoderError)>) {
+    ) -> (Arc<CommandBuffer>, Option<CommandEncoderError>) {
         profiling::scope!("CommandEncoder::finish");
 
         let status = self.data.lock().finish();
@@ -1386,7 +1400,19 @@ impl CommandEncoder {
             data: Mutex::new(rank::COMMAND_BUFFER_DATA, data),
         });
 
-        (cmd_buf, error.map(|e| (self.label.clone(), e)))
+        (cmd_buf, error)
+    }
+
+    pub fn finish(
+        self: &Arc<Self>,
+        desc: &wgt::CommandBufferDescriptor<Label>,
+    ) -> Arc<CommandBuffer> {
+        let (cmd_buf, error) = self.finish_inner(desc);
+        if let Some(error) = error {
+            self.device
+                .handle_error(error, Some(self.label()), "CommandEncoder::finish");
+        }
+        cmd_buf
     }
 }
 
@@ -1398,18 +1424,12 @@ impl CommandBuffer {
     /// entrypoints provide.
     #[doc(hidden)]
     pub fn from_trace(device: &Arc<Device>, commands: Vec<Command<ArcReferences>>) -> Arc<Self> {
-        let (encoder, _error) =
-            device.create_command_encoder(&wgt::CommandEncoderDescriptor { label: None });
+        let encoder = device.create_command_encoder(&wgt::CommandEncoderDescriptor { label: None });
         let mut cmd_enc_status = encoder.data.lock();
         cmd_enc_status.replay(commands);
         drop(cmd_enc_status);
 
-        let (cmd_buf, error) = encoder.finish(&wgt::CommandBufferDescriptor { label: None });
-        if let Some((_, err)) = error {
-            panic!("CommandEncoder::finish failed: {err}");
-        }
-
-        cmd_buf
+        encoder.finish(&wgt::CommandBufferDescriptor { label: None })
     }
 
     pub fn take_finished(&self) -> Result<CommandBufferMutable, CommandEncoderError> {
@@ -1667,6 +1687,8 @@ pub enum CommandEncoderError {
     ComputePass(#[from] ComputePassError),
     #[error(transparent)]
     RenderPass(#[from] RenderPassError),
+    #[error(transparent)]
+    RayTracingPass(#[from] RayTracingPassError),
 }
 
 impl From<InvalidOrDestroyedResourceError> for CommandEncoderError {
@@ -1721,6 +1743,7 @@ impl WebGpuError for CommandEncoderError {
             Self::ResourceUsage(e) => e.webgpu_error_type(),
             Self::ComputePass(e) => e.webgpu_error_type(),
             Self::RenderPass(e) => e.webgpu_error_type(),
+            Self::RayTracingPass(e) => e.webgpu_error_type(),
         }
     }
 }
@@ -1762,7 +1785,7 @@ impl WebGpuError for TimestampWritesError {
 }
 
 impl CommandEncoder {
-    pub fn push_debug_group(self: &Arc<Self>, label: &str) -> Result<(), EncoderStateError> {
+    fn push_debug_group_inner(self: &Arc<Self>, label: &str) -> Result<(), EncoderStateError> {
         profiling::scope!("CommandEncoder::push_debug_group");
         api_log!("CommandEncoder::push_debug_group {label}");
 
@@ -1773,7 +1796,14 @@ impl CommandEncoder {
         })
     }
 
-    pub fn insert_debug_marker(self: &Arc<Self>, label: &str) -> Result<(), EncoderStateError> {
+    pub fn push_debug_group(self: &Arc<Self>, label: &str) {
+        if let Err(err) = self.push_debug_group_inner(label) {
+            self.device
+                .handle_error(err, Some(self.label()), "CommandEncoder::push_debug_group");
+        }
+    }
+
+    fn insert_debug_marker_inner(self: &Arc<Self>, label: &str) -> Result<(), EncoderStateError> {
         profiling::scope!("CommandEncoder::insert_debug_marker");
         api_log!("CommandEncoder::insert_debug_marker {label}");
 
@@ -1784,7 +1814,17 @@ impl CommandEncoder {
         })
     }
 
-    pub fn pop_debug_group(self: &Arc<Self>) -> Result<(), EncoderStateError> {
+    pub fn insert_debug_marker(self: &Arc<Self>, label: &str) {
+        if let Err(err) = self.insert_debug_marker_inner(label) {
+            self.device.handle_error(
+                err,
+                Some(self.label()),
+                "CommandEncoder::insert_debug_marker",
+            );
+        }
+    }
+
+    fn pop_debug_group_inner(self: &Arc<Self>) -> Result<(), EncoderStateError> {
         profiling::scope!("CommandEncoder::pop_debug_marker");
         api_log!("CommandEncoder::pop_debug_group");
 
@@ -1793,61 +1833,12 @@ impl CommandEncoder {
         cmd_buf_data
             .push_with(|| -> Result<_, CommandEncoderError> { Ok(ArcCommand::PopDebugGroup) })
     }
-}
 
-impl Global {
-    /// Finishes a command encoder, creating a command buffer and returning errors that were
-    /// deferred until now.
-    ///
-    /// The returned `String` is the label of the command encoder, supplied so that `wgpu` can
-    /// include the label when printing deferred errors without having its own copy of the label.
-    /// This is a kludge and should be replaced if we think of a better solution to propagating
-    /// labels.
-    pub fn command_encoder_finish(
-        &self,
-        encoder_id: id::CommandEncoderId,
-        desc: &wgt::CommandBufferDescriptor<Label>,
-        id_in: Option<id::CommandBufferId>,
-    ) -> (id::CommandBufferId, Option<(String, CommandEncoderError)>) {
-        let hub = &self.hub;
-        let cmd_enc = hub.command_encoders.get(encoder_id);
-
-        let (cmd_buf, opt_error) = cmd_enc.finish(desc);
-        let cmd_buf_id = hub.command_buffers.prepare(id_in).assign(cmd_buf);
-
-        (cmd_buf_id, opt_error)
-    }
-
-    pub fn command_encoder_push_debug_group(
-        &self,
-        encoder_id: id::CommandEncoderId,
-        label: &str,
-    ) -> Result<(), EncoderStateError> {
-        let hub = &self.hub;
-
-        let cmd_enc = hub.command_encoders.get(encoder_id);
-        cmd_enc.push_debug_group(label)
-    }
-
-    pub fn command_encoder_insert_debug_marker(
-        &self,
-        encoder_id: id::CommandEncoderId,
-        label: &str,
-    ) -> Result<(), EncoderStateError> {
-        let hub = &self.hub;
-
-        let cmd_enc = hub.command_encoders.get(encoder_id);
-        cmd_enc.insert_debug_marker(label)
-    }
-
-    pub fn command_encoder_pop_debug_group(
-        &self,
-        encoder_id: id::CommandEncoderId,
-    ) -> Result<(), EncoderStateError> {
-        let hub = &self.hub;
-
-        let cmd_enc = hub.command_encoders.get(encoder_id);
-        cmd_enc.pop_debug_group()
+    pub fn pop_debug_group(self: &Arc<Self>) {
+        if let Err(err) = self.pop_debug_group_inner() {
+            self.device
+                .handle_error(err, Some(self.label()), "CommandEncoder::pop_debug_group");
+        }
     }
 }
 
@@ -1933,12 +1924,6 @@ trait PartialEq_ {
     fn eq(&self, other: &Self) -> bool;
 }
 
-impl<T: id::Marker> PartialEq_ for id::Id<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self == other
-    }
-}
-
 impl<T> PartialEq_ for Arc<T> {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(self, other)
@@ -1956,11 +1941,11 @@ impl<T: PartialEq_> PartialEq_ for Option<T> {
 }
 
 #[derive(Debug)]
-struct BindGroupStateChange<BG = id::BindGroupId> {
-    last_states: [StateChange<Option<BG>>; hal::MAX_BIND_GROUPS],
+struct BindGroupStateChange {
+    last_states: [StateChange<Option<Arc<BindGroup>>>; hal::MAX_BIND_GROUPS],
 }
 
-impl<BG: Clone + PartialEq_> BindGroupStateChange<BG> {
+impl BindGroupStateChange {
     fn new() -> Self {
         Self {
             last_states: [const { StateChange::new() }; hal::MAX_BIND_GROUPS],
@@ -1969,7 +1954,7 @@ impl<BG: Clone + PartialEq_> BindGroupStateChange<BG> {
 
     fn set_and_check_redundant(
         &mut self,
-        bind_group: &Option<BG>,
+        bind_group: &Option<Arc<BindGroup>>,
         index: u32,
         dynamic_offsets: &mut Vec<u32>,
         offsets: &[wgt::DynamicOffset],
@@ -2000,7 +1985,7 @@ impl<BG: Clone + PartialEq_> BindGroupStateChange<BG> {
     }
 }
 
-impl<BG: Clone + PartialEq_> Default for BindGroupStateChange<BG> {
+impl Default for BindGroupStateChange {
     fn default() -> Self {
         Self::new()
     }
@@ -2066,6 +2051,8 @@ pub enum PassErrorScope {
     SetPipelineRender,
     #[error("In a set_pipeline command")]
     SetPipelineCompute,
+    #[error("In a set_pipeline command")]
+    SetPipelineRayTracing,
     #[error("In a set_immediates command")]
     SetImmediate,
     #[error("In a set_vertex_buffer command")]
@@ -2107,6 +2094,8 @@ pub enum PassErrorScope {
     PopDebugGroup,
     #[error("In a insert_debug_marker command")]
     InsertDebugMarker,
+    #[error("In a trace rays command")]
+    TraceRays,
 }
 
 /// Variant of `EncoderStateError` that includes the pass scope.

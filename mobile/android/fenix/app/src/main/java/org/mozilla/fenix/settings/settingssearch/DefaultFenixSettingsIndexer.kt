@@ -31,7 +31,8 @@ import org.mozilla.fenix.R
  */
 class DefaultFenixSettingsIndexer(
     private val context: Context,
-    private val preferenceFileInformationList: List<PreferenceFileInformation> = defaultPreferenceFileInformationList,
+    private val preferenceFileInformationList: List<PreferenceFileInformation> =
+        defaultPreferenceFileInformationList(includeAutofillPreferences = true),
     private val additionalProviders: List<SettingsSearchProvider> = emptyList(),
     private val excludedPreferenceKeys: () -> Set<String> = { emptySet() },
 ) : SettingsIndexer {
@@ -83,6 +84,9 @@ class DefaultFenixSettingsIndexer(
                 .distinctBy { it.preferenceKey }
         }
     }
+
+    override fun getIndexedItem(preferenceKey: String): SettingsSearchItem? =
+        settings.get().firstOrNull { it.preferenceKey == preferenceKey }
 
     /**
      * Get every indexed setting, unfiltered by any query.
@@ -213,7 +217,7 @@ class DefaultFenixSettingsIndexer(
                         attributeValue.takeIf { it.isNotBlank() }?.substring(1)?.let { getStringResource(it) } ?: ""
                 }
                 IS_VISIBLE_ATTRIBUTE_NAME -> {
-                    if (attributeValue == "false") {
+                    if (!parser.resolveBooleanAttribute(i)) {
                         return null
                     }
                 }
@@ -260,7 +264,7 @@ class DefaultFenixSettingsIndexer(
                 SUMMARY_ATTRIBUTE_NAME -> summary = getStringResource(attributeValue.substring(1))
                 IS_VISIBLE_ATTRIBUTE_NAME,
                 IS_ENABLED_ATTRIBUTE_NAME -> {
-                    if (attributeValue == "false") {
+                    if (!parser.resolveBooleanAttribute(i)) {
                         return null
                     }
                 }
@@ -276,6 +280,23 @@ class DefaultFenixSettingsIndexer(
             categoryHeader = categoryHeader,
             preferenceFileInformation = preferenceFileInformation,
         )
+    }
+
+    /**
+     * Resolve a boolean attribute that is either a literal or a `@bool` resource reference. Defaults to true when the
+     * value can't be read as a boolean.
+     */
+    private fun XmlResourceParser.resolveBooleanAttribute(index: Int): Boolean {
+        val resourceId = getAttributeResourceValue(index, 0)
+        return if (resourceId != 0) {
+            try {
+                context.resources.getBoolean(resourceId)
+            } catch (e: Resources.NotFoundException) {
+                true
+            }
+        } else {
+            getAttributeBooleanValue(index, true)
+        }
     }
 
     /**
@@ -349,24 +370,30 @@ class DefaultFenixSettingsIndexer(
         /**
          * All the preference xml files to load with information for the indexer. In a [List] of
          * [PreferenceFileInformation]s.
+         *
+         * @param includeAutofillPreferences Whether to include the autofill and saved logins preference screens.
          */
-        val defaultPreferenceFileInformationList =
-            listOf(
-                PreferenceFileInformation.GeneralPreferences,
-                PreferenceFileInformation.AccessibilityPreferences,
-                PreferenceFileInformation.AutofillPreferences,
-                PreferenceFileInformation.CustomizationPreferences,
-                PreferenceFileInformation.DefaultSearchEnginePreferences,
-                PreferenceFileInformation.DownloadsSettingsPreferences,
-                PreferenceFileInformation.HomePreferences,
-                PreferenceFileInformation.OpenLinksInAppsPreferences,
-                PreferenceFileInformation.PrivateBrowsingPreferences,
-                PreferenceFileInformation.SearchSettingsPreferences,
-                PreferenceFileInformation.SiteSettingsPreferences,
-                PreferenceFileInformation.TabsPreferences,
-                PreferenceFileInformation.TrackingProtectionPreferences,
-                PreferenceFileInformation.SaveLoginsPreferences,
-            )
+        fun defaultPreferenceFileInformationList(includeAutofillPreferences: Boolean): List<PreferenceFileInformation> =
+            buildList {
+                add(PreferenceFileInformation.GeneralPreferences)
+                add(PreferenceFileInformation.AccessibilityPreferences)
+                if (includeAutofillPreferences) {
+                    add(PreferenceFileInformation.AutofillPreferences)
+                }
+                add(PreferenceFileInformation.CustomizationPreferences)
+                add(PreferenceFileInformation.DefaultSearchEnginePreferences)
+                add(PreferenceFileInformation.DownloadsSettingsPreferences)
+                add(PreferenceFileInformation.HomePreferences)
+                add(PreferenceFileInformation.OpenLinksInAppsPreferences)
+                add(PreferenceFileInformation.PrivateBrowsingPreferences)
+                add(PreferenceFileInformation.SearchSettingsPreferences)
+                add(PreferenceFileInformation.SiteSettingsPreferences)
+                add(PreferenceFileInformation.TabsPreferences)
+                add(PreferenceFileInformation.TrackingProtectionPreferences)
+                if (includeAutofillPreferences) {
+                    add(PreferenceFileInformation.SaveLoginsPreferences)
+                }
+            }
 
         /**
          * List of strings that require format args.

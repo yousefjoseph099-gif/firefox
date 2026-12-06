@@ -2,12 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-@file:Suppress("TooManyFunctions")
-
 package org.mozilla.fenix.ui.robots
 
 import android.util.Log
-import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -34,7 +31,6 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
-import mozilla.components.ui.tabcounter.TabCounterTestTags
 import org.mozilla.fenix.R
 import org.mozilla.fenix.helpers.Constants
 import org.mozilla.fenix.helpers.Constants.RETRY_COUNT
@@ -47,6 +43,7 @@ import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTimeShort
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.tabstray.TabsTrayTestTag
+import org.mozilla.fenix.tabstray.TabsTrayTestTag.NORMAL_TABS_LIST
 
 fun tabDrawer(
     composeTestRule: ComposeTestRule,
@@ -141,7 +138,6 @@ class TabDrawerRobot(private val composeTestRule: ComposeTestRule) {
         )
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyExistingOpenTabs(vararg titles: String) {
         titles.forEach { title ->
             Log.i(TAG, "verifyExistingOpenTabs: Waiting for $waitingTime ms for tab with title: $title to exist")
@@ -153,7 +149,6 @@ class TabDrawerRobot(private val composeTestRule: ComposeTestRule) {
         }
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyOpenTabsOrder(title: String, position: Int, isListViewEnabled: Boolean = false) {
         composeTestRule.waitUntilAtLeastOneExists(
             hasText(title),
@@ -191,9 +186,8 @@ class TabDrawerRobot(private val composeTestRule: ComposeTestRule) {
         }
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyNormalTabsList() {
-        composeTestRule.waitUntilDoesNotExist(hasTestTag("tabstray.tabList.normal.empty"), waitingTime)
+        composeTestRule.waitUntilAtLeastOneExists(hasTestTag(NORMAL_TABS_LIST), waitingTime)
         Log.i(TAG, "verifyNormalTabsList: Trying to verify that the normal tabs list exists")
         composeTestRule.normalTabsListGridView().assertExists()
         Log.i(TAG, "verifyNormalTabsList: Verified that the normal tabs list exists")
@@ -297,6 +291,35 @@ class TabDrawerRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "verifyTabCloseButton: Verified that the close tab button exists")
     }
 
+    // Indicator lives only in the unmerged tree: it is merged into the tab item's clickable root.
+    /** Verifies the media indicator on a tab, shown while its media session is PLAYING. */
+    fun verifyTabMediaIndicator() {
+        Log.i(TAG, "verifyTabMediaIndicator: Waiting for $waitingTime ms until the tab media indicator exists")
+        composeTestRule.waitUntil(waitingTime) {
+            composeTestRule
+                .onAllNodesWithTag(TabsTrayTestTag.TAB_ITEM_MEDIA_INDICATOR, useUnmergedTree = true)
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        Log.i(TAG, "verifyTabMediaIndicator: Trying to verify that the tab media indicator exists")
+        composeTestRule.tabMediaIndicator().assertExists()
+        Log.i(TAG, "verifyTabMediaIndicator: Verified that the tab media indicator exists")
+    }
+
+    /** Verifies the media indicator is gone, as happens once the tab's media is paused. */
+    fun verifyTabMediaIndicatorDoesNotExist() {
+        Log.i(TAG, "verifyTabMediaIndicatorDoesNotExist: Waiting for $waitingTime ms until the media indicator is gone")
+        composeTestRule.waitUntil(waitingTime) {
+            composeTestRule
+                .onAllNodesWithTag(TabsTrayTestTag.TAB_ITEM_MEDIA_INDICATOR, useUnmergedTree = true)
+                .fetchSemanticsNodes()
+                .isEmpty()
+        }
+        Log.i(TAG, "verifyTabMediaIndicatorDoesNotExist: Trying to verify that the tab media indicator does not exist")
+        composeTestRule.tabMediaIndicator().assertDoesNotExist()
+        Log.i(TAG, "verifyTabMediaIndicatorDoesNotExist: Verified that the tab media indicator does not exist")
+    }
+
     fun verifyTabTrayIsOpen() {
         Log.i(TAG, "verifyTabTrayIsOpen: Trying to verify that the tabs tray exists")
         composeTestRule.tabsTray().assertExists()
@@ -310,7 +333,6 @@ class TabDrawerRobot(private val composeTestRule: ComposeTestRule) {
     }
 
     /** Closes a tab when there is only one tab open. */
-    @OptIn(ExperimentalTestApi::class)
     fun closeTab() {
         Log.i(TAG, "closeTab: Waiting until the close tab button exists")
         composeTestRule.waitUntilAtLeastOneExists(hasTestTag(TabsTrayTestTag.TAB_ITEM_CLOSE))
@@ -355,37 +377,7 @@ class TabDrawerRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "swipeTabRight: mDevice.waitForIdle() returned")
     }
 
-    /** Creates a collection from the provided [tabTitles]. */
-    fun createCollection(
-        vararg tabTitles: String,
-        collectionName: String,
-        firstCollection: Boolean = true,
-    ) {
-        Log.i(TAG, "createCollection: Trying to click the three dot button")
-        composeTestRule.threeDotButton().performClick()
-        Log.i(TAG, "createCollection: Clicked the three dot button")
-        Log.i(TAG, "createCollection: Trying to click the \"Select tabs\" menu button")
-        composeTestRule.dropdownMenuItemSelectTabs().performClick()
-        Log.i(TAG, "createCollection: Clicked the \"Select tabs\" menu button")
-
-        for (tab in tabTitles) {
-            selectTab(tab, numberOfSelectedTabs = tabTitles.indexOf(tab) + 1)
-        }
-
-        Log.i(TAG, "createCollection: Trying to click the three dot button")
-        composeTestRule.threeDotButton().performClick()
-        Log.i(TAG, "createCollection: Clicked the three dot button")
-
-        clickCollectionsButton(composeTestRule) {
-            if (!firstCollection) {
-                clickAddNewCollection()
-            }
-            typeCollectionNameAndSave(collectionName)
-        }
-    }
-
     /** Selects a tab with [title]. */
-    @OptIn(ExperimentalTestApi::class)
     fun selectTab(title: String, numberOfSelectedTabs: Int = 0) {
         Log.i(TAG, "selectTab: Waiting for $waitingTime ms until the tab with title: $title exists")
         composeTestRule.waitUntilExactlyOneExists(hasText(title), waitingTime)
@@ -614,15 +606,6 @@ class TabDrawerRobot(private val composeTestRule: ComposeTestRule) {
             return BrowserRobot.Transition(composeTestRule)
         }
 
-        fun clickSaveCollection(interact: CollectionRobot.() -> Unit): CollectionRobot.Transition {
-            Log.i(TAG, "clickSaveCollection: Trying to click the collections button")
-            composeTestRule.collectionsButton().performClick()
-            Log.i(TAG, "clickSaveCollection: Clicked collections button")
-
-            CollectionRobot(composeTestRule).interact()
-            return CollectionRobot.Transition(composeTestRule)
-        }
-
         fun clickSelectTabsButton(interact: TabDrawerRobot.() -> Unit): Transition {
             Log.i(TAG, "clickSelectTabsButton: Trying to click the \"Select tabs\" menu button")
             composeTestRule.dropdownMenuItemSelectTabs().performClick()
@@ -658,19 +641,6 @@ fun composeTabDrawer(composeTestRule: ComposeTestRule, interact: TabDrawerRobot.
     return TabDrawerRobot.Transition(composeTestRule)
 }
 
-/** Clicks on the Collections button in the Tabs Tray banner and opens a transition in the [CollectionRobot]. */
-private fun clickCollectionsButton(
-    composeTestRule: ComposeTestRule,
-    interact: CollectionRobot.() -> Unit,
-): CollectionRobot.Transition {
-    Log.i(TAG, "clickCollectionsButton: Trying to click the collections button")
-    composeTestRule.collectionsButton().performClick()
-    Log.i(TAG, "clickCollectionsButton: Clicked the collections button")
-
-    CollectionRobot(composeTestRule).interact()
-    return CollectionRobot.Transition(composeTestRule)
-}
-
 /** Obtains the root Tabs Tray. */
 private fun ComposeTestRule.tabsTray() = onNodeWithTag(TabsTrayTestTag.TABS_TRAY)
 
@@ -690,11 +660,10 @@ private fun ComposeTestRule.tabGroupsButton() = onNodeWithTag(TabsTrayTestTag.TA
 private fun ComposeTestRule.syncedTabsButton() = onNodeWithTag(TabsTrayTestTag.SYNCED_TABS_PAGE_BUTTON)
 
 /** Obtains the normal tabs list when in Grid view. */
-private fun ComposeTestRule.normalTabsListGridView() = onNodeWithTag(TabsTrayTestTag.NORMAL_TABS_LIST)
+private fun ComposeTestRule.normalTabsListGridView() = onNodeWithTag(NORMAL_TABS_LIST)
 
 /** Obtains the normal tabs list when in List view. */
-private fun ComposeTestRule.normalTabsListView() =
-    onNodeWithTag(TabsTrayTestTag.NORMAL_TABS_LIST, useUnmergedTree = true)
+private fun ComposeTestRule.normalTabsListView() = onNodeWithTag(NORMAL_TABS_LIST, useUnmergedTree = true)
 
 /** Obtains the private tabs list. */
 private fun ComposeTestRule.privateTabsList() = onNodeWithTag(TabsTrayTestTag.PRIVATE_TABS_LIST)
@@ -728,6 +697,10 @@ private fun ComposeTestRule.closeTabButton() = onNodeWithTag(TabsTrayTestTag.TAB
 /** Obtains an open tab's thumbnail when there's only one tab open. */
 private fun ComposeTestRule.tabThumbnail() = onNodeWithTag(TabsTrayTestTag.TAB_ITEM_THUMBNAIL)
 
+/** Obtains a tab's media-playing indicator (unmerged tree; see verifyTabMediaIndicator). */
+private fun ComposeTestRule.tabMediaIndicator() =
+    onNodeWithTag(TabsTrayTestTag.TAB_ITEM_MEDIA_INDICATOR, useUnmergedTree = true)
+
 /** Obtains the three dot button in the Tabs Tray banner. */
 private fun ComposeTestRule.threeDotButton() = onNodeWithTag(TabsTrayTestTag.THREE_DOT_BUTTON)
 
@@ -749,20 +722,8 @@ private fun ComposeTestRule.dropdownMenuItemTabSettings() = onNodeWithTag(TabsTr
 /** Obtains the dropdown menu item to share tabs. */
 private fun ComposeTestRule.dropdownMenuItemShare() = onNodeWithTag(TabsTrayTestTag.SHARE_BUTTON)
 
-/** Obtains the normal tabs counter. */
-private fun ComposeTestRule.normalTabsCounter() = onNodeWithTag(TabCounterTestTags.NORMAL_TABS_COUNTER)
-
-/** Obtains the Tabs Tray banner collections button. */
-private fun ComposeTestRule.collectionsButton() = onNodeWithTag(TabsTrayTestTag.COLLECTIONS_BUTTON)
-
 /** Obtains the Tabs Tray banner multi selection counter. */
 private fun ComposeTestRule.multiSelectionCounter() = onNodeWithTag(TabsTrayTestTag.SELECTION_COUNTER)
-
-/** Obtains the Tabs Tray banner handle. */
-private fun ComposeTestRule.bannerHandle() = onNodeWithTag(TabsTrayTestTag.BANNER_HANDLE)
-
-/** Obtains the media control button with the given [action] as its content description. */
-private fun ComposeTestRule.tabMediaControlButton(action: String) = onNodeWithContentDescription(action)
 
 /** Obtains the root of the Tabs Tray banner. */
 private fun ComposeTestRule.banner() = onNodeWithTag(TabsTrayTestTag.BANNER_ROOT)

@@ -59,7 +59,7 @@ static uint32_t ResultStackSize(ValType type) {
       return ABIResult::StackSizeOfFloat;
     case ValType::F64:
       return ABIResult::StackSizeOfDouble;
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
     case ValType::V128:
       return ABIResult::StackSizeOfV128;
 #endif
@@ -85,7 +85,7 @@ uint32_t js::wasm::MIRTypeToABIResultSize(jit::MIRType type) {
       return ABIResult::StackSizeOfFloat;
     case MIRType::Double:
       return ABIResult::StackSizeOfDouble;
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
     case MIRType::Simd128:
       return ABIResult::StackSizeOfV128;
 #endif
@@ -121,7 +121,7 @@ void ABIResultIter::settleRegister(ValType type) {
     case ValType::Ref:
       cur_ = ABIResult(type, ReturnReg);
       break;
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
     case ValType::V128:
       cur_ = ABIResult(type, ReturnSimd128Reg);
       break;
@@ -302,7 +302,7 @@ static void GenPrintF64(DebugChannel channel, MacroAssembler& masm,
            });
 }
 
-#  ifdef ENABLE_WASM_SIMD
+#  ifdef ENABLE_JIT_SIMD
 static void GenPrintV128(DebugChannel channel, MacroAssembler& masm,
                          const FloatRegister& src) {
   // TODO: We might try to do something meaningful here once SIMD data are
@@ -323,7 +323,7 @@ static void GenPrintF32(DebugChannel channel, MacroAssembler& masm,
                         const FloatRegister& src) {}
 static void GenPrintF64(DebugChannel channel, MacroAssembler& masm,
                         const FloatRegister& src) {}
-#  ifdef ENABLE_WASM_SIMD
+#  ifdef ENABLE_JIT_SIMD
 static void GenPrintV128(DebugChannel channel, MacroAssembler& masm,
                          const FloatRegister& src) {}
 #  endif
@@ -409,7 +409,7 @@ static void SetupABIArguments(MacroAssembler& masm, const FuncExport& fe,
             masm.loadFloat32(src, iter->fpu());
             break;
           case MIRType::Simd128:
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
             // This is only used by the testing invoke path,
             // wasmLosslessInvoke, and is guarded against in normal JS-API
             // call paths.
@@ -456,7 +456,7 @@ static void SetupABIArguments(MacroAssembler& masm, const FuncExport& fe,
             break;
           }
           case MIRType::Simd128: {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
             // This is only used by the testing invoke path,
             // wasmLosslessInvoke, and is guarded against in normal JS-API
             // call paths.
@@ -504,7 +504,7 @@ static void StoreRegisterResult(MacroAssembler& masm, const FuncExport& fe,
           masm.store64(result.gpr64(), Address(loc, 0));
           break;
         case ValType::V128:
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
           masm.storeUnalignedSimd128(result.fpr(), Address(loc, 0));
           break;
 #else
@@ -642,7 +642,7 @@ static bool GenerateInterpEntry(MacroAssembler& masm, const FuncExport& fe,
   static_assert(CodeAlignment >= sizeof(uintptr_t));
   MOZ_ASSERT_IF(!masm.oom(), masm.currentOffset() >= sizeof(uintptr_t));
 
-  offsets->begin = masm.currentOffset();
+  offsets->begin = masm.indirectTarget(TargetKind::Call).offset();
 
   // Save the return address if it wasn't already saved by the call insn.
 #ifdef JS_USE_LINK_REGISTER
@@ -739,6 +739,10 @@ static bool GenerateInterpEntry(MacroAssembler& masm, const FuncExport& fe,
                  InstanceReg);
   }
 
+#ifdef JS_USE_CONTEXT_REGISTER
+  masm.loadPtr(Address(InstanceReg, Instance::offsetOfCx()), ContextReg);
+#endif
+
   WasmPush(masm, InstanceReg);
 
   // Save 'argv' on the stack so that we can recover it after the call.
@@ -762,7 +766,7 @@ static bool GenerateInterpEntry(MacroAssembler& masm, const FuncExport& fe,
   // Copy parameters out of argv and into the wasm ABI registers/stack-slots.
   SetupABIArguments(masm, fe, funcType, argv, scratch);
 
-  masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+  masm.loadWasmPinnedRegsFromInstance();
 
   masm.storePtr(InstanceReg, Address(masm.getStackPointer(),
                                      WasmCalleeInstanceOffsetBeforeCall));
@@ -770,6 +774,7 @@ static bool GenerateInterpEntry(MacroAssembler& masm, const FuncExport& fe,
   // Call into the real function. Note that, due to the throw stub, fp, instance
   // and pinned registers may be clobbered.
   masm.assertStackAlignment(WasmStackAlignment);
+  GenerateEnterWasmFPEnvironment(masm, InstanceReg);
   CallFuncExport(masm, fe, funcPtr);
   masm.assertStackAlignment(WasmStackAlignment);
 
@@ -792,6 +797,10 @@ static bool GenerateInterpEntry(MacroAssembler& masm, const FuncExport& fe,
   WasmPop(masm, argv);
 
   WasmPop(masm, InstanceReg);
+
+  // Once we have the original InstanceReg, we can restore our FP environment
+  // for returning back to C++ code.
+  GenerateLeaveWasmFPEnvironment(masm, InstanceReg);
 
   // Pop the stack pointer to its value right before dynamic alignment.
 #ifdef JS_CODEGEN_ARM64
@@ -910,6 +919,15 @@ static void GenerateBigIntInitialization(MacroAssembler& masm,
                       SymbolicAddress::AllocateBigInt);
   masm.storeCallPointerResult(scratch);
 
+  // AllocateBigInt goes through a builtin thunk, which upon return enters the
+  // wasm FP environment (it assumes it's always called by a wasm function). We
+  // should be in the system FP environment and so we need to reset it.
+  //
+  // The InstanceReg is live for the call above, and it is preserved by the
+  // builtin thunk.
+  MOZ_ASSERT(wasm::NeedsBuiltinThunk(SymbolicAddress::AllocateBigInt));
+  GenerateLeaveWasmFPEnvironment(masm, InstanceReg);
+
   masm.assertStackAlignment(ABIStackAlignment);
   masm.freeStack(frameSize);
 
@@ -951,14 +969,7 @@ static bool GenerateJitEntry(MacroAssembler& masm, size_t funcExportIndex,
   // frame.
 
   MOZ_ASSERT(masm.framePushed() == 0);
-
-  if (funcType.hasUnexposableArgOrRet()) {
-    GenerateJitEntryLoadInstance(masm);
-    CallSymbolicAddress(masm, !fe.hasEagerStubs(),
-                        SymbolicAddress::ReportV128JSCall);
-    GenerateJitEntryThrow(masm);
-    return FinishOffsets(masm, offsets);
-  }
+  MOZ_RELEASE_ASSERT(!funcType.hasUnexposableArgOrRet());
 
   // Avoid overlapping aligned stack arguments area with ExitFooterFrame.
   const unsigned AlignedExitFooterFrameSize =
@@ -1216,7 +1227,7 @@ static bool GenerateJitEntry(MacroAssembler& masm, size_t funcExportIndex,
         masm.convertValueToWasmAnyRef(src, target, scratchF, &fail);
         masm.jump(&join);
         masm.bind(&fail);
-        masm.breakpoint();
+        masm.crash();
         masm.bind(&join);
         GenPrintPtr(DebugChannel::Function, masm, target);
         if (isStackArg) {
@@ -1233,13 +1244,14 @@ static bool GenerateJitEntry(MacroAssembler& masm, size_t funcExportIndex,
   GenPrintf(DebugChannel::Function, masm, "\n");
 
   // Setup wasm register state.
-  masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+  masm.loadWasmPinnedRegsFromInstance();
 
   masm.storePtr(InstanceReg, Address(masm.getStackPointer(),
                                      WasmCalleeInstanceOffsetBeforeCall));
 
   // Call into the real function.
   masm.assertStackAlignment(WasmStackAlignment);
+  GenerateEnterWasmFPEnvironment(masm, InstanceReg);
   CallFuncExport(masm, fe, funcPtr);
   masm.assertStackAlignment(WasmStackAlignment);
 
@@ -1251,6 +1263,10 @@ static bool GenerateJitEntry(MacroAssembler& masm, size_t funcExportIndex,
   // if the callee performed a tail call.
   masm.moveToStackPtr(FramePointer);
   masm.setFramePushed(0);
+
+  // wasm preserves InstanceReg across the call, so it is safe to use here to
+  // restore the FP environment before returning to the JS JIT.
+  GenerateLeaveWasmFPEnvironment(masm, InstanceReg);
 
   // Store the return value in the JSReturnOperand.
   Label exception;
@@ -1354,6 +1370,17 @@ static bool GenerateJitEntry(MacroAssembler& masm, size_t funcExportIndex,
     CallSymbolicAddress(masm, !fe.hasEagerStubs(),
                         SymbolicAddress::CoerceInPlace_JitEntry);
     masm.assertStackAlignment(ABIStackAlignment);
+
+    // CoerceInPlace_JitEntry goes through a builtin thunk, which upon return
+    // enters the wasm FP environment (it assumes it's always called by a wasm
+    // function). We should be in the system FP environment and so we need to
+    // reset it.
+    //
+    // The InstanceReg is live for the call above, and it is preserved by the
+    // builtin thunk.
+    MOZ_ASSERT(
+        wasm::NeedsBuiltinThunk(SymbolicAddress::CoerceInPlace_JitEntry));
+    GenerateLeaveWasmFPEnvironment(masm, InstanceReg);
 
     // No widening is required, as the return value is used as a bool.
     masm.branchTest32(Assembler::NonZero, ReturnReg, ReturnReg,
@@ -1532,7 +1559,7 @@ void wasm::GenerateDirectCallFromJit(MacroAssembler& masm, const FuncExport& fe,
   masm.movePtr(ImmPtr(&inst), InstanceReg);
   masm.storePtr(InstanceReg, Address(masm.getStackPointer(),
                                      WasmCalleeInstanceOffsetBeforeCall));
-  masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+  masm.loadWasmPinnedRegsFromInstance();
 
   // Actual call.
   const CodeBlock& codeBlock = inst.code().funcCodeBlock(fe.funcIndex());
@@ -1542,6 +1569,7 @@ void wasm::GenerateDirectCallFromJit(MacroAssembler& masm, const FuncExport& fe,
 
   masm.assertStackAlignment(WasmStackAlignment);
   MoveSPForJitABI(masm);
+  GenerateEnterWasmFPEnvironment(masm, InstanceReg);
   masm.callJit(ImmPtr(callee));
 #ifdef JS_CODEGEN_ARM64
   // WASM does not always keep PSP in sync with SP.  So reinitialize it as it
@@ -1550,6 +1578,10 @@ void wasm::GenerateDirectCallFromJit(MacroAssembler& masm, const FuncExport& fe,
 #endif
   masm.freeStackTo(fakeFramePushed);
   masm.assertStackAlignment(WasmStackAlignment);
+
+  // The call to wasm above preserves InstanceReg, so it is safe to use here
+  // to restore the FP environment before returning to the JS JIT.
+  GenerateLeaveWasmFPEnvironment(masm, InstanceReg);
 
   // Store the return value in the appropriate place.
   GenPrintf(DebugChannel::Function, masm, "wasm-function[%d]; returns ",
@@ -1642,7 +1674,7 @@ static void StackCopy(MacroAssembler& masm, MIRType type, Register scratch,
     masm.loadDouble(src, fpscratch);
     GenPrintF64(DebugChannel::Import, masm, fpscratch);
     masm.storeDouble(fpscratch, dst);
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   } else if (type == MIRType::Simd128) {
     ScratchSimd128Scope fpscratch(masm);
     masm.loadUnalignedSimd128(src, fpscratch);
@@ -1752,7 +1784,7 @@ static void FillArgumentArrayForJitExit(MacroAssembler& masm, Register instance,
                                         unsigned funcImportIndex,
                                         const FuncType& funcType,
                                         unsigned argOffset, Register scratch,
-                                        Register scratch2, Label* throwLabel) {
+                                        Register scratch2) {
   MOZ_ASSERT(scratch != scratch2);
 
   // This is `sizeof(Frame)` because the wasm ABIArgIter handles adding the
@@ -1949,11 +1981,15 @@ static bool GenerateImportFunction(jit::MacroAssembler& masm,
   MoveSPForJitABI(masm);
   masm.wasmCallImport(desc, CalleeDesc::import(funcImportInstanceOffset));
 
+  // The call may not have preserved the stack pointer, so recover it from FP
+  // before reading the instance slot.
+  masm.freeStackTo(framePushed);
+
   // Restore the instance register and pinned regs, per wasm function ABI.
   masm.loadPtr(
       Address(masm.getStackPointer(), framePushed - sizeOfInstanceSlot),
       InstanceReg);
-  masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+  masm.loadWasmPinnedRegsFromInstance();
 
   // Restore cx->realm.
   masm.switchToWasmInstanceRealm(ABINonArgReturnReg0, ABINonArgReturnReg1);
@@ -2095,7 +2131,7 @@ static bool GenerateImportInterpExit(MacroAssembler& masm, const FuncImport& fi,
       case ValType::V128:
         // Note, CallImport_Rtt/V128 currently always throws, so we should never
         // reach this point.
-        masm.breakpoint();
+        masm.crash();
         break;
       case ValType::F32:
         masm.loadFloat32(argv, ReturnFloat32Reg);
@@ -2142,14 +2178,13 @@ static bool GenerateImportInterpExit(MacroAssembler& masm, const FuncImport& fi,
 static bool GenerateImportJitExit(MacroAssembler& masm,
                                   uint32_t funcImportInstanceOffset,
                                   const FuncType& funcType,
-                                  unsigned funcImportIndex,
-                                  uint32_t fallbackOffset, Label* throwLabel,
-                                  ImportOffsets* offsets) {
+                                  unsigned funcImportIndex, Label* throwLabel,
+                                  CallableOffsets* offsets) {
   AutoCreatedBy acb(masm, "GenerateImportJitExit");
 
   AssertExpectedSP(masm);
 
-  // The JS ABI uses the following layout:
+  // Without ENABLE_WASM_JSPI, the JS ABI uses the following layout:
   //
   //   | caller's frame | <-  aligned to WasmStackAlignment
   //   +----------------+
@@ -2163,6 +2198,42 @@ static bool GenerateImportJitExit(MacroAssembler& masm,
   //   | defined args   |
   //   | ...            |
   //   | this           | <- If this is JitStack-aligned, the layout will be too
+  //   +................+
+  //   | callee token   | <- PreFrame
+  //   | descriptor     | <---- sp after allocating stack frame
+  //   +----------------+
+  //   | return address |
+  //   | frame pointer  | <- Must be JitStack-aligned
+  //
+  // With ENABLE_WASM_JSPI, the stub may be entered on a continuation stack, and
+  // the JS callee must run on the main stack; see [SMDOC] Wasm dynamic stack
+  // switches on 'exit'. A stack-save area, which includes the saved instance
+  // slot, is allocated below fp first. It is addressed relative to fp, so it
+  // stays on the incoming stack:
+  //
+  //   | caller's frame |
+  //   +----------------+
+  //   | return address |
+  //   | caller fp      | <---- fp
+  //   +................+
+  //   | saved instance | <- Value-sized; the instance is in its highest word
+  //   | saved handlers |
+  //   | saved stack    | <- savedStackSlots, fp - offsetOfStackSaveSlots
+  //   | padding?       |
+  //   +----------------+ <- fp - sizeOfStackSaveArea
+  //
+  // The JIT frame is then allocated at the main stack's sp if the stub switched
+  // stacks, or directly below the stack-save area otherwise:
+  //
+  //   | padding?       | <- Restores sp == fp (mod JitStackAlignment)
+  //   +................+
+  //   | unused         | <- Where the instance would be saved without JSPI
+  //   | padding?       |
+  //   | undefined args?|
+  //   | ...            |
+  //   | defined args   |
+  //   | ...            |
+  //   | this           |
   //   +................+
   //   | callee token   | <- PreFrame
   //   | descriptor     | <---- sp after allocating stack frame
@@ -2199,7 +2270,27 @@ static bool GenerateImportJitExit(MacroAssembler& masm,
 
   // Generate a minimal prologue. Don't allocate a stack frame until we know
   // how big it should be.
-  GenerateJitExitPrologue(masm, fallbackOffset, offsets);
+  GenerateJitExitPrologue(masm, offsets);
+
+#ifdef ENABLE_WASM_JSPI
+  // Run the JS callee on the main stack. The frame size computations below
+  // assume sp is congruent to fp modulo JitStackAlignment, which a switch to
+  // the (WasmStackAlignment-aligned) main stack does not preserve by itself.
+  const unsigned offsetOfStackSaveSlots =
+      sizeOfInstanceSlot + 2 * sizeof(void*);
+  const unsigned sizeOfStackSaveArea =
+      AlignBytes(offsetOfStackSaveSlots, JitStackAlignment);
+  const Address savedStackSlots(FramePointer, -int32_t(offsetOfStackSaveSlots));
+  masm.subFromStackPtr(Imm32(sizeOfStackSaveArea));
+  GenerateExitPrologueMainStackSwitch(masm, savedStackSlots, InstanceReg,
+                                      ABINonArgReg0, ABINonArgReg1,
+                                      ABINonArgReg2);
+  constexpr unsigned fpMisalignment = sizeof(Frame) % JitStackAlignment;
+  if constexpr (fpMisalignment != 0) {
+    masm.andToStackPtr(Imm32(~(JitStackAlignment - 1)));
+    masm.subFromStackPtr(Imm32(fpMisalignment));
+  }
+#endif
 
   // 1. Allocate the stack frame.
   // 1.1. Get the callee. This must be a JSFunction if we're using this JIT
@@ -2246,11 +2337,12 @@ static bool GenerateImportJitExit(MacroAssembler& masm,
 
   // 4. Fill the arguments.
   FillArgumentArrayForJitExit(masm, InstanceReg, funcImportIndex, funcType,
-                              argOffset, scratch, scratch2, throwLabel);
+                              argOffset, scratch, scratch2);
 
   // 5. Preserve the instance register. We store it at a fixed negative offset
   // to the frame pointer so that we can recover it after the call without
-  // needing to know how many arguments were passed.
+  // needing to know how many arguments were passed, or which stack the JIT
+  // frame is on.
   Address savedInstanceReg(FramePointer, -int32_t(sizeof(size_t)));
   masm.storePtr(InstanceReg, savedInstanceReg);
 
@@ -2318,7 +2410,7 @@ static bool GenerateImportJitExit(MacroAssembler& masm,
         break;
       case ValType::V128:
         // Unreachable as callImport should not call the stub.
-        masm.breakpoint();
+        masm.crash();
         break;
       case ValType::F32:
         masm.convertValueToFloat32(JSReturnOperand, ReturnFloat32Reg,
@@ -2344,6 +2436,11 @@ static bool GenerateImportJitExit(MacroAssembler& masm,
 
   Label done;
   masm.bind(&done);
+
+#ifdef ENABLE_WASM_JSPI
+  GenerateExitEpilogueMainStackReturn(masm, savedStackSlots, InstanceReg,
+                                      ABINonArgReturnReg0, ABINonArgReturnReg1);
+#endif
 
   masm.moveToStackPtr(FramePointer);
   GenerateJitExitEpilogue(masm, offsets);
@@ -2623,7 +2720,7 @@ static const LiveRegisterSet RegsToPreserve(
                        ~((Registers::SetType(1) << Registers::sp) |
                          (Registers::SetType(1) << Registers::pc))),
     FloatRegisterSet(FloatRegisters::AllDoubleMask));
-#  ifdef ENABLE_WASM_SIMD
+#  ifdef ENABLE_JIT_SIMD
 #    error "high lanes of SIMD registers need to be saved too."
 #  endif
 #elif defined(JS_CODEGEN_MIPS64)
@@ -2634,7 +2731,7 @@ static const LiveRegisterSet RegsToPreserve(
                          (Registers::SetType(1) << Registers::sp) |
                          (Registers::SetType(1) << Registers::zero))),
     FloatRegisterSet(FloatRegisters::AllDoubleMask));
-#  ifdef ENABLE_WASM_SIMD
+#  ifdef ENABLE_JIT_SIMD
 #    error "high lanes of SIMD registers need to be saved too."
 #  endif
 #elif defined(JS_CODEGEN_LOONG64)
@@ -2644,9 +2741,10 @@ static const LiveRegisterSet RegsToPreserve(
                          (uint32_t(1) << Registers::fp) |
                          (uint32_t(1) << Registers::sp) |
                          (uint32_t(1) << Registers::zero))),
+#  ifdef ENABLE_JIT_SIMD
+    FloatRegisterSet(FloatRegisters::AllSimd128Mask));
+#  else
     FloatRegisterSet(FloatRegisters::AllDoubleMask));
-#  ifdef ENABLE_WASM_SIMD
-#    error "high lanes of SIMD registers need to be saved too."
 #  endif
 #elif defined(JS_CODEGEN_RISCV64)
 static const LiveRegisterSet RegsToPreserve(
@@ -2656,7 +2754,7 @@ static const LiveRegisterSet RegsToPreserve(
                          (uint32_t(1) << Registers::sp) |
                          (uint32_t(1) << Registers::zero))),
     FloatRegisterSet(FloatRegisters::AllDoubleMask));
-#  ifdef ENABLE_WASM_SIMD
+#  ifdef ENABLE_JIT_SIMD
 #    error "high lanes of SIMD registers need to be saved too."
 #  endif
 #elif defined(JS_CODEGEN_ARM64)
@@ -2667,7 +2765,7 @@ static const LiveRegisterSet RegsToPreserve(
     GeneralRegisterSet(Registers::AllMask &
                        ~((Registers::SetType(1) << RealStackPointer.code()) |
                          (Registers::SetType(1) << Registers::lr))),
-#  ifdef ENABLE_WASM_SIMD
+#  ifdef ENABLE_JIT_SIMD
     FloatRegisterSet(FloatRegisters::AllSimd128Mask));
 #  else
     // If SIMD is not enabled, it's pointless to save/restore the upper 64
@@ -2685,7 +2783,7 @@ static const LiveRegisterSet RegsToPreserve(
 #else
 static const LiveRegisterSet RegsToPreserve(
     GeneralRegisterSet(0), FloatRegisterSet(FloatRegisters::AllDoubleMask));
-#  ifdef ENABLE_WASM_SIMD
+#  ifdef ENABLE_JIT_SIMD
 #    error "no SIMD support"
 #  endif
 #endif
@@ -2736,6 +2834,10 @@ static bool GenerateTrapExit(MacroAssembler& masm, Label* throwLabel,
   masm.loadPtr(
       Address(FramePointer, wasm::FrameWithInstances::calleeInstanceOffset()),
       InstanceReg);
+
+  // We are leaving wasm code to run the trap handler, which must always see
+  // an IEEE FP environment.
+  GenerateLeaveWasmFPEnvironment(masm, InstanceReg);
 
   // Grab the stack pointer before we do any stack switches or dynamic
   // alignment. Store it in a register that won't be used in the stack switch
@@ -2797,17 +2899,38 @@ static bool GenerateTrapExit(MacroAssembler& masm, Label* throwLabel,
   masm.freeStack(sizeof(void*) * 2);
 #endif
 
+  // We are about to resume wasm code. This must happen before restoring the
+  // registers below, because the interrupted wasm code need not have had the
+  // instance in InstanceReg. InstanceReg still holds the instance we loaded
+  // above because it is non-volatile in the system ABI.
+  MOZ_ASSERT(NonVolatileRegs.has(InstanceReg));
+  GenerateEnterWasmFPEnvironment(masm, InstanceReg);
+
   // Otherwise, the return value is the TrapData::resumePC we must jump to.
   // We must restore register state before jumping, which will clobber
   // ReturnReg, so store ReturnReg in the above-reserved stack slot which we
-  // use to jump to via ret.
+  // use to jump to below.
   masm.storePtr(ReturnReg, Address(masm.getStackPointer(), offsetOfReturnWord));
   masm.PopRegsInMask(RegsToPreserve);
-#ifdef JS_CODEGEN_ARM64
-  WasmPop(masm, lr);
-  masm.abiret();
-#else
+
+  // TrapData::resumePC is now at the top of the stack. We use an architecture
+  // specific mechanism to jump to the resume point while preserving the
+  // assumption that registers in the surrounding code are not clobbered:
+  // - On arm: ret() pops the target directly into PC.
+  // - On arm64, riscv64, mips64 and loong64: the link-register is clobbered to
+  // perform an indirect jump to the resume point.
+  // - On x86 and x64: the indirect jump directly uses the address on the stack.
+  // The resume point is responsible for cleaning up the stack slot.
+#if defined(JS_CODEGEN_ARM)
   masm.ret();
+#elif defined(JS_USE_LINK_REGISTER)
+  WasmPop(masm, LinkRegister);
+#  ifdef JS_CODEGEN_ARM64
+  masm.syncStackPtr();
+#  endif
+  masm.jump(LinkRegister);
+#else
+  masm.jump(Address(masm.getStackPointer(), 0));
 #endif
 
   return FinishOffsets(masm, offsets);
@@ -2858,7 +2981,7 @@ bool wasm::GenerateContBaseFrameStub(jit::MacroAssembler& masm,
   masm.haltingAlign(CodeAlignment);
   masm.setFramePushed(0);
 
-  offsets->begin = masm.currentOffset();
+  offsets->begin = masm.indirectTarget(TargetKind::Jump).offset();
 
   Register scratch1 = ABINonArgReg0;
   Register scratch2 = ABINonArgReg1;
@@ -2964,7 +3087,7 @@ bool wasm::GenerateContBaseFrameStub(jit::MacroAssembler& masm,
           case ABIArg::FPU:
             if (type == MIRType::Float32) {
               masm.loadFloat32(src, iter->fpu());
-#  ifdef ENABLE_WASM_SIMD
+#  ifdef ENABLE_JIT_SIMD
             } else if (type == MIRType::Simd128) {
               masm.loadUnalignedSimd128(src, iter->fpu());
 #  endif
@@ -2985,11 +3108,36 @@ bool wasm::GenerateContBaseFrameStub(jit::MacroAssembler& masm,
     }
   }
 
-  wasm::CallSiteDesc callSite(CallSiteKind::FuncRef);
-  wasm::CalleeDesc callee = wasm::CalleeDesc::wasmFuncRef();
-  CodeOffset fastCallOffset;
-  CodeOffset slowCallOffset;
-  masm.wasmCallRef(callSite, callee, &fastCallOffset, &slowCallOffset);
+  // InstanceReg, the pinned registers and the realm already belong to the
+  // funcref's instance (see ContStack::prepare), so call it directly. Nothing
+  // below uses the instance after the call, so the call is marked slow without
+  // restoring it: a cross-instance return_call from the callee then collapses
+  // its frame instead of making a regular call.
+#  ifdef DEBUG
+  Label sameInstance;
+  masm.branchPtr(
+      Assembler::Equal,
+      Address(WasmCallRefReg, FunctionExtended::offsetOfExtendedSlot(
+                                  FunctionExtended::WASM_INSTANCE_SLOT)),
+      InstanceReg, &sameInstance);
+  masm.breakpoint();
+  masm.bind(&sameInstance);
+#  endif
+  masm.storePtr(InstanceReg, Address(masm.getStackPointer(),
+                                     WasmCallerInstanceOffsetBeforeCall));
+  masm.storePtr(InstanceReg, Address(masm.getStackPointer(),
+                                     WasmCalleeInstanceOffsetBeforeCall));
+  masm.loadPtr(Address(WasmCallRefReg,
+                       FunctionExtended::offsetOfExtendedSlot(
+                           FunctionExtended::WASM_FUNC_UNCHECKED_ENTRY_SLOT)),
+               WasmCallRefCallScratchReg0);
+  masm.wasmMarkedSlowCall(wasm::CallSiteDesc(CallSiteKind::FuncRef),
+                          WasmCallRefCallScratchReg0);
+
+  // The current stack pointer might not match the one before the call if the
+  // callee performed a tail call, so recover it from FP before reading the
+  // stack results.
+  masm.freeStackTo(masm.framePushed());
 
   // Store results to returnTarget.paramsArea in source order. scratch3 holds
   // the paramsArea pointer for the whole routine, so it must not alias a result
@@ -3010,8 +3158,8 @@ bool wasm::GenerateContBaseFrameStub(jit::MacroAssembler& masm,
                               offsetof(wasm::SwitchTarget, paramsArea)),
         scratch3);
 
-    // The call leaves SP unchanged, so the stack results the callee wrote
-    // through the hidden pointer are still at SP + stackResultAreaOffset.
+    // SP was restored above, so the stack results the callee wrote through the
+    // hidden pointer are at SP + stackResultAreaOffset.
     int32_t stackAreaSPOffset = static_cast<int32_t>(stackResultAreaOffset);
 
     // Iterate in Prev direction (source order: result[0], result[1], ...) and
@@ -3045,7 +3193,7 @@ bool wasm::GenerateContBaseFrameStub(jit::MacroAssembler& masm,
           case ValType::Ref:
             masm.storePtr(result.gpr(), dst);
             break;
-#  ifdef ENABLE_WASM_SIMD
+#  ifdef ENABLE_JIT_SIMD
           case ValType::V128:
             masm.storeUnalignedSimd128(result.fpr(), dst);
             break;
@@ -3090,7 +3238,7 @@ bool wasm::GenerateContBaseFrameStub(jit::MacroAssembler& masm,
   wasm::EmitSwitchStack(masm, scratch1, scratch2, scratch3, scratch4);
 
   // We should never reach here.
-  masm.breakpoint();
+  masm.crash();
 
   return FinishOffsets(masm, offsets);
 }
@@ -3104,7 +3252,7 @@ void wasm::GenerateJumpToCatchHandler(MacroAssembler& masm, Register rfe,
                                       Register scratch3) {
   masm.loadPtr(Address(rfe, ResumeFromException::offsetOfInstance()),
                InstanceReg);
-  masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+  masm.loadWasmPinnedRegsFromInstance();
   masm.switchToWasmInstanceRealm(scratch1, scratch2);
 
 #ifdef ENABLE_WASM_JSPI
@@ -3130,6 +3278,11 @@ void wasm::GenerateJumpToCatchHandler(MacroAssembler& masm, Register rfe,
   masm.loadStackPtr(Address(rfe, ResumeFromException::offsetOfStackPointer()));
   MoveSPForJitABI(masm);
   wasm::ClobberWasmRegsForLongJmp(masm, scratch1);
+
+  // We are about to re-enter wasm code, disable denormals if wasm requires
+  // that.
+  GenerateEnterWasmFPEnvironment(masm, InstanceReg);
+
   masm.jump(scratch1);
 }
 
@@ -3146,6 +3299,10 @@ static bool GenerateThrowStub(MacroAssembler& masm, Label* throwLabel,
 
   offsets->begin = masm.currentOffset();
 
+  // Every jump to this stub is expected to happen in the system FP
+  // environment.
+  AssertDenormalsEnabled(masm);
+
   // Conservatively, the stack pointer can be unaligned and we must align it
   // dynamically.
   masm.andToStackPtr(Imm32(~(ABIStackAlignment - 1)));
@@ -3155,6 +3312,16 @@ static bool GenerateThrowStub(MacroAssembler& masm, Label* throwLabel,
 
   // Allocate space for exception or regular resume information.
   masm.reserveStack(sizeof(jit::ResumeFromException));
+#ifdef JS_HW_SHADOW_STACK
+  // Read the shadow stack pointer on entry to HandleThrow so
+  // that the exception handling logic knows the shadow stack entry
+  // corresponding to where JIT/WASM frame iteration begins.
+  masm.moveShadowStackPtrTo(scratch1);
+  masm.storePtr(
+      scratch1,
+      Address(masm.getStackPointer(),
+              jit::ResumeFromException::offsetOfShadowStackPointer()));
+#endif
   masm.moveStackPtrTo(scratch1);
 
   MIRTypeVector handleThrowTypes;
@@ -3228,7 +3395,7 @@ static bool GenerateDebugStub(MacroAssembler& masm, Label* throwLabel,
   // Memory can moving-grow during debugging, so we need to update the HeapReg.
   // InstanceReg is still live here because it is non-volatile.
   MOZ_ASSERT(NonVolatileRegs.has(InstanceReg));
-  masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+  masm.loadWasmPinnedRegsFromInstance();
 
   masm.setFramePushed(framePushed);
 
@@ -3602,7 +3769,7 @@ bool wasm::GenerateProvisionalLazyJitEntryStub(MacroAssembler& masm,
                                                Offsets* offsets) {
   AssertExpectedSP(masm);
   masm.setFramePushed(0);
-  offsets->begin = masm.currentOffset();
+  offsets->begin = masm.indirectTarget(TargetKind::Call).offset();
 
 #ifdef JS_CODEGEN_ARM64
   // Unaligned ABI calls require SP+PSP, but our mode here is SP-only
@@ -3626,7 +3793,7 @@ bool wasm::GenerateProvisionalLazyJitEntryStub(MacroAssembler& masm,
   masm.popReturnAddress();
 #endif
 
-  masm.jump(ReturnReg);
+  masm.tailJump(ReturnReg);
 
 #ifdef JS_CODEGEN_ARM64
   // Undo the SP+PSP mode
@@ -3688,10 +3855,10 @@ bool wasm::GenerateStubs(const CodeMetadata& codeMeta,
       continue;
     }
 
-    ImportOffsets jitOffsets;
+    CallableOffsets jitOffsets;
     if (!GenerateImportJitExit(
             masm, codeMeta.offsetOfFuncImportInstanceData(funcIndex), funcType,
-            funcIndex, interpOffsets.begin, &throwLabel, &jitOffsets)) {
+            funcIndex, &throwLabel, &jitOffsets)) {
       return false;
     }
     if (!code->codeRanges.emplaceBack(CodeRange::ImportJitExit, funcIndex,

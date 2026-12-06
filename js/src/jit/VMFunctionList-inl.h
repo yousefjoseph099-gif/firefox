@@ -8,6 +8,7 @@
 #include "mozilla/MacroArgs.h"  // MOZ_CONCAT
 
 #include "builtin/Eval.h"
+#include "builtin/MapObject.h"
 #include "builtin/ModuleObject.h"  // js::GetOrCreateModuleMetaObject
 #include "builtin/Object.h"        // js::ObjectCreateWithTemplate
 #include "builtin/Promise.h"       // js::AsyncFunctionAwait
@@ -89,6 +90,7 @@ namespace jit {
   _(BigIntLeftShift, JS::BigInt::lsh)                                          \
   _(BigIntMod, JS::BigInt::mod)                                                \
   _(BigIntMul, JS::BigInt::mul)                                                \
+  _(BigIntMulMod, JS::BigInt::mulMod)                                          \
   _(BigIntNeg, JS::BigInt::neg)                                                \
   _(BigIntPow, JS::BigInt::pow)                                                \
   _(BigIntRightShift, JS::BigInt::rsh)                                         \
@@ -112,7 +114,7 @@ namespace jit {
   _(CallNativeGetter, js::jit::CallNativeGetter)                               \
   _(CallNativeSetter, js::jit::CallNativeSetter)                               \
   _(CallObjectCreateWithShape, js::CallObject::createWithShape)                \
-  _(CanSkipAwait, js::CanSkipAwait)                                            \
+  _(CanSkipAwaitFromOp, js::CanSkipAwaitFromOp)                                \
   _(CharCodeAt, js::jit::CharCodeAt)                                           \
   _(CharCodeToLowerCase, js::jit::CharCodeToLowerCase)                         \
   _(CharCodeToUpperCase, js::jit::CharCodeToUpperCase)                         \
@@ -135,6 +137,7 @@ namespace jit {
   _(CreateBigIntFromUint64, js::jit::CreateBigIntFromUint64)                   \
   _(CreateGenerator, js::jit::CreateGenerator)                                 \
   _(CreateGeneratorFromFrame, js::jit::CreateGeneratorFromFrame)               \
+  _(CreateModuleGenerator, js::jit::CreateModuleGenerator)                     \
   _(CreateSuppressedError, js::CreateSuppressedError)                          \
   _(CreateThisFromIC, js::jit::CreateThisFromIC)                               \
   _(CreateThisFromICWithAllocSite, js::jit::CreateThisFromICWithAllocSite)     \
@@ -187,7 +190,7 @@ namespace jit {
   _(DoTypeOfFallback, js::jit::DoTypeOfFallback)                               \
   _(DoUnaryArithFallback, js::jit::DoUnaryArithFallback, 1)                    \
   _(EnterWith, js::jit::EnterWith)                                             \
-  _(ExtractAwaitValue, js::ExtractAwaitValue)                                  \
+  _(ExtractAwaitValueFromOp, js::ExtractAwaitValueFromOp)                      \
   _(FinalSuspend, js::jit::FinalSuspend)                                       \
   _(FreshenLexicalEnv, js::jit::FreshenLexicalEnv)                             \
   _(FunWithProtoOperation, js::FunWithProtoOperation)                          \
@@ -196,7 +199,6 @@ namespace jit {
   _(FunctionBindSpecializedBaseline,                                           \
     js::BoundFunctionObject::functionBindSpecializedBaseline)                  \
   VMFUNCTION_FUZZILLI_LIST(_)                                                  \
-  _(GeneratorThrowOrReturn, js::jit::GeneratorThrowOrReturn)                   \
   _(GetAndClearException, js::GetAndClearException)                            \
   _(GetElemMaybeCached, js::jit::GetElemMaybeCached)                           \
   _(GetFirstDollarIndexRaw, js::GetFirstDollarIndexRaw)                        \
@@ -213,6 +215,7 @@ namespace jit {
   _(GetPropMaybeCached, js::jit::GetPropMaybeCached)                           \
   _(GetPrototypeOf, js::jit::GetPrototypeOf)                                   \
   _(GetSparseElementHelper, js::GetSparseElementHelper)                        \
+  _(GetWasmMutableGlobalValue, js::jit::GetWasmMutableGlobalValue)             \
   _(GlobalDeclInstantiationFromIon, js::jit::GlobalDeclInstantiationFromIon)   \
   _(GlobalOrEvalDeclInstantiation, js::GlobalOrEvalDeclInstantiation)          \
   _(HandleDebugTrap, js::jit::HandleDebugTrap)                                 \
@@ -308,6 +311,7 @@ namespace jit {
   _(RegExpHasCaptureGroups, js::RegExpHasCaptureGroups)                        \
   _(RegExpMatcherRaw, js::RegExpMatcherRaw)                                    \
   _(RegExpSearcherRaw, js::RegExpSearcherRaw)                                  \
+  _(ResumeGeneratorFromJit, js::jit::ResumeGeneratorFromJit)                   \
   _(SameValue, js::SameValue)                                                  \
   _(SetArrayLength, js::jit::SetArrayLength)                                   \
   _(SetElementMegamorphicNoCache, js::jit::SetElementMegamorphic<false>)       \

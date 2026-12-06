@@ -20,7 +20,7 @@ places-open-all-in-tabs =
 places-open-in-window =
   .label = Open in New Window
   .accesskey = N
-places-open-in-private-window =
+places-open-in-private-window2 =
   .label = Open in New Private Window
   .accesskey = P
 
@@ -29,7 +29,7 @@ places-empty-bookmarks-folder =
 
 places-add-bookmark =
   .label = Add Bookmark…
-  .accesskey = B
+  .accesskey = k
 places-add-folder-contextmenu =
   .label = Add Folder…
   .accesskey = F
@@ -294,6 +294,7 @@ places-locked-prompt = The bookmarks and history system will not be functional b
 
 # Share is a verb here. Meaning to "Share" the bookmark "Folder"
 # .badge used to promote the sharing menu item; keep it as short as possible.
-places-share-folder2 =
+places-share-folder3 =
   .label = Share Folder
+  .accesskey = a
   .badge = New

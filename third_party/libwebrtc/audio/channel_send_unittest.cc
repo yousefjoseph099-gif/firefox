@@ -10,11 +10,14 @@
 
 #include "audio/channel_send.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -31,9 +34,11 @@
 #include "api/field_trials.h"
 #include "api/frame_transformer_interface.h"
 #include "api/make_ref_counted.h"
+#include "api/rtc_error.h"
 #include "api/rtp_header_extension_id.h"
 #include "api/rtp_headers.h"
 #include "api/scoped_refptr.h"
+#include "api/sframe/sframe_types.h"
 #include "api/task_queue/task_queue_base.h"
 #include "api/test/mock_frame_transformer.h"
 #include "api/test/mock_transformable_audio_frame.h"
@@ -45,7 +50,11 @@
 #include "call/rtp_transport_config.h"
 #include "call/rtp_transport_controller_send.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
+#include "modules/rtp_rtcp/source/rtp_header_extensions.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
+#include "modules/rtp_rtcp/source/sframe_descriptor.h"
+#include "modules/sframe/mock_sframe_media_encryptor.h"
+#include "modules/sframe/sframe_encryption_config.h"
 #include "test/create_test_environment.h"
 #include "test/create_test_field_trials.h"
 #include "test/gmock.h"
@@ -58,14 +67,20 @@ namespace webrtc {
 namespace voe {
 namespace {
 
+using ::testing::_;
+using ::testing::ElementsAreArray;
 using ::testing::Eq;
+using ::testing::IsEmpty;
 using ::testing::IsTrue;
 using ::testing::NiceMock;
+using ::testing::Not;
 using ::testing::Return;
 using ::testing::SaveArg;
 
 constexpr int kRtcpIntervalMs = 1000;
 constexpr int kSsrc = 333;
+// Only sent if the MID header extension is registered.
+constexpr char kMid[] = "audio";
 constexpr int kPayloadType = 1;
 constexpr int kSampleRateHz = 48000;
 constexpr int kRtpRateHz = 48000;
@@ -88,10 +103,11 @@ class ChannelSendTest : public ::testing::Test {
         transport_controller_(
             RtpTransportConfig{.env = env_,
                                .bitrate_config = GetBitrateConfig(),
-                               .worker_thread = TaskQueueBase::Current()}) {
+                               .network_thread = TaskQueueBase::Current()}) {
     channel_ = voe::CreateChannelSend(env_, &transport_, nullptr, nullptr,
                                       crypto_options_, false, kRtcpIntervalMs,
-                                      kSsrc, nullptr, &transport_controller_);
+                                      kSsrc, /*rtp_state=*/std::nullopt, kMid,
+                                      nullptr, &transport_controller_);
     encoder_factory_ = CreateBuiltinAudioEncoderFactory();
     SdpAudioFormat opus = SdpAudioFormat("opus", kRtpRateHz, 2);
     std::unique_ptr<AudioEncoder> encoder =
@@ -135,6 +151,20 @@ class ChannelSendTest : public ::testing::Test {
   std::unique_ptr<ChannelSendInterface> channel_;
   scoped_refptr<AudioEncoderFactory> encoder_factory_;
 };
+
+TEST_F(ChannelSendTest, SframeRequirementUpdateDropsAudioFrames) {
+  channel_->SetSframeOptions({.required = false});
+  channel_->StartSend();
+  EXPECT_CALL(transport_, SendRtp).Times(1);
+  ProcessNextFrame();
+  ProcessNextFrame();
+
+  channel_->SetSframeOptions({.required = true});
+  EXPECT_CALL(transport_, SendRtp).Times(0);
+  ProcessNextFrame();
+  ProcessNextFrame();
+  channel_->StopSend();
+}
 
 TEST_F(ChannelSendTest, StopSendShouldResetEncoder) {
   channel_->StartSend();
@@ -437,6 +467,31 @@ TEST_F(ChannelSendTest, ConfiguredCsrcsAreIncludedInRtpPackets) {
   EXPECT_EQ(csrcs, expected_csrcs);
 }
 
+// Tests that the MID that the channel was created with is sent once the MID
+// header extension has been registered.
+TEST_F(ChannelSendTest, SendsMidPassedAtCreation) {
+  channel_->GetRtpRtcp()->RegisterRtpHeaderExtension(RtpMid::Uri(),
+                                                     RtpHeaderExtensionId(1));
+  RtpPacketReceived::ExtensionManager extension_manager;
+  extension_manager.RegisterByType(RtpHeaderExtensionId(1), kRtpExtensionMid);
+
+  std::optional<std::string> sent_mid;
+  auto send_rtp = [&](std::span<const uint8_t> data,
+                      const PacketOptions& /* options */) {
+    RtpPacketReceived packet(&extension_manager);
+    packet.Parse(data);
+    sent_mid = packet.GetExtension<RtpMid>();
+    return true;
+  };
+  EXPECT_CALL(transport_, SendRtp).WillRepeatedly(send_rtp);
+
+  channel_->StartSend();
+  ProcessNextFrame();
+  ProcessNextFrame();
+
+  EXPECT_EQ(sent_mid, kMid);
+}
+
 // Creates a frame with the given CSRCs where other values are copied from the
 // template.
 std::unique_ptr<TransformableAudioFrameInterface> CreateMockFrameWithCsrcs(
@@ -613,6 +668,193 @@ TEST_F(ChannelSendTest, CallbackOnFrameWithoutRtpOffset) {
   // Frame did not contain the offset. Expected on-the-wire value must include
   // the offset.
   EXPECT_EQ(*sent_timestamp, 1234u + start_timestamp);
+}
+
+struct SentPacket {
+  uint8_t payload_type;
+  std::vector<uint8_t> payload;
+};
+
+// Sframe descriptor bytes with the S and E bits set, without and with the T
+// bit.
+constexpr uint8_t kPerFrameDescriptor = 0b110'00000;
+constexpr uint8_t kPerPacketDescriptor = 0b111'00000;
+
+// Returns an Sframe encryptor that produces `ciphertext` for any frame.
+scoped_refptr<NiceMock<MockSframeMediaEncryptor>> CreateSframeEncryptor(
+    std::vector<uint8_t> ciphertext) {
+  scoped_refptr<NiceMock<MockSframeMediaEncryptor>> encryptor =
+      make_ref_counted<NiceMock<MockSframeMediaEncryptor>>();
+  ON_CALL(*encryptor, GetMaxCiphertextByteSize)
+      .WillByDefault(Return(ciphertext.size()));
+  ON_CALL(*encryptor, Encrypt)
+      .WillByDefault([ciphertext = std::move(ciphertext)](
+                         std::span<const uint8_t> /*frame*/,
+                         std::span<const uint8_t> /*additional_data*/,
+                         std::span<uint8_t> encrypted_frame) {
+        std::ranges::copy(ciphertext, encrypted_frame.begin());
+        return RTCErrorOr<size_t>(ciphertext.size());
+      });
+  return encryptor;
+}
+
+// Returns a Transport::SendRtp action that appends the sent packet to
+// `sent_packets`.
+auto RecordSentPacket(std::vector<SentPacket>& sent_packets) {
+  return [&sent_packets](std::span<const uint8_t> data,
+                         const PacketOptions& /* options */) {
+    RtpPacketReceived packet;
+    packet.Parse(data);
+    sent_packets.push_back(
+        {.payload_type = packet.PayloadType(),
+         .payload = std::vector<uint8_t>(packet.payload().begin(),
+                                         packet.payload().end())});
+    return true;
+  };
+}
+
+TEST_F(ChannelSendTest, SframeEncryptsAudioPayload) {
+  const std::vector<uint8_t> ciphertext = {0xab, 0xcd};
+  scoped_refptr<NiceMock<MockSframeMediaEncryptor>> encryptor =
+      CreateSframeEncryptor(ciphertext);
+  EXPECT_CALL(*encryptor, Encrypt(Not(IsEmpty()), _, _));
+  std::vector<SentPacket> sent_packets;
+  ON_CALL(transport_, SendRtp).WillByDefault(RecordSentPacket(sent_packets));
+  channel_->StartSend();
+  channel_->SetSframeOptions(
+      {.required = true,
+       .encryption_config = SframeEncryptionConfig{
+           .mode = SframeMode::kPerFrame, .encryptor = encryptor}});
+
+  // The Opus encoder sends 20 ms of audio per packet.
+  ProcessNextFrame();
+  ProcessNextFrame();
+
+  ASSERT_EQ(sent_packets.size(), 1u);
+  EXPECT_EQ(sent_packets[0].payload_type, kPayloadType);
+  EXPECT_THAT(std::span<const uint8_t>(sent_packets[0].payload)
+                  .subspan(SframeDescriptor::kSize),
+              ElementsAreArray(ciphertext));
+}
+
+TEST_F(ChannelSendTest, SframePerFrameModeSendsDescriptorWithoutTypeBit) {
+  std::vector<SentPacket> sent_packets;
+  ON_CALL(transport_, SendRtp).WillByDefault(RecordSentPacket(sent_packets));
+  channel_->StartSend();
+  channel_->SetSframeOptions(
+      {.required = true,
+       .encryption_config = SframeEncryptionConfig{
+           .mode = SframeMode::kPerFrame,
+           .encryptor = CreateSframeEncryptor({0xab, 0xcd})}});
+
+  // The Opus encoder sends 20 ms of audio per packet.
+  ProcessNextFrame();
+  ProcessNextFrame();
+
+  ASSERT_EQ(sent_packets.size(), 1u);
+  ASSERT_FALSE(sent_packets[0].payload.empty());
+  EXPECT_EQ(sent_packets[0].payload[0], kPerFrameDescriptor);
+}
+
+TEST_F(ChannelSendTest, SframePerPacketModeSendsDescriptorWithTypeBit) {
+  std::vector<SentPacket> sent_packets;
+  ON_CALL(transport_, SendRtp).WillByDefault(RecordSentPacket(sent_packets));
+  channel_->StartSend();
+  channel_->SetSframeOptions(
+      {.required = true,
+       .encryption_config = SframeEncryptionConfig{
+           .mode = SframeMode::kPerPacket,
+           .encryptor = CreateSframeEncryptor({0xab, 0xcd})}});
+
+  // The Opus encoder sends 20 ms of audio per packet.
+  ProcessNextFrame();
+  ProcessNextFrame();
+
+  ASSERT_EQ(sent_packets.size(), 1u);
+  ASSERT_FALSE(sent_packets[0].payload.empty());
+  EXPECT_EQ(sent_packets[0].payload[0], kPerPacketDescriptor);
+}
+
+TEST_F(ChannelSendTest, SframeDropsAudioWhenEncryptionFails) {
+  scoped_refptr<NiceMock<MockSframeMediaEncryptor>> encryptor =
+      make_ref_counted<NiceMock<MockSframeMediaEncryptor>>();
+  EXPECT_CALL(*encryptor, Encrypt)
+      .WillOnce(Return(RTCError::InternalError("Encryption failed")));
+  std::vector<SentPacket> sent_packets;
+  ON_CALL(transport_, SendRtp).WillByDefault(RecordSentPacket(sent_packets));
+  channel_->StartSend();
+  channel_->SetSframeOptions(
+      {.required = true,
+       .encryption_config = SframeEncryptionConfig{
+           .mode = SframeMode::kPerFrame, .encryptor = encryptor}});
+
+  // The Opus encoder sends 20 ms of audio per packet.
+  ProcessNextFrame();
+  ProcessNextFrame();
+
+  EXPECT_THAT(sent_packets, IsEmpty());
+}
+
+TEST_F(ChannelSendTest, SendsPlaintextUntilNegotiationRequiresSframe) {
+  scoped_refptr<NiceMock<MockSframeMediaEncryptor>> encryptor =
+      make_ref_counted<NiceMock<MockSframeMediaEncryptor>>();
+  EXPECT_CALL(*encryptor, Encrypt).Times(0);
+  std::vector<SentPacket> sent_packets;
+  ON_CALL(transport_, SendRtp).WillByDefault(RecordSentPacket(sent_packets));
+  channel_->StartSend();
+  channel_->SetSframeOptions(
+      {.required = false,
+       .encryption_config = SframeEncryptionConfig{
+           .mode = SframeMode::kPerFrame, .encryptor = encryptor}});
+
+  // The Opus encoder sends 20 ms of audio per packet.
+  ProcessNextFrame();
+  ProcessNextFrame();
+
+  ASSERT_EQ(sent_packets.size(), 1u);
+  EXPECT_EQ(sent_packets[0].payload_type, kPayloadType);
+}
+
+TEST_F(ChannelSendTest, SframeEncryptsFramesFromFrameTransformer) {
+  std::vector<SentPacket> sent_packets;
+  ON_CALL(transport_, SendRtp).WillByDefault(RecordSentPacket(sent_packets));
+  channel_->StartSend();
+  auto frame_transformer = make_ref_counted<NiceMock<MockFrameTransformer>>();
+  scoped_refptr<TransformedFrameCallback> transformed_frame_callback;
+  ON_CALL(*frame_transformer, RegisterTransformedFrameCallback)
+      .WillByDefault(SaveArg<0>(&transformed_frame_callback));
+  channel_->SetEncoderToPacketizerFrameTransformer(frame_transformer);
+  ASSERT_TRUE(WaitUntil([&] { return transformed_frame_callback != nullptr; },
+                        {.clock = &time_controller_}));
+  constexpr std::array<uint8_t, 4> kTransformedPayload = {0xde, 0xad, 0xbe,
+                                                          0xef};
+  const std::vector<uint8_t> ciphertext = {0xab, 0xcd};
+  scoped_refptr<NiceMock<MockSframeMediaEncryptor>> encryptor =
+      CreateSframeEncryptor(ciphertext);
+  EXPECT_CALL(*encryptor, Encrypt(ElementsAreArray(kTransformedPayload), _, _));
+  channel_->SetSframeOptions(
+      {.required = true,
+       .encryption_config = SframeEncryptionConfig{
+           .mode = SframeMode::kPerFrame, .encryptor = encryptor}});
+
+  auto frame = std::make_unique<NiceMock<MockTransformableAudioFrame>>();
+  ON_CALL(*frame, Type)
+      .WillByDefault(Return(
+          TransformableAudioFrameInterface::FrameType::kAudioFrameSpeech));
+  ON_CALL(*frame, GetPayloadType).WillByDefault(Return(kPayloadType));
+  ON_CALL(*frame, GetRtpTimestampInfo)
+      .WillByDefault(Return(RtpTimestampInfo{RtpTimestampWithoutOffset{1000}}));
+  ON_CALL(*frame, GetData)
+      .WillByDefault(Return(std::span<const uint8_t>(kTransformedPayload)));
+  transformed_frame_callback->OnTransformedFrame(std::move(frame));
+  time_controller_.AdvanceTime(TimeDelta::Millis(10));
+
+  ASSERT_EQ(sent_packets.size(), 1u);
+  ASSERT_FALSE(sent_packets[0].payload.empty());
+  EXPECT_EQ(sent_packets[0].payload[0], kPerFrameDescriptor);
+  EXPECT_THAT(std::span<const uint8_t>(sent_packets[0].payload)
+                  .subspan(SframeDescriptor::kSize),
+              ElementsAreArray(ciphertext));
 }
 
 TEST_F(ChannelSendTest, ReassignFrameTransformerResetsPriorDelegate) {

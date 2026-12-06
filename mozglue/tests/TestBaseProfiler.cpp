@@ -1438,7 +1438,7 @@ void TestJSONTimeOutput() {
 #define TEST(in, out)                                     \
   do {                                                    \
     mozilla::baseprofiler::SpliceableJSONWriter writer(   \
-        mozilla::MakeUnique<StringWriteFunc>(),           \
+        std::make_unique<StringWriteFunc>(),              \
         FailureLatchInfallibleSource::Singleton());       \
     writer.Start();                                       \
     writer.TimeDoubleMsProperty("time_ms", (in));         \
@@ -1506,7 +1506,7 @@ void TestStreamPayloadHelperTimeDuration() {
 #define TEST(fmt, td, out)                                      \
   do {                                                          \
     mozilla::baseprofiler::SpliceableJSONWriter writer(         \
-        mozilla::MakeUnique<StringWriteFunc>(),                 \
+        std::make_unique<StringWriteFunc>(),                    \
         FailureLatchInfallibleSource::Singleton());             \
     writer.Start();                                             \
     StreamPayloadHelper<TimeDuration, MS::Format::fmt>::Stream( \
@@ -3117,7 +3117,7 @@ static void TestChunkedBufferSingle() {
   // ProfileBufferChunk that can contain 128 bytes.
   ProfileChunkedBuffer cbSingle(
       ProfileChunkedBuffer::ThreadSafety::WithoutMutex,
-      MakeUnique<ProfileBufferChunkManagerSingle>(chunkMinSize));
+      std::make_unique<ProfileBufferChunkManagerSingle>(chunkMinSize));
 
   MOZ_RELEASE_ASSERT(cbSingle.BufferLength().isSome());
   const ProfileChunkedBuffer::Length bufferBytes = *cbSingle.BufferLength();
@@ -3507,8 +3507,9 @@ void TestModuloBuffer() {
   TestModuloBuffer(mbByLength, MBSize);
 
   // MB taking ownership of a provided UniquePtr to a buffer.
-  auto uniqueBuffer = MakeUnique<uint8_t[]>(MBSize);
-  MB mbByUniquePtr(MakeUnique<uint8_t[]>(MBSize), MakePowerOfTwo32<MBSize>());
+  auto uniqueBuffer = std::make_unique<uint8_t[]>(MBSize);
+  MB mbByUniquePtr(std::make_unique<uint8_t[]>(MBSize),
+                   MakePowerOfTwo32<MBSize>());
   TestModuloBuffer(mbByUniquePtr, MBSize);
 
   // MB using part of a buffer on the stack. The buffer is three times the
@@ -4381,6 +4382,17 @@ void TestUniqueJSONStrings() {
       },
       "0,1,0", R"("string0","string1")");
 
+  // Two different strings with the same HashString() value.
+  MOZ_RELEASE_ASSERT(mozilla::HashString("fa20e3cb027543320") ==
+                     mozilla::HashString("fa20e3cb027e23320"));
+  VerifyUniqueStringContents(
+      [](SCJW& aWriter, UJS& aUniqueStrings) {
+        aUniqueStrings.WriteElement(aWriter, "fa20e3cb027543320");
+        aUniqueStrings.WriteElement(aWriter, "fa20e3cb027e23320");
+        aUniqueStrings.WriteElement(aWriter, "fa20e3cb027543320");
+      },
+      "0,1,0", R"("fa20e3cb027543320","fa20e3cb027e23320")");
+
   // Mix some object properties, for coverage.
   VerifyUniqueStringContents(
       [](SCJW& aWriter, UJS& aUniqueStrings) {
@@ -4433,7 +4445,7 @@ void TestUniqueJSONStrings() {
           aUniqueStrings.WriteElement(aWriter, "string1");
           aUniqueStrings.WriteElement(aWriter, "string0");
         },
-        "2,3,2", R"("external0","external1","string0","string1")", &ujs);
+        "2,3,2", R"("external0","external1","string0","string1")", &ujsCopy);
   }
 
   // Unique string table through SpliceableJSONWriter.
@@ -4484,8 +4496,7 @@ void StreamMarkers(const mozilla::ProfileChunkedBuffer& aBuffer,
 
 void PrintMarkers(const mozilla::ProfileChunkedBuffer& aBuffer) {
   mozilla::baseprofiler::SpliceableJSONWriter writer(
-      mozilla::MakeUnique<mozilla::baseprofiler::OStreamJSONWriteFunc>(
-          std::cout),
+      std::make_unique<mozilla::baseprofiler::OStreamJSONWriteFunc>(std::cout),
       FailureLatchInfallibleSource::Singleton());
   mozilla::baseprofiler::UniqueJSONStrings uniqueStrings{
       FailureLatchInfallibleSource::Singleton()};
@@ -4646,28 +4657,24 @@ void TestMarkerNoPayload() {
   printf("TestMarkerNoPayload done\n");
 }
 
+// User-defined marker type with text. BaseMarkerType requires static data
+// members, so it cannot be defined inside the function where it is used.
+struct MarkerTypeTestMinimal
+    : public mozilla::BaseMarkerType<MarkerTypeTestMinimal> {
+  static constexpr const char* Name = "test-minimal";
+  using MS = mozilla::MarkerSchema;
+  static constexpr MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+  };
+  static constexpr const char* TooltipLabel = "tooltip for test-minimal";
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"text", MS::InputType::CString, "Text", MS::Format::String},
+  };
+};
+
 void TestUserMarker() {
   printf("TestUserMarker...\n");
-
-  // User-defined marker type with text.
-  // It's fine to define it right in the function where it's used.
-  struct MarkerTypeTestMinimal {
-    static constexpr Span<const char> MarkerTypeName() {
-      return MakeStringSpan("test-minimal");
-    }
-    static void StreamJSONMarkerData(
-        mozilla::baseprofiler::SpliceableJSONWriter& aWriter,
-        const std::string& aText) {
-      aWriter.StringProperty("text", aText);
-    }
-    static mozilla::MarkerSchema MarkerTypeDisplay() {
-      using MS = mozilla::MarkerSchema;
-      MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-      schema.SetTooltipLabel("tooltip for test-minimal");
-      schema.AddKeyLabelFormat("text", "Text", MS::Format::String);
-      return schema;
-    }
-  };
 
   mozilla::ProfileBufferChunkManagerSingle chunkManager(1024);
   mozilla::ProfileChunkedBuffer buffer(

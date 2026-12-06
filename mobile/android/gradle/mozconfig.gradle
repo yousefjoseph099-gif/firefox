@@ -100,7 +100,10 @@ abstract class TopobjdirValueSource implements ValueSource<String, TopobjdirValu
 
         logger.debug("mozconfig.gradle> topobjdir cache miss! Running `./mach environment`")
         def command = ["${topsrcdir}/mach", "environment", "--format", "json"]
-        if (System.properties["os.name"].contains("Windows")) {
+        def machPython = System.getenv("GRADLE_MACH_PYTHON")
+        if (machPython) {
+            command.addAll(0, [machPython])
+        } else if (System.properties["os.name"].contains("Windows")) {
             command.addAll(0, ["python"])
         }
 
@@ -259,6 +262,10 @@ try {
     throw new GradleException("Failed to parse ${machEnvFile.absolutePath}: ${e.message}")
 }
 
+if (new File(json.topsrcdir).canonicalPath != new File(topsrcdir).canonicalPath) {
+    throw new GradleException("${machEnvFile.absolutePath} was configured for topsrcdir ${json.topsrcdir}, but Gradle is running in ${topsrcdir}. Rerun ./mach configure.")
+}
+
 def elapsed = System.currentTimeMillis() - startTime
 logger.info("mozconfig.gradle> Loaded mach environment for ${topobjdir} in ${elapsed} ms")
 
@@ -307,6 +314,12 @@ gradle.ext.configureMavenRepositories = { handler ->
             url = repository
             if (gradle.mozconfig.substs.ALLOW_INSECURE_GRADLE_REPOSITORIES) {
                 allowInsecureProtocol = true
+            }
+            if (repository =~ /maven\.mozilla\.org|\/mozilla\/?$/) {
+                content {
+                    includeGroupAndSubgroups("org.mozilla")
+                    includeGroupAndSubgroups("com.github.mozsearch")
+                }
             }
         }
     }

@@ -4,6 +4,8 @@
 
 package org.mozilla.fenix.ui.efficiency.helpers
 
+import org.mozilla.fenix.shortcut.AddToHomeScreenDialogTestTags
+
 /**
  * OverlayRegistry — known, dismissable overlays that can appear ON TOP of the app in a separate window and silently
  * block interaction (so a `moz*` verb reports "element not found" even though the target is on screen, just covered).
@@ -60,30 +62,27 @@ object OverlayRegistry {
         )
 
     /**
-     * "Add to Home screen" prompt. Two triggers, one UI: the automatic PWA onboarding prompt shown on a repeat visit to
-     * an installable site (PwaOnboardingObserver, fragment_pwa_onboarding.xml) and the explicit menu "Add app to home
-     * screen" dialog (fragment_create_shortcut.xml). Both expose the same res-ids (`add_button`/`cancel_button`), so
-     * one entry covers both. The automatic prompt pops over the page uninvited and covers the engine view, breaking
-     * navigation in tests that never asked to install anything (hit converting LoginsTest) — so it is dismissed here
-     * rather than suppressed per-test with a launch flag. Dismiss is `cancel_button`, which is side-effect-free (it
-     * does NOT pin a shortcut); never dismiss via `add_button`. A test that legitimately drives this prompt (e.g.
-     * installPWAFromTheMainMenuTest) locates its control successfully, so this fallback — which only fires on a locate
-     * miss — never engages.
+     * "Add to Home screen" prompt: the menu "Add app to home screen" dialog (AddToHomeScreenDialog). It covers the
+     * engine view, breaking navigation in tests that never asked to install anything (hit converting LoginsTest) — so
+     * it is dismissed here. Dismiss is the cancel button, which is side-effect-free (it does NOT pin a shortcut); never
+     * dismiss via the add button. A test that legitimately drives this prompt (e.g.
+     * verifyTheAddToHomeScreenSubMenuOptionTest) locates its control successfully, so this fallback — which only fires
+     * on a locate miss — never engages.
      */
     val ADD_TO_HOME_SCREEN_PROMPT =
         BlockingOverlay(
             name = "Add to Home screen prompt",
             presence =
                 Selector(
-                    strategy = SelectorStrategy.UIAUTOMATOR_WITH_RES_ID,
-                    value = "cancel_button",
+                    strategy = SelectorStrategy.UIAUTOMATOR_WITH_COMPOSE_TAG,
+                    value = AddToHomeScreenDialogTestTags.CANCEL_BUTTON,
                     description = "Add to Home screen prompt cancel button",
                 ),
             dismiss =
                 listOf(
                     Selector(
-                        strategy = SelectorStrategy.UIAUTOMATOR_WITH_RES_ID,
-                        value = "cancel_button",
+                        strategy = SelectorStrategy.UIAUTOMATOR_WITH_COMPOSE_TAG,
+                        value = AddToHomeScreenDialogTestTags.CANCEL_BUTTON,
                         description = "Add to Home screen prompt cancel button",
                     )
                 ),
@@ -142,11 +141,42 @@ object OverlayRegistry {
                 ),
         )
 
+    /**
+     * "Secure your saved passwords" dialog: an AppCompat AlertDialog raised in its own (APPLICATION-type, focus-
+     * stealing) window when the saved-passwords screen is opened on a device with no secure lock set, prompting the
+     * user to "Set up now" or "Later". It is composed asynchronously after the screen loads, so a fixed-position
+     * ClickIfPresent in the navigation path races it and usually misses; the dialog then covers the screen and the
+     * arrival anchor never resolves (bug 2062748: verifyUpdatedLoginIsSavedTest flaky).
+     *
+     * Dismiss with "Later" (res-id `button2`), the neutral choice: it closes the prompt without launching device
+     * security setup ("Set up now"/`button1` would). Matched on the title text, which is stable across the generic
+     * `alertTitle`/`button2` res-ids an AlertDialog shares with every other system dialog.
+     */
+    val SECURE_YOUR_SAVED_PASSWORDS_DIALOG =
+        BlockingOverlay(
+            name = "Secure your saved passwords dialog",
+            presence =
+                Selector(
+                    strategy = SelectorStrategy.UIAUTOMATOR_WITH_TEXT_CONTAINS,
+                    value = "Secure your saved passwords",
+                    description = "Secure saved passwords dialog title",
+                ),
+            dismiss =
+                listOf(
+                    Selector(
+                        strategy = SelectorStrategy.UIAUTOMATOR_WITH_TEXT,
+                        value = "Later",
+                        description = "Secure saved passwords dialog Later button",
+                    )
+                ),
+        )
+
     val known: List<BlockingOverlay> =
         listOf(
             STYLUS_HANDWRITING_PROMPT,
             ADD_TO_HOME_SCREEN_PROMPT,
             OPEN_LINK_IN_APP_PROMPT,
             SET_DEFAULT_BROWSER_SYSTEM_DIALOG,
+            SECURE_YOUR_SAVED_PASSWORDS_DIALOG,
         )
 }

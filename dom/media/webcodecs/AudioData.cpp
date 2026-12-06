@@ -9,6 +9,7 @@
 #include "AudioSampleFormat.h"
 #include "WebCodecsUtils.h"
 #include "js/StructuredClone.h"
+#include "jsapi.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/CheckedInt.h"
 #include "mozilla/Logging.h"
@@ -248,7 +249,8 @@ already_AddRefed<AudioData> AudioData::Constructor(const GlobalObject& aGlobal,
   const auto& data = aInit.mData;
   if (data.IsArrayBuffer()) {
     transferBuffer.emplace(aGlobal.Context(), data.GetAsArrayBuffer().Obj());
-    if (transferSet.Contains(*transferBuffer)) {
+    if (!aInit.mTransfer.IsEmpty() &&
+        aInit.mTransfer[0].Obj() == transferBuffer->get()) {
       transferLen = JS::GetArrayBufferByteLength(*transferBuffer);
     }
   } else if (data.IsArrayBufferView()) {
@@ -259,13 +261,22 @@ already_AddRefed<AudioData> AudioData::Constructor(const GlobalObject& aGlobal,
     transferBuffer.emplace(aGlobal.Context(),
                            JS_GetArrayBufferViewBuffer(
                                aGlobal.Context(), *transferView, &isShared));
-    if (transferSet.Contains(*transferBuffer)) {
+    if (!*transferBuffer) {
+      aRv.NoteJSContextException(aGlobal.Context());
+      return nullptr;
+    }
+    if (!aInit.mTransfer.IsEmpty() &&
+        aInit.mTransfer[0].Obj() == transferBuffer->get()) {
       transferOffset = JS_GetArrayBufferViewByteOffset(*transferView);
       transferLen = JS_GetArrayBufferViewByteLength(*transferView);
     }
   }
   UniquePtr<uint8_t[], JS::FreePolicy> transferData;
   if (transferLen) {
+    if (!JS_WrapObject(aGlobal.Context(), &*transferBuffer)) {
+      aRv.NoteJSContextException(aGlobal.Context());
+      return nullptr;
+    }
     void* bufferContents =
         JS::StealArrayBufferContents(aGlobal.Context(), *transferBuffer);
     if (!bufferContents) {
@@ -285,14 +296,22 @@ already_AddRefed<AudioData> AudioData::Constructor(const GlobalObject& aGlobal,
     aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
     return nullptr;
   }
+  RefPtr<AudioDataResource> resourceOwner = resource.unwrap();
 
   // 9.2.2.3. For each transferable in init.transfer:
   // 9.2.2.3.1. Perform DetachArrayBuffer on transferable
   for (const auto& buffer : aInit.mTransfer) {
     JS::Rooted<JSObject*> obj(aGlobal.Context(), buffer.Obj());
-    JS::DetachArrayBuffer(aGlobal.Context(), obj);
+    if (!JS_WrapObject(aGlobal.Context(), &obj)) {
+      aRv.NoteJSContextException(aGlobal.Context());
+      return nullptr;
+    }
+    if (!JS::DetachArrayBuffer(aGlobal.Context(), obj)) {
+      aRv.NoteJSContextException(aGlobal.Context());
+      return nullptr;
+    }
   }
-  return MakeAndAddRef<AudioData>(global, resource.unwrap(), aInit);
+  return MakeAndAddRef<AudioData>(global, resourceOwner.forget(), aInit);
 }
 
 // https://w3c.github.io/webcodecs/#dom-audiodata-format
@@ -746,7 +765,7 @@ UniquePtr<AudioData::TransferredData> AudioData::Transfer() {
   }
 
   // This adds a ref to the resource
-  auto serialized = MakeUnique<AudioDataSerializedData>(*this);
+  auto serialized = std::make_unique<AudioDataSerializedData>(*this);
   // This removes the ref to the resource, effectively transfering the backing
   // storage.
   Close();

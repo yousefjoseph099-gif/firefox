@@ -4,7 +4,6 @@
 
 #include "ImageContainer.h"
 #include "gfx2DGlue.h"
-#include "gfxImageSurface.h"
 #include "gfxPlatform.h"
 #include "gfxTypes.h"
 #include "gmock/gmock.h"
@@ -54,13 +53,13 @@ class TestSurfaceAllocator final : public ISurfaceAllocator {
 };
 
 // fills the surface with values betwee 0 and 100.
-static void SetupSurface(gfxImageSurface* surface) {
-  int bpp = gfxASurface::BytePerPixelFromFormat(surface->Format());
+static void SetupSurface(DataSourceSurface* surface) {
+  int bpp = BytesPerPixel(surface->GetFormat());
   int stride = surface->Stride();
   uint8_t val = 0;
-  uint8_t* data = surface->Data();
-  for (int y = 0; y < surface->Height(); ++y) {
-    for (int x = 0; x < surface->Height(); ++x) {
+  uint8_t* data = surface->GetData();
+  for (int y = 0; y < surface->GetSize().height; ++y) {
+    for (int x = 0; x < surface->GetSize().height; ++x) {
       for (int b = 0; b < bpp; ++b) {
         data[y * stride + x * bpp + b] = val;
         if (val == 100) {
@@ -71,22 +70,30 @@ static void SetupSurface(gfxImageSurface* surface) {
       }
     }
   }
+  if (surface->GetFormat() == SurfaceFormat::B8G8R8X8) {
+    // Skia expects the padding byte of RGBX surfaces to be opaque.
+    for (int y = 0; y < surface->GetSize().height; ++y) {
+      for (int x = 0; x < surface->GetSize().width; ++x) {
+        data[y * stride + x * bpp + 3] = 0xff;
+      }
+    }
+  }
 }
 
 // return true if two surfaces contain the same data
-static void AssertSurfacesEqual(gfxImageSurface* surface1,
-                                gfxImageSurface* surface2) {
+static void AssertSurfacesEqual(DataSourceSurface* surface1,
+                                DataSourceSurface* surface2) {
   ASSERT_EQ(surface1->GetSize(), surface2->GetSize());
-  ASSERT_EQ(surface1->Format(), surface2->Format());
+  ASSERT_EQ(surface1->GetFormat(), surface2->GetFormat());
 
-  uint8_t* data1 = surface1->Data();
-  uint8_t* data2 = surface2->Data();
+  uint8_t* data1 = surface1->GetData();
+  uint8_t* data2 = surface2->GetData();
   int stride1 = surface1->Stride();
   int stride2 = surface2->Stride();
-  int bpp = gfxASurface::BytePerPixelFromFormat(surface1->Format());
+  int bpp = BytesPerPixel(surface1->GetFormat());
 
-  for (int y = 0; y < surface1->Height(); ++y) {
-    for (int x = 0; x < surface1->Width(); ++x) {
+  for (int y = 0; y < surface1->GetSize().height; ++y) {
+    for (int x = 0; x < surface1->GetSize().width; ++x) {
       for (int b = 0; b < bpp; ++b) {
         ASSERT_EQ(data1[y * stride1 + x * bpp + b],
                   data2[y * stride2 + x * bpp + b]);
@@ -134,15 +141,16 @@ static void AssertSurfacesEqual(SourceSurface* surface1,
 
 // Run the test for a texture client and a surface
 void TestTextureClientSurface(TextureClient* texture,
-                              gfxImageSurface* surface) {
+                              DataSourceSurface* surface) {
   // client allocation
   ASSERT_TRUE(texture->CanExposeDrawTarget());
 
   ASSERT_TRUE(texture->Lock(OpenMode::OPEN_READ_WRITE));
   // client painting
   RefPtr<DrawTarget> dt = texture->BorrowDrawTarget();
-  RefPtr<SourceSurface> source =
-      gfxPlatform::GetPlatform()->GetSourceSurfaceForSurface(dt, surface);
+  RefPtr<SourceSurface> source = Factory::CreateWrappingDataSourceSurface(
+      surface->GetData(), surface->Stride(), surface->GetSize(),
+      surface->GetFormat());
   dt->CopySurface(source, IntRect(IntPoint(), source->GetSize()), IntPoint());
 
   RefPtr<SourceSurface> snapshot = dt->Snapshot();
@@ -181,8 +189,10 @@ void TestTextureClientYCbCr(TextureClient* client, PlanarYCbCrData& ycbcrData) {
   auto bufferDesc = descriptor.get_SurfaceDescriptorBuffer();
   ASSERT_EQ(bufferDesc.desc().type(), BufferDescriptor::TYCbCrDescriptor);
   auto ycbcrDesc = bufferDesc.desc().get_YCbCrDescriptor();
-  ASSERT_EQ(ycbcrDesc.ySize(), ycbcrData.YDataSize());
-  ASSERT_EQ(ycbcrDesc.cbCrSize(), ycbcrData.CbCrDataSize());
+  const auto sizes = ycbcrData.GetPlaneSizes();
+  ASSERT_TRUE(sizes);
+  ASSERT_EQ(ycbcrDesc.ySize(), sizes->mY);
+  ASSERT_EQ(ycbcrDesc.cbCrSize(), sizes->mCbCr);
   ASSERT_EQ(ycbcrDesc.stereoMode(), ycbcrData.mStereoMode);
 
   // host deserialization
@@ -217,20 +227,20 @@ static gfx::HDRMetadata MakeTestHDRMetadata() {
 void TestYCbCrDescriptorTransferFunction(
     TransferFunction aTF, Maybe<gfx::HDRMetadata> aHDRMetadata,
     RefPtr<ImageBridgeChild> aImageBridge) {
-  RefPtr<gfxImageSurface> ySurface =
-      new gfxImageSurface(IntSize(400, 300), SurfaceFormat::A8);
-  RefPtr<gfxImageSurface> cbSurface =
-      new gfxImageSurface(IntSize(200, 150), SurfaceFormat::A8);
-  RefPtr<gfxImageSurface> crSurface =
-      new gfxImageSurface(IntSize(200, 150), SurfaceFormat::A8);
+  RefPtr<DataSourceSurface> ySurface = Factory::CreateDataSourceSurface(
+      IntSize(400, 300), SurfaceFormat::A8, true);
+  RefPtr<DataSourceSurface> cbSurface = Factory::CreateDataSourceSurface(
+      IntSize(200, 150), SurfaceFormat::A8, true);
+  RefPtr<DataSourceSurface> crSurface = Factory::CreateDataSourceSurface(
+      IntSize(200, 150), SurfaceFormat::A8, true);
   SetupSurface(ySurface.get());
   SetupSurface(cbSurface.get());
   SetupSurface(crSurface.get());
 
   PlanarYCbCrData clientData;
-  clientData.mYChannel = ySurface->Data();
-  clientData.mCbChannel = cbSurface->Data();
-  clientData.mCrChannel = crSurface->Data();
+  clientData.mYChannel = ySurface->GetData();
+  clientData.mCbChannel = cbSurface->GetData();
+  clientData.mCrChannel = crSurface->GetData();
   clientData.mPictureRect = IntRect(IntPoint(0, 0), ySurface->GetSize());
   clientData.mYStride = ySurface->Stride();
   clientData.mCbCrStride = cbSurface->Stride();
@@ -244,9 +254,14 @@ void TestYCbCrDescriptorTransferFunction(
   clientData.mCbSkip = 0;
   clientData.mCrSkip = 0;
 
+  const auto clientSizes = clientData.GetPlaneSizes();
+  ASSERT_TRUE(clientSizes);
+  ASSERT_EQ(clientSizes->mY, ySurface->GetSize());
+  ASSERT_EQ(clientSizes->mCbCr, cbSurface->GetSize());
+
   RefPtr<TextureClient> client = TextureClient::CreateForYCbCr(
-      aImageBridge, clientData.mPictureRect, clientData.YDataSize(),
-      clientData.mYStride, clientData.CbCrDataSize(), clientData.mCbCrStride,
+      aImageBridge, clientData.mPictureRect, ySurface->GetSize(),
+      clientData.mYStride, cbSurface->GetSize(), clientData.mCbCrStride,
       StereoMode::MONO, ColorDepth::COLOR_8, YUVColorSpace::BT2020,
       ColorRange::LIMITED, aTF, clientData.mChromaSubsampling,
       TextureFlags::DEALLOCATE_CLIENT, aHDRMetadata);
@@ -290,16 +305,16 @@ TEST(Layers, TextureSerialization)
   };
 
   for (int f = 0; f < 3; ++f) {
-    RefPtr<gfxImageSurface> surface =
-        new gfxImageSurface(IntSize(400, 300), formats[f]);
+    RefPtr<DataSourceSurface> surface =
+        Factory::CreateDataSourceSurface(IntSize(400, 300), formats[f], true);
     SetupSurface(surface.get());
     AssertSurfacesEqual(surface, surface);
 
     auto texData = BufferTextureData::Create(
-        surface->GetSize(), gfx::ImageFormatToSurfaceFormat(surface->Format()),
-        gfx::ColorSpace2::SRGB, gfx::TransferFunction::SRGB,
-        gfx::BackendType::CAIRO, LayersBackend::LAYERS_NONE,
-        TextureFlags::DEALLOCATE_CLIENT, ALLOC_DEFAULT, nullptr);
+        surface->GetSize(), surface->GetFormat(), gfx::ColorSpace2::SRGB,
+        gfx::TransferFunction::SRGB, gfx::BackendType::SKIA,
+        LayersBackend::LAYERS_NONE, TextureFlags::DEALLOCATE_CLIENT,
+        ALLOC_DEFAULT, nullptr);
     ASSERT_TRUE(!!texData);
 
     RefPtr<TextureClient> client =
@@ -313,20 +328,20 @@ TEST(Layers, TextureSerialization)
 
 TEST(Layers, TextureYCbCrSerialization)
 {
-  RefPtr<gfxImageSurface> ySurface =
-      new gfxImageSurface(IntSize(400, 300), SurfaceFormat::A8);
-  RefPtr<gfxImageSurface> cbSurface =
-      new gfxImageSurface(IntSize(200, 150), SurfaceFormat::A8);
-  RefPtr<gfxImageSurface> crSurface =
-      new gfxImageSurface(IntSize(200, 150), SurfaceFormat::A8);
+  RefPtr<DataSourceSurface> ySurface = Factory::CreateDataSourceSurface(
+      IntSize(400, 300), SurfaceFormat::A8, true);
+  RefPtr<DataSourceSurface> cbSurface = Factory::CreateDataSourceSurface(
+      IntSize(200, 150), SurfaceFormat::A8, true);
+  RefPtr<DataSourceSurface> crSurface = Factory::CreateDataSourceSurface(
+      IntSize(200, 150), SurfaceFormat::A8, true);
   SetupSurface(ySurface.get());
   SetupSurface(cbSurface.get());
   SetupSurface(crSurface.get());
 
   PlanarYCbCrData clientData;
-  clientData.mYChannel = ySurface->Data();
-  clientData.mCbChannel = cbSurface->Data();
-  clientData.mCrChannel = crSurface->Data();
+  clientData.mYChannel = ySurface->GetData();
+  clientData.mCbChannel = cbSurface->GetData();
+  clientData.mCrChannel = crSurface->GetData();
   clientData.mPictureRect = IntRect(IntPoint(0, 0), ySurface->GetSize());
   clientData.mYStride = ySurface->Stride();
   clientData.mCbCrStride = cbSurface->Stride();
@@ -340,6 +355,12 @@ TEST(Layers, TextureYCbCrSerialization)
   clientData.mCrSkip = 0;
   clientData.mCrSkip = 0;
 
+  const auto clientSizes = clientData.GetPlaneSizes();
+  ASSERT_TRUE(clientSizes);
+  ASSERT_EQ(clientSizes->mY, ySurface->GetSize());
+  ASSERT_EQ(clientSizes->mCbCr, cbSurface->GetSize());
+
+  gfxPlatform::GetPlatform();
   uint32_t namespaceId = 1;
   ImageBridgeChild::InitSameProcess(namespaceId);
 
@@ -362,8 +383,8 @@ TEST(Layers, TextureYCbCrSerialization)
   }
 
   RefPtr<TextureClient> client = TextureClient::CreateForYCbCr(
-      imageBridge, clientData.mPictureRect, clientData.YDataSize(),
-      clientData.mYStride, clientData.CbCrDataSize(), clientData.mCbCrStride,
+      imageBridge, clientData.mPictureRect, ySurface->GetSize(),
+      clientData.mYStride, cbSurface->GetSize(), clientData.mCbCrStride,
       StereoMode::MONO, ColorDepth::COLOR_8, YUVColorSpace::BT601,
       ColorRange::LIMITED, TransferFunction::BT709,
       clientData.mChromaSubsampling, TextureFlags::DEALLOCATE_CLIENT);

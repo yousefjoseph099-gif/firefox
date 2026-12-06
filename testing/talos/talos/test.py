@@ -85,15 +85,15 @@ class Test:
         items = self.items()
 
         key, value = items.pop(0)
-        lines = ["- %s: %s" % (key, value)]
+        lines = [f"- {key}: {value}"]
         for key, value in items:
-            lines.append("  %s: %s" % (key, value))
+            lines.append(f"  {key}: {value}")
         return "\n".join(lines)
 
 
-# ts-style startup tests (ts, twinopen, ts_cold, etc)
-# The overall test number is calculated by excluding the max opening time
-# and taking an average of the remaining numbers.
+# ts-style startup tests (ts_paint, sessionrestore, etc)
+# Unless a test overrides filters, the result is the median of the cycles
+# after the first one is dropped.
 class TsBase(Test):
     """abstract base class for ts-style tests"""
 
@@ -163,9 +163,9 @@ class TsBase(Test):
 @register_test()
 class ts_paint(TsBase):
     """
-    Launches tspaint_test.html with the current timestamp in the url,
-    waits for [MozAfterPaint and onLoad] to fire, then records the end
-    time and calculates the time to startup.
+    Launches tspaint_test.html, waits for MozAfterPaint to fire, then
+    reports firstPaint2 - process start from the startup info as the time
+    to startup.
     """
 
     cycles = 20
@@ -303,11 +303,10 @@ class sessionrestore_many_windows(sessionrestore):
 
 # pageloader tests(tp5, etc)
 
-# The overall test number is determined by first calculating the median
-# page load time for each page in the set (excluding the max page load
-# per individual page). The max median from that set is then excluded and
-# the average is taken; that becomes the number reported to the tinderbox
-# waterfall.
+# Each page value is the test's filters applied to its replicates (usually
+# ignore_first + median). The suite value is computed in
+# Output.construct_results (geometric mean of the page values unless a
+# benchmark-specific score applies).
 
 
 class PageloaderTest(Test):
@@ -411,19 +410,40 @@ class twinopen(PageloaderTest):
 
 @register_test()
 class pdfpaint(PageloaderTest):
-    """
-    Tests the amount of time it takes for the the first page of a PDF to
-    be rendered.
-    """
+    """Time first-page rendering with worker rendering enabled."""
 
     alert_threshold = 6.0
     tpmanifest = "${talos}/tests/pdfpaint/pdfpaint.manifest"
-    tppagecycles = 1
+    tppagecycles = 15
     timeout = 2000
     tptimeout = 60000
     pdfpaint = True
     unit = "ms"
     subtest_alerts = True
+    preferences = {
+        "pdfjs.disableWorkerRendering": False,
+        "pdfjs.enableHWA": True,
+    }
+
+
+@register_test()
+class pdfpaint_main_hwa(pdfpaint):
+    """Time first-page rendering on the main thread with canvas HWA enabled."""
+
+    preferences = {
+        "pdfjs.disableWorkerRendering": True,
+        "pdfjs.enableHWA": True,
+    }
+
+
+@register_test()
+class pdfpaint_main_sw(pdfpaint):
+    """Time first-page rendering on the main thread with a software canvas."""
+
+    preferences = {
+        "pdfjs.disableWorkerRendering": True,
+        "pdfjs.enableHWA": False,
+    }
 
 
 @register_test()
@@ -631,7 +651,7 @@ class glvideo(PageloaderTest):
     tpchrome = False
     timeout = 600
     gecko_profile_interval = 2
-    gecko_profile_extra_threads = "CanvasRenderer,CanvasWorker,MediaSupervisor"
+    gecko_profile_extra_threads = "CanvasRenderer,MediaSupervisor"
     win_counters = linux_counters = mac_counters = None
     filters = filter.ignore_first.prepare(1) + filter.median.prepare()
     unit = "ms"
@@ -653,7 +673,7 @@ class canvas2dvideo(PageloaderTest):
     tpchrome = False
     timeout = 600
     gecko_profile_interval = 2
-    gecko_profile_extra_threads = "CanvasRenderer,CanvasWorker,MediaSupervisor"
+    gecko_profile_extra_threads = "CanvasRenderer,MediaSupervisor"
     win_counters = linux_counters = mac_counters = None
     filters = filter.ignore_first.prepare(1) + filter.median.prepare()
     unit = "ms"
@@ -809,7 +829,7 @@ class offscreencanvas_webcodecs_main_2d_h264(PageloaderTest):
     tpchrome = False
     timeout = 600
     gecko_profile_interval = 2
-    gecko_profile_extra_threads = "CanvasRenderer,CanvasWorker,MediaSupervisor"
+    gecko_profile_extra_threads = "CanvasRenderer,MediaSupervisor"
     win_counters = linux_counters = mac_counters = None
     filters = filter.ignore_first.prepare(1) + filter.median.prepare()
     unit = "ms"
@@ -833,7 +853,7 @@ class offscreencanvas_webcodecs_main_2d_vp9(PageloaderTest):
     tpchrome = False
     timeout = 600
     gecko_profile_interval = 2
-    gecko_profile_extra_threads = "CanvasRenderer,CanvasWorker,MediaSupervisor"
+    gecko_profile_extra_threads = "CanvasRenderer,MediaSupervisor"
     win_counters = linux_counters = mac_counters = None
     filters = filter.ignore_first.prepare(1) + filter.median.prepare()
     unit = "ms"
@@ -857,7 +877,7 @@ class offscreencanvas_webcodecs_main_2d_av1(PageloaderTest):
     tpchrome = False
     timeout = 600
     gecko_profile_interval = 2
-    gecko_profile_extra_threads = "CanvasRenderer,CanvasWorker,MediaSupervisor"
+    gecko_profile_extra_threads = "CanvasRenderer,MediaSupervisor"
     win_counters = linux_counters = mac_counters = None
     filters = filter.ignore_first.prepare(1) + filter.median.prepare()
     unit = "ms"
@@ -879,9 +899,7 @@ class offscreencanvas_webcodecs_worker_2d_h264(PageloaderTest):
     tpchrome = False
     timeout = 600
     gecko_profile_interval = 2
-    gecko_profile_extra_threads = (
-        "DOM Worker,CanvasRenderer,CanvasWorker,MediaSupervisor"
-    )
+    gecko_profile_extra_threads = "DOM Worker,CanvasRenderer,MediaSupervisor"
     win_counters = linux_counters = mac_counters = None
     filters = filter.ignore_first.prepare(1) + filter.median.prepare()
     unit = "ms"
@@ -903,9 +921,7 @@ class offscreencanvas_webcodecs_worker_2d_vp9(PageloaderTest):
     tpchrome = False
     timeout = 600
     gecko_profile_interval = 2
-    gecko_profile_extra_threads = (
-        "DOM Worker,CanvasRenderer,CanvasWorker,MediaSupervisor"
-    )
+    gecko_profile_extra_threads = "DOM Worker,CanvasRenderer,MediaSupervisor"
     win_counters = linux_counters = mac_counters = None
     filters = filter.ignore_first.prepare(1) + filter.median.prepare()
     unit = "ms"
@@ -927,9 +943,7 @@ class offscreencanvas_webcodecs_worker_2d_av1(PageloaderTest):
     tpchrome = False
     timeout = 600
     gecko_profile_interval = 2
-    gecko_profile_extra_threads = (
-        "DOM Worker,CanvasRenderer,CanvasWorker,MediaSupervisor"
-    )
+    gecko_profile_extra_threads = "DOM Worker,CanvasRenderer,MediaSupervisor"
     win_counters = linux_counters = mac_counters = None
     filters = filter.ignore_first.prepare(1) + filter.median.prepare()
     unit = "ms"
@@ -996,7 +1010,7 @@ class tp5n(PageloaderTest):
 @register_test()
 class tp5o(PageloaderTest):
     """
-    Derived from the tp5n pageset, this is the 49 most reliable webpages.
+    Derived from the tp5n pageset, this is the 51 most reliable webpages.
     """
 
     tpcycles = 1
@@ -1391,7 +1405,7 @@ class perf_reftest(PageloaderTest):
     """
 
     base_vs_ref = (
-        True  # compare the two test pages with eachother and report comparison
+        True  # compare the two test pages with each other and report comparison
     )
     tpmanifest = "${talos}/tests/perf-reftest/perf_reftest.manifest"
     tpcycles = 1

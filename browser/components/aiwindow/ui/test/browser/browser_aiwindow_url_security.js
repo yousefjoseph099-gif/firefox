@@ -20,6 +20,10 @@
  * Lit property setters from firing in mochitest environment.
  */
 
+const { MockEngineManager } = ChromeUtils.importESModule(
+  "resource://testing-common/AIWindowTestUtils.sys.mjs"
+);
+
 /**
  * Test 1: Verify fail-closed default behavior.
  *
@@ -28,10 +32,7 @@
  */
 add_task(async function test_fail_closed_default() {
   await SpecialPowers.pushPrefEnv({
-    set: [
-      ["browser.smartwindow.enabled", true],
-      ["browser.ml.security.enabled", true],
-    ],
+    set: [["browser.smartwindow.enabled", true]],
   });
 
   const tab = await BrowserTestUtils.openNewForegroundTab(
@@ -111,10 +112,7 @@ add_task(async function test_fail_closed_default() {
  */
 add_task(async function test_trusted_and_untrusted_links() {
   await SpecialPowers.pushPrefEnv({
-    set: [
-      ["browser.smartwindow.enabled", true],
-      ["browser.ml.security.enabled", true],
-    ],
+    set: [["browser.smartwindow.enabled", true]],
   });
 
   const tab = await BrowserTestUtils.openNewForegroundTab(
@@ -211,10 +209,7 @@ add_task(async function test_trusted_and_untrusted_links() {
  */
 add_task(async function test_trust_update_triggers_rerender() {
   await SpecialPowers.pushPrefEnv({
-    set: [
-      ["browser.smartwindow.enabled", true],
-      ["browser.ml.security.enabled", true],
-    ],
+    set: [["browser.smartwindow.enabled", true]],
   });
 
   const tab = await BrowserTestUtils.openNewForegroundTab(
@@ -317,10 +312,7 @@ add_task(async function test_trust_update_triggers_rerender() {
  */
 add_task(async function test_aiwindow_component_trust_smoke() {
   await SpecialPowers.pushPrefEnv({
-    set: [
-      ["browser.smartwindow.enabled", true],
-      ["browser.ml.security.enabled", true],
-    ],
+    set: [["browser.smartwindow.enabled", true]],
   });
 
   const restoreSignIn = skipSignIn();
@@ -334,30 +326,7 @@ add_task(async function test_aiwindow_component_trust_smoke() {
     win = await openAIWindow();
     const browser = win.gBrowser.selectedBrowser;
 
-    let innerBC = await SpecialPowers.spawn(browser, [], async () => {
-      await content.customElements.whenDefined("ai-window");
-
-      const aiWindowElement = content.document.querySelector("ai-window");
-      Assert.ok(aiWindowElement, "ai-window element should exist");
-
-      await ContentTaskUtils.waitForCondition(() => {
-        const container =
-          aiWindowElement.shadowRoot?.querySelector("#browser-container");
-        return container?.querySelector("browser");
-      }, "Browser container should have browser element");
-
-      const nestedBrowser =
-        aiWindowElement.shadowRoot.querySelector("#aichat-browser");
-      Assert.ok(nestedBrowser, "Nested aichat-browser should exist");
-      return nestedBrowser.browsingContext;
-    });
-
-    if (innerBC.currentURI.spec != "about:aichatcontent") {
-      await BrowserTestUtils.browserLoaded(innerBC.embedderElement, {
-        wantLoad: "about:aichatcontent",
-      });
-      innerBC = browser.browsingContext.children[0];
-    }
+    const innerBC = (await getAichatBrowser(browser)).browsingContext;
     Assert.equal(
       innerBC.currentURI.spec,
       "about:aichatcontent",
@@ -510,14 +479,9 @@ add_task(async function test_aiwindow_component_trust_smoke() {
  */
 add_task(async function test_malformed_url_does_not_throw() {
   await SpecialPowers.pushPrefEnv({
-    set: [
-      ["browser.smartwindow.enabled", true],
-      ["browser.ml.security.enabled", true],
-    ],
+    set: [["browser.smartwindow.enabled", true]],
   });
-  const { restore } = await stubEngineNetworkBoundaries({
-    serverOptions: { streamChunks: ["Oops: [click](http://[unclosed)"] },
-  });
+  const mockEngineManager = new MockEngineManager();
   const restoreSignIn = skipSignIn();
 
   let win;
@@ -527,6 +491,10 @@ add_task(async function test_malformed_url_does_not_throw() {
 
     await typeInSmartbar(browser, "hello");
     await submitSmartbar(browser);
+    await mockEngineManager.respondTo({
+      purpose: "chat",
+      response: "Oops: [click](http://[unclosed)",
+    });
 
     // If #isSettingsURL throws on a null-parsed URL then getAssistantMessage()
     // never completes and no assistant message appears.
@@ -538,8 +506,8 @@ add_task(async function test_malformed_url_does_not_throw() {
     if (win) {
       await BrowserTestUtils.closeWindow(win);
     }
+    await mockEngineManager.cleanupMocks();
     restoreSignIn();
-    await restore();
     await SpecialPowers.popPrefEnv();
   }
 });

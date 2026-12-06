@@ -89,6 +89,12 @@ bool ForInEmitter::emitInitialize() {
 #endif
   MOZ_ASSERT(loopDepth_ >= 2);
 
+  // A non-local exit through this loop has to leave the stack like this for the
+  // JSOp::EndIter it emits.
+  //
+  //                [stack] ITER ITERVAL
+  loopInfo_->setNonLocalExitStackDepth(bce_->bytecodeSection().stackDepth());
+
 #ifdef DEBUG
   state_ = State::Initialize;
 #endif
@@ -124,7 +130,7 @@ bool ForInEmitter::emitEnd(uint32_t forPos) {
     //              [stack] ITER
     return false;
   }
-  if (!loopInfo_->emitLoopEnd(bce_, JSOp::Goto, TryNoteKind::ForIn)) {
+  if (!loopInfo_->emitLoopEnd(bce_, TryNoteKind::ForIn)) {
     //              [stack] ITER
     return false;
   }

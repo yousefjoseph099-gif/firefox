@@ -499,11 +499,13 @@ struct RuntimeSizes {
   MACRO(_, MallocHeap, sharedImmutableStringsCache) \
   MACRO(_, MallocHeap, sharedIntlData)              \
   MACRO(_, MallocHeap, uncompressedSourceCache)     \
+  MACRO(_, MallocHeap, megamorphicSetPropCache)     \
   MACRO(_, MallocHeap, scriptData)                  \
   MACRO(_, MallocHeap, wasmRuntime)                 \
   MACRO(_, Ignore, wasmGuardPages)                  \
   MACRO(_, NonHeap, wasmContStacks)                 \
-  MACRO(_, MallocHeap, jitLazyLink)
+  MACRO(_, MallocHeap, jitLazyLink)                 \
+  MACRO(_, MallocHeap, jitHints)
 
   RuntimeSizes() { allScriptSources.emplace(); }
 
@@ -674,7 +676,6 @@ struct ZoneStats {
   MACRO(Other, MallocHeap, zoneObject)                     \
   MACRO(Other, MallocHeap, regexpZone)                     \
   MACRO(Other, MallocHeap, jitZone)                        \
-  MACRO(Other, MallocHeap, cacheIRStubs)                   \
   MACRO(Other, MallocHeap, objectFuses)                    \
   MACRO(Other, MallocHeap, uniqueIdMap)                    \
   MACRO(Other, MallocHeap, initialPropMapTable)            \
@@ -770,9 +771,10 @@ struct RealmStats {
   MACRO(Private, MallocHeap, objectsPrivate)    \
   MACRO(Other, GCHeapUsed, scriptsGCHeap)       \
   MACRO(Other, NonHeap, scriptsGCBuffers)       \
-  MACRO(Other, MallocHeap, baselineData)        \
+  MACRO(Other, NonHeap, baselineData)           \
   MACRO(Other, MallocHeap, allocSites)          \
-  MACRO(Other, MallocHeap, ionData)             \
+  MACRO(Other, MallocHeap, cacheIRStubs)        \
+  MACRO(Other, NonHeap, ionData)                \
   MACRO(Other, MallocHeap, jitScripts)          \
   MACRO(Other, MallocHeap, realmObject)         \
   MACRO(Other, MallocHeap, realmTables)         \

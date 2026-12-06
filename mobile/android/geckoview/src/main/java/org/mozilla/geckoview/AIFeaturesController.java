@@ -26,6 +26,8 @@ import org.mozilla.gecko.util.ThreadUtils;
  */
 @ExperimentalGeckoViewApi
 public class AIFeaturesController {
+  private AIFeaturesController() {}
+
   private static final boolean DEBUG = false;
   private static final String LOGTAG = "AIFeaturesController";
 
@@ -33,7 +35,9 @@ public class AIFeaturesController {
    * Coordinates runtime messaging between GeckoView and AI features that are not dependent on a
    * specific browsing session.
    */
+  @ExperimentalGeckoViewApi
   public static class RuntimeAIFeatures {
+    private RuntimeAIFeatures() {}
 
     private static final String LIST_FEATURES_EVENT = "GeckoView:AIFeature:ListFeatures";
     private static final String SET_FEATURE_ENABLED_EVENT = "GeckoView:AIFeature:SetEnabled";
@@ -280,6 +284,7 @@ public class AIFeaturesController {
 
   /** An exception for when there is an issue communicating with the AI features toolkit. */
   public static class AIFeaturesException extends Exception {
+    private static final long serialVersionUID = 1L;
 
     /**
      * Construct an [AIFeaturesException]

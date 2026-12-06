@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+/// <reference path="./moz-fieldset.tagmap.d.ts" />
+
 import { classMap, html, ifDefined } from "../vendor/lit.all.mjs";
 import { MozLitElement } from "../lit-utils.mjs";
 
@@ -23,21 +25,16 @@ const HEADING_LEVEL_TEMPLATES = {
  * Fieldset wrapper to lay out form inputs consistently.
  *
  * @tagname moz-fieldset
- * @property {string} label - The label for the fieldset's legend.
- * @property {string} description - The description for the fieldset.
- * @property {string} supportPage - Name of the SUMO support page to link to.
- * @property {number} headingLevel - Render the legend in a heading of this level.
- * @property {boolean} disabled - Whether the fieldset and its children are disabled.
- * @property {string} iconSrc - The src for an optional icon.
- * @property {"beta" | "new" | undefined} badge - Include a badge of this type with matching text.
  */
-export default class MozFieldset extends MozLitElement {
+export class MozFieldset extends MozLitElement {
   static properties = {
     label: { type: String, fluent: true },
     description: { type: String, fluent: true },
     supportPage: { type: String, attribute: "support-page" },
     ariaLabel: { type: String, fluent: true, mapped: true },
     ariaOrientation: { type: String, mapped: true },
+    role: { type: String, mapped: true },
+    inputsRole: { type: String, state: true },
     headingLevel: { type: Number },
     disabled: { type: Boolean, reflect: true },
     iconSrc: { type: String },
@@ -47,25 +44,83 @@ export default class MozFieldset extends MozLitElement {
   constructor() {
     super();
 
-    /** @type {number} */
-    this.headingLevel = -1;
-
-    /** @type {boolean} */
-    this.disabled = false;
-
-    /** @type {string} */
-    this.iconSrc = "";
-
-    /**@type {string | undefined} */
+    /**
+     * The label for the fieldset's legend.
+     *
+     * @type {string | undefined}
+     */
     this.label = undefined;
 
-    /**@type {string | undefined} */
+    /**
+     * The description for the fieldset.
+     *
+     * @type {string | undefined}
+     */
     this.description = undefined;
 
-    /**@type {string | undefined} */
+    /**
+     * Name of the SUMO support page to link to.
+     *
+     * @type {string | undefined}
+     */
     this.supportPage = undefined;
 
-    /**@type {"beta" | "new" | undefined} */
+    /**
+     * Accessible name for the fieldset when there is no visible label.
+     *
+     * @type {string | undefined}
+     */
+    this.ariaLabel = undefined;
+
+    /**
+     * Orientation of the fieldset's inputs, exposed through aria-orientation.
+     *
+     * @type {string | undefined}
+     */
+    this.ariaOrientation = undefined;
+
+    /**
+     * Role of the inner fieldset element.
+     *
+     * @type {ARIAMixin['role']}
+     */
+    this.role = null;
+
+    /**
+     * When set, the #inputs container receives this role plus the accessible
+     * name, description, orientation, and disabled state, instead of the inner
+     * fieldset.
+     *
+     * @type {string | undefined}
+     */
+    this.inputsRole = undefined;
+
+    /**
+     * Renders the legend in a heading of this level.
+     *
+     * @type {number}
+     */
+    this.headingLevel = -1;
+
+    /**
+     * Whether the fieldset and its children are disabled.
+     *
+     * @type {boolean}
+     */
+    this.disabled = false;
+
+    /**
+     * The src for an optional icon.
+     *
+     * @type {string}
+     */
+    this.iconSrc = "";
+
+    /**
+     * Includes a badge of this type with matching text.
+     *
+     * @type {"beta" | "new" | undefined}
+     */
     this.badge = undefined;
   }
 
@@ -85,6 +140,7 @@ export default class MozFieldset extends MozLitElement {
   /**
    * Returns true when the fieldset should render its label as a heading element.
    *
+   * @internal
    * @returns {boolean}
    */
   get hasHeading() {
@@ -133,7 +189,7 @@ export default class MozFieldset extends MozLitElement {
   legendTemplate() {
     let label =
       HEADING_LEVEL_TEMPLATES[this.headingLevel]?.(this.label) || this.label;
-    return html`<legend part="label">
+    return html`<legend id="label" part="label">
       ${this.iconTemplate()}${label}${this.badgeTemplate()}
     </legend>`;
   }
@@ -163,6 +219,9 @@ export default class MozFieldset extends MozLitElement {
   }
 
   render() {
+    const hasInputsRole = Boolean(this.inputsRole);
+    const descriptionId = this.description ? "description" : undefined;
+
     return html`
       <link
         rel="stylesheet"
@@ -170,16 +229,38 @@ export default class MozFieldset extends MozLitElement {
       />
       <fieldset
         ?disabled=${this.disabled}
-        aria-label=${ifDefined(this.ariaLabel)}
+        role=${ifDefined(hasInputsRole ? "presentation" : this.role)}
+        aria-label=${ifDefined(!hasInputsRole ? this.ariaLabel : undefined)}
         aria-describedby=${ifDefined(
-          this.description ? "description" : undefined
+          !hasInputsRole ? descriptionId : undefined
         )}
-        aria-orientation=${ifDefined(this.ariaOrientation)}
+        aria-orientation=${ifDefined(
+          !hasInputsRole ? this.ariaOrientation : undefined
+        )}
       >
         ${this.label ? this.legendTemplate() : ""}
         ${!this.description ? this.supportPageTemplate() : ""}
         ${this.descriptionTemplate()}
-        <div id="inputs" part="inputs">
+        <div
+          id="inputs"
+          part="inputs"
+          role=${ifDefined(this.inputsRole)}
+          aria-labelledby=${ifDefined(
+            hasInputsRole && this.label ? "label" : undefined
+          )}
+          aria-label=${ifDefined(
+            hasInputsRole && !this.label ? this.ariaLabel : undefined
+          )}
+          aria-describedby=${ifDefined(
+            hasInputsRole ? descriptionId : undefined
+          )}
+          aria-orientation=${ifDefined(
+            hasInputsRole ? this.ariaOrientation : undefined
+          )}
+          aria-disabled=${ifDefined(
+            hasInputsRole && this.disabled ? "true" : undefined
+          )}
+        >
           <slot></slot>
         </div>
       </fieldset>

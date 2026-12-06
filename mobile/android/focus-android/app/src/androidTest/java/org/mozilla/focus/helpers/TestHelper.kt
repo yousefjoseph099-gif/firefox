@@ -193,7 +193,9 @@ object TestHelper {
 
     fun UiAutomation.executeShellCommandBlocking(command: String) {
         val output = executeShellCommand(command)
-        FileInputStream(output.fileDescriptor).use { it.readBytes() }
+        FileInputStream(output.fileDescriptor).use {
+            val _ = it.readBytes()
+        }
     }
 
     @JvmStatic
@@ -240,7 +242,7 @@ object TestHelper {
                 intended(toPackage(appPackageName))
             }
         } catch (e: AssertionFailedError) {
-            e.printStackTrace()
+            Log.e("TestHelper", "assertNativeAppOpens: $appPackageName was not opened", e)
         }
     }
 

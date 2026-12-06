@@ -175,8 +175,10 @@ inline size_t Arena::finalize(JS::GCContext* gcx, AllocKind thingKind,
   if constexpr (std::is_same_v<T, JSObject> || std::is_same_v<T, JSString> ||
                 std::is_same_v<T, JS::BigInt>) {
     if (isNewlyCreated_) {
-      zone()->pretenuring.updateCellCountsInNewlyCreatedArenas(
-          nmarked + nfinalized, nmarked);
+      auto& pretenuring = zone()->pretenuring;
+      JS::TraceKind kind = JS::MapTypeToTraceKind<T>::kind;
+      size_t nalloced = nmarked + nfinalized;
+      pretenuring.updateCellCountsInNewlyCreatedArenas(kind, nalloced, nmarked);
     }
   }
   isNewlyCreated_ = 0;
@@ -708,7 +710,8 @@ IncrementalProgress GCRuntime::markGrayRoots(SliceBudget& budget,
   gcstats::AutoPhase ap(stats(), phase);
 
   {
-    AutoSetMarkColor setColorGray(marker(), MarkColor::Gray);
+    AutoSetMarkColor setColorGray(marker(), MarkColor::Gray,
+                                  AllowGrayMarkingBeforeEndOfBlackMarking::Yes);
 
     AutoUpdateLiveCompartments updateLive(this);
     marker().setRootMarkingMode(true);
@@ -721,14 +724,12 @@ IncrementalProgress GCRuntime::markGrayRoots(SliceBudget& budget,
       return NotFinished;
     }
 
-    Compartment::traceIncomingCrossCompartmentEdgesForZoneGC(
-        marker().tracer(), Compartment::GrayEdges);
+    traceIncomingCrossCompartmentEdgesForZoneGC(marker().tracer(), GrayEdges);
   }
 
   // Also mark any incoming cross compartment edges that were originally gray
   // but have been marked black by a barrier.
-  Compartment::traceIncomingCrossCompartmentEdgesForZoneGC(
-      marker().tracer(), Compartment::BlackEdges);
+  traceIncomingCrossCompartmentEdgesForZoneGC(marker().tracer(), BlackEdges);
 
   return Finished;
 }
@@ -951,6 +952,9 @@ void GCRuntime::moveToNextSweepGroup() {
 
   if (abortSweepAfterCurrentGroup) {
     markTask.join();
+    for (auto& marker : markers) {
+      marker->reset();
+    }
 
     // Abort collection of subsequent sweep groups.
     for (SweepGroupZonesIter zone(this); !zone.done(); zone.next()) {
@@ -1108,13 +1112,9 @@ void GCRuntime::markIncomingGrayCrossCompartmentPointers() {
          src = NextIncomingCrossCompartmentPointer(src, true)) {
       JSObject* dst = CrossCompartmentPointerReferent(src);
       MOZ_ASSERT(dst->compartment() == c);
-      MOZ_ASSERT_IF(src->asTenured().isMarkedBlack(),
-                    dst->asTenured().isMarkedBlack());
 
-      if (src->asTenured().isMarkedGray()) {
-        TraceManuallyBarrieredEdge(marker().tracer(), &dst,
-                                   "cross-compartment gray pointer");
-      }
+      TraceManuallyBarrieredEdge(marker().tracer(), &dst,
+                                 "cross-compartment gray pointer");
     }
 
     c->gcIncomingGrayPointers = nullptr;
@@ -1238,7 +1238,7 @@ IncrementalProgress GCRuntime::beginMarkingSweepGroup(JS::GCContext* gcx,
                                                       SliceBudget& budget) {
 #ifdef DEBUG
   MOZ_ASSERT(!markOnBackgroundThreadDuringSweeping);
-  assertNoMarkingWork();
+  assertNoMarkingWorkInSweepingZones();
   for (auto& marker : markers) {
     MOZ_ASSERT(marker->markColor() == MarkColor::Black);
   }
@@ -1257,7 +1257,8 @@ IncrementalProgress GCRuntime::beginMarkingSweepGroup(JS::GCContext* gcx,
                         Zone::MarkBlackAndGray);
   }
 
-  AutoSetMarkColor setColorGray(marker(), MarkColor::Gray);
+  AutoSetMarkColor setColorGray(marker(), MarkColor::Gray,
+                                AllowGrayMarkingBeforeEndOfBlackMarking::Yes);
 
   // Mark incoming gray pointers from previously swept compartments.
   markIncomingGrayCrossCompartmentPointers();
@@ -1375,6 +1376,7 @@ void GCRuntime::updateAtomsBitmap() {
 
 void GCRuntime::sweepCCWrappers() {
   SweepingTracer trc(rt);
+  trc.setAllowSweepingSymbolsEarly(true);
   for (SweepGroupZonesIter zone(this); !zone.done(); zone.next()) {
     zone->traceWeakCCWEdges(&trc);
   }
@@ -1702,6 +1704,8 @@ IncrementalProgress GCRuntime::beginSweepingSweepGroup(JS::GCContext* gcx,
 
   using namespace gcstats;
 
+  assertNoMarkingWork();
+
   AutoSCC scc(stats(), sweepGroupIndex);
   finishMarkingDuringSweeping = false;
 
@@ -1725,10 +1729,6 @@ IncrementalProgress GCRuntime::beginSweepingSweepGroup(JS::GCContext* gcx,
       sweepingAtoms = true;
     }
   }
-
-#ifdef JS_GC_ZEAL
-  validateIncrementalMarking();
-#endif
 
   AutoSetThreadIsSweeping threadIsSweeping;
 
@@ -1815,26 +1815,27 @@ IncrementalProgress GCRuntime::beginSweepingSweepGroup(JS::GCContext* gcx,
     startSweepingAtomsTable();
   }
 
+#ifdef JS_GC_ZEAL
+  validateIncrementalMarking();
+#endif
+
 #ifdef DEBUG
   // Now that the final mark state has been computed check any gray marking
   // assertions we delayed until this point.
 
-  if (areGrayBitsValid()) {
-    for (SweepGroupZonesIter zone(this); !zone.done(); zone.next()) {
+  for (SweepGroupZonesIter zone(this); !zone.done(); zone.next()) {
+    if (areGrayBitsValid()) {
       for (const auto* cell : zone->cellsToAssertNotGray()) {
         if (cell->isMarkedGray()) {
           const char* kind = JS::GCTraceKindToAscii(cell->getTraceKind());
           printf_stderr("AssertCellIsNotGray: Found gray %s %p\n", kind, cell);
           foundUnexpectedGrayCells = true;
+          // Finish the GC non-incrementally. We will assert at the end of GC.
+          budget = SliceBudget::unlimited();
         }
       }
-      zone->cellsToAssertNotGray().clearAndFree();
     }
-
-    if (foundUnexpectedGrayCells) {
-      // Finish the GC non-incrementally. We will assert at the end of GC.
-      budget = SliceBudget::unlimited();
-    }
+    zone->cellsToAssertNotGray().clearAndFree();
   }
 #endif
 
@@ -1879,7 +1880,7 @@ IncrementalProgress GCRuntime::endSweepingSweepGroup(JS::GCContext* gcx,
     return NotFinished;
   }
 
-  assertNoMarkingWork();
+  assertNoMarkingWorkInSweepingZones();
 
   // Disable background marking during sweeping until we start sweeping the next
   // zone group.
@@ -2819,8 +2820,13 @@ void GCRuntime::endSweepPhase(bool destroyingRuntime) {
     AutoLockSweepingLock lock(rt);
     callFinalizeCallbacks(rt->gcContext(), JSFINALIZE_COLLECTION_END);
 
-    if (allCCVisibleZonesWereCollected()) {
-      grayBitsValid = true;
+    if (grayBitsInvalid) {
+      if (grayBitsInvalid & GrayBitsInvalidatedInCurrentGC) {
+        grayBitsInvalid &= ~GrayBitsInvalidatedInCurrentGC;
+        MOZ_ASSERT(grayBitsInvalid == GrayBitsInvalid);
+      } else if (allCCVisibleZonesWereCollected()) {
+        grayBitsInvalid = 0;
+      }
     }
   }
 

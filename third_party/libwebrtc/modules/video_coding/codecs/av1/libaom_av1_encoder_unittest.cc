@@ -23,6 +23,7 @@
 #include "api/environment/environment.h"
 #include "api/environment/environment_factory.h"
 #include "api/field_trials.h"
+#include "api/scoped_refptr.h"
 #include "api/test/create_frame_generator.h"
 #include "api/test/frame_generator_interface.h"
 #include "api/test/mock_video_encoder.h"
@@ -30,19 +31,26 @@
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "api/video/encoded_image.h"
+#include "api/video/i420_buffer.h"
 #include "api/video/render_resolution.h"
 #include "api/video/video_bitrate_allocation.h"
+#include "api/video/video_codec_constants.h"
 #include "api/video/video_codec_type.h"
 #include "api/video/video_frame.h"
+#include "api/video/video_frame_buffer.h"
 #include "api/video/video_frame_type.h"
 #include "api/video_codecs/scalability_mode.h"
 #include "api/video_codecs/video_codec.h"
+#include "api/video_codecs/video_decoder.h"
 #include "api/video_codecs/video_encoder.h"
+#include "common_video/libyuv/include/webrtc_libyuv.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
 #include "modules/video_coding/codecs/av1/av1_svc_config.h"
+#include "modules/video_coding/codecs/av1/dav1d_decoder.h"
 #include "modules/video_coding/codecs/test/encoded_video_frame_producer.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "rtc_base/checks.h"
+#include "system_wrappers/include/clock.h"
 #include "test/create_test_environment.h"
 #include "test/create_test_field_trials.h"
 #include "test/gmock.h"
@@ -57,6 +65,7 @@ using ::testing::_;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::Field;
+using ::testing::Gt;
 using ::testing::IsEmpty;
 using ::testing::Property;
 using ::testing::Return;
@@ -87,9 +96,8 @@ VideoCodec HDCodecSettings() {
 }
 
 VideoEncoder::Settings DefaultEncoderSettings() {
-  return VideoEncoder::Settings(
-      VideoEncoder::Capabilities(/*loss_notification=*/false),
-      /*number_of_cores=*/1, /*max_payload_size=*/1200);
+  return VideoEncoder::Settings(/*number_of_cores=*/1,
+                                /*max_payload_size=*/1200);
 }
 
 class LibaomAv1EncoderTest : public ::testing::TestWithParam<bool> {
@@ -129,6 +137,15 @@ TEST_P(LibaomAv1EncoderTest, InitAndRelease) {
   EXPECT_EQ(encoder->InitEncode(&codec_settings, DefaultEncoderSettings()),
             WEBRTC_VIDEO_CODEC_OK);
   EXPECT_EQ(encoder->Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST_P(LibaomAv1EncoderTest, InitEncodeRejectsSimulcast) {
+  std::unique_ptr<VideoEncoder> encoder =
+      CreateLibaomAv1Encoder(CreateTestEnvironment());
+  VideoCodec codec_settings = DefaultCodecSettings();
+  codec_settings.numberOfSimulcastStreams = 2;
+  EXPECT_EQ(encoder->InitEncode(&codec_settings, DefaultEncoderSettings()),
+            WEBRTC_VIDEO_CODEC_ERR_SIMULCAST_PARAMETERS_NOT_SUPPORTED);
 }
 
 TEST_P(LibaomAv1EncoderTest,
@@ -722,7 +739,8 @@ TEST_P(LibaomAv1EncoderTest, EnableDisableSpatialLayersWithSvcController) {
   }
 }
 
-TEST_P(LibaomAv1EncoderTest, L1T2RepeatFrame) {
+TEST_P(LibaomAv1EncoderTest,
+       L1T2QualityConvergenceRepeatFramesDroppedOnEnhancementLayer) {
   std::unique_ptr<VideoEncoder> encoder =
       CreateLibaomAv1Encoder(CreateTestEnvironment());
   VideoCodec codec_settings = DefaultCodecSettings();
@@ -739,9 +757,10 @@ TEST_P(LibaomAv1EncoderTest, L1T2RepeatFrame) {
   MockEncodedImageCallback callback;
   encoder->RegisterEncodeCompleteCallback(&callback);
 
-  auto frame_generator = test::CreateSquareFrameGenerator(
-      codec_settings.width, codec_settings.height,
-      test::FrameGeneratorInterface::OutputType::kI420, std::nullopt);
+  std::unique_ptr<test::FrameGeneratorInterface> frame_generator =
+      test::CreateSquareFrameGenerator(
+          codec_settings.width, codec_settings.height,
+          test::FrameGeneratorInterface::OutputType::kI420, std::nullopt);
 
   // Encode a key frame.
   VideoFrame key_frame =
@@ -759,15 +778,16 @@ TEST_P(LibaomAv1EncoderTest, L1T2RepeatFrame) {
             WEBRTC_VIDEO_CODEC_OK);
   testing::Mock::VerifyAndClearExpectations(&callback);
 
-  // Encode 4 delta frames, marked as repeat.
+  // Encode 4 quality-convergence repeat frames. With the drop feature enabled,
+  // the T1 frames are dropped and only the two T0 frames are encoded.
+  // Otherwise all 4 frames are encoded, alternating T1, T0, T1, T0.
   const int expected_frames = drop_repeat_frames_on_enhancement_layers_ ? 2 : 4;
+  std::vector<int> temporal_indices;
   EXPECT_CALL(callback, OnEncodedImage)
       .Times(expected_frames)
       .WillRepeatedly(
-          [&](const EncodedImage& image, const CodecSpecificInfo* info) {
-            if (drop_repeat_frames_on_enhancement_layers_) {
-              EXPECT_EQ(image.TemporalIndex(), 0);
-            }
+          [&](const EncodedImage& image, const CodecSpecificInfo* /*info*/) {
+            temporal_indices.push_back(image.TemporalIndex().value_or(-1));
             return EncodedImageCallback::Result(
                 EncodedImageCallback::Result::Error::OK);
           });
@@ -777,16 +797,22 @@ TEST_P(LibaomAv1EncoderTest, L1T2RepeatFrame) {
         VideoFrame::Builder()
             .set_video_frame_buffer(frame_generator->NextFrame().buffer)
             .set_rtp_timestamp(key_frame.rtp_timestamp() + (i + 1) * 3000)
-            .set_is_repeat_frame(true)
+            .set_repeat_mode(VideoFrame::RepeatMode::kQualityConvergence)
             .build();
     std::vector<VideoFrameType> delta_frame_types = {
         VideoFrameType::kVideoFrameDelta};
     ASSERT_EQ(encoder->Encode(delta_frame, &delta_frame_types),
               WEBRTC_VIDEO_CODEC_OK);
   }
+  if (drop_repeat_frames_on_enhancement_layers_) {
+    EXPECT_THAT(temporal_indices, ElementsAre(0, 0));
+  } else {
+    EXPECT_THAT(temporal_indices, ElementsAre(1, 0, 1, 0));
+  }
 }
 
-TEST_P(LibaomAv1EncoderTest, L1T2RepeatFrameNotDroppedIfDeltaTooLarge) {
+TEST_P(LibaomAv1EncoderTest,
+       L1T2KeepAliveRepeatFramesEncodedOnBaseLayerAndRestoredOnNewFrame) {
   if (!drop_repeat_frames_on_enhancement_layers_) {
     GTEST_SKIP() << "Test only relevant when drop feature is enabled";
   }
@@ -807,9 +833,10 @@ TEST_P(LibaomAv1EncoderTest, L1T2RepeatFrameNotDroppedIfDeltaTooLarge) {
   MockEncodedImageCallback callback;
   encoder->RegisterEncodeCompleteCallback(&callback);
 
-  auto frame_generator = test::CreateSquareFrameGenerator(
-      codec_settings.width, codec_settings.height,
-      test::FrameGeneratorInterface::OutputType::kI420, std::nullopt);
+  std::unique_ptr<test::FrameGeneratorInterface> frame_generator =
+      test::CreateSquareFrameGenerator(
+          codec_settings.width, codec_settings.height,
+          test::FrameGeneratorInterface::OutputType::kI420, std::nullopt);
 
   // Encode a key frame.
   VideoFrame key_frame =
@@ -821,7 +848,12 @@ TEST_P(LibaomAv1EncoderTest, L1T2RepeatFrameNotDroppedIfDeltaTooLarge) {
       VideoFrameType::kVideoFrameKey};
   EXPECT_CALL(callback, OnEncodedImage)
       .Times(1)
-      .WillOnce([](const EncodedImage& image, const CodecSpecificInfo* info) {
+      .WillOnce([](const EncodedImage& /*image*/,
+                   const CodecSpecificInfo* info) {
+        EXPECT_NE(info, nullptr);
+        if (info && info->generic_frame_info.has_value()) {
+          EXPECT_EQ(info->generic_frame_info->active_decode_targets, 0b11u);
+        }
         return EncodedImageCallback::Result(
             EncodedImageCallback::Result::Error::OK);
       });
@@ -829,13 +861,13 @@ TEST_P(LibaomAv1EncoderTest, L1T2RepeatFrameNotDroppedIfDeltaTooLarge) {
             WEBRTC_VIDEO_CODEC_OK);
   testing::Mock::VerifyAndClearExpectations(&callback);
 
-  // Encode a repeat delta frame with a small gap - should be dropped.
+  // Encode a quality-convergence repeat delta frame on T1 - should be dropped.
   EXPECT_CALL(callback, OnEncodedImage).Times(0);
   VideoFrame delta_frame_drop =
       VideoFrame::Builder()
           .set_video_frame_buffer(frame_generator->NextFrame().buffer)
           .set_rtp_timestamp(key_frame.rtp_timestamp() + 3000)
-          .set_is_repeat_frame(true)
+          .set_repeat_mode(VideoFrame::RepeatMode::kQualityConvergence)
           .build();
   std::vector<VideoFrameType> delta_frame_types = {
       VideoFrameType::kVideoFrameDelta};
@@ -843,20 +875,313 @@ TEST_P(LibaomAv1EncoderTest, L1T2RepeatFrameNotDroppedIfDeltaTooLarge) {
             WEBRTC_VIDEO_CODEC_OK);
   testing::Mock::VerifyAndClearExpectations(&callback);
 
-  // Encode a repeat delta frame with a large gap - should NOT be dropped.
+  // Encode two consecutive keep-alive repeat delta frames - both must be
+  // fast-forwarded onto T0 while non-TL0 bitrate is zeroed on svc_controller_.
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_CALL(callback, OnEncodedImage(
+                              Property(&EncodedImage::TemporalIndex, Eq(0)), _))
+        .WillOnce([](const EncodedImage& /*image*/,
+                     const CodecSpecificInfo* info) {
+          EXPECT_NE(info, nullptr);
+          if (info && info->generic_frame_info.has_value()) {
+            EXPECT_EQ(info->generic_frame_info->active_decode_targets, 0b01u);
+          }
+          return EncodedImageCallback::Result(
+              EncodedImageCallback::Result::Error::OK);
+        });
+    VideoFrame delta_frame_keep =
+        VideoFrame::Builder()
+            .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+            .set_rtp_timestamp(key_frame.rtp_timestamp() + 93000 + i * 90000)
+            .set_repeat_mode(VideoFrame::RepeatMode::kKeepAlive)
+            .build();
+    ASSERT_EQ(encoder->Encode(delta_frame_keep, &delta_frame_types),
+              WEBRTC_VIDEO_CODEC_OK);
+    testing::Mock::VerifyAndClearExpectations(&callback);
+  }
+
+  // New input frames (`RepeatMode::kNone`) must restore the non-TL0 bitrates
+  // and resume the regular T1, T0 pattern without emitting a keyframe.
+  std::vector<int> resumed_temporal_indices;
   EXPECT_CALL(callback, OnEncodedImage)
-      .Times(1)
-      .WillOnce([](const EncodedImage& image, const CodecSpecificInfo* info) {
+      .Times(2)
+      .WillRepeatedly([&](const EncodedImage& image,
+                          const CodecSpecificInfo* info) {
+        EXPECT_EQ(image.frame_type(), VideoFrameType::kVideoFrameDelta);
+        resumed_temporal_indices.push_back(image.TemporalIndex().value_or(-1));
+        EXPECT_NE(info, nullptr);
+        if (info && info->generic_frame_info.has_value()) {
+          EXPECT_EQ(info->generic_frame_info->active_decode_targets, 0b11u);
+        }
         return EncodedImageCallback::Result(
             EncodedImageCallback::Result::Error::OK);
       });
-  VideoFrame delta_frame_keep =
+  for (int i = 0; i < 2; ++i) {
+    VideoFrame new_frame =
+        VideoFrame::Builder()
+            .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+            .set_rtp_timestamp(key_frame.rtp_timestamp() + 273000 + i * 3000)
+            .set_repeat_mode(VideoFrame::RepeatMode::kNone)
+            .build();
+    ASSERT_EQ(encoder->Encode(new_frame, &delta_frame_types),
+              WEBRTC_VIDEO_CODEC_OK);
+  }
+  EXPECT_THAT(resumed_temporal_indices, ElementsAre(1, 0));
+}
+
+TEST_P(LibaomAv1EncoderTest,
+       KeepAliveRepeatFramesResetBitrateOverrideOnKeyframeRequest) {
+  if (!drop_repeat_frames_on_enhancement_layers_) {
+    GTEST_SKIP() << "Test only relevant when drop feature is enabled";
+  }
+
+  std::unique_ptr<VideoEncoder> encoder =
+      CreateLibaomAv1Encoder(CreateTestEnvironment());
+  VideoCodec codec_settings = DefaultCodecSettings();
+  codec_settings.SetScalabilityMode(ScalabilityMode::kL1T2);
+  ASSERT_EQ(encoder->InitEncode(&codec_settings, DefaultEncoderSettings()),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  VideoEncoder::RateControlParameters rate_parameters;
+  rate_parameters.framerate_fps = 30;
+  rate_parameters.bitrate.SetBitrate(0, 0, 150'000);
+  rate_parameters.bitrate.SetBitrate(0, 1, 150'000);
+  encoder->SetRates(rate_parameters);
+
+  MockEncodedImageCallback callback;
+  encoder->RegisterEncodeCompleteCallback(&callback);
+
+  std::unique_ptr<test::FrameGeneratorInterface> frame_generator =
+      test::CreateSquareFrameGenerator(
+          codec_settings.width, codec_settings.height,
+          test::FrameGeneratorInterface::OutputType::kI420, std::nullopt);
+
+  std::vector<VideoFrameType> key_frame_types = {
+      VideoFrameType::kVideoFrameKey};
+  std::vector<VideoFrameType> delta_frame_types = {
+      VideoFrameType::kVideoFrameDelta};
+
+  // Initial keyframe.
+  EXPECT_CALL(callback, OnEncodedImage)
+      .WillOnce(Return(EncodedImageCallback::Result(
+          EncodedImageCallback::Result::Error::OK)));
+  VideoFrame initial_frame =
       VideoFrame::Builder()
           .set_video_frame_buffer(frame_generator->NextFrame().buffer)
-          .set_rtp_timestamp(key_frame.rtp_timestamp() + 93000)
-          .set_is_repeat_frame(true)
+          .set_rtp_timestamp(1000)
           .build();
-  ASSERT_EQ(encoder->Encode(delta_frame_keep, &delta_frame_types),
+  ASSERT_EQ(encoder->Encode(initial_frame, &key_frame_types),
+            WEBRTC_VIDEO_CODEC_OK);
+  testing::Mock::VerifyAndClearExpectations(&callback);
+
+  // Enter converged state via a keep-alive repeat frame (sets non-TL0 bitrate
+  // to 0 on svc_controller_).
+  EXPECT_CALL(callback,
+              OnEncodedImage(Property(&EncodedImage::TemporalIndex, Eq(0)), _))
+      .WillOnce(
+          [](const EncodedImage& /*image*/, const CodecSpecificInfo* info) {
+            EXPECT_NE(info, nullptr);
+            if (info && info->generic_frame_info.has_value()) {
+              EXPECT_EQ(info->generic_frame_info->active_decode_targets, 0b01u);
+            }
+            return EncodedImageCallback::Result(
+                EncodedImageCallback::Result::Error::OK);
+          });
+  VideoFrame keep_alive_frame =
+      VideoFrame::Builder()
+          .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+          .set_rtp_timestamp(91000)
+          .set_repeat_mode(VideoFrame::RepeatMode::kKeepAlive)
+          .build();
+  ASSERT_EQ(encoder->Encode(keep_alive_frame, &delta_frame_types),
+            WEBRTC_VIDEO_CODEC_OK);
+  testing::Mock::VerifyAndClearExpectations(&callback);
+
+  // Requesting a keyframe while still receiving a `kKeepAlive` frame must
+  // reset the temporary TL0-only override so the keyframe advertises all
+  // configured decode targets as active.
+  EXPECT_CALL(callback, OnEncodedImage)
+      .WillOnce([](const EncodedImage& image, const CodecSpecificInfo* info) {
+        EXPECT_EQ(image.frame_type(), VideoFrameType::kVideoFrameKey);
+        EXPECT_EQ(image.TemporalIndex(), 0);
+        EXPECT_NE(info, nullptr);
+        if (info && info->generic_frame_info.has_value()) {
+          EXPECT_EQ(info->generic_frame_info->active_decode_targets, 0b11u);
+        }
+        return EncodedImageCallback::Result(
+            EncodedImageCallback::Result::Error::OK);
+      });
+  VideoFrame keyframe_on_keep_alive =
+      VideoFrame::Builder()
+          .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+          .set_rtp_timestamp(181000)
+          .set_repeat_mode(VideoFrame::RepeatMode::kKeepAlive)
+          .build();
+  ASSERT_EQ(encoder->Encode(keyframe_on_keep_alive, &key_frame_types),
+            WEBRTC_VIDEO_CODEC_OK);
+  testing::Mock::VerifyAndClearExpectations(&callback);
+}
+
+TEST_P(LibaomAv1EncoderTest, KeepAliveRepeatFramesAreNotDroppedByRateControl) {
+  if (!drop_repeat_frames_on_enhancement_layers_) {
+    GTEST_SKIP() << "Test only relevant when drop feature is enabled";
+  }
+
+  std::unique_ptr<VideoEncoder> encoder =
+      CreateLibaomAv1Encoder(CreateTestEnvironment());
+  VideoCodec codec_settings = DefaultCodecSettings();
+  // The scalability mode does not matter for rate control frame dropping;
+  // L1T1 keeps the expectations simple.
+  codec_settings.SetScalabilityMode(ScalabilityMode::kL1T1);
+  codec_settings.SetFrameDropEnabled(true);
+  ASSERT_EQ(encoder->InitEncode(&codec_settings, DefaultEncoderSettings()),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  MockEncodedImageCallback callback;
+  encoder->RegisterEncodeCompleteCallback(&callback);
+
+  VideoEncoder::RateControlParameters rate_parameters;
+  rate_parameters.framerate_fps = 30;
+  rate_parameters.bitrate.SetBitrate(0, 0, 100'000);
+  encoder->SetRates(rate_parameters);
+
+  std::unique_ptr<test::FrameGeneratorInterface> frame_generator =
+      test::CreateSquareFrameGenerator(
+          codec_settings.width, codec_settings.height,
+          test::FrameGeneratorInterface::OutputType::kI420, std::nullopt);
+
+  EXPECT_CALL(callback, OnEncodedImage)
+      .WillOnce(Return(EncodedImageCallback::Result(
+          EncodedImageCallback::Result::Error::OK)));
+  VideoFrame key_frame =
+      VideoFrame::Builder()
+          .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+          .set_rtp_timestamp(1000)
+          .build();
+  std::vector<VideoFrameType> key_frame_types = {
+      VideoFrameType::kVideoFrameKey};
+  ASSERT_EQ(encoder->Encode(key_frame, &key_frame_types),
+            WEBRTC_VIDEO_CODEC_OK);
+  testing::Mock::VerifyAndClearExpectations(&callback);
+
+  // Lower the bitrate to provoke frame drops.
+  rate_parameters.bitrate.SetBitrate(0, 0, 1'000);
+  encoder->SetRates(rate_parameters);
+
+  // A keep-alive repeat frame must be encoded despite the low bitrate.
+  EXPECT_CALL(callback, OnFrameDropped).Times(0);
+  EXPECT_CALL(callback, OnEncodedImage)
+      .WillOnce(Return(EncodedImageCallback::Result(
+          EncodedImageCallback::Result::Error::OK)));
+  VideoFrame keep_alive_frame =
+      VideoFrame::Builder()
+          .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+          .set_rtp_timestamp(key_frame.rtp_timestamp() + 90'000)
+          .set_repeat_mode(VideoFrame::RepeatMode::kKeepAlive)
+          .build();
+  std::vector<VideoFrameType> delta_frame_types = {
+      VideoFrameType::kVideoFrameDelta};
+  ASSERT_EQ(encoder->Encode(keep_alive_frame, &delta_frame_types),
+            WEBRTC_VIDEO_CODEC_OK);
+  testing::Mock::VerifyAndClearExpectations(&callback);
+
+  // Frame dropping is restored for the next non-keep-alive frame.
+  EXPECT_CALL(callback, OnEncodedImage).Times(0);
+  EXPECT_CALL(callback, OnFrameDropped);
+  VideoFrame delta_frame =
+      VideoFrame::Builder()
+          .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+          .set_rtp_timestamp(keep_alive_frame.rtp_timestamp() + 3'000)
+          .build();
+  ASSERT_EQ(encoder->Encode(delta_frame, &delta_frame_types),
+            WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST_P(LibaomAv1EncoderTest, L1T3T2ReferencesT0WhenT1RepeatFrameIsDropped) {
+  if (!drop_repeat_frames_on_enhancement_layers_) {
+    GTEST_SKIP() << "Test only relevant when drop feature is enabled";
+  }
+
+  const Environment env = CreateTestEnvironment();
+  std::unique_ptr<VideoEncoder> encoder = CreateLibaomAv1Encoder(env);
+  VideoCodec codec_settings = DefaultCodecSettings();
+  codec_settings.SetScalabilityMode(ScalabilityMode::kL1T3);
+  ASSERT_EQ(encoder->InitEncode(&codec_settings, DefaultEncoderSettings()),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  VideoEncoder::RateControlParameters rate_parameters;
+  rate_parameters.framerate_fps = 30;
+  rate_parameters.bitrate.SetBitrate(0, 0, 100'000);
+  rate_parameters.bitrate.SetBitrate(0, 1, 100'000);
+  rate_parameters.bitrate.SetBitrate(0, 2, 100'000);
+  encoder->SetRates(rate_parameters);
+
+  MockEncodedImageCallback callback;
+  encoder->RegisterEncodeCompleteCallback(&callback);
+
+  std::unique_ptr<test::FrameGeneratorInterface> frame_generator =
+      test::CreateSquareFrameGenerator(
+          codec_settings.width, codec_settings.height,
+          test::FrameGeneratorInterface::OutputType::kI420, std::nullopt);
+
+  // Frame 0: Keyframe (T0, updates buffer 0).
+  VideoFrame key_frame =
+      VideoFrame::Builder()
+          .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+          .set_rtp_timestamp(1000)
+          .build();
+  std::vector<VideoFrameType> key_frame_types = {
+      VideoFrameType::kVideoFrameKey};
+  EXPECT_CALL(callback,
+              OnEncodedImage(Property(&EncodedImage::TemporalIndex, Eq(0)), _))
+      .WillOnce(Return(EncodedImageCallback::Result(
+          EncodedImageCallback::Result::Error::OK)));
+  ASSERT_EQ(encoder->Encode(key_frame, &key_frame_types),
+            WEBRTC_VIDEO_CODEC_OK);
+  testing::Mock::VerifyAndClearExpectations(&callback);
+
+  std::vector<VideoFrameType> delta_frame_types = {
+      VideoFrameType::kVideoFrameDelta};
+
+  // Frame 1 (T2a) and Frame 2 (T1): Quality-convergence repeat frames, dropped.
+  EXPECT_CALL(callback, OnEncodedImage).Times(0);
+  for (int i = 1; i <= 2; ++i) {
+    VideoFrame repeat_frame =
+        VideoFrame::Builder()
+            .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+            .set_rtp_timestamp(key_frame.rtp_timestamp() + i * 3000)
+            .set_repeat_mode(VideoFrame::RepeatMode::kQualityConvergence)
+            .build();
+    ASSERT_EQ(encoder->Encode(repeat_frame, &delta_frame_types),
+              WEBRTC_VIDEO_CODEC_OK);
+  }
+  testing::Mock::VerifyAndClearExpectations(&callback);
+
+  // Frame 3 (T2b): Non-repeat frame. Because Frame 2 (T1) was dropped, T2b
+  // must fall back to referencing buffer 0 (T0) instead of buffer 1 (T1).
+  EXPECT_CALL(callback, OnEncodedImage)
+      .WillOnce([](const EncodedImage& image, const CodecSpecificInfo* info) {
+        EXPECT_EQ(image.TemporalIndex(), 2);
+        EXPECT_NE(info, nullptr);
+        if (info && info->generic_frame_info.has_value()) {
+          EXPECT_EQ(info->generic_frame_info->encoder_buffers.size(), 1u);
+          if (!info->generic_frame_info->encoder_buffers.empty()) {
+            EXPECT_EQ(info->generic_frame_info->encoder_buffers[0].id, 0);
+            EXPECT_TRUE(
+                info->generic_frame_info->encoder_buffers[0].referenced);
+            EXPECT_FALSE(info->generic_frame_info->encoder_buffers[0].updated);
+          }
+        }
+        return EncodedImageCallback::Result(
+            EncodedImageCallback::Result::Error::OK);
+      });
+  VideoFrame new_frame =
+      VideoFrame::Builder()
+          .set_video_frame_buffer(frame_generator->NextFrame().buffer)
+          .set_rtp_timestamp(key_frame.rtp_timestamp() + 3 * 3000)
+          .set_repeat_mode(VideoFrame::RepeatMode::kNone)
+          .build();
+  ASSERT_EQ(encoder->Encode(new_frame, &delta_frame_types),
             WEBRTC_VIDEO_CODEC_OK);
 }
 
@@ -1033,6 +1358,145 @@ TEST_P(LibaomAv1EncoderTest, TriggerFrameDropOnLayer0WhileLayer1Encoded) {
   ASSERT_EQ(encoder->Encode(delta_frame, &delta_frame_types),
             WEBRTC_VIDEO_CODEC_OK);
 }
+
+class LibaomAv1EncoderComplexityTest
+    : public ::testing::TestWithParam<VideoEncoder::ComplexityControlMode> {};
+
+TEST_P(LibaomAv1EncoderComplexityTest, SetComplexityIncreasesQuality) {
+  constexpr int kWidth = 352;
+  constexpr int kHeight = 288;
+  constexpr int kNumSourceFrames = 100;
+
+  std::unique_ptr<test::FrameReader> frame_reader =
+      test::CreateYuvFrameReader(test::ResourcePath("foreman_cif", "yuv"),
+                                 {.width = kWidth, .height = kHeight});
+  std::vector<scoped_refptr<I420Buffer>> input_frames;
+  for (int i = 0; i < kNumSourceFrames; ++i) {
+    input_frames.push_back(frame_reader->PullFrame());
+  }
+
+  class DecodedCallback : public DecodedImageCallback {
+   public:
+    int32_t Decoded(VideoFrame& decoded_image) override {
+      last_decoded_frame_ = decoded_image;
+      return 0;
+    }
+    const std::optional<VideoFrame>& last_decoded_frame() const {
+      return last_decoded_frame_;
+    }
+
+   private:
+    std::optional<VideoFrame> last_decoded_frame_;
+  };
+
+  class EncodedCallback : public EncodedImageCallback {
+   public:
+    Result OnEncodedImage(
+        const EncodedImage& encoded_image,
+        const CodecSpecificInfo* /*codec_specific_info*/) override {
+      last_encoded_image_ = encoded_image;
+      return Result(Result::Error::OK);
+    }
+    void OnFrameDropped(uint32_t /*rtp_timestamp*/,
+                        int /*spatial_id*/,
+                        bool /*is_end_of_temporal_unit*/) override {}
+    const std::optional<EncodedImage>& last_encoded_image() const {
+      return last_encoded_image_;
+    }
+
+   private:
+    std::optional<EncodedImage> last_encoded_image_;
+  };
+
+  // In `kVariable` mode, `EncoderSpeedController` starts at a fast speed and
+  // steps down to slower speeds over time (requiring at least 6 frames per step
+  // and at least 1000ms between PSNR probes). Using a low framerate (5 fps =
+  // 200ms per frame) and a constrained bitrate (40 kbps across L1T2) ensures
+  // that PSNR probes see enough quality gain (and QP stays high enough) to
+  // unlock all effort levels down to speed 5 within 95 frames. In `kConstant`
+  // mode, speeds are applied immediately, so 10 frames are sufficient.
+  const VideoEncoder::ComplexityControlMode mode = GetParam();
+  const int num_frames = 100;
+  constexpr int kFramerateFps = 5;
+  constexpr int kBitrateKbps = 40;
+  SimulatedClock clock(Timestamp::Seconds(1000));
+  const Environment env = CreateTestEnvironment({.time = &clock});
+  std::optional<double> last_avg_psnr;
+  using enum VideoCodecComplexity;
+  for (VideoCodecComplexity complexity :
+       {kComplexityLow, kComplexityNormal, kComplexityHigh, kComplexityHigher,
+        kComplexityMax}) {
+    std::unique_ptr<VideoEncoder> encoder = CreateLibaomAv1Encoder(env);
+    VideoCodec codec_settings = DefaultCodecSettings();
+    codec_settings.width = kWidth;
+    codec_settings.height = kHeight;
+    codec_settings.maxFramerate = kFramerateFps;
+    codec_settings.startBitrate = kBitrateKbps;
+    codec_settings.maxBitrate = kBitrateKbps;
+    codec_settings.SetFrameDropEnabled(false);
+    codec_settings.SetScalabilityMode(ScalabilityMode::kL1T2);
+    ASSERT_EQ(encoder->InitEncode(&codec_settings, DefaultEncoderSettings()),
+              WEBRTC_VIDEO_CODEC_OK);
+
+    EncodedCallback encoded_callback;
+    encoder->RegisterEncodeCompleteCallback(&encoded_callback);
+
+    VideoEncoder::RateControlParameters rate_parameters;
+    rate_parameters.framerate_fps = codec_settings.maxFramerate;
+    rate_parameters.bitrate.SetBitrate(/*spatial_index=*/0, 0,
+                                       kBitrateKbps * 600);
+    rate_parameters.bitrate.SetBitrate(/*spatial_index=*/0, 1,
+                                       kBitrateKbps * 400);
+    encoder->SetRates(rate_parameters);
+    encoder->SetComplexity({{complexity}}, mode);
+
+    std::unique_ptr<VideoDecoder> decoder = CreateDav1dDecoder(env);
+    ASSERT_TRUE(decoder->Configure({}));
+    DecodedCallback decoded_callback;
+    ASSERT_EQ(decoder->RegisterDecodeCompleteCallback(&decoded_callback),
+              WEBRTC_VIDEO_CODEC_OK);
+
+    double psnr_sum = 0;
+    for (int i = 0; i < num_frames; ++i) {
+      const scoped_refptr<I420Buffer>& buffer =
+          input_frames[i % input_frames.size()];
+      VideoFrame input_frame =
+          VideoFrame::Builder()
+              .set_video_frame_buffer(buffer)
+              .set_rtp_timestamp((i + 1) * kVideoPayloadTypeFrequency /
+                                 codec_settings.maxFramerate)
+              .set_timestamp_us(clock.TimeInMicroseconds())
+              .build();
+      std::vector<VideoFrameType> frame_types = {
+          i == 0 ? VideoFrameType::kVideoFrameKey
+                 : VideoFrameType::kVideoFrameDelta};
+      ASSERT_EQ(encoder->Encode(input_frame, &frame_types),
+                WEBRTC_VIDEO_CODEC_OK);
+      clock.AdvanceTime(TimeDelta::Seconds(1) / codec_settings.maxFramerate);
+      ASSERT_TRUE(encoded_callback.last_encoded_image().has_value());
+      ASSERT_EQ(decoder->Decode(*encoded_callback.last_encoded_image(),
+                                /*render_time_ms=*/0),
+                WEBRTC_VIDEO_CODEC_OK);
+      ASSERT_TRUE(decoded_callback.last_decoded_frame().has_value());
+      psnr_sum += I420PSNR(*buffer, *decoded_callback.last_decoded_frame()
+                                         ->video_frame_buffer()
+                                         ->ToI420());
+    }
+    const double avg_psnr = psnr_sum / num_frames;
+    if (last_avg_psnr.has_value()) {
+      EXPECT_THAT(avg_psnr, Gt(*last_avg_psnr))
+          << "mode=" << static_cast<int>(mode)
+          << " complexity=" << static_cast<int>(complexity);
+    }
+    last_avg_psnr = avg_psnr;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LibaomAv1EncoderComplexityTests,
+    LibaomAv1EncoderComplexityTest,
+    Values(VideoEncoder::ComplexityControlMode::kConstant,
+           VideoEncoder::ComplexityControlMode::kVariable));
 
 }  // namespace
 }  // namespace webrtc

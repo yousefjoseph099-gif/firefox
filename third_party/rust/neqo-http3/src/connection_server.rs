@@ -10,8 +10,9 @@ use std::{
     time::Instant,
 };
 
-use neqo_common::{Header, MessageType, Role, event::Provider as _, qdebug, qinfo, qtrace};
+use neqo_common::{Header, MessageType, Role, event::Provider as _};
 use neqo_transport::{AppError, Connection, ConnectionEvent, StreamId};
+use tracing::{debug, info, trace};
 
 use crate::{
     Error, Http3Parameters, Http3StreamType, NewStreamType, Priority, PriorityHandler,
@@ -28,6 +29,7 @@ pub struct Http3ServerHandler {
     base_handler: Http3Connection,
     events: Http3ServerConnEvents,
     needs_processing: bool,
+    goaway_push_id: Option<u64>,
 }
 
 impl Display for Http3ServerHandler {
@@ -42,6 +44,7 @@ impl Http3ServerHandler {
             base_handler: Http3Connection::new(http3_parameters, Role::Server),
             events: Http3ServerConnEvents::default(),
             needs_processing: false,
+            goaway_push_id: None,
         }
     }
 
@@ -122,7 +125,7 @@ impl Http3ServerHandler {
         conn: &mut Connection,
         now: Instant,
     ) -> Res<()> {
-        qdebug!("[{self}] Close sending side stream={stream_id}");
+        debug!("[{self}] Close sending side stream={stream_id}");
         self.base_handler.stream_close_send(conn, stream_id, now)?;
         self.needs_processing = true;
         Ok(())
@@ -140,7 +143,7 @@ impl Http3ServerHandler {
         error: AppError,
         conn: &mut Connection,
     ) -> Res<()> {
-        qinfo!("[{self}] cancel_fetch {stream_id} error={error}");
+        info!("[{self}] cancel_fetch {stream_id} error={error}");
         self.needs_processing = true;
         self.base_handler.cancel_fetch(stream_id, error, conn)
     }
@@ -151,7 +154,7 @@ impl Http3ServerHandler {
         error: AppError,
         conn: &mut Connection,
     ) -> Res<()> {
-        qinfo!("[{self}] stream_stop_sending {stream_id} error={error}");
+        info!("[{self}] stream_stop_sending {stream_id} error={error}");
         self.needs_processing = true;
         self.base_handler
             .stream_stop_sending(conn, stream_id, error)
@@ -163,7 +166,7 @@ impl Http3ServerHandler {
         error: AppError,
         conn: &mut Connection,
     ) -> Res<()> {
-        qinfo!("[{self}] stream_reset_send {stream_id} error={error}");
+        info!("[{self}] stream_reset_send {stream_id} error={error}");
         self.needs_processing = true;
         self.base_handler.stream_reset_send(conn, stream_id, error)
     }
@@ -190,11 +193,12 @@ impl Http3ServerHandler {
 
     /// Process HTTTP3 layer.
     pub fn process_http3(&mut self, conn: &mut Connection, now: Instant) {
-        qtrace!("[{self}] Process http3 internal");
+        trace!("[{self}] Process http3 internal");
         if matches!(self.base_handler.state(), Http3State::Closed(..)) {
             return;
         }
 
+        self.base_handler.expire_datagram_queues(conn, now);
         let res = self.check_connection_events(conn, now);
         if !self.check_result(conn, now, &res) && self.base_handler.state().active() {
             let res = self.base_handler.process_sending(conn, now);
@@ -236,7 +240,7 @@ impl Http3ServerHandler {
     }
 
     fn close(&mut self, conn: &mut Connection, now: Instant, err: &Error) {
-        qinfo!("[{self}] Connection error: {err}");
+        info!("[{self}] Connection error: {err}");
         conn.close(now, err.code(), format!("{err}"));
         self.base_handler.close(err.code());
         self.events
@@ -245,9 +249,9 @@ impl Http3ServerHandler {
 
     // If this return an error the connection must be closed.
     fn check_connection_events(&mut self, conn: &mut Connection, now: Instant) -> Res<()> {
-        qtrace!("[{self}] Check connection events");
+        trace!("[{self}] Check connection events");
         while let Some(e) = conn.next_event() {
-            qdebug!("[{self}] check_connection_events - event {e:?}");
+            debug!("[{self}] check_connection_events - event {e:?}");
             match e {
                 ConnectionEvent::NewStream { stream_id } => {
                     self.base_handler.add_new_stream(stream_id);
@@ -284,6 +288,9 @@ impl Http3ServerHandler {
                     }
                 }
                 ConnectionEvent::Datagram(dgram) => self.base_handler.handle_datagram(dgram),
+                ConnectionEvent::OutgoingDatagramSpaceAvailable { stream_id } => {
+                    self.events.datagram_space_available(stream_id);
+                }
                 ConnectionEvent::AuthenticationNeeded
                 | ConnectionEvent::EchFallbackAuthenticationNeeded { .. }
                 | ConnectionEvent::ZeroRttRejected
@@ -308,7 +315,6 @@ impl Http3ServerHandler {
             .base_handler
             .handle_stream_readable(conn, stream_id, now)?
         {
-            ReceiveOutput::NewStream(NewStreamType::Push(_)) => Err(Error::HttpStreamCreation),
             ReceiveOutput::NewStream(NewStreamType::Http(first_frame_type)) => {
                 self.base_handler.add_streams(
                     stream_id,
@@ -328,8 +334,7 @@ impl Http3ServerHandler {
                         },
                         Rc::clone(self.base_handler.qpack_decoder()),
                         Box::new(self.events.clone()),
-                        None,
-                        PriorityHandler::new(false, Priority::default()),
+                        PriorityHandler::new(Priority::default(), false),
                     )),
                 );
                 let res = self
@@ -354,22 +359,20 @@ impl Http3ServerHandler {
             ReceiveOutput::ControlFrames(control_frames) => {
                 for f in control_frames {
                     match f {
-                        HFrame::MaxPushId { .. } => {
-                            // TODO implement push
+                        HFrame::Goaway { stream_id } => {
+                            let push_id = stream_id.as_u64(); // A client GOAWAY carries a push ID.
+                            if self.goaway_push_id.is_some_and(|last| push_id > last) {
+                                return Err(Error::HttpId);
+                            }
+                            self.goaway_push_id = Some(push_id);
                             Ok(())
                         }
-                        HFrame::Goaway { .. } | HFrame::CancelPush { .. } => {
+                        // Server push is not supported. A server that does not push ignores
+                        // MAX_PUSH_ID (RFC 9114, Section 7.2.7); any other push frame is
+                        // unexpected.
+                        HFrame::MaxPushId => Ok(()),
+                        HFrame::CancelPush | HFrame::PriorityUpdatePush => {
                             Err(Error::HttpFrameUnexpected)
-                        }
-                        HFrame::PriorityUpdatePush {
-                            element_id,
-                            priority,
-                        } => {
-                            // TODO: check if the element_id references a promised push stream or
-                            // is greater than the maximum Push ID.
-                            self.events
-                                .priority_update(StreamId::from(element_id), priority);
-                            Ok(())
                         }
                         HFrame::PriorityUpdateRequest {
                             element_id,
@@ -389,7 +392,7 @@ impl Http3ServerHandler {
                             Ok(())
                         }
                         _ => unreachable!(
-                            "we should only put MaxPushId, Goaway and PriorityUpdates into control_frames"
+                            "only Goaway, PriorityUpdateRequest and server-push frames are put into control_frames"
                         ),
                     }?;
                 }
@@ -413,7 +416,7 @@ impl Http3ServerHandler {
         stream_id: StreamId,
         buf: &mut [u8],
     ) -> Res<(usize, bool)> {
-        qdebug!("[{self}] read_data from stream {stream_id}");
+        debug!("[{self}] read_data from stream {stream_id}");
         let res = self.base_handler.read_data(conn, stream_id, buf, now);
         if let Err(e) = &res
             && e.connection_error()

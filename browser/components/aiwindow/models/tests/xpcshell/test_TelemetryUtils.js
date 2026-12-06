@@ -384,64 +384,62 @@ add_task(
   }
 );
 
-add_task(async function test_runTelemetry_returns_empty_for_no_triggers() {
+add_task(async function test_selectPrompts_returns_empty_for_no_triggers() {
   const engine = new TelemetryEngine();
 
-  const results = await engine.runTelemetry([], makeConversation());
+  const selected = await engine.selectPrompts([]);
   Assert.deepEqual(
-    results,
+    selected,
     [],
-    "runTelemetry with no triggers should return []"
+    "selectPrompts with no triggers should return []"
   );
 });
 
-add_task(async function test_runTelemetry_runs_engine_for_matched_trigger() {
-  const engine = new TelemetryEngine();
-  const TELEMETRY_NAME = "wasSuccessful";
+add_task(
+  async function test_selectPrompts_selects_prompt_for_matched_trigger() {
+    const engine = new TelemetryEngine();
+    const TELEMETRY_NAME = "wasSuccessful";
 
-  const sb = sinon.createSandbox();
-  try {
-    const fakeResult = {
-      wasSuccessful: "successful",
-      conversationTopic: "sports",
-      memoryReferenced: "no",
-    };
-    sb.stub(engine, "_fetchRecords").resolves([
-      {
-        id: "my-prompt-v1",
-        version: "1.0",
-        telemetry_name: TELEMETRY_NAME,
-        triggers: [UNIFORM_SAMPLE],
-        output_schema: { myField: ["a", "b"] },
-        prompt: "...",
-      },
-    ]);
-    const fakeEngine = { run: sb.stub().resolves(fakeResult) };
-    sb.stub(TelemetryPromptEngine, "build").resolves(fakeEngine);
+    const sb = sinon.createSandbox();
+    try {
+      sb.stub(engine, "_fetchRecords").resolves([
+        {
+          id: "my-prompt-v1",
+          version: "1.0",
+          telemetry_name: TELEMETRY_NAME,
+          triggers: [UNIFORM_SAMPLE],
+          output_schema: { myField: ["a", "b"] },
+          prompt: "...",
+        },
+      ]);
+      const buildStub = sb.stub(TelemetryPromptEngine, "build");
 
-    const trigger = new Trigger(UNIFORM_SAMPLE, () => true, 1.0);
-    const results = await engine.runTelemetry([trigger], makeConversation());
+      const trigger = new Trigger(UNIFORM_SAMPLE, () => true, 1.0);
+      const selected = await engine.selectPrompts([trigger]);
 
-    Assert.ok(
-      results.length,
-      "should return results when a trigger matches a prompt record"
-    );
-    Assert.ok(
-      results.some(r => r.telemetry_name === TELEMETRY_NAME),
-      `${TELEMETRY_NAME} result should be present`
-    );
-    Assert.ok(fakeEngine.run.called, "engine.run should be called");
-    Assert.equal(
-      results[0].samplingProbability,
-      1.0,
-      "result should include the samplingProbability of the matching trigger"
-    );
-  } finally {
-    sb.restore();
+      Assert.equal(
+        selected.length,
+        1,
+        "should select a prompt when a trigger matches a prompt record"
+      );
+      Assert.equal(
+        selected[0].record.telemetry_name,
+        TELEMETRY_NAME,
+        `${TELEMETRY_NAME} should be selected`
+      );
+      Assert.equal(
+        selected[0].samplingProbability,
+        1.0,
+        "selection should include the samplingProbability of the matching trigger"
+      );
+      Assert.ok(buildStub.notCalled, "selecting prompts should not run them");
+    } finally {
+      sb.restore();
+    }
   }
-});
+);
 
-add_task(async function test_runTelemetry_deduplicates_by_telemetry_name() {
+add_task(async function test_selectPrompts_deduplicates_by_telemetry_name() {
   const engine = new TelemetryEngine();
   const TELEMETRY_NAME = "wasSuccessful";
 
@@ -457,29 +455,20 @@ add_task(async function test_runTelemetry_deduplicates_by_telemetry_name() {
         prompt: "...",
       },
     ]);
-    const fakeEngine = {
-      run: sb.stub().resolves({ wasSuccessful: "successful" }),
-    };
-    sb.stub(TelemetryPromptEngine, "build").resolves(fakeEngine);
 
     const triggers = [
       new Trigger(UNIFORM_SAMPLE, () => true, 1.0),
       new Trigger(`${UNIFORM_SAMPLE}_turn2`, () => true, 1.0),
     ];
-    const results = await engine.runTelemetry(triggers, makeConversation());
+    const selected = await engine.selectPrompts(triggers);
 
-    const wasSuccessfulCount = results.filter(
-      r => r.telemetry_name === "wasSuccessful"
+    const wasSuccessfulCount = selected.filter(
+      s => s.record.telemetry_name === TELEMETRY_NAME
     ).length;
     Assert.equal(
       wasSuccessfulCount,
       1,
-      "wasSuccessful prompt should run only once despite multiple matching triggers"
-    );
-    Assert.equal(
-      TelemetryPromptEngine.build.callCount,
-      1,
-      "build should be called only once for the deduplicated prompt"
+      "wasSuccessful prompt should be selected only once despite multiple matching triggers"
     );
   } finally {
     sb.restore();
@@ -487,7 +476,7 @@ add_task(async function test_runTelemetry_deduplicates_by_telemetry_name() {
 });
 
 add_task(
-  async function test_runTelemetry_samplingProbability_comes_from_first_matching_trigger() {
+  async function test_selectPrompts_samplingProbability_comes_from_first_matching_trigger() {
     const engine = new TelemetryEngine();
     const TELEMETRY_NAME = "wasSuccessful";
 
@@ -503,19 +492,15 @@ add_task(
           prompt: "...",
         },
       ]);
-      const fakeEngine = {
-        run: sb.stub().resolves({ wasSuccessful: "successful" }),
-      };
-      sb.stub(TelemetryPromptEngine, "build").resolves(fakeEngine);
 
       const triggers = [
         new Trigger(UNIFORM_SAMPLE, () => true, 0.3),
         new Trigger(`${UNIFORM_SAMPLE}_turn2`, () => true, 0.7),
       ];
-      const results = await engine.runTelemetry(triggers, makeConversation());
+      const selected = await engine.selectPrompts(triggers);
 
       Assert.equal(
-        results[0].samplingProbability,
+        selected[0].samplingProbability,
         0.3,
         "samplingProbability should come from the first matching trigger in the record's trigger list"
       );
@@ -526,7 +511,7 @@ add_task(
 );
 
 add_task(
-  async function test_runTelemetry_does_not_run_prompt_for_unmatched_trigger() {
+  async function test_selectPrompts_does_not_select_prompt_for_unmatched_trigger() {
     const engine = new TelemetryEngine();
     const TELEMETRY_NAME = "wasSuccessful";
 
@@ -550,20 +535,18 @@ add_task(
           prompt: "...",
         },
       ]);
-      const fakeEngine = { run: sb.stub().resolves({}) };
-      sb.stub(TelemetryPromptEngine, "build").resolves(fakeEngine);
 
       // long_conversation matches isLongConvo prompt, not wasSuccessful
       const trigger = new Trigger(LONG_CONVERSATION, () => true, 1.0);
-      const results = await engine.runTelemetry([trigger], makeConversation());
+      const selected = await engine.selectPrompts([trigger]);
 
       Assert.ok(
-        !results.some(r => r.telemetry_name === TELEMETRY_NAME),
-        `${TELEMETRY_NAME} should not run when only ${LONG_CONVERSATION} trigger fires`
+        !selected.some(s => s.record.telemetry_name === TELEMETRY_NAME),
+        `${TELEMETRY_NAME} should not be selected when only ${LONG_CONVERSATION} trigger fires`
       );
       Assert.ok(
-        results.some(r => r.telemetry_name === "conversationCategory"),
-        `conversationCategory should run when ${LONG_CONVERSATION} trigger fires`
+        selected.some(s => s.record.telemetry_name === "conversationCategory"),
+        `conversationCategory should be selected when ${LONG_CONVERSATION} trigger fires`
       );
     } finally {
       sb.restore();
@@ -571,7 +554,7 @@ add_task(
   }
 );
 
-add_task(async function test_runTelemetryByName_happy_path() {
+add_task(async function test_buildTelemetryJobs_happy_path() {
   const engine = new TelemetryEngine();
   const TELEMETRY_NAMES = ["wasSuccessful", "conversationCategory"];
 
@@ -597,90 +580,54 @@ add_task(async function test_runTelemetryByName_happy_path() {
         run_terminal: true,
       },
     ]);
-    sb.stub(engine, "_runPrompts").callsFake(records =>
-      Promise.resolve(
-        records.map(r => ({ telemetry_name: r.telemetry_name, result: {} }))
-      )
-    );
-    const fakeEngine = { run: sb.stub().resolves({}) };
-    sb.stub(TelemetryPromptEngine, "build").resolves(fakeEngine);
+    const buildStub = sb.stub(TelemetryPromptEngine, "build");
 
-    // long_conversation matches isLongConvo prompt, not wasSuccessful
-    const results = await engine.runTelemetryByName(
-      TELEMETRY_NAMES,
-      makeConversation()
+    const jobs = await engine.buildTelemetryJobs(
+      makeConversation({ turnIndex: 4 }),
+      {
+        type: "chat",
+        event: "endOfConversation",
+        telemetryNames: TELEMETRY_NAMES,
+        samplingProbabilities: { wasSuccessful: 0.5 },
+        triggers: [UNIFORM_SAMPLE],
+        model: "inference",
+      }
     );
 
     Assert.strictEqual(
-      results.length,
+      jobs.length,
       TELEMETRY_NAMES.length,
-      `Results should be run on all telemetry`
+      `A job should be built for all telemetry`
     );
-    Assert.ok(
-      results.some(r => r.telemetry_name === TELEMETRY_NAMES[0]),
-      `${TELEMETRY_NAMES[0]} should be run`
-    );
-    Assert.ok(
-      results.some(r => r.telemetry_name === TELEMETRY_NAMES[1]),
-      `${TELEMETRY_NAMES[1]} should be run`
-    );
-  } finally {
-    sb.restore();
-  }
-});
+    const jobFor = name =>
+      jobs.find(j => j.gleanMetadata.telemetry_name === name);
+    for (const name of TELEMETRY_NAMES) {
+      const job = jobFor(name);
+      Assert.ok(job, `${name} should have a job`);
+      Assert.equal(job.messages.length, 1, `${name} job has rendered messages`);
+      Assert.deepEqual(
+        job.judge.output_schema,
+        { myField: ["a", "b"] },
+        `${name} job carries the output schema for verification`
+      );
+    }
+    Assert.ok(buildStub.notCalled, "Building jobs sends nothing to the judge");
 
-add_task(async function test_runTelemetryByName_dont_run_terminal() {
-  const engine = new TelemetryEngine();
-  const TELEMETRY_NAMES = ["wasSuccessful", "conversationCategory"];
-
-  const sb = sinon.createSandbox();
-  try {
-    sb.stub(engine, "_fetchRecords").resolves([
-      {
-        id: "my-prompt-v1",
-        version: "1.0",
-        telemetry_name: "wasSuccessful",
-        triggers: [UNIFORM_SAMPLE, `${UNIFORM_SAMPLE}_turn2`],
-        output_schema: { myField: ["a", "b"] },
-        prompt: "...",
-        run_terminal: true,
-      },
-      {
-        id: "my-prompt-v2",
-        version: "1.0",
-        telemetry_name: "conversationCategory",
-        triggers: [LONG_CONVERSATION],
-        output_schema: { myField: ["a", "b"] },
-        prompt: "...",
-        run_terminal: false,
-      },
-    ]);
-    sb.stub(engine, "_runPrompts").callsFake(records =>
-      Promise.resolve(
-        records.map(r => ({ telemetry_name: r.telemetry_name, result: {} }))
-      )
+    const { gleanMetadata } = jobFor("wasSuccessful");
+    Assert.equal(gleanMetadata.turn_number, 4, "Adaptor adds chat fields");
+    Assert.equal(gleanMetadata.model, "inference", "Model is passed through");
+    Assert.equal(gleanMetadata.record_type, "endOfConversation");
+    Assert.equal(gleanMetadata.telemetry_version, "1.0");
+    Assert.deepEqual(gleanMetadata.triggers, [UNIFORM_SAMPLE]);
+    Assert.equal(
+      gleanMetadata.trigger_sampling_probability,
+      0.5,
+      "Each job gets its own prompt's sampling probability"
     );
-    const fakeEngine = { run: sb.stub().resolves({}) };
-    sb.stub(TelemetryPromptEngine, "build").resolves(fakeEngine);
-
-    // long_conversation matches isLongConvo prompt, not wasSuccessful
-    const results = await engine.runTelemetryByName(
-      TELEMETRY_NAMES,
-      makeConversation()
-    );
-
-    Assert.strictEqual(
-      results.length,
-      1,
-      `Results should not be run on non-terminal telemetry`
-    );
-    Assert.ok(
-      results.some(r => r.telemetry_name === "wasSuccessful"),
-      `wasSuccessful should be run`
-    );
-    Assert.ok(
-      !results.some(r => r.telemetry_name === "isLongConvo"),
-      `isLongConvo should not be run`
+    Assert.equal(
+      jobFor("conversationCategory").gleanMetadata.trigger_sampling_probability,
+      0,
+      "A prompt without a stored probability defaults to 0"
     );
   } finally {
     sb.restore();
@@ -846,34 +793,26 @@ add_task(
   async function test_submitTelemetryResult_records_one_event_per_attribute() {
     Services.fog.testResetFOG();
 
-    const conversation = {
-      id: "conversation-id",
-      currentTurnIndex() {
-        return 3;
-      },
-    };
-
-    submitTelemetryResult(
-      [
-        {
-          telemetry_name: "hello",
-          samplingProbability: 0.25,
-          result: {
-            was_successful: "successful",
-            conversation_topic: "sports",
-            memory_referenced: true,
-          },
-        },
-      ],
-      conversation,
-      "fake-model",
+    submitTelemetryResult([
       {
-        chat_version: "chat-v1",
-        record_type: "terminal",
-        uniform_sampling_probability: 0.5,
-        triggers: ["uniform_sample"],
-      }
-    );
+        result: {
+          was_successful: "successful",
+          conversation_topic: "sports",
+          memory_referenced: true,
+        },
+        gleanMetadata: {
+          telemetry_name: "hello",
+          chat_id: "conversation-id",
+          turn_number: 3,
+          model: "fake-model",
+          chat_version: "chat-v1",
+          record_type: "terminal",
+          uniform_sampling_probability: 0.5,
+          trigger_sampling_probability: 0.25,
+          triggers: ["uniform_sample"],
+        },
+      },
+    ]);
 
     const events = Glean.smartWindow.llmajBasedTelemetry.testGetValue();
 

@@ -17,7 +17,6 @@ EXPORTS.mozilla.webrender += [
     "RenderEGLImageTextureHost.h",
     "RendererOGL.h",
     "RendererScreenshotGrabber.h",
-    "RenderExternalTextureHost.h",
     "RenderSharedSurfaceTextureHost.h",
     "RenderTextureHost.h",
     "RenderTextureHostSWGL.h",
@@ -41,7 +40,6 @@ UNIFIED_SOURCES += [
     "RenderEGLImageTextureHost.cpp",
     "RendererOGL.cpp",
     "RendererScreenshotGrabber.cpp",
-    "RenderExternalTextureHost.cpp",
     "RenderSharedSurfaceTextureHost.cpp",
     "RenderTextureHost.cpp",
     "RenderTextureHostSWGL.cpp",
@@ -95,10 +93,10 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
 
 if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
     EXPORTS.mozilla.webrender += [
-        "RenderDMABUFTextureHost.h",
+        "RenderLinuxTextureHost.h",
     ]
     SOURCES += [
-        "RenderDMABUFTextureHost.cpp",
+        "RenderLinuxTextureHost.cpp",
     ]
 
 if CONFIG["MOZ_WAYLAND"]:
@@ -110,7 +108,7 @@ if CONFIG["MOZ_WAYLAND"]:
     ]
 
 if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
-    CXXFLAGS += CONFIG["CAIRO_FT_CFLAGS"]
+    CXXFLAGS += CONFIG["FT2_CFLAGS"]
 
 if CONFIG["COMPILE_ENVIRONMENT"]:
     EXPORTS.mozilla.webrender += [
@@ -131,10 +129,11 @@ include("/ipc/chromium/chromium-config.mozbuild")
 
 FINAL_LIBRARY = "xul"
 
-LOCAL_INCLUDES += [
-    "/gfx/cairo/cairo/src",
-]
 if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
 
 COMPILE_FLAGS["WARNINGS_CXXFLAGS"] += ["-Werror=switch"]
+
+SOURCE_HEADERS += [
+    "RenderCompositorRecordedFrame.h",
+]

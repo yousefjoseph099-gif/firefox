@@ -14,11 +14,10 @@ import {
 } from "chrome://browser/content/aiwindow/modules/ClientErrorTelemetry.mjs";
 
 const ONE_HOUR_MS = 60 * 60 * 1000;
-// Per-session cap on identical client_error emissions. Prevents a hot render
-// loop from flooding Glean with thousands of copies of the same bug; the cap
-// is per (source, name, message) tuple because file/line drifts across builds
-// while the bug class stays the same.
-const CLIENT_ERROR_EMIT_CAP = 20;
+// Counts identical client_error emissions against a per-session cap, which
+// keeps a hot render loop from flooding Glean with thousands of copies of the
+// same bug. The cap is per (source, name, message) tuple because file/line
+// drifts across builds while the bug class stays the same.
 const clientErrorEmitCounts = new Map();
 const PREF_MODEL_CHOICE = "browser.smartwindow.firstrun.modelChoice";
 const PREF_MEMORIES_FROM_CONVERSATION =
@@ -27,49 +26,37 @@ const PREF_MEMORIES_FROM_HISTORY =
   "browser.smartwindow.memories.generateFromHistory";
 const PREF_IS_DEFAULT_WINDOW = "browser.smartwindow.isDefaultWindow";
 const PREF_SMARTWINDOW_ENABLED = "browser.smartwindow.enabled";
-const lazy = {};
+const PREF_SIDEBAR_OPEN_BY_DEFAULT =
+  "browser.smartwindow.sidebar.openByDefault";
 
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "modelChoice",
-  PREF_MODEL_CHOICE,
-  "",
-  () => SmartWindowTelemetry.updateModelMetric()
-);
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "memoriesFromConversation",
-  PREF_MEMORIES_FROM_CONVERSATION,
-  false,
-  () => SmartWindowTelemetry.updateMemoriesFromConversationMetric()
-);
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "memoriesFromHistory",
-  PREF_MEMORIES_FROM_HISTORY,
-  false,
-  () => SmartWindowTelemetry.updateMemoriesFromHistoryMetric()
-);
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "isDefaultWindow",
-  PREF_IS_DEFAULT_WINDOW,
-  false,
-  () => SmartWindowTelemetry.updateSetDefaultOptinMetric()
-);
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "smartWindowEnabled",
-  PREF_SMARTWINDOW_ENABLED,
-  false,
-  () => SmartWindowTelemetry.updateEnabledMetric()
-);
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
+  clientErrorCap: { pref: "browser.smartwindow.telemetry.clientErrorCap" },
+  modelChoice: {
+    pref: PREF_MODEL_CHOICE,
+    onUpdate: () => SmartWindowTelemetry.updateModelMetric(),
+  },
+  memoriesFromConversation: {
+    pref: PREF_MEMORIES_FROM_CONVERSATION,
+    onUpdate: () => SmartWindowTelemetry.updateMemoriesFromConversationMetric(),
+  },
+  memoriesFromHistory: {
+    pref: PREF_MEMORIES_FROM_HISTORY,
+    onUpdate: () => SmartWindowTelemetry.updateMemoriesFromHistoryMetric(),
+  },
+  isDefaultWindow: {
+    pref: PREF_IS_DEFAULT_WINDOW,
+    onUpdate: () => SmartWindowTelemetry.updateSetDefaultOptinMetric(),
+  },
+  smartWindowEnabled: {
+    pref: PREF_SMARTWINDOW_ENABLED,
+    onUpdate: () => SmartWindowTelemetry.updateEnabledMetric(),
+  },
+  sidebarOpenByDefault: {
+    pref: PREF_SIDEBAR_OPEN_BY_DEFAULT,
+    onUpdate: () => SmartWindowTelemetry.recordSidebarOpenByDefaultChange(),
+  },
+  AuthProvider:
+    "moz-src:///browser/components/aiwindow/models/AuthProvider.sys.mjs",
   getModelForChoice:
     "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
 });
@@ -89,6 +76,60 @@ export const SmartWindowTelemetry = {
     this.updateMemoriesFromHistoryMetric();
     this.updateSetDefaultOptinMetric();
     this.updateEnabledMetric();
+    this.updateSidebarOpenByDefaultMetric();
+    this.initAuthTelemetry();
+  },
+
+  /**
+   * Listens for the events AuthProvider dispatches, and sets auth_impl if a
+   * provider was chosen before init.
+   */
+  initAuthTelemetry() {
+    for (const type of [
+      "ImplChanged",
+      "ImplSwitched",
+      "SignInFlowStarted",
+      "SignInFlowCompleted",
+    ]) {
+      lazy.AuthProvider.addEventListener(
+        `AuthProvider:${type}`,
+        this.onAuthProviderEvent
+      );
+    }
+    if (lazy.AuthProvider.currentProviderName) {
+      Glean.smartWindow.authImpl.set(lazy.AuthProvider.currentProviderName);
+    }
+  },
+
+  /**
+   * Records the Glean data for an AuthProvider event. The sign-in events get
+   * the provider from AuthProvider.currentProviderName, as the flow does not
+   * report it.
+   *
+   * @param {CustomEvent} event
+   */
+  onAuthProviderEvent({ type, detail }) {
+    const provider = lazy.AuthProvider.currentProviderName ?? undefined;
+    switch (type) {
+      case "AuthProvider:ImplChanged":
+        Glean.smartWindow.authImpl.set(detail.providerName);
+        break;
+      case "AuthProvider:ImplSwitched":
+        Glean.smartWindow.authImplSwitched.record(detail);
+        break;
+      case "AuthProvider:SignInFlowStarted":
+        Glean.smartWindow.signinFlowStarted.record({
+          ...detail,
+          auth_provider: provider,
+        });
+        break;
+      case "AuthProvider:SignInFlowCompleted":
+        Glean.smartWindow.signinFlowCompleted.record({
+          ...detail,
+          auth_provider: provider,
+        });
+        break;
+    }
   },
 
   updateMemoriesFromConversationMetric() {
@@ -111,6 +152,17 @@ export const SmartWindowTelemetry = {
 
   updateEnabledMetric() {
     Glean.smartWindow.enabled.set(lazy.smartWindowEnabled);
+  },
+
+  updateSidebarOpenByDefaultMetric() {
+    Glean.smartWindow.sidebarOpenByDefault.set(lazy.sidebarOpenByDefault);
+  },
+
+  recordSidebarOpenByDefaultChange() {
+    this.updateSidebarOpenByDefaultMetric();
+    Glean.smartWindow.sidebarOpenByDefaultChange.record({
+      enabled: lazy.sidebarOpenByDefault,
+    });
   },
 
   async updateModelMetric() {
@@ -181,7 +233,7 @@ export const SmartWindowTelemetry = {
     const dedupKey = `${source}|${name}|${message}`;
     const count = (clientErrorEmitCounts.get(dedupKey) ?? 0) + 1;
     clientErrorEmitCounts.set(dedupKey, count);
-    if (count > CLIENT_ERROR_EMIT_CAP) {
+    if (count > lazy.clientErrorCap) {
       return;
     }
 
@@ -196,10 +248,6 @@ export const SmartWindowTelemetry = {
       filename,
       lineno,
     });
-  },
-
-  _resetClientErrorDedupForTests() {
-    clientErrorEmitCounts.clear();
   },
 
   async recordUriLoad() {

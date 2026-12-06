@@ -35,8 +35,6 @@
 namespace mozilla {
 namespace test {
 
-static const uint16_t LISTEN_PORT = 8443;
-
 SSLAntiReplayContext* antiReplay = nullptr;
 
 SSLAntiReplayContext* GetAntiReplayContext() { return antiReplay; }
@@ -373,8 +371,9 @@ void HandleConnection(PRFileDesc* aSocket,
   }
 }
 
+// Tells the test the server is ready, and the port it listens on.
 // returns 0 on success, non-zero on error
-int DoCallback() {
+int DoCallback(uint16_t aServerPort) {
   UniquePRFileDesc socket(PR_NewTCPSocket());
   if (!socket) {
     PrintPRError("PR_NewTCPSocket failed");
@@ -388,7 +387,8 @@ int DoCallback() {
     return 1;
   }
 
-  const char* request = "GET / HTTP/1.0\r\n\r\n";
+  char request[64];
+  SprintfLiteral(request, "GET /?port=%d HTTP/1.0\r\n\r\n", aServerPort);
   SendAll(socket.get(), request, strlen(request));
   char buf[4096];
   memset(buf, 0, sizeof(buf));
@@ -470,10 +470,15 @@ SECStatus ConfigSecureServerWithNamedCert(
     return SECFailure;
   }
 
-  if (extraData) {
+  // SSL_ConfigServerCert is the preferred way to configure the server
+  // certificate, but it is too strict for the inadequate key usage tests.
+  SSLKEAType certKEA = NSS_FindCertKEAType(cert.get());
+  if (cert->keyUsage & KU_DIGITAL_SIGNATURE) {
     SSLExtraServerCertData dataCopy = {ssl_auth_null, nullptr, nullptr,
                                        nullptr,       nullptr, nullptr};
-    memcpy(&dataCopy, extraData, sizeof(dataCopy));
+    if (extraData) {
+      memcpy(&dataCopy, extraData, sizeof(dataCopy));
+    }
     dataCopy.certChain = certList.get();
 
     if (SSL_ConfigServerCert(fd, cert.get(), key.get(), &dataCopy,
@@ -481,19 +486,16 @@ SECStatus ConfigSecureServerWithNamedCert(
       PrintPRError("SSL_ConfigServerCert failed");
       return SECFailure;
     }
-
   } else {
-    // This is the deprecated setup mechanism, to be cleaned up in Bug 1569222
-    SSLKEAType certKEA = NSS_FindCertKEAType(cert.get());
     if (SSL_ConfigSecureServerWithCertChain(fd, cert.get(), certList.get(),
                                             key.get(), certKEA) != SECSuccess) {
-      PrintPRError("SSL_ConfigSecureServer failed");
+      PrintPRError("SSL_ConfigSecureServerWithCertChain failed");
       return SECFailure;
     }
+  }
 
-    if (keaOut) {
-      *keaOut = certKEA;
-    }
+  if (keaOut) {
+    *keaOut = certKEA;
   }
 
   if (certOut) {
@@ -501,7 +503,9 @@ SECStatus ConfigSecureServerWithNamedCert(
   }
 
   SSL_OptionSet(fd, SSL_NO_CACHE, false);
-  SSL_OptionSet(fd, SSL_ENABLE_SESSION_TICKETS, true);
+  // NSS can't protect session tickets with an ML-DSA server key, and fails the
+  // connection if it tries (bug 2065004).
+  SSL_OptionSet(fd, SSL_ENABLE_SESSION_TICKETS, key->keyType != mldsaKey);
   // Unconditionally enabling 0RTT makes test_session_resumption.js fail
   SSL_OptionSet(fd, SSL_ENABLE_0RTT_DATA, !!PR_GetEnv("MOZ_TLS_SERVER_0RTT"));
 
@@ -594,9 +598,13 @@ int StartServer(int argc, char* argv[], SSLSNISocketConfig sniSocketConfig,
   PR_SetSocketOption(serverSocket.get(), &socketOption);
 
   PRNetAddr serverAddr;
-  PR_InitializeNetAddr(PR_IpAddrLoopback, LISTEN_PORT, &serverAddr);
+  PR_InitializeNetAddr(PR_IpAddrLoopback, 0, &serverAddr);
   if (PR_Bind(serverSocket.get(), &serverAddr) != PR_SUCCESS) {
     PrintPRError("PR_Bind failed");
+    return 1;
+  }
+  if (PR_GetSockName(serverSocket.get(), &serverAddr) != PR_SUCCESS) {
+    PrintPRError("PR_GetSockName failed");
     return 1;
   }
 
@@ -677,7 +685,7 @@ int StartServer(int argc, char* argv[], SSLSNISocketConfig sniSocketConfig,
   }
 
   if (gCallbackPort != 0) {
-    if (DoCallback()) {
+    if (DoCallback(PR_ntohs(serverAddr.inet.port))) {
       return 1;
     }
   }

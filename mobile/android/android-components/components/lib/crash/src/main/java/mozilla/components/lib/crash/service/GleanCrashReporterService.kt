@@ -44,7 +44,9 @@ class GleanCrashReporterService(
     private val appChannel: String? = null,
     private val appVersion: String? = null,
     private val appBuildId: String? = null,
+    private val serverEndpoint: String? = null,
     private val isUploadEnabled: Boolean = true,
+    private val appName: String? = null,
 ) : CrashTelemetryService {
     companion object {
         // This file is stored in the application's data directory, so it should be located in the
@@ -221,7 +223,9 @@ class GleanCrashReporterService(
     }
 
     private fun setCommonPingFields(extras: MutableMap<String, JsonElement>, crash: Crash) {
-        extras.setIfAbsent(Annotation.CrashTime) { JsonPrimitive((crash.timestamp / 1000).toString()) }
+        crash.commonAnnotations(Crash.AppPackageInfo.from(context)).forEach { (key, value) ->
+            extras.setIfAbsent(key) { JsonPrimitive(value) }
+        }
     }
 
     override fun record(crash: Crash.UncaughtExceptionCrash) {
@@ -237,15 +241,22 @@ class GleanCrashReporterService(
             appChannel?.let { extras[Annotation.ReleaseChannel] = JsonPrimitive(it) }
             appVersion?.let { extras[Annotation.Version] = JsonPrimitive(it) }
             appBuildId?.let { extras[Annotation.BuildID] = JsonPrimitive(it) }
+            appName?.let { extras[Annotation.ProductName] = JsonPrimitive(it) }
             extras[Annotation.JavaException] = JsonPrimitive(crash.throwable.getStacktraceAsJsonString())
             extras[Annotation.CrashType] = JsonPrimitive("uncaught exception")
-            extras[Annotation.CrashEventID] = JsonPrimitive(crash.uuid)
 
             sendCrashPing(Json.encodeToString(extras))
         }
     }
 
-    private fun getNativeCrashTools() = NativeCrashTools.load(context, appBuildId, appVersion, isUploadEnabled)
+    private fun getNativeCrashTools() =
+        NativeCrashTools.load(
+            context,
+            appBuildId,
+            appVersion,
+            serverEndpoint = serverEndpoint,
+            pingUploadEnabled = isUploadEnabled,
+        )
 
     private fun getExtrasJson(path: String): JsonObject? {
         val extrasFile = File(path)
@@ -315,11 +326,10 @@ class GleanCrashReporterService(
             }
             extras.setIfAbsent(Annotation.ProcessType) { JsonPrimitive(processType) }
             crash.remoteType?.let { extras.setIfAbsent(Annotation.RemoteType) { JsonPrimitive(it) } }
+            appName?.let { extras.setIfAbsent(Annotation.ProductName) { JsonPrimitive(it) } }
             extras.setIfAbsent(Annotation.CrashType) {
                 JsonPrimitive("${if (!crash.isFatal) "non-" else ""}fatal native crash")
             }
-            // CrashEventID should only be absent if there is no extras file
-            extras.setIfAbsent(Annotation.CrashEventID) { JsonPrimitive(crash.uuid) }
 
             sendCrashPing(Json.encodeToString(extras))
         }

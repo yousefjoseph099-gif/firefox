@@ -4,6 +4,7 @@
 
 #include "WebRenderCommandBuilder.h"
 
+#include <cinttypes>
 #include <cstdint>
 
 #include "MediaInfo.h"
@@ -13,13 +14,18 @@
 #include "mozilla/AutoRestore.h"
 #include "mozilla/DebugOnly.h"
 #include "mozilla/EffectCompositor.h"
+#include "mozilla/EnumeratedRange.h"
 #include "mozilla/ProfilerLabels.h"
+#include "mozilla/ProfilerMarkers.h"
 #include "mozilla/SVGGeometryFrame.h"
 #include "mozilla/SVGImageFrame.h"
+#include "mozilla/SVGTextFrame.h"
+#include "mozilla/SVGUtils.h"
 #include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/StaticPrefs_layout.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/gfx/2D.h"
+#include "mozilla/gfx/Blur.h"
 #include "mozilla/gfx/Logging.h"
 #include "mozilla/gfx/Types.h"
 #include "mozilla/image/WebRenderImageProvider.h"
@@ -35,6 +41,7 @@
 #include "mozilla/layers/WebRenderDrawEventRecorder.h"
 #include "mozilla/layers/WebRenderLayerManager.h"
 #include "nsDisplayListInvalidation.h"
+#include "nsImageRenderer.h"
 #include "nsLayoutUtils.h"
 #include "nsTHashSet.h"
 
@@ -42,7 +49,7 @@ namespace mozilla::layers {
 
 using namespace gfx;
 using namespace image;
-static int sIndent;
+[[maybe_unused]] static int sIndent;
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -587,10 +594,6 @@ struct DIGroup {
     mVisibleRect = mVisibleRect.Intersect(ViewAs<LayerPixel>(
         mActualBounds, PixelCastJustification::LayerIsImage));
 
-    if (mVisibleRect.IsEmpty()) {
-      return;
-    }
-
     // Invalidate any unused items
     GP("mDisplayItems\n");
     mDisplayItems.RemoveIf([&](BlobItemData* data) {
@@ -606,11 +609,17 @@ struct DIGroup {
       return false;
     });
 
+    if (mVisibleRect.IsEmpty()) {
+      return;
+    }
+
     IntSize dtSize = mVisibleRect.Size().ToUnknownSize();
     // The actual display item's size shouldn't have the scale factored in
     // Round the bounds out to leave space for unsnapped content
     LayoutDeviceRect itemBounds =
         (LayerRect(mVisibleRect) - mResidualOffset) / scale;
+
+    auto& stats = aWrManager->CommandBuilder().mBlobStats;
 
     if (mInvalidRect.IsEmpty() && mVisibleRect.IsEqualEdges(mLastVisibleRect)) {
       GP("Not repainting group because it's empty\n");
@@ -623,6 +632,8 @@ struct DIGroup {
             *mKey, ViewAs<ImagePixel>(mVisibleRect,
                                       PixelCastJustification::LayerIsImage));
         mLastVisibleRect = mVisibleRect;
+        stats.mGroupBlobs++;
+        stats.mBlobArea += uint64_t(mVisibleRect.Area());
         PushImage(aBuilder, itemBounds);
       }
       return;
@@ -742,11 +753,15 @@ struct DIGroup {
         return;
       }
     }
+    mInvalidRect.SetEmpty();
     mFonts = std::move(fonts);
     aResources.SetBlobImageVisibleArea(
         *mKey,
         ViewAs<ImagePixel>(mVisibleRect, PixelCastJustification::LayerIsImage));
     mLastVisibleRect = mVisibleRect;
+    stats.mGroupBlobs++;
+    stats.mGroupBlobsPainted++;
+    stats.mBlobArea += uint64_t(mVisibleRect.Area());
     PushImage(aBuilder, itemBounds);
     GP("End EndGroup\n\n");
   }
@@ -766,6 +781,14 @@ struct DIGroup {
 
     aBuilder.PushImage(dest, dest, !backfaceHidden, false, rendering,
                        wr::AsImageKey(*mKey));
+
+    // Fallback blobs are tinted red by PaintItemByDrawTarget. Group blobs get
+    // a green tint pushed on top of the image so that the recording, and its
+    // invalidation, stays untouched.
+    if (StaticPrefs::gfx_webrender_debug_highlight_painted_layers()) {
+      aBuilder.PushRect(dest, dest, !backfaceHidden, false, false,
+                        wr::ColorF{0.0f, 1.0f, 0.0f, 0.3f});
+    }
   }
 
   void PushHitTest(wr::DisplayListBuilder& aBuilder,
@@ -1088,12 +1111,12 @@ enum class ItemActivity : uint8_t {
   /// Could be active if it has no layerization cost.
   /// Typically active if first of an item group.
   Could = 1,
+  /// Should be active for animation unless affected by a complex mask.
+  ShouldForAnimation = 2,
   /// Should be active unless something external makes that less useful.
-  /// For example if the item is affected by a complex mask, it remains
-  /// inactive.
-  Should = 2,
+  Should = 3,
   /// Must be active regardless of external factors.
-  Must = 3,
+  Must = 4,
 };
 
 ItemActivity CombineActivity(ItemActivity a, ItemActivity b) {
@@ -1110,14 +1133,14 @@ static ItemActivity IsItemProbablyActive(
     const mozilla::layers::StackingContextHelper& aSc,
     mozilla::layers::RenderRootStateManager* aManager,
     nsDisplayListBuilder* aDisplayListBuilder, bool aSiblingActive,
-    bool aUniformlyScaled);
+    const Matrix& aTransform, bool aIsProbe);
 
 static ItemActivity HasActiveChildren(
     const nsDisplayList& aList, mozilla::wr::DisplayListBuilder& aBuilder,
     mozilla::wr::IpcResourceUpdateQueue& aResources,
     const mozilla::layers::StackingContextHelper& aSc,
     mozilla::layers::RenderRootStateManager* aManager,
-    nsDisplayListBuilder* aDisplayListBuilder, bool aUniformlyScaled) {
+    nsDisplayListBuilder* aDisplayListBuilder, const Matrix& aTransform) {
   ItemActivity activity = ItemActivity::No;
   for (nsDisplayItem* item : aList) {
     // Here we only want to know if a child must be active, so we don't specify
@@ -1129,7 +1152,8 @@ static ItemActivity HasActiveChildren(
     // make them active more aggressively.
     auto childActivity =
         IsItemProbablyActive(item, aBuilder, aResources, aSc, aManager,
-                             aDisplayListBuilder, false, aUniformlyScaled);
+                             aDisplayListBuilder, false, aTransform,
+                             /* aIsProbe = */ true);
     activity = CombineActivity(activity, childActivity);
     if (activity == ItemActivity::Must) {
       return activity;
@@ -1148,7 +1172,7 @@ static ItemActivity AssessBounds(const StackingContextHelper& aSc,
   // costly enough that it's worth the risk of having more layers. As we
   // move more blob items into wr display items it will become less of a
   // concern.
-  constexpr float largeish = 512;
+  const float largeish = float(StaticPrefs::gfx_webrender_blob_largeish_px());
 
   bool snap = false;
   nsRect bounds = aItem->GetBounds(aDisplayListBuilder, &snap);
@@ -1156,14 +1180,15 @@ static ItemActivity AssessBounds(const StackingContextHelper& aSc,
   float appUnitsPerDevPixel =
       static_cast<float>(aItem->Frame()->PresContext()->AppUnitsPerDevPixel());
 
-  float width =
-      static_cast<float>(bounds.width) * aSc.GetInheritedScale().xScale;
-  float height =
-      static_cast<float>(bounds.height) * aSc.GetInheritedScale().yScale;
+  // Size of the item in device pixels.
+  float width = static_cast<float>(bounds.width) / appUnitsPerDevPixel *
+                aSc.GetInheritedScale().xScale;
+  float height = static_cast<float>(bounds.height) / appUnitsPerDevPixel *
+                 aSc.GetInheritedScale().yScale;
 
   // Webrender doesn't handle primitives smaller than a pixel well, so
   // avoid making them active.
-  if (width >= appUnitsPerDevPixel && height >= appUnitsPerDevPixel) {
+  if (width >= 1.0f && height >= 1.0f) {
     if (aHasActivePrecedingSibling || width > largeish || height > largeish) {
       return ItemActivity::Should;
     }
@@ -1181,13 +1206,17 @@ static ItemActivity AssessBounds(const StackingContextHelper& aSc,
 //
 // We can't easily use GetLayerState because it wants a bunch of layers related
 // information.
+//
+// aIsProbe is set when the answer does not directly make aItem active, for
+// example when looking at the children of a container. Expensive checks can
+// then be skipped, at the risk of a false positive.
 static ItemActivity IsItemProbablyActive(
     nsDisplayItem* aItem, mozilla::wr::DisplayListBuilder& aBuilder,
     mozilla::wr::IpcResourceUpdateQueue& aResources,
     const mozilla::layers::StackingContextHelper& aSc,
     mozilla::layers::RenderRootStateManager* aManager,
     nsDisplayListBuilder* aDisplayListBuilder, bool aHasActivePrecedingSibling,
-    bool aUniformlyScaled) {
+    const Matrix& aTransform, bool aIsProbe) {
   switch (aItem->GetType()) {
     case DisplayItemType::TYPE_TRANSFORM: {
       nsDisplayTransform* transformItem =
@@ -1201,10 +1230,10 @@ static ItemActivity IsItemProbablyActive(
 
       auto activity = HasActiveChildren(*transformItem->GetChildren(), aBuilder,
                                         aResources, aSc, aManager,
-                                        aDisplayListBuilder, aUniformlyScaled);
+                                        aDisplayListBuilder, t2d * aTransform);
 
       if (transformItem->MayBeAnimated(aDisplayListBuilder)) {
-        activity = CombineActivity(activity, ItemActivity::Should);
+        activity = CombineActivity(activity, ItemActivity::ShouldForAnimation);
       }
 
       return activity;
@@ -1216,16 +1245,16 @@ static ItemActivity IsItemProbablyActive(
       }
       return HasActiveChildren(*opacityItem->GetChildren(), aBuilder,
                                aResources, aSc, aManager, aDisplayListBuilder,
-                               aUniformlyScaled);
+                               aTransform);
     }
     case DisplayItemType::TYPE_FOREIGN_OBJECT: {
       return ItemActivity::Must;
     }
     case DisplayItemType::TYPE_SVG_GEOMETRY: {
       auto* svgItem = static_cast<DisplaySVGGeometry*>(aItem);
-      if (StaticPrefs::gfx_webrender_svg_shapes() && aUniformlyScaled &&
+      if (StaticPrefs::gfx_webrender_svg_shapes() &&
           svgItem->ShouldBeActive(aBuilder, aResources, aSc, aManager,
-                                  aDisplayListBuilder)) {
+                                  aDisplayListBuilder, aTransform)) {
         return AssessBounds(aSc, aDisplayListBuilder, aItem,
                             aHasActivePrecedingSibling);
       }
@@ -1234,11 +1263,23 @@ static ItemActivity IsItemProbablyActive(
     }
     case DisplayItemType::TYPE_SVG_IMAGE: {
       auto* svgItem = static_cast<DisplaySVGImage*>(aItem);
-      if (StaticPrefs::gfx_webrender_svg_images() && aUniformlyScaled &&
+      if (StaticPrefs::gfx_webrender_svg_images() &&
           svgItem->ShouldBeActive(aBuilder, aResources, aSc, aManager,
                                   aDisplayListBuilder)) {
         return AssessBounds(aSc, aDisplayListBuilder, aItem,
                             aHasActivePrecedingSibling);
+      }
+
+      return ItemActivity::No;
+    }
+    case DisplayItemType::TYPE_SVG_TEXT: {
+      auto* textItem = static_cast<DisplaySVGText*>(aItem);
+      if (StaticPrefs::gfx_webrender_svg_text() &&
+          textItem->ShouldBeActive(aBuilder, aResources, aSc, aManager,
+                                   aDisplayListBuilder, aIsProbe)) {
+        // Text is expensive to rasterize on the CPU, so it is worth a layer
+        // split whatever its size.
+        return ItemActivity::Should;
       }
 
       return ItemActivity::No;
@@ -1251,16 +1292,23 @@ static ItemActivity IsItemProbablyActive(
       }
 
       return HasActiveChildren(*aItem->GetChildren(), aBuilder, aResources, aSc,
-                               aManager, aDisplayListBuilder, aUniformlyScaled);
+                               aManager, aDisplayListBuilder, aTransform);
     }
     case DisplayItemType::TYPE_MASK: {
       if (aItem->GetChildren()) {
         auto activity =
             HasActiveChildren(*aItem->GetChildren(), aBuilder, aResources, aSc,
-                              aManager, aDisplayListBuilder, aUniformlyScaled);
-        // For masked items, don't bother with making children active since we
-        // are going to have to need to paint and upload a large mask anyway.
-        if (activity < ItemActivity::Must) {
+                              aManager, aDisplayListBuilder, aTransform);
+        // A clip that WebRender can express natively costs nothing, so the
+        // children decide.
+        if (StaticPrefs::gfx_webrender_svg_mask_propagates_activity() &&
+            SVGUtils::DetermineMaskUsage(aItem->Frame(), false)
+                .IsSimpleClipShape()) {
+          return activity;
+        }
+        // Only split the masked group for native content or required activity,
+        // not for animated transforms over blob content.
+        if (activity < ItemActivity::Should) {
           return ItemActivity::No;
         }
         return activity;
@@ -1273,7 +1321,7 @@ static ItemActivity IsItemProbablyActive(
       if (aItem->GetChildren()) {
         return HasActiveChildren(*aItem->GetChildren(), aBuilder, aResources,
                                  aSc, aManager, aDisplayListBuilder,
-                                 aUniformlyScaled);
+                                 aTransform);
       }
       return ItemActivity::No;
     }
@@ -1314,6 +1362,34 @@ void Grouper::ConstructGroups(nsDisplayListBuilder* aDisplayListBuilder,
   // making it active won't add extra layers.
   bool isFirst = true;
 
+  // Items in the middle of the list normally need to be at least
+  // ShouldForAnimation to be worth splitting the blob. When most of the list
+  // could be active, the blob would be split many times anyway, so every item
+  // that could be active is made active instead, which yields no blob at all
+  // in the best case.
+  bool lowerMiddleThreshold =
+      StaticPrefs::gfx_webrender_blob_relaxed_active_threshold();
+  uint32_t mostlyActivePercent =
+      StaticPrefs::gfx_webrender_svg_activity_mostly_active_percent();
+  if (!lowerMiddleThreshold && mostlyActivePercent > 0) {
+    uint32_t total = 0;
+    uint32_t couldBeActive = 0;
+    for (nsDisplayItem* item : *aList) {
+      if (item->GetType() == DisplayItemType::TYPE_COMPOSITOR_HITTEST_INFO ||
+          item->IsInvisible()) {
+        continue;
+      }
+      total++;
+      if (IsItemProbablyActive(item, aBuilder, aResources, aSc, manager,
+                               mDisplayListBuilder, false, Matrix(),
+                               /* aIsProbe = */ true) >= ItemActivity::Could) {
+        couldBeActive++;
+      }
+    }
+    lowerMiddleThreshold =
+        total > 0 && couldBeActive * 100 >= total * mostlyActivePercent;
+  }
+
   for (auto it = aList->begin(); it != aList->end(); ++it) {
     nsDisplayItem* item = *it;
     MOZ_ASSERT(item);
@@ -1335,27 +1411,26 @@ void Grouper::ConstructGroups(nsDisplayListBuilder* aDisplayListBuilder,
       }
     }
 
-    bool isLast = it.HasNext();
-
-    // WebRender's anti-aliasing approximation is not very good under
-    // non-uniform scales.
-    bool uniformlyScaled =
-        fabs(aGroup->mScale.xScale - aGroup->mScale.yScale) < 0.1;
+    auto next = it;
+    ++next;
+    bool isLast = next == aList->end();
 
     auto activity = IsItemProbablyActive(
         item, aBuilder, aResources, aSc, manager, mDisplayListBuilder,
-        encounteredActiveItem, uniformlyScaled);
-    auto threshold =
-        isFirst || isLast ? ItemActivity::Could : ItemActivity::Should;
+        encounteredActiveItem, Matrix(), /* aIsProbe = */ false);
+    auto threshold = isFirst || isLast || lowerMiddleThreshold
+                         ? ItemActivity::Could
+                         : ItemActivity::ShouldForAnimation;
 
     if (activity >= threshold) {
       encounteredActiveItem = true;
+      if (!isFirst) {
+        aCommandBuilder->mBlobStats.mSplits[item->GetType()]++;
+      }
       // We're going to be starting a new group.
       RefPtr<WebRenderGroupData> groupData =
           aCommandBuilder->CreateOrRecycleWebRenderUserData<WebRenderGroupData>(
               item);
-
-      groupData->mFollowingGroup.mInvalidRect.SetEmpty();
 
       // Initialize groupData->mFollowingGroup with data from currentGroup.
       // We want to copy out this information before calling EndGroup because
@@ -1380,6 +1455,7 @@ void Grouper::ConstructGroups(nsDisplayListBuilder* aDisplayListBuilder,
         // The group changed size
         GP("Inner group size change\n");
         groupData->mFollowingGroup.ClearItems();
+        groupData->mFollowingGroup.mInvalidRect.SetEmpty();
         groupData->mFollowingGroup.ClearImageKey(
             aCommandBuilder->mManager->GetRenderRootStateManager());
       }
@@ -1429,12 +1505,11 @@ void Grouper::ConstructGroups(nsDisplayListBuilder* aDisplayListBuilder,
         sIndent++;
         // Note: this call to CreateWebRenderCommands can recurse back into
         // this function.
-        bool createdWRCommands = item->CreateWebRenderCommands(
+        WebRenderCommandsResult result = item->CreateWebRenderCommands(
             aBuilder, aResources, aSc, manager, mDisplayListBuilder);
-        MOZ_RELEASE_ASSERT(
-            createdWRCommands,
-            "active transforms should always succeed at creating "
-            "WebRender commands");
+        MOZ_RELEASE_ASSERT(result.isOk(),
+                           "active transforms should always succeed at "
+                           "creating WebRender commands");
         sIndent--;
       }
 
@@ -1497,6 +1572,11 @@ bool Grouper::ConstructItemInsideInactive(
   data->mInvalid = false;
   data->mInvisible = aItem->IsInvisible();
   *aOutIsInvisible = data->mInvisible;
+
+  if (!data->mInvisible && !children &&
+      aItem->GetType() != DisplayItemType::TYPE_COMPOSITOR_HITTEST_INFO) {
+    aCommandBuilder->mBlobStats.mGroupedItems[aItem->GetType()]++;
+  }
 
   // we compute the geometry change here because we have the transform around
   // still
@@ -1683,7 +1763,6 @@ void WebRenderCommandBuilder::DoGroupingForDisplayList(
 
   GP("Inherited scale %f %f\n", scale.xScale, scale.yScale);
 
-  group.mInvalidRect.SetEmpty();
   if (group.mAppUnitsPerDevPixel != appUnitsPerDevPixel ||
       group.mScale != scale || group.mResidualOffset != residualOffset) {
     GP("Property change. Deleting blob\n");
@@ -1705,6 +1784,7 @@ void WebRenderCommandBuilder::DoGroupingForDisplayList(
     }
 
     group.ClearItems();
+    group.mInvalidRect.SetEmpty();
     group.ClearImageKey(mManager->GetRenderRootStateManager());
   }
 
@@ -1774,6 +1854,7 @@ void WebRenderCommandBuilder::BuildWebRenderCommands(
   MOZ_ASSERT(mLayerScrollData.empty());
   mClipManager.BeginBuild(mManager, aBuilder);
   mHitTestInfoManager.Reset();
+  mBlobStats.Reset();
 
   mBuilderDumpIndex = 0;
   mLastCanvasDatas.Clear();
@@ -1837,9 +1918,50 @@ void WebRenderCommandBuilder::BuildWebRenderCommands(
   mLayerScrollData.clear();
   mClipManager.EndBuild();
 
+  ReportBlobStats();
+
   // Remove the user data those are not displayed on the screen and
   // also reset the data to unused for next transaction.
   RemoveUnusedAndResetWebRenderUserData();
+}
+
+void WebRenderCommandBuilder::ReportBlobStats() {
+  if (!profiler_thread_is_being_profiled_for_markers()) {
+    return;
+  }
+  const BlobStats& s = mBlobStats;
+  if (s.mGroupBlobs == 0 && s.mFallbackBlobs == 0) {
+    return;
+  }
+
+  nsAutoCString text;
+  text.AppendPrintf(
+      "group blobs: %u (%u painted), fallback blobs: %u, "
+      "blob area: %" PRIu64 " px",
+      s.mGroupBlobs, s.mGroupBlobsPainted, s.mFallbackBlobs, s.mBlobArea);
+
+  bool first = true;
+  for (auto type : MakeEnumeratedRange(DisplayItemType::TYPE_MAX)) {
+    if (s.mGroupedItems[type] == 0) {
+      continue;
+    }
+    text.Append(first ? "; grouped items: " : ", ");
+    first = false;
+    text.AppendPrintf("%s=%u", DisplayItemTypeName(type),
+                      s.mGroupedItems[type]);
+  }
+
+  first = true;
+  for (auto type : MakeEnumeratedRange(DisplayItemType::TYPE_MAX)) {
+    if (s.mSplits[type] == 0) {
+      continue;
+    }
+    text.Append(first ? "; splits by: " : ", ");
+    first = false;
+    text.AppendPrintf("%s=%u", DisplayItemTypeName(type), s.mSplits[type]);
+  }
+
+  PROFILER_MARKER_TEXT("WebRender blob images", GRAPHICS, {}, text);
 }
 
 bool WebRenderCommandBuilder::ShouldDumpDisplayList(
@@ -1869,10 +1991,13 @@ void WebRenderCommandBuilder::CreateWebRenderCommands(
 
   // Note: this call to CreateWebRenderCommands can recurse back into
   // this function if the |item| is a wrapper for a sublist.
-  const bool createdWRCommands = aItem->CreateWebRenderCommands(
+  const WebRenderCommandsResult result = aItem->CreateWebRenderCommands(
       aBuilder, aResources, aSc, manager, aDisplayListBuilder);
 
-  if (!createdWRCommands) {
+  if (result.isErr()) {
+    AUTO_PROFILER_MARKER_TEXT(
+        "WebRenderCommandBuilder::CreateWebRenderCommands fallback", GRAPHICS,
+        {}, nsDependentCString(result.inspectErr()));
     PushItemAsImage(aItem, aBuilder, aResources, aSc, aDisplayListBuilder);
   }
 }
@@ -2274,6 +2399,21 @@ void WebRenderCommandBuilder::PopOverrideForASR(
   mClipManager.PopOverrideForASR(aASR);
 }
 
+DefinedReferenceFrame WebRenderCommandBuilder::DefineReferenceFrame(
+    wr::DisplayListBuilder& aBuilder, nsIFrame* aFrame,
+    FrameReferenceFrame aKind, const LayoutDevicePoint& aOrigin,
+    const wr::ReferenceFrameParams& aParams) {
+  const wr::LayoutVector2D parentScrollOffset =
+      aBuilder.CurrentAccumulatedScrollOffset();
+  DefinedReferenceFrame frame;
+  frame.mId =
+      aBuilder.DefineReferenceFrame(wr::ToLayoutPoint(aOrigin), aParams);
+  frame.mOrigin =
+      aOrigin + LayoutDevicePoint(parentScrollOffset.x, parentScrollOffset.y);
+  frame.mShouldSnap = aParams.should_snap;
+  return frame;
+}
+
 static wr::WrRotation ToWrRotation(VideoRotation aRotation) {
   switch (aRotation) {
     case VideoRotation::kDegree_0:
@@ -2289,13 +2429,14 @@ static wr::WrRotation ToWrRotation(VideoRotation aRotation) {
 }
 
 Maybe<wr::ImageKey> WebRenderCommandBuilder::CreateImageKey(
-    nsDisplayItem* aItem, ImageContainer* aContainer,
+    const WebRenderImageItemInfo& aItem, ImageContainer* aContainer,
     mozilla::wr::DisplayListBuilder& aBuilder,
     mozilla::wr::IpcResourceUpdateQueue& aResources,
     mozilla::wr::ImageRendering aRendering, const StackingContextHelper& aSc,
     gfx::IntSize& aSize, const Maybe<LayoutDeviceRect>& aAsyncImageBounds) {
   RefPtr<WebRenderImageData> imageData =
-      CreateOrRecycleWebRenderUserData<WebRenderImageData>(aItem);
+      CreateOrRecycleWebRenderUserData<WebRenderImageData>(aItem.mPerFrameKey,
+                                                           aItem.mFrame);
   MOZ_ASSERT(imageData);
 
   if (aContainer->IsAsync()) {
@@ -2309,7 +2450,7 @@ Maybe<wr::ImageKey> WebRenderCommandBuilder::CreateImageKey(
     imageData->CreateAsyncImageWebRenderCommands(
         aBuilder, aContainer, aSc, rect, scBounds,
         ToWrRotation(aContainer->GetRotation()), aRendering,
-        wr::MixBlendMode::Normal, !aItem->BackfaceIsHidden());
+        wr::MixBlendMode::Normal, !aItem.mBackfaceHidden);
     return Nothing();
   }
 
@@ -2324,12 +2465,12 @@ Maybe<wr::ImageKey> WebRenderCommandBuilder::CreateImageKey(
 }
 
 bool WebRenderCommandBuilder::PushImage(
-    nsDisplayItem* aItem, ImageContainer* aContainer,
+    const WebRenderImageItemInfo& aItem, ImageContainer* aContainer,
     mozilla::wr::DisplayListBuilder& aBuilder,
     mozilla::wr::IpcResourceUpdateQueue& aResources,
     const StackingContextHelper& aSc, const LayoutDeviceRect& aRect,
     const LayoutDeviceRect& aClip) {
-  auto rendering = wr::ToImageRendering(aItem->Frame()->UsedImageRendering());
+  auto rendering = wr::ToImageRendering(aItem.mFrame->UsedImageRendering());
   gfx::IntSize size;
   Maybe<wr::ImageKey> key =
       CreateImageKey(aItem, aContainer, aBuilder, aResources, rendering, aSc,
@@ -2345,18 +2486,19 @@ bool WebRenderCommandBuilder::PushImage(
 
   auto r = wr::ToLayoutRect(aRect);
   auto c = wr::ToLayoutRect(aClip);
-  aBuilder.PushImage(r, c, !aItem->BackfaceIsHidden(), false, rendering,
+  aBuilder.PushImage(r, c, !aItem.mBackfaceHidden, false, rendering,
                      key.value());
 
   return true;
 }
 
 Maybe<wr::ImageKey> WebRenderCommandBuilder::CreateImageProviderKey(
-    nsDisplayItem* aItem, image::WebRenderImageProvider* aProvider,
-    image::ImgDrawResult aDrawResult,
+    nsIFrame* aFrame, uint32_t aPerFrameKey,
+    image::WebRenderImageProvider* aProvider, image::ImgDrawResult aDrawResult,
     mozilla::wr::IpcResourceUpdateQueue& aResources) {
   RefPtr<WebRenderImageProviderData> imageData =
-      CreateOrRecycleWebRenderUserData<WebRenderImageProviderData>(aItem);
+      CreateOrRecycleWebRenderUserData<WebRenderImageProviderData>(aPerFrameKey,
+                                                                   aFrame);
   MOZ_ASSERT(imageData);
   return imageData->UpdateImageKey(aProvider, aDrawResult, aResources);
 }
@@ -2365,61 +2507,55 @@ bool WebRenderCommandBuilder::PushImageProvider(
     nsDisplayItem* aItem, image::WebRenderImageProvider* aProvider,
     image::ImgDrawResult aDrawResult, mozilla::wr::DisplayListBuilder& aBuilder,
     mozilla::wr::IpcResourceUpdateQueue& aResources,
-    const LayoutDeviceRect& aRect, const LayoutDeviceRect& aClip) {
-  Maybe<wr::ImageKey> key =
-      CreateImageProviderKey(aItem, aProvider, aDrawResult, aResources);
+    const LayoutDeviceRect& aRect, const LayoutDeviceRect& aClip,
+    bool aRasterizedForRect, float aOpacity) {
+  return PushImageProvider(
+      aItem->Frame(), aItem->GetPerFrameKey(), aItem->BackfaceIsHidden(),
+      aItem->GetType() == DisplayItemType::TYPE_SVG_GEOMETRY, aProvider,
+      aDrawResult, aBuilder, aResources, aRect, aClip, aRasterizedForRect,
+      aOpacity);
+}
+
+bool WebRenderCommandBuilder::PushImageProvider(
+    nsIFrame* aFrame, uint32_t aPerFrameKey, bool aBackfaceHidden,
+    bool aAntialiased, image::WebRenderImageProvider* aProvider,
+    image::ImgDrawResult aDrawResult, mozilla::wr::DisplayListBuilder& aBuilder,
+    mozilla::wr::IpcResourceUpdateQueue& aResources,
+    const LayoutDeviceRect& aRect, const LayoutDeviceRect& aClip,
+    bool aRasterizedForRect, float aOpacity) {
+  Maybe<wr::ImageKey> key = CreateImageProviderKey(
+      aFrame, aPerFrameKey, aProvider, aDrawResult, aResources);
   if (!key) {
     return false;
   }
 
-  bool antialiased = aItem->GetType() == DisplayItemType::TYPE_SVG_GEOMETRY;
-
-  auto rendering = wr::ToImageRendering(aItem->Frame()->UsedImageRendering());
+  auto rendering = wr::ToImageRendering(aFrame->UsedImageRendering());
   auto r = wr::ToLayoutRect(aRect);
   auto c = wr::ToLayoutRect(aClip);
-  aBuilder.PushImage(r, c, !aItem->BackfaceIsHidden(), antialiased, rendering,
-                     key.value());
+  aBuilder.PushImage(r, c, !aBackfaceHidden, aAntialiased, rendering,
+                     key.value(), true, wr::ColorF{1.0f, 1.0f, 1.0f, aOpacity},
+                     false, false, aRasterizedForRect);
 
   return true;
 }
 
-static void PaintItemByDrawTarget(nsDisplayItem* aItem, gfx::DrawTarget* aDT,
-                                  const LayoutDevicePoint& aOffset,
-                                  const IntRect& visibleRect,
-                                  nsDisplayListBuilder* aDisplayListBuilder,
-                                  const gfx::MatrixScales& aScale,
-                                  Maybe<gfx::DeviceColor>& aHighlight) {
+static void PaintFallbackByDrawTarget(
+    const WebRenderCommandBuilder::FallbackSource& aSource,
+    gfx::DrawTarget* aDT, const LayoutDevicePoint& aOffset,
+    const IntRect& visibleRect, const gfx::MatrixScales& aScale,
+    Maybe<gfx::DeviceColor>& aHighlight) {
   MOZ_ASSERT(aDT && aDT->IsValid());
 
   // XXX Why is this ClearRect() needed?
   aDT->ClearRect(Rect(visibleRect));
   gfxContext context(aDT);
 
-  switch (aItem->GetType()) {
-    case DisplayItemType::TYPE_SVG_WRAPPER:
-    case DisplayItemType::TYPE_MASK: {
-      // These items should be handled by other code paths
-      MOZ_RELEASE_ASSERT(0);
-      break;
-    }
-    default:
-      if (!aItem->AsPaintedDisplayItem()) {
-        break;
-      }
+  context.SetMatrix(context.CurrentMatrix().PreScale(aScale).PreTranslate(
+      -aOffset.x, -aOffset.y));
+  aSource.mPaint(context);
 
-      context.SetMatrix(context.CurrentMatrix().PreScale(aScale).PreTranslate(
-          -aOffset.x, -aOffset.y));
-      if (aDisplayListBuilder->IsPaintingToWindow()) {
-        aItem->Frame()->AddStateBits(NS_FRAME_PAINTED_THEBES);
-      }
-      aItem->AsPaintedDisplayItem()->Paint(aDisplayListBuilder, &context);
-      break;
-  }
-
-  if (aHighlight && aItem->GetType() != DisplayItemType::TYPE_MASK) {
+  if (aHighlight) {
     // Apply highlight fills, if the appropriate prefs are set.
-    // We don't do this for masks because we'd be filling the A8 mask surface,
-    // which isn't very useful.
     aDT->SetTransform(gfx::Matrix());
     aDT->FillRect(Rect(visibleRect), gfx::ColorPattern(aHighlight.value()));
   }
@@ -2494,6 +2630,72 @@ WebRenderCommandBuilder::GenerateFallbackData(
     nsDisplayItem* aItem, wr::DisplayListBuilder& aBuilder,
     wr::IpcResourceUpdateQueue& aResources, const StackingContextHelper& aSc,
     nsDisplayListBuilder* aDisplayListBuilder, LayoutDeviceRect& aImageRect) {
+  // Blob images will only draw the visible area of the blob so we don't need to
+  // clip them here and can just rely on the webrender clipping.
+  // TODO We also don't clip native themed widget to avoid over-invalidation
+  // during scrolling. It would be better to support a sort of streaming/tiling
+  // scheme for large ones but the hope is that we should not have large native
+  // themed items.
+  bool snap;
+  const nsRect paintBounds = aItem->GetBounds(aDisplayListBuilder, &snap);
+  const nsRect buildingRect = aItem->GetBuildingRect();
+  bool opaqueSnap;
+  nsRegion opaqueRegion =
+      aItem->GetOpaqueRegion(aDisplayListBuilder, &opaqueSnap);
+
+  auto canReuse = [&](WebRenderFallbackData& aData) {
+    nsDisplayItemGeometry* geometry = aData.mGeometry.get();
+    nsRect invalid;
+    if (!geometry || aItem->IsInvalid(invalid)) {
+      return false;
+    }
+    nsPoint shift = paintBounds.TopLeft() - geometry->mBounds.TopLeft();
+    geometry->MoveBy(shift);
+
+    nsRegion invalidRegion;
+    aItem->ComputeInvalidationRegion(aDisplayListBuilder, geometry,
+                                     &invalidRegion);
+
+    nsRect lastBounds = aData.mBounds;
+    lastBounds.MoveBy(shift);
+
+    if (!lastBounds.IsEqualInterior(paintBounds) || !invalidRegion.IsEmpty() ||
+        aBuilder.GetInheritedOpacity() != aData.mOpacity) {
+      return false;
+    }
+    if (aItem->GetType() == DisplayItemType::TYPE_FILTER) {
+      return !ComputeInvalidationForDisplayList(aDisplayListBuilder, shift,
+                                                aItem->GetChildren()) &&
+             buildingRect.IsEqualInterior(aData.mBuildingRect);
+    }
+    return true;
+  };
+  auto didPaint = [&](WebRenderFallbackData& aData) {
+    MOZ_RELEASE_ASSERT(aItem->GetType() != DisplayItemType::TYPE_SVG_WRAPPER);
+    aData.mGeometry = WrapUnique(aItem->AllocateGeometry(aDisplayListBuilder));
+    MOZ_ASSERT(!opaqueRegion.IsComplex());
+  };
+  auto paint = [&](gfxContext& aContext) {
+    MOZ_RELEASE_ASSERT(aItem->GetType() != DisplayItemType::TYPE_MASK);
+    if (nsPaintedDisplayItem* painted = aItem->AsPaintedDisplayItem()) {
+      if (aDisplayListBuilder->IsPaintingToWindow()) {
+        aItem->Frame()->AddStateBits(NS_FRAME_PAINTED_THEBES);
+      }
+      painted->Paint(aDisplayListBuilder, &aContext);
+    }
+  };
+  return GenerateFallbackData(
+      FallbackSource{aItem->Frame(), aItem->GetPerFrameKey(), paintBounds,
+                     buildingRect, opaqueRegion.Contains(paintBounds),
+                     opaqueSnap, canReuse, didPaint, paint},
+      aBuilder, aResources, aSc, aImageRect);
+}
+
+already_AddRefed<WebRenderFallbackData>
+WebRenderCommandBuilder::GenerateFallbackData(
+    const FallbackSource& aSource, wr::DisplayListBuilder& aBuilder,
+    wr::IpcResourceUpdateQueue& aResources, const StackingContextHelper& aSc,
+    LayoutDeviceRect& aImageRect) {
   // See the comment in DoGroupingForDisplayList: the placeholder scale reported
   // for degenerate content would size the fallback buffer from bounds that can
   // reach nscoord saturation (bug 1906769).
@@ -2507,20 +2709,14 @@ WebRenderCommandBuilder::GenerateFallbackData(
   }
 
   RefPtr<WebRenderFallbackData> fallbackData =
-      CreateOrRecycleWebRenderUserData<WebRenderFallbackData>(aItem);
+      CreateOrRecycleWebRenderUserData<WebRenderFallbackData>(
+          aSource.mPerFrameKey, aSource.mFrame);
 
-  // Blob images will only draw the visible area of the blob so we don't need to
-  // clip them here and can just rely on the webrender clipping.
-  // TODO We also don't clip native themed widget to avoid over-invalidation
-  // during scrolling. It would be better to support a sort of streaming/tiling
-  // scheme for large ones but the hope is that we should not have large native
-  // themed items.
-  bool snap;
-  nsRect paintBounds = aItem->GetBounds(aDisplayListBuilder, &snap);
-  nsRect buildingRect = aItem->GetBuildingRect();
+  const nsRect& paintBounds = aSource.mBounds;
+  const nsRect& buildingRect = aSource.mBuildingRect;
 
   const int32_t appUnitsPerDevPixel =
-      aItem->Frame()->PresContext()->AppUnitsPerDevPixel();
+      aSource.mFrame->PresContext()->AppUnitsPerDevPixel();
   auto bounds =
       LayoutDeviceRect::FromAppUnits(paintBounds, appUnitsPerDevPixel);
   if (bounds.IsEmpty()) {
@@ -2547,10 +2743,8 @@ WebRenderCommandBuilder::GenerateFallbackData(
   auto snappedTrans = LayerIntPoint::Floor(trans);
   LayerPoint residualOffset = trans - snappedTrans;
 
-  nsRegion opaqueRegion = aItem->GetOpaqueRegion(aDisplayListBuilder, &snap);
-  wr::OpacityType opacity = opaqueRegion.Contains(paintBounds)
-                                ? wr::OpacityType::Opaque
-                                : wr::OpacityType::HasAlphaChannel;
+  wr::OpacityType opacity = aSource.mOpaque ? wr::OpacityType::Opaque
+                                            : wr::OpacityType::HasAlphaChannel;
 
   LayerIntRect dtRect, visibleRect;
   // If we think the item is opaque we round the bounds
@@ -2561,7 +2755,7 @@ WebRenderCommandBuilder::GenerateFallbackData(
   // they're all opaque. Unfortunately no such API exists so we currently
   // just hope that we get it right.
   if (aBuilder.GetInheritedOpacity() == 1.0f &&
-      opacity == wr::OpacityType::Opaque && snap) {
+      opacity == wr::OpacityType::Opaque && aSource.mSnap) {
     dtRect = LayerIntRect::FromUnknownRect(
         ScaleToNearestPixelsOffset(paintBounds, scale.xScale, scale.yScale,
                                    appUnitsPerDevPixel, residualOffset));
@@ -2596,50 +2790,15 @@ WebRenderCommandBuilder::GenerateFallbackData(
   // is needs to be adjusted by the display item bounds top left.
   visibleRect -= dtRect.TopLeft();
 
-  nsDisplayItemGeometry* geometry = fallbackData->mGeometry.get();
-
-  bool needPaint = true;
-
-  MOZ_RELEASE_ASSERT(aItem->GetType() != DisplayItemType::TYPE_SVG_WRAPPER);
-  if (geometry && !fallbackData->IsInvalid() &&
-      aItem->GetType() != DisplayItemType::TYPE_SVG_WRAPPER && differentScale) {
-    nsRect invalid;
-    if (!aItem->IsInvalid(invalid)) {
-      nsPoint shift = paintBounds.TopLeft() - geometry->mBounds.TopLeft();
-      geometry->MoveBy(shift);
-
-      nsRegion invalidRegion;
-      aItem->ComputeInvalidationRegion(aDisplayListBuilder, geometry,
-                                       &invalidRegion);
-
-      nsRect lastBounds = fallbackData->mBounds;
-      lastBounds.MoveBy(shift);
-
-      if (lastBounds.IsEqualInterior(paintBounds) && invalidRegion.IsEmpty() &&
-          aBuilder.GetInheritedOpacity() == fallbackData->mOpacity) {
-        if (aItem->GetType() == DisplayItemType::TYPE_FILTER) {
-          needPaint = ComputeInvalidationForDisplayList(
-              aDisplayListBuilder, shift, aItem->GetChildren());
-          if (!buildingRect.IsEqualInterior(fallbackData->mBuildingRect)) {
-            needPaint = true;
-          }
-        } else {
-          needPaint = false;
-        }
-      }
-    }
-  }
+  const bool needPaint = fallbackData->IsInvalid() || !differentScale ||
+                         !aSource.mCanReuse(*fallbackData);
 
   if (needPaint || !fallbackData->GetImageKey()) {
-    fallbackData->mGeometry =
-        WrapUnique(aItem->AllocateGeometry(aDisplayListBuilder));
+    aSource.mDidPaint(*fallbackData);
 
-    gfx::SurfaceFormat format = aItem->GetType() == DisplayItemType::TYPE_MASK
-                                    ? gfx::SurfaceFormat::A8
-                                    : (opacity == wr::OpacityType::Opaque
-                                           ? gfx::SurfaceFormat::B8G8R8X8
-                                           : gfx::SurfaceFormat::B8G8R8A8);
-    MOZ_ASSERT(!opaqueRegion.IsComplex());
+    gfx::SurfaceFormat format = opacity == wr::OpacityType::Opaque
+                                    ? gfx::SurfaceFormat::B8G8R8X8
+                                    : gfx::SurfaceFormat::B8G8R8A8;
 
     std::vector<RefPtr<ScaledFont>> fonts;
     bool validFonts = true;
@@ -2670,9 +2829,9 @@ WebRenderCommandBuilder::GenerateFallbackData(
       dt->PushLayer(false, aBuilder.GetInheritedOpacity(), nullptr,
                     gfx::Matrix());
     }
-    PaintItemByDrawTarget(aItem, dt, (dtRect / layerScale).TopLeft(),
-                          /*aVisibleRect: */ dt->GetRect(), aDisplayListBuilder,
-                          scale, highlight);
+    PaintFallbackByDrawTarget(aSource, dt, (dtRect / layerScale).TopLeft(),
+                              /*aVisibleRect: */ dt->GetRect(), scale,
+                              highlight);
     if (aBuilder.GetInheritedOpacity() != 1.0f) {
       dt->PopLayer();
     }
@@ -2735,10 +2894,29 @@ void WebRenderMaskData::ClearImageKey() {
     mManager->AddBlobImageKeyForDiscard(mBlobKey.value());
   }
   mBlobKey.reset();
+  mRecording.Clear();
 }
 
 void WebRenderMaskData::Invalidate() {
   mMaskStyle = nsStyleImageLayers(nsStyleImageLayers::LayerType::Mask);
+}
+
+// Blob tiles are rasterized independently, and each one has to process the
+// pixels a blur reads around it. Returns a tile size large enough for that
+// margin to stay small compared to the tile, or 0 to use the default.
+static uint16_t BlobTileSizeForBlur(float aStdDeviation) {
+  if (aStdDeviation <= 0.0f) {
+    return 0;
+  }
+  // The blur is three box blurs, each extending CalculateBlurRadius by half.
+  IntSize radius =
+      GaussianBlur::CalculateBlurRadius(Point(aStdDeviation, 0.0f));
+  float margin = 1.5f * float(radius.width);
+  uint32_t tileSize = 512;
+  while (tileSize < 5.0f * margin && tileSize < 2048) {
+    tileSize *= 2;
+  }
+  return tileSize > 512 ? uint16_t(tileSize) : 0;
 }
 
 Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
@@ -2746,6 +2924,25 @@ Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
     wr::IpcResourceUpdateQueue& aResources, const StackingContextHelper& aSc,
     nsDisplayListBuilder* aDisplayListBuilder,
     const LayoutDeviceRect& aBounds) {
+  bool snap;
+  nsRect dirtyRect;
+  auto paint = [&](gfxContext& aContext, bool aHandleOpacity,
+                   bool* aMaskPainted) {
+    return aMaskItem->PaintMask(aDisplayListBuilder, &aContext, aHandleOpacity,
+                                aMaskPainted);
+  };
+  return BuildWrMaskImage(
+      MaskImageSource{aMaskItem->Frame(), aMaskItem->GetPerFrameKey(),
+                      aMaskItem->GetBounds(aDisplayListBuilder, &snap),
+                      aMaskItem->GetBuildingRect(),
+                      aMaskItem->ToReferenceFrame(),
+                      aMaskItem->IsInvalid(dirtyRect), paint},
+      aBuilder, aResources, aSc);
+}
+
+Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
+    const MaskImageSource& aSource, wr::DisplayListBuilder& aBuilder,
+    wr::IpcResourceUpdateQueue& aResources, const StackingContextHelper& aSc) {
   // See the comment in DoGroupingForDisplayList: the placeholder scale reported
   // for degenerate content would size the mask blob from bounds that can reach
   // nscoord saturation (bug 1906769).
@@ -2754,17 +2951,17 @@ Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
   }
 
   RefPtr<WebRenderMaskData> maskData =
-      CreateOrRecycleWebRenderUserData<WebRenderMaskData>(aMaskItem);
+      CreateOrRecycleWebRenderUserData<WebRenderMaskData>(aSource.mPerFrameKey,
+                                                          aSource.mFrame);
 
   if (!maskData) {
     return Nothing();
   }
 
-  bool snap;
-  nsRect bounds = aMaskItem->GetBounds(aDisplayListBuilder, &snap);
+  const nsRect& bounds = aSource.mBounds;
 
   const int32_t appUnitsPerDevPixel =
-      aMaskItem->Frame()->PresContext()->AppUnitsPerDevPixel();
+      aSource.mFrame->PresContext()->AppUnitsPerDevPixel();
 
   MatrixScales scale = aSc.GetInheritedScale();
   MatrixScales oldScale = maskData->mScale;
@@ -2790,8 +2987,8 @@ Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
 
   LayerIntRect visibleRect =
       LayerIntRect::FromUnknownRect(
-          aMaskItem->GetBuildingRect().ScaleToOutsidePixels(
-              scale.xScale, scale.yScale, appUnitsPerDevPixel))
+          aSource.mBuildingRect.ScaleToOutsidePixels(scale.xScale, scale.yScale,
+                                                     appUnitsPerDevPixel))
           .SafeIntersect(itemRect);
 
   if (visibleRect.IsEmpty()) {
@@ -2813,17 +3010,16 @@ Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
   // that were never drawn into the blob (svg/filters/filter-clipped-rect-01).
   LayoutDeviceRect imageRect;
   if (StaticPrefs::layout_disable_pixel_alignment()) {
-    LayoutDeviceRect coverage =
-        LayoutDeviceRect::FromAppUnits(aMaskItem->GetBuildingRect(),
-                                       appUnitsPerDevPixel)
-            .Union(LayerRect(visibleRect) / layerScale);
+    LayoutDeviceRect coverage = LayoutDeviceRect::FromAppUnits(
+                                    aSource.mBuildingRect, appUnitsPerDevPixel)
+                                    .Union(LayerRect(visibleRect) / layerScale);
     imageRect = LayoutDeviceRect::FromAppUnits(bounds, appUnitsPerDevPixel)
                     .Intersect(coverage);
   } else {
     imageRect = LayerRect(visibleRect) / layerScale;
   }
 
-  nsPoint maskOffset = aMaskItem->ToReferenceFrame() - bounds.TopLeft();
+  nsPoint maskOffset = aSource.mToReferenceFrame - bounds.TopLeft();
 
   // The blob is rasterized against itemRect's grid but painted in absolute
   // coordinates, so this sub-pixel offset is baked into its alpha. itemRect is
@@ -2845,12 +3041,11 @@ Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
 
   bool shouldHandleOpacity = aBuilder.GetInheritedOpacity() != 1.0f;
 
-  nsRect dirtyRect;
   // If this mask item is being painted for the first time, some members of
   // WebRenderMaskData are still default initialized. This is intentional.
-  if (aMaskItem->IsInvalid(dirtyRect) ||
-      !itemRect.IsEqualInterior(maskData->mItemRect) || !sameResidual ||
-      !(aMaskItem->Frame()->StyleSVGReset()->mMask == maskData->mMaskStyle) ||
+  if (aSource.mInvalid || !itemRect.IsEqualInterior(maskData->mItemRect) ||
+      !sameResidual ||
+      !(aSource.mFrame->StyleSVGReset()->mMask == maskData->mMaskStyle) ||
       maskOffset != maskData->mMaskOffset || !sameScale ||
       shouldHandleOpacity != maskData->mShouldHandleOpacity) {
     IntSize size = itemRect.Size().ToUnknownSize();
@@ -2876,12 +3071,14 @@ Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
                   validFonts = false;
                   break;
                 }
-                BlobFont font = {key.value(), scaled};
+                BlobFont font = {key.value(),
+                                 MapReferenceForStream(aStream, scaled.get())};
                 aStream.write((const char*)&font, sizeof(font));
               }
 
               fonts = std::move(aScaledFonts);
             });
+    recorder->UseDeterministicReferenceIds();
 
     RefPtr<DrawTarget> dummyDt = Factory::CreateDrawTarget(
         BackendType::SKIA, IntSize(1, 1), SurfaceFormat::A8);
@@ -2898,8 +3095,8 @@ Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
                           .PreScale(scale));
 
     bool maskPainted = false;
-    bool maskIsComplete = aMaskItem->PaintMask(
-        aDisplayListBuilder, &context, shouldHandleOpacity, &maskPainted);
+    bool maskIsComplete =
+        aSource.mPaint(context, shouldHandleOpacity, &maskPainted);
     if (!maskPainted) {
       return Nothing();
     }
@@ -2918,7 +3115,7 @@ Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
     //   SVG 1.1 say that if we fail to resolve a mask, we should draw the
     //   object unmasked so return Nothing().
     if (!maskIsComplete &&
-        aMaskItem->Frame()->HasAnyStateBits(NS_FRAME_SVG_LAYOUT)) {
+        aSource.mFrame->HasAnyStateBits(NS_FRAME_SVG_LAYOUT)) {
       return Nothing();
     }
 
@@ -2932,29 +3129,50 @@ Maybe<wr::ImageMask> WebRenderCommandBuilder::BuildWrMaskImage(
 
     Range<uint8_t> bytes((uint8_t*)recorder->mOutputStream.mData,
                          recorder->mOutputStream.mLength);
-    wr::BlobImageKey key =
-        wr::BlobImageKey{mManager->WrBridge()->GetNextImageKey()};
-    auto imageFormat = wr::SurfaceFormatToImageFormat(dt->GetFormat());
-    if (NS_WARN_IF(!imageFormat)) {
-      return Nothing();
+    // Masks are often recorded again without their content changing, for
+    // example when the frame is restyled. Reuse the existing blob in that case
+    // rather than rasterizing it again.
+    const bool sameRecording =
+        maskData->mBlobKey &&
+        mManager->WrBridge()->MatchesNamespace(*maskData->mBlobKey) &&
+        maskData->mRecordingSize == size &&
+        maskData->mRecording.Length() == bytes.length() &&
+        memcmp(maskData->mRecording.Elements(), bytes.begin().get(),
+               bytes.length()) == 0;
+    if (!sameRecording) {
+      wr::BlobImageKey key =
+          wr::BlobImageKey{mManager->WrBridge()->GetNextImageKey()};
+      auto imageFormat = wr::SurfaceFormatToImageFormat(dt->GetFormat());
+      if (NS_WARN_IF(!imageFormat)) {
+        return Nothing();
+      }
+      wr::ImageDescriptor descriptor(size, 0, *imageFormat,
+                                     wr::OpacityType::HasAlphaChannel);
+      if (!aResources.AddBlobImage(
+              key, descriptor, bytes,
+              ImageIntRect(0, 0, size.width, size.height),
+              BlobTileSizeForBlur(recorder->MaxBlurStdDeviation()))) {
+        return Nothing();
+      }
+      maskData->ClearImageKey();
+      maskData->mBlobKey = Some(key);
+      maskData->mFonts = fonts;
+      TakeExternalSurfaces(recorder, maskData->mExternalSurfaces,
+                           mManager->GetRenderRootStateManager(), aResources);
+      // Keeping a copy of large recordings isn't worth the memory.
+      static const size_t kMaxKeptRecordingSize = 256 * 1024;
+      if (bytes.length() <= kMaxKeptRecordingSize) {
+        maskData->mRecording.AppendElements(bytes.begin().get(),
+                                            bytes.length());
+        maskData->mRecordingSize = size;
+      }
     }
-    wr::ImageDescriptor descriptor(size, 0, *imageFormat,
-                                   wr::OpacityType::HasAlphaChannel);
-    if (!aResources.AddBlobImage(key, descriptor, bytes,
-                                 ImageIntRect(0, 0, size.width, size.height))) {
-      return Nothing();
-    }
-    maskData->ClearImageKey();
-    maskData->mBlobKey = Some(key);
-    maskData->mFonts = fonts;
-    TakeExternalSurfaces(recorder, maskData->mExternalSurfaces,
-                         mManager->GetRenderRootStateManager(), aResources);
     if (maskIsComplete) {
       maskData->mItemRect = itemRect;
       maskData->mResidual = residual;
       maskData->mMaskOffset = maskOffset;
       maskData->mScale = scale;
-      maskData->mMaskStyle = aMaskItem->Frame()->StyleSVGReset()->mMask;
+      maskData->mMaskStyle = aSource.mFrame->StyleSVGReset()->mMask;
       maskData->mShouldHandleOpacity = shouldHandleOpacity;
     }
   }
@@ -2989,6 +3207,10 @@ bool WebRenderCommandBuilder::PushItemAsImage(
   auto rendering = wr::ToImageRendering(aItem->Frame()->UsedImageRendering());
   mHitTestInfoManager.ProcessItemAsImage(aItem, dest, aBuilder,
                                          aDisplayListBuilder);
+  mBlobStats.mFallbackBlobs++;
+  auto scale = aSc.GetInheritedScale();
+  mBlobStats.mBlobArea += uint64_t(std::max(
+      0.0f, imageRect.width * scale.xScale * imageRect.height * scale.yScale));
   aBuilder.PushImage(dest, dest, !aItem->BackfaceIsHidden(), false, rendering,
                      fallbackData->GetImageKey().value());
   return true;

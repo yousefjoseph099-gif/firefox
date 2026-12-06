@@ -22,10 +22,17 @@ add_setup(async function setup() {
   host = `https://alt1.example.com:${h3Port}/`;
 
   Services.prefs.setIntPref("network.trr.mode", Ci.nsIDNSService.MODE_TRRFIRST);
+  // Skipping validation relies on the transaction's conn info adopting the
+  // HTTPS RR route, which Happy Eyeballs doesn't do.
+  Services.prefs.setBoolPref("network.http.happy_eyeballs_enabled", false);
 });
 
 registerCleanupFunction(async () => {
   trr_clear_prefs();
+  Services.prefs.clearUserPref("network.http.happy_eyeballs_enabled");
+  Services.prefs.clearUserPref(
+    "network.http.skip_alt_svc_validation_on_https_rr"
+  );
   if (trrServer) {
     await trrServer.stop();
   }
@@ -206,7 +213,7 @@ add_task(async function testAltSVCWithHTTPSRR() {
   await doTestAltSVCWithHTTPSRR(true);
 
   // Clear the alt-svc mapping.
-  Services.obs.notifyObservers(null, "last-pb-context-exited");
+  Services.obs.notifyObservers(null, "browser:purge-session-history");
   Services.obs.notifyObservers(null, "net:cancel-all-connections");
   // eslint-disable-next-line mozilla/no-arbitrary-setTimeout
   await new Promise(resolve => setTimeout(resolve, 3000));

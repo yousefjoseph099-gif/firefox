@@ -542,6 +542,9 @@ class NetworkModule extends RootBiDiModule {
    *
    * @throws {InvalidArgumentError}
    *     Raised if an argument is of an invalid type or value.
+   * @throws {UnsupportedOperationError}
+   *     Raised if neither "contexts" nor "userContexts" are provided in a
+   *     session restricted to a single user context.
    */
   async addDataCollector(options = {}) {
     const {
@@ -592,6 +595,22 @@ class NetworkModule extends RootBiDiModule {
       );
     }
 
+    if (contextIds !== null && userContextIds !== null) {
+      throw new lazy.error.InvalidArgumentError(
+        `Providing both "contexts" and "userContexts" arguments is not supported`
+      );
+    }
+
+    if (
+      contextIds === null &&
+      userContextIds === null &&
+      this._isSessionRestricted
+    ) {
+      throw new lazy.error.UnsupportedOperationError(
+        `Adding a data collector without "contexts" or "userContexts" is not supported in a session restricted to a single user context`
+      );
+    }
+
     const navigables = new Set();
     const userContexts = new Set();
     if (contextIds !== null) {
@@ -628,23 +647,10 @@ class NetworkModule extends RootBiDiModule {
           lazy.pprint`Expected elements of "userContexts" to be a string, got ${userContextId}`
         );
 
-        const internalId =
-          lazy.UserContextManager.getInternalIdById(userContextId);
-
-        if (internalId === null) {
-          throw new lazy.error.NoSuchUserContextError(
-            `User context with id: ${userContextId} doesn't exist`
-          );
-        }
+        this._assertUserContextId(userContextId);
 
         userContexts.add(userContextId);
       }
-    }
-
-    if (contextIds !== null && userContextIds !== null) {
-      throw new lazy.error.InvalidArgumentError(
-        `Providing both "contexts" and "userContexts" arguments is not supported`
-      );
     }
 
     // Generate a unique collector ID
@@ -1738,14 +1744,7 @@ class NetworkModule extends RootBiDiModule {
           lazy.pprint`Expected elements of "userContexts" to be a string, got ${userContextId}`
         );
 
-        const internalId =
-          lazy.UserContextManager.getInternalIdById(userContextId);
-
-        if (internalId === null) {
-          throw new lazy.error.NoSuchUserContextError(
-            `User context with id: ${userContextId} doesn't exist`
-          );
-        }
+        this._assertUserContextId(userContextId);
 
         userContexts.add(userContextId);
       }
@@ -2704,6 +2703,7 @@ class NetworkModule extends RootBiDiModule {
     // Note: this is supposed to be triggered from fetch and doesn't depend on
     // whether network events are used or not.
     this.#cloneNetworkRequestBody(request);
+    this.#maybeCollectNetworkRequestBody(request);
 
     const relatedNavigables = [browsingContext];
     this.#updateRequestHeaders(request, relatedNavigables);
@@ -2715,8 +2715,6 @@ class NetworkModule extends RootBiDiModule {
     });
 
     if (isListening) {
-      this.#maybeCollectNetworkRequestBody(request);
-
       const baseParameters = this.#processNetworkEvent(
         protocolEventName,
         request
@@ -2776,6 +2774,8 @@ class NetworkModule extends RootBiDiModule {
       return;
     }
 
+    this.#maybeAbortNetworkResponseBodyCollection(request);
+
     const protocolEventName = "network.fetchError";
 
     const isListening = this._hasListener(protocolEventName, {
@@ -2786,8 +2786,6 @@ class NetworkModule extends RootBiDiModule {
       // bail out.
       return;
     }
-
-    this.#maybeAbortNetworkResponseBodyCollection(request);
 
     const baseParameters = this.#processNetworkEvent(
       protocolEventName,
@@ -2825,6 +2823,8 @@ class NetworkModule extends RootBiDiModule {
 
     if (protocolEventName === "network.responseStarted") {
       this.#cloneNetworkResponseBody(request);
+    } else {
+      this.#maybeCollectNetworkResponseBody(request, response);
     }
 
     const isListening = this._hasListener(protocolEventName, {
@@ -2834,10 +2834,6 @@ class NetworkModule extends RootBiDiModule {
       // If there are no listeners subscribed to this event and this context,
       // bail out.
       return;
-    }
-
-    if (protocolEventName === "network.responseCompleted") {
-      this.#maybeCollectNetworkResponseBody(request, response);
     }
 
     const baseParameters = this.#processNetworkEvent(
@@ -3187,6 +3183,10 @@ class NetworkModule extends RootBiDiModule {
       this.#hasNetworkConditionsOffline = true;
       this.#networkListener.startListening();
     }
+  }
+
+  static get supportedCommandsInRestrictedSession() {
+    return ["addDataCollector", "getData", "removeDataCollector"];
   }
 
   static get supportedEvents() {

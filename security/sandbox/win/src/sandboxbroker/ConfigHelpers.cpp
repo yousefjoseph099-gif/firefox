@@ -24,6 +24,19 @@ extern LazyLogModule sSandboxBrokerLog;
 
 namespace sandboxing {
 
+namespace {
+
+bool ContainsSandboxWildcard(const nsAString& aPath) {
+  // '?' is no longer a valid character wildcard, but if used with the old '/'
+  // escape character it can still cause a crash. We forbid '/' to prevent this
+  // because it is also not a valid path char and the NT prefix contains '?'s.
+  static constexpr std::u16string_view kForbidden = u"*/";
+
+  return aPath.FindCharInSet(kForbidden) != kNotFound;
+}
+
+}  // namespace
+
 SizeTrackingConfig::SizeTrackingConfig(sandbox::TargetConfig* aConfig,
                                        int32_t aStoragePages)
     : mConfig(aConfig) {
@@ -82,6 +95,22 @@ sandbox::ResultCode SizeTrackingConfig::AllowFileAccess(
 
   mRemainingSize -= requiredSize;
   return mConfig->AllowFileAccess(aSemantics, aPattern);
+}
+
+sandbox::ResultCode SizeTrackingConfig::AllowFontFileAccess() {
+  // The font file rules are the same as kAllowReadonly rules for a short
+  // pattern containing two wild-cards, which add 2 extra opcodes to each rule,
+  // plus a font file match opcode in each rule.
+  constexpr size_t kPatternRuleSize = sizeof(LR"(\??\*:\*)") - sizeof(wchar_t);
+  constexpr auto opcodeSize = sizeof(sandbox::PolicyOpcode);
+  constexpr int32_t kRequiredSize =
+      (kPatternRuleSize * 4) + (opcodeSize * (12 + 8 + 4));
+  if (kRequiredSize > mRemainingSize) {
+    return sandbox::SBOX_ERROR_NO_SPACE;
+  }
+
+  mRemainingSize -= kRequiredSize;
+  return mConfig->AllowFontFileAccess();
 }
 
 UserFontConfigHelper::UserFontConfigHelper(const wchar_t* aUserFontKeyPath,
@@ -154,6 +183,11 @@ static auto AddRulesForKey(HKEY aFontKey, const nsAString& aWindowsUserFontDir,
 
     // Should be path to font file so reject directories.
     if (data[dataSizeInWChars - 1] == L'\\') {
+      continue;
+    }
+
+    // Shouldn't contain any wildcard chars.
+    if (ContainsSandboxWildcard(nsDependentSubstring(data, dataSizeInWChars))) {
       continue;
     }
 

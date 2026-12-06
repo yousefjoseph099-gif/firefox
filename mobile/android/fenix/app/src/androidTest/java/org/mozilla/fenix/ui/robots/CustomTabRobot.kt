@@ -5,33 +5,34 @@ package org.mozilla.fenix.ui.robots
 
 import android.net.Uri
 import android.util.Log
-import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
-import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
-import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiSelector
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.ADDRESSBAR_URL_BOX
 import mozilla.components.feature.customtabs.R as customtabsR
+import org.mozilla.fenix.Config
 import org.mozilla.fenix.R
-import org.mozilla.fenix.components.menu.MenuDialogTestTag.DESKTOP_SITE_OFF
-import org.mozilla.fenix.components.menu.MenuDialogTestTag.DESKTOP_SITE_ON
-import org.mozilla.fenix.components.menu.compose.CustomTabMenuTestTags
+import org.mozilla.fenix.components.menu.MenuTestTag
 import org.mozilla.fenix.helpers.Constants.LONG_CLICK_DURATION
 import org.mozilla.fenix.helpers.Constants.TAG
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
@@ -39,7 +40,8 @@ import org.mozilla.fenix.helpers.MatcherHelper.assertUIObjectExists
 import org.mozilla.fenix.helpers.MatcherHelper.itemContainingText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithDescription
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResId
-import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdAndText
+import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdContainingText
+import org.mozilla.fenix.helpers.MatcherHelper.itemWithText
 import org.mozilla.fenix.helpers.TestAssetHelper
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
 import org.mozilla.fenix.helpers.TestHelper.appName
@@ -47,6 +49,7 @@ import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.packageName
 import org.mozilla.fenix.helpers.TestHelper.waitForAppWindowToBeUpdated
 import org.mozilla.fenix.helpers.TestHelper.waitForObjects
+import org.mozilla.fenix.pdf.PdfToolsTestTag
 
 /** Implementation of the robot pattern for Custom tabs */
 class CustomTabRobot(private val composeTestRule: ComposeTestRule) {
@@ -108,7 +111,6 @@ class CustomTabRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "verifyCustomTabCloseButton: Verified that the close custom tab button is displayed")
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyCustomTabToolbarTitle(title: String) {
         Log.i(TAG, "verifyCustomTabToolbarTitle: Trying to verify that the custom tab title: $title is displayed")
         composeTestRule.waitUntil(waitingTime) {
@@ -180,35 +182,70 @@ class CustomTabRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "verifyCustomTabActionButton: Verified that the custom tab action button is displayed")
     }
 
-    fun verifyPDFReaderToolbarItems() = assertUIObjectExists(itemWithResIdAndText("download", "Download"))
+    fun verifyPDFReaderToolbarItems() {
+        // Bug 2081247 to switch to new toolbar for testing
+        if (!Config.channel.isNightlyOrDebug) {
+            assertUIObjectExists(itemWithResIdContainingText("download", "Download"))
+            return
+        }
+
+        Log.i(TAG, "verifyPDFReaderToolbarItems: Waiting for $waitingTime until the PDF tools bar exists")
+        composeTestRule.waitUntilAtLeastOneExists(hasTestTag(PdfToolsTestTag.BAR), waitingTime)
+        Log.i(TAG, "verifyPDFReaderToolbarItems: Waited for $waitingTime until the PDF tools bar exists")
+        listOf(
+                R.string.pdf_tools_sign_content_description_2,
+                R.string.pdf_tools_download_content_description,
+                R.string.pdf_tools_print_content_description,
+                R.string.pdf_tools_share_content_description,
+            )
+            .forEach { resId ->
+                val description = getStringResource(resId)
+                Log.i(TAG, "verifyPDFReaderToolbarItems: Trying to verify that $description is displayed")
+                composeTestRule.onNodeWithContentDescription(description).assertIsDisplayed()
+                Log.i(TAG, "verifyPDFReaderToolbarItems: Verified that $description is displayed")
+            }
+    }
 
     fun verifyCustomTabsMainMenuItems(
         customMenuItem: String,
         exist: Boolean,
         waitingTime: Long = TestAssetHelper.waitingTime,
-    ) =
+    ) {
+        listOf(
+                R.string.browser_menu_back,
+                R.string.browser_menu_forward,
+                R.string.browser_menu_refresh,
+                R.string.browser_menu_share,
+            )
+            .forEach { resId ->
+                val pageControl = mainMenuItem(getStringResource(resId))
+                if (exist) {
+                    composeTestRule.waitUntilAtLeastOneExists(pageControl, waitingTime)
+                } else {
+                    composeTestRule.waitUntilDoesNotExist(pageControl, waitingTime)
+                }
+            }
         assertUIObjectExists(
-            itemContainingText(getStringResource(R.string.browser_menu_back)),
-            itemContainingText(getStringResource(R.string.browser_menu_forward)),
-            itemContainingText(getStringResource(R.string.browser_menu_refresh)),
-            itemContainingText(getStringResource(R.string.browser_menu_share)),
-            itemWithDescription("Open in $appName"),
-            itemWithDescription(getStringResource(R.string.browser_menu_find_in_page)),
-            itemWithDescription(getStringResource(R.string.browser_menu_desktop_site)),
+            itemWithText(getStringResource(R.string.browser_menu_open_in_fenix, appName)),
+            itemWithText(getStringResource(R.string.browser_menu_find_in_page)),
+            itemWithText(getStringResource(R.string.browser_menu_desktop_site)),
             itemContainingText(customMenuItem),
             itemContainingText("Powered by $appName"),
             exists = exist,
             waitingTime = waitingTime,
         )
+    }
 
     fun verifyBookmarkThisPageButton() {
         Log.i(TAG, "verifyBookmarkThisPageButton: Trying to verify that the \"Bookmark this page\" button is displayed")
+        composeTestRule.scrollMainMenuTo(getStringResource(R.string.browser_menu_bookmark_this_page_2))
         composeTestRule.bookmarkPageButton().assertIsDisplayed()
         Log.i(TAG, "verifyBookmarkThisPageButton: Verified that the \"Bookmark this page\" button is displayed")
     }
 
     fun verifyEditBookmarkButton() {
         Log.i(TAG, "verifyEditBookmarkButton: Trying to verify that the \"Edit bookmark\" button is displayed")
+        composeTestRule.scrollMainMenuTo(getStringResource(R.string.browser_menu_edit_bookmark))
         composeTestRule.editBookmarkButton().assertIsDisplayed()
         Log.i(TAG, "verifyEditBookmarkButton: Verified that the \"Edit bookmark\" button is displayed")
     }
@@ -237,6 +274,12 @@ class CustomTabRobot(private val composeTestRule: ComposeTestRule) {
         }
     }
 
+    fun verifyDesktopSiteButtonIsDisabled() {
+        Log.i(TAG, "verifyDesktopSiteButtonIsDisabled: Trying to verify that the \"Desktop site\" button is disabled.")
+        composeTestRule.desktopSiteButton().assertIsNotEnabled()
+        Log.i(TAG, "verifyDesktopSiteButtonIsDisabled: Verified that the \"Desktop site\" button is disabled.")
+    }
+
     fun clickSwitchToDesktopSiteButton() {
         Log.i(TAG, "clickSwitchToDesktopSiteButton: Trying to click the \"Desktop site\" button.")
         composeTestRule.desktopSiteButton().performClick()
@@ -248,6 +291,7 @@ class CustomTabRobot(private val composeTestRule: ComposeTestRule) {
             TAG,
             "clickBookmarkThisPageButton: Trying to click the \"Bookmark this page\" button from the custom tab main menu.",
         )
+        composeTestRule.scrollMainMenuTo(getStringResource(R.string.browser_menu_bookmark_this_page_2))
         composeTestRule.bookmarkPageButton().performClick()
         Log.i(
             TAG,
@@ -319,6 +363,7 @@ class CustomTabRobot(private val composeTestRule: ComposeTestRule) {
                 TAG,
                 "clickEditBookmarkButton: Trying to click the \"Edit bookmark\" button from the custom tab main menu.",
             )
+            composeTestRule.scrollMainMenuTo(getStringResource(R.string.browser_menu_edit_bookmark))
             composeTestRule.editBookmarkButton().performClick()
             Log.i(TAG, "clickEditBookmarkButton: Clicked the \"Edit bookmark\" button from the custom tab main menu.")
 
@@ -408,11 +453,6 @@ fun customTabScreen(composeTestRule: ComposeTestRule, interact: CustomTabRobot.(
     return CustomTabRobot.Transition(composeTestRule)
 }
 
-private fun mainMenuButton() = itemWithResId("$packageName:id/mozac_browser_toolbar_menu")
-
-private fun mainMenuButtonFromRedesignedToolbar() =
-    itemWithDescription(getStringResource(R.string.content_description_menu))
-
 private fun desktopSiteButton() = onView(withId(R.id.switchWidget))
 
 private fun findInPageButton() = onView(withText("Find in page"))
@@ -420,33 +460,57 @@ private fun findInPageButton() = onView(withText("Find in page"))
 private fun openInBrowserButton() = onView(withText("Open in $appName"))
 
 private fun ComposeTestRule.openInBrowserButtonFromRedesignedToolbar() =
-    onNodeWithContentDescription("Open in $appName")
-
-private fun closeButton() = onView(withContentDescription("Return to previous app"))
-
-private fun customTabToolbar() = mDevice.findObject(By.res("$packageName:id/toolbar"))
+    onNodeWithText(getStringResource(R.string.browser_menu_open_in_fenix, appName))
 
 private fun progressBar() =
     mDevice.findObject(UiSelector().resourceId("$packageName:id/mozac_browser_toolbar_progress"))
 
-private fun ComposeTestRule.desktopSiteButton() =
-    onNodeWithContentDescription(getStringResource(R.string.browser_menu_desktop_site), substring = true)
+private fun ComposeTestRule.desktopSiteButton() = onNodeWithText(getStringResource(R.string.browser_menu_desktop_site))
 
-private fun ComposeTestRule.enabledDesktopSiteButton() = onNodeWithTag(DESKTOP_SITE_ON)
+private fun ComposeTestRule.enabledDesktopSiteButton() =
+    onNode(
+        hasText(getStringResource(R.string.browser_menu_desktop_site))
+            .and(
+                SemanticsMatcher.expectValue(
+                    SemanticsProperties.StateDescription,
+                    getStringResource(R.string.browser_feature_desktop_site_on),
+                )
+            )
+    )
 
-private fun ComposeTestRule.disabledDesktopSiteButton() = onNodeWithTag(DESKTOP_SITE_OFF)
+private fun ComposeTestRule.disabledDesktopSiteButton() =
+    onNode(
+        hasText(getStringResource(R.string.browser_menu_desktop_site))
+            .and(
+                SemanticsMatcher.expectValue(
+                    SemanticsProperties.StateDescription,
+                    getStringResource(R.string.browser_feature_desktop_site_off),
+                )
+            )
+    )
 
-private fun ComposeTestRule.findInPageButton() =
-    onNodeWithContentDescription(getStringResource(R.string.browser_menu_find_in_page))
+private fun ComposeTestRule.findInPageButton() = onNodeWithText(getStringResource(R.string.browser_menu_find_in_page))
 
-private fun ComposeTestRule.bookmarkPageButton() = onNodeWithTag(CustomTabMenuTestTags.BOOKMARK_PAGE_ITEM)
+/** An item of the main menu with this text. */
+private fun mainMenuItem(text: String) = hasText(text).and(hasAnyAncestor(hasTestTag(MenuTestTag.MAIN_MENU)))
 
-private fun ComposeTestRule.editBookmarkButton() = onNodeWithTag(CustomTabMenuTestTags.EDIT_BOOKMARK_PAGE_ITEM)
+private fun ComposeTestRule.mainMenuItemButton(text: String) = onNode(mainMenuItem(text))
 
-private fun ComposeTestRule.backButton() = onNodeWithText("Back")
+/** The menu items are in a lazy list, which only has nodes for the items scrolled into view. */
+private fun ComposeTestRule.scrollMainMenuTo(text: String) =
+    onNode(hasScrollToNodeAction().and(hasAnyAncestor(hasTestTag(MenuTestTag.MAIN_MENU))))
+        .performScrollToNode(hasText(text))
 
-private fun ComposeTestRule.forwardButton() = onNodeWithText("Forward")
+private fun ComposeTestRule.bookmarkPageButton() =
+    mainMenuItemButton(getStringResource(R.string.browser_menu_bookmark_this_page_2))
 
-private fun ComposeTestRule.refreshButton() = onNodeWithText("Refresh")
+private fun ComposeTestRule.editBookmarkButton() =
+    mainMenuItemButton(getStringResource(R.string.browser_menu_edit_bookmark))
 
-private fun ComposeTestRule.shareButton() = onNodeWithText("Share")
+private fun ComposeTestRule.backButton() = mainMenuItemButton(getStringResource(R.string.browser_menu_back))
+
+private fun ComposeTestRule.forwardButton() = mainMenuItemButton(getStringResource(R.string.browser_menu_forward))
+
+private fun ComposeTestRule.refreshButton() = mainMenuItemButton(getStringResource(R.string.browser_menu_refresh))
+
+private fun ComposeTestRule.shareButton() = mainMenuItemButton(getStringResource(R.string.browser_menu_share))

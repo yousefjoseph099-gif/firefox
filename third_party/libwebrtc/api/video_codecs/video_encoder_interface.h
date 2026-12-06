@@ -19,6 +19,7 @@
 #include <variant>
 #include <vector>
 
+#include "api/media_stream_interface.h"
 #include "api/scoped_refptr.h"
 #include "api/units/data_rate.h"
 #include "api/units/data_size.h"
@@ -26,19 +27,25 @@
 #include "api/units/timestamp.h"
 #include "api/video/resolution.h"
 #include "api/video/video_frame_buffer.h"
-#include "api/video_codecs/video_codec.h"
 
 namespace webrtc {
 // NOTE: This class is still under development and may change without notice.
 class VideoEncoderInterface {
  public:
   virtual ~VideoEncoderInterface() = default;
+  using ContentHint = VideoTrackInterface::ContentHint;
   enum class FrameType { kKeyframe, kStartFrame, kDeltaFrame };
 
   struct EncodingError {};
   struct EncodedData {
     FrameType frame_type;
     int encoded_qp;
+    struct YuvPsnr {
+      double y;
+      double u;
+      double v;
+    };
+    std::variant<std::monostate, YuvPsnr> psnr;
   };
   using EncodeResult = std::variant<EncodingError, EncodedData>;
 
@@ -50,16 +57,18 @@ class VideoEncoderInterface {
 
   class TemporalUnitSettings {
    public:
+    using ContentHint = VideoTrackInterface::ContentHint;
+
     constexpr TemporalUnitSettings()
         : presentation_timestamp_(Timestamp::Zero()) {}
     constexpr explicit TemporalUnitSettings(Timestamp timestamp)
         : presentation_timestamp_(timestamp) {}
-    constexpr TemporalUnitSettings(VideoCodecMode content_hint,
+    constexpr TemporalUnitSettings(ContentHint content_hint,
                                    Timestamp timestamp)
         : content_hint_(content_hint), presentation_timestamp_(timestamp) {}
 
-    VideoCodecMode content_hint() const { return content_hint_; }
-    void set_content_hint(VideoCodecMode content_hint) {
+    ContentHint content_hint() const { return content_hint_; }
+    void set_content_hint(ContentHint content_hint) {
       content_hint_ = content_hint;
     }
 
@@ -69,14 +78,18 @@ class VideoEncoderInterface {
     }
 
    private:
-    VideoCodecMode content_hint_ = VideoCodecMode::kRealtimeVideo;
+    ContentHint content_hint_ = ContentHint::kNone;
     Timestamp presentation_timestamp_;
   };
 
   class FrameEncodeSettings {
    public:
     struct Cbr {
+      // The interval to the next frame of the stream, i.e. the inverse of the
+      // frame rate.
       TimeDelta duration;
+      // The bitrate of the temporal layer this frame belongs to, not counting
+      // the layers below it.
       DataRate target_bitrate;
     };
 
@@ -124,6 +137,11 @@ class VideoEncoderInterface {
     int effort_level() const { return effort_level_; }
     void set_effort_level(int level) { effort_level_ = level; }
 
+    bool generate_psnr() const { return generate_psnr_; }
+    void set_generate_psnr(bool generate_psnr) {
+      generate_psnr_ = generate_psnr;
+    }
+
     FrameOutput* frame_output() const { return frame_output_.get(); }
     std::unique_ptr<FrameOutput> release_frame_output() {
       return std::move(frame_output_);
@@ -141,6 +159,7 @@ class VideoEncoderInterface {
     std::vector<int> reference_buffers_;
     std::optional<int> update_buffer_;
     int effort_level_ = 0;
+    bool generate_psnr_ = false;
     std::unique_ptr<FrameOutput> frame_output_;
   };
 

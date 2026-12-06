@@ -111,6 +111,17 @@ function getChannelCauseType(channel) {
     prefix = "lazy-";
   }
 
+  if (externalContentPolicyType == Ci.nsIContentPolicy.TYPE_OTHER) {
+    // For prefetch requests we want to leverage the "Sec-Purpose" header
+    // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Purpose
+    try {
+      const value = channel.getRequestHeader("Sec-Purpose");
+      if (value === "prefetch") {
+        return value;
+      }
+    } catch (e) {}
+  }
+
   return prefix + LOAD_CAUSE_STRINGS[externalContentPolicyType] || "unknown";
 }
 
@@ -232,15 +243,19 @@ function isPreloadRequest(channel) {
  *
  * @param {nsIChannel} channel
  * @returns {object}
- *          - loadingDocumentUri {string} uri of the document which created the
- *            channel
+ *          - loadingDocumentUri {string|null} uri of the document which
+ *            created the channel
  *          - type {string} cause type as string
  */
 function getCauseDetails(channel) {
+  const { loadingPrincipal } = channel.loadInfo;
+  const principalURI = loadingPrincipal?.URI;
+  // Resolves null principals (e.g. sandboxed documents) to their precursor.
+  const loadingDocumentUri =
+    principalURI &&
+    WebExtensionPolicy.getURLForMatching(loadingPrincipal, principalURI);
   return {
-    loadingDocumentUri: channel.loadInfo.loadingPrincipal
-      ? channel.loadInfo.loadingPrincipal.spec
-      : null,
+    loadingDocumentUri: loadingDocumentUri?.spec ?? null,
     type: getChannelCauseType(channel),
   };
 }

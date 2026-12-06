@@ -217,6 +217,14 @@ Maybe<InlinableOpData> FindInlinableOpData(ICCacheIRStub* stub,
   return mozilla::Nothing();
 }
 
+// We currently only inline bound functions with no bound arguments or
+// new.target.
+// TODO (bug 2066335): Support bound functions with up to MaxInlineBoundArgs
+// arguments.
+static bool CanInlineBoundCall(uint32_t numBoundArgs, CallFlags flags) {
+  return numBoundArgs == 0 && !flags.isConstructing();
+}
+
 Maybe<InlinableCallData> FindInlinableCallData(ICCacheIRStub* stub) {
   Maybe<InlinableCallData> data;
 
@@ -226,6 +234,7 @@ Maybe<InlinableCallData> FindInlinableCallData(ICCacheIRStub* stub) {
   ObjOperandId calleeGuardOperand;
   CallFlags flags;
   JSScript* targetScript = nullptr;
+  JSFunction* targetFunction = nullptr;
 
   CacheIRReader reader(stubInfo);
   while (reader.more()) {
@@ -249,6 +258,7 @@ Maybe<InlinableCallData> FindInlinableCallData(ICCacheIRStub* stub) {
         if (function->hasBytecode()) {
           calleeGuardOperand = args.funId;
           targetScript = function->nonLazyScript();
+          targetFunction = function;
         }
         break;
       }
@@ -259,6 +269,7 @@ Maybe<InlinableCallData> FindInlinableCallData(ICCacheIRStub* stub) {
         uint32_t targetOffset = args.expectedOffset;
         uintptr_t rawScript = stubInfo->getStubRawWord(stubData, targetOffset);
         targetScript = reinterpret_cast<JSScript*>(rawScript);
+        targetFunction = nullptr;
         break;
       }
       case CacheOp::CallScriptedFunction: {
@@ -273,6 +284,7 @@ Maybe<InlinableCallData> FindInlinableCallData(ICCacheIRStub* stub) {
           MOZ_ASSERT(data.isNothing());
           data.emplace();
           data->endOfSharedPrefix = opStart;
+          data->calleeOperand = args.calleeId;
         }
         break;
       }
@@ -286,6 +298,46 @@ Maybe<InlinableCallData> FindInlinableCallData(ICCacheIRStub* stub) {
           MOZ_ASSERT(data.isNothing());
           data.emplace();
           data->endOfSharedPrefix = opStart;
+          data->calleeOperand = args.calleeId;
+          uintptr_t rawICScript =
+              stubInfo->getStubRawWord(stubData, args.icScriptOffset);
+          data->icScript = reinterpret_cast<ICScript*>(rawICScript);
+        }
+        break;
+      }
+      case CacheOp::CallBoundScriptedFunction: {
+        auto args = reader.argsForCallBoundScriptedFunction();
+        flags = args.flags;
+
+        if (args.targetId == calleeGuardOperand) {
+          MOZ_ASSERT(args.argcId.id() == 0);
+          MOZ_ASSERT(data.isNothing());
+          if (!CanInlineBoundCall(args.numBoundArgs, args.flags)) {
+            return mozilla::Nothing();
+          }
+          data.emplace();
+          data->endOfSharedPrefix = opStart;
+          data->isBound = true;
+          data->calleeOperand = args.calleeId;
+          data->boundTargetOperand = args.targetId;
+          data->numBoundArgs = args.numBoundArgs;
+        }
+        break;
+      }
+      case CacheOp::CallInlinedBoundFunction: {
+        auto args = reader.argsForCallInlinedBoundFunction();
+        flags = args.flags;
+
+        if (args.targetId == calleeGuardOperand) {
+          MOZ_ASSERT(args.argcId.id() == 0);
+          MOZ_ASSERT(data.isNothing());
+          MOZ_ASSERT(CanInlineBoundCall(args.numBoundArgs, args.flags));
+          data.emplace();
+          data->endOfSharedPrefix = opStart;
+          data->isBound = true;
+          data->calleeOperand = args.calleeId;
+          data->boundTargetOperand = args.targetId;
+          data->numBoundArgs = args.numBoundArgs;
           uintptr_t rawICScript =
               stubInfo->getStubRawWord(stubData, args.icScriptOffset);
           data->icScript = reinterpret_cast<ICScript*>(rawICScript);
@@ -309,9 +361,9 @@ Maybe<InlinableCallData> FindInlinableCallData(ICCacheIRStub* stub) {
         flags.getArgFormat() != CallFlags::FunCall) {
       return mozilla::Nothing();
     }
-    data->calleeOperand = calleeGuardOperand;
     data->callFlags = flags;
     data->target = targetScript;
+    data->targetFunction = targetFunction;
   }
   return data;
 }
@@ -324,6 +376,7 @@ Maybe<InlinableGetterData> FindInlinableGetterData(ICCacheIRStub* stub) {
 
   ObjOperandId maybeCalleeOperand;
   JSScript* targetScript = nullptr;
+  JSFunction* targetFunction = nullptr;
 
   CacheIRReader reader(stubInfo);
   while (reader.more()) {
@@ -343,7 +396,8 @@ Maybe<InlinableGetterData> FindInlinableGetterData(ICCacheIRStub* stub) {
         if (object->is<JSFunction>() &&
             object->as<JSFunction>().hasBytecode()) {
           maybeCalleeOperand = resultOperand;
-          targetScript = object->as<JSFunction>().nonLazyScript();
+          targetFunction = &object->as<JSFunction>();
+          targetScript = targetFunction->nonLazyScript();
         }
         break;
       }
@@ -354,6 +408,7 @@ Maybe<InlinableGetterData> FindInlinableGetterData(ICCacheIRStub* stub) {
         uint32_t targetOffset = args.expectedOffset;
         uintptr_t rawScript = stubInfo->getStubRawWord(stubData, targetOffset);
         targetScript = reinterpret_cast<JSScript*>(rawScript);
+        targetFunction = nullptr;
         break;
       }
       case CacheOp::CallScriptedGetterResult: {
@@ -363,6 +418,7 @@ Maybe<InlinableGetterData> FindInlinableGetterData(ICCacheIRStub* stub) {
         if (maybeCalleeOperand == calleeOperand) {
           data.emplace();
           data->target = targetScript;
+          data->targetFunction = targetFunction;
           data->receiverOperand = args.receiverId;
           data->calleeOperand = calleeOperand;
           data->sameRealm = args.sameRealm;
@@ -379,6 +435,7 @@ Maybe<InlinableGetterData> FindInlinableGetterData(ICCacheIRStub* stub) {
         if (maybeCalleeOperand == calleeOperand) {
           data.emplace();
           data->target = targetScript;
+          data->targetFunction = targetFunction;
           data->receiverOperand = args.receiverId;
           data->calleeOperand = calleeOperand;
           data->icScript = reinterpret_cast<ICScript*>(rawICScript);
@@ -409,6 +466,7 @@ Maybe<InlinableSetterData> FindInlinableSetterData(ICCacheIRStub* stub) {
 
   ObjOperandId maybeCalleeOperand;
   JSScript* targetScript = nullptr;
+  JSFunction* targetFunction = nullptr;
 
   CacheIRReader reader(stubInfo);
   while (reader.more()) {
@@ -428,7 +486,8 @@ Maybe<InlinableSetterData> FindInlinableSetterData(ICCacheIRStub* stub) {
         if (object->is<JSFunction>() &&
             object->as<JSFunction>().hasBytecode()) {
           maybeCalleeOperand = resultOperand;
-          targetScript = object->as<JSFunction>().nonLazyScript();
+          targetFunction = &object->as<JSFunction>();
+          targetScript = targetFunction->nonLazyScript();
         }
         break;
       }
@@ -439,6 +498,7 @@ Maybe<InlinableSetterData> FindInlinableSetterData(ICCacheIRStub* stub) {
         uint32_t targetOffset = args.expectedOffset;
         uintptr_t rawScript = stubInfo->getStubRawWord(stubData, targetOffset);
         targetScript = reinterpret_cast<JSScript*>(rawScript);
+        targetFunction = nullptr;
         break;
       }
       case CacheOp::CallScriptedSetter: {
@@ -448,6 +508,7 @@ Maybe<InlinableSetterData> FindInlinableSetterData(ICCacheIRStub* stub) {
         if (maybeCalleeOperand == calleeOperand) {
           data.emplace();
           data->target = targetScript;
+          data->targetFunction = targetFunction;
           data->receiverOperand = args.receiverId;
           data->calleeOperand = calleeOperand;
           data->rhsOperand = args.rhsId;
@@ -465,6 +526,7 @@ Maybe<InlinableSetterData> FindInlinableSetterData(ICCacheIRStub* stub) {
         if (maybeCalleeOperand == calleeOperand) {
           data.emplace();
           data->target = targetScript;
+          data->targetFunction = targetFunction;
           data->receiverOperand = args.receiverId;
           data->calleeOperand = calleeOperand;
           data->rhsOperand = args.rhsId;
@@ -563,7 +625,8 @@ bool TrialInliner::canInline(JSContext* cx, JSScript* script,
     JitSpew(JitSpew_WarpTrialInlining, "SKIP: is debuggee");
     return false;
   }
-  // Don't inline cross-realm calls.
+  // Don't inline cross-realm calls. We depend on this when discarding JIT code
+  // per realm.
   if (script->realm() != caller->realm()) {
     JitSpew(JitSpew_WarpTrialInlining, "SKIP: cross-realm call");
     return false;
@@ -858,9 +921,15 @@ bool TrialInliner::maybeInlineCall(ICEntry& entry, ICFallbackStub* fallback,
   Int32OperandId argcId(writer.setInputOperandId(0));
   cloneSharedPrefix(stub, data->endOfSharedPrefix, writer);
 
-  writer.callInlinedFunction(data->calleeOperand, argcId, newICScript,
-                             data->callFlags,
-                             ClampFixedArgc(loc.getCallArgc()));
+  if (data->isBound) {
+    writer.callInlinedBoundFunction(
+        data->calleeOperand, data->boundTargetOperand, argcId, data->callFlags,
+        newICScript, data->numBoundArgs);
+  } else {
+    writer.callInlinedFunction(data->calleeOperand, argcId, newICScript,
+                               data->callFlags,
+                               ClampFixedArgc(loc.getCallArgc()));
+  }
 
   return replaceICStub(entry, fallback, writer, CacheKind::Call);
 }

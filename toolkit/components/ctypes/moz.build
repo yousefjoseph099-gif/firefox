@@ -12,7 +12,7 @@ LOCAL_INCLUDES += [
     "/js/xpconnect/loader",
 ]
 
-EXTRA_JS_MODULES += [
+MOZ_SRC_FILES += [
     "ctypes.sys.mjs",
 ]
 
@@ -24,3 +24,7 @@ FINAL_LIBRARY = "xul"
 
 with Files("**"):
     BUG_COMPONENT = ("Core", "js-ctypes")
+
+SOURCE_HEADERS += [
+    "ctypes.h",
+]

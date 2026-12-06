@@ -10,7 +10,6 @@
 
 #include "pc/sdp_munging_detector.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -47,70 +46,51 @@ SdpMungingType DetermineTransportModification(
     return SdpMungingType::kNumberOfContents;
   }
   for (size_t i = 0; i < last_created_transport_infos.size(); i++) {
-    if (last_created_transport_infos[i].description.ice_ufrag !=
-        transport_infos_to_set[i].description.ice_ufrag) {
+    const TransportDescription& last_created =
+        last_created_transport_infos[i].description;
+    const TransportDescription& to_set = transport_infos_to_set[i].description;
+    if (last_created.ice_ufrag != to_set.ice_ufrag) {
       RTC_LOG(LS_WARNING)
           << "SDP munging: ice-ufrag does not match last created description.";
       return SdpMungingType::kIceUfrag;
     }
-    if (last_created_transport_infos[i].description.ice_pwd !=
-        transport_infos_to_set[i].description.ice_pwd) {
+    if (last_created.ice_pwd != to_set.ice_pwd) {
       RTC_LOG(LS_WARNING)
           << "SDP munging: ice-pwd does not match last created description.";
       return SdpMungingType::kIcePwd;
     }
-    if (last_created_transport_infos[i].description.ice_mode !=
-        transport_infos_to_set[i].description.ice_mode) {
+    if (last_created.ice_mode != to_set.ice_mode) {
       RTC_LOG(LS_WARNING)
           << "SDP munging: ice mode does not match last created description.";
       return SdpMungingType::kIceMode;
     }
-    if (last_created_transport_infos[i].description.connection_role !=
-        transport_infos_to_set[i].description.connection_role) {
+    if (last_created.connection_role != to_set.connection_role) {
       RTC_LOG(LS_WARNING)
           << "SDP munging: DTLS role does not match last created description.";
       return SdpMungingType::kDtlsSetup;
     }
-    if (last_created_transport_infos[i].description.transport_options !=
-        transport_infos_to_set[i].description.transport_options) {
+    if (last_created.transport_options != to_set.transport_options) {
       RTC_LOG(LS_WARNING) << "SDP munging: ice_options does not match last "
                              "created description.";
-      bool created_empty_options =
-          last_created_transport_infos[i].description.transport_options.empty();
-      bool set_empty_options =
-          transport_infos_to_set[i].description.transport_options.empty();
       // This handles the surprisingly common case where the default `trickle`
       // is removed together with the entire ice-options attribute.
-      if (!created_empty_options && set_empty_options) {
+      if (!last_created.transport_options.empty() &&
+          to_set.transport_options.empty()) {
         return SdpMungingType::kIceOptionsRemoved;
       }
-
-      bool created_renomination =
-          absl::c_find(
-              last_created_transport_infos[i].description.transport_options,
-              ICE_OPTION_RENOMINATION) !=
-          last_created_transport_infos[i].description.transport_options.end();
-      bool set_renomination =
-          absl::c_find(transport_infos_to_set[i].description.transport_options,
-                       ICE_OPTION_RENOMINATION) !=
-          transport_infos_to_set[i].description.transport_options.end();
-      if (!created_renomination && set_renomination) {
+      // Munging new features is not allowed.
+      if (last_created.HasOption(ICE_OPTION_SPED) !=
+          to_set.HasOption(ICE_OPTION_SPED)) {
+        return SdpMungingType::kIceOptionsSped;
+      }
+      if (!last_created.HasOption(ICE_OPTION_RENOMINATION) &&
+          to_set.HasOption(ICE_OPTION_RENOMINATION)) {
         return SdpMungingType::kIceOptionsRenomination;
       }
-
-      bool created_trickle =
-          absl::c_find(
-              last_created_transport_infos[i].description.transport_options,
-              ICE_OPTION_TRICKLE) !=
-          last_created_transport_infos[i].description.transport_options.end();
-      bool set_trickle =
-          absl::c_find(transport_infos_to_set[i].description.transport_options,
-                       ICE_OPTION_TRICKLE) !=
-          transport_infos_to_set[i].description.transport_options.end();
-      if (created_trickle && !set_trickle) {
+      if (last_created.HasOption(ICE_OPTION_TRICKLE) &&
+          !to_set.HasOption(ICE_OPTION_TRICKLE)) {
         return SdpMungingType::kIceOptionsTrickle;
       }
-
       return SdpMungingType::kIceOptions;
     }
   }
@@ -312,6 +292,14 @@ SdpMungingType DetermineRtcpModification(
                ? SdpMungingType::kAudioCodecsRtcpReducedSize
                : SdpMungingType::kVideoCodecsRtcpReducedSize;
   }
+
+  // rtcp-xr:rcvr-rtt. The legacy a=rtcp-fb:<pt> rrtr signals the same thing
+  // but is a codec feedback param and is measured as kAudioCodecsRtcpFbRrtr.
+  if (last_created_media_description->receive_non_sender_rtt() !=
+      media_description_to_set->receive_non_sender_rtt()) {
+    RTC_LOG(LS_ERROR) << "SDP munging: rtcp-xr rcvr-rtt modified.";
+    return SdpMungingType::kRtcpXrRcvrRtt;
+  }
   return SdpMungingType::kNoModification;
 }
 
@@ -321,8 +309,8 @@ SdpMungingType DetermineCodecModification(
   MediaType media_type = last_created_media_description->type();
   // Validate codecs. We should have bailed out earlier if codecs were added
   // or removed.
-  auto last_created_codecs = last_created_media_description->codecs();
-  auto codecs_to_set = media_description_to_set->codecs();
+  const auto& last_created_codecs = last_created_media_description->codecs();
+  const auto& codecs_to_set = media_description_to_set->codecs();
   if (last_created_codecs.size() == codecs_to_set.size()) {
     for (size_t i = 0; i < last_created_codecs.size(); i++) {
       if (last_created_codecs[i] == codecs_to_set[i]) {
@@ -749,31 +737,36 @@ SdpMungingType DetermineSdpMungingType(
 }
 
 // Similar to DetermineSdpMungingType, but only checks whether the ICE ufrag or
-// pwd of the SDP has been modified between createOffer and setLocalDescription.
+// pwd of `sdesc` has been modified relative to `reference_desc`. Fails safe by
+// returning true if `reference_desc` is missing or has a different number of
+// transport infos.
 bool HasUfragSdpMunging(const SessionDescriptionInterface* sdesc,
-                        const SessionDescriptionInterface* last_created_desc) {
+                        const SessionDescriptionInterface* reference_desc) {
   if (!sdesc || !sdesc->description()) {
     RTC_LOG(LS_WARNING) << "SDP munging: Failed to parse session description.";
     return false;
   }
 
-  if (!last_created_desc || !last_created_desc->description()) {
-    RTC_LOG(LS_WARNING) << "SDP munging: SetLocalDescription called without "
-                           "CreateOffer or CreateAnswer.";
-    return false;
+  if (!reference_desc || !reference_desc->description()) {
+    RTC_LOG(LS_WARNING)
+        << "SDP munging: SetLocalDescription called without a reference "
+           "description (no prior CreateOffer/CreateAnswer or local "
+           "description).";
+    return true;
   }
-  TransportInfos last_created_transport_infos =
-      last_created_desc->description()->transport_infos();
-  TransportInfos transport_infos_to_set =
+  const TransportInfos& reference_transport_infos =
+      reference_desc->description()->transport_infos();
+  const TransportInfos& transport_infos_to_set =
       sdesc->description()->transport_infos();
-  for (size_t i = 0; i < std::min(last_created_transport_infos.size(),
-                                  transport_infos_to_set.size());
-       i++) {
-    if (last_created_transport_infos[i].description.ice_ufrag !=
+  if (reference_transport_infos.size() != transport_infos_to_set.size()) {
+    return true;
+  }
+  for (size_t i = 0; i < reference_transport_infos.size(); i++) {
+    if (reference_transport_infos[i].description.ice_ufrag !=
         transport_infos_to_set[i].description.ice_ufrag) {
       return true;
     }
-    if (last_created_transport_infos[i].description.ice_pwd !=
+    if (reference_transport_infos[i].description.ice_pwd !=
         transport_infos_to_set[i].description.ice_pwd) {
       return true;
     }
@@ -791,8 +784,11 @@ bool IsSdpMungingAllowed(SdpMungingType sdp_munging_type,
     case SdpMungingType::kSframe:
       return false;
     case SdpMungingType::kDataChannelSctpInit:
+    case SdpMungingType::kIceOptionsSped:
       return false;
     case SdpMungingType::kCryptex:
+      return false;
+    case SdpMungingType::kRtcpXrRcvrRtt:
       return false;
     default:
       // Handled below.

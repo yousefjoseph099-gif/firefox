@@ -167,6 +167,7 @@ const MultiStageUtils = {
 "use strict";
 __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   CARD_STACK_TRANSITION_OUT_TIME: () => (/* binding */ CARD_STACK_TRANSITION_OUT_TIME),
 /* harmony export */   MultiStageAboutWelcome: () => (/* binding */ MultiStageAboutWelcome),
 /* harmony export */   ProgressBar: () => (/* binding */ ProgressBar),
 /* harmony export */   SecondaryCTA: () => (/* binding */ SecondaryCTA),
@@ -178,9 +179,10 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _MSLocalized__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(5);
 /* harmony import */ var _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(3);
 /* harmony import */ var _MultiStageProtonScreen__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(6);
-/* harmony import */ var _LanguageSwitcher__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(8);
-/* harmony import */ var _SubmenuButton__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(13);
-/* harmony import */ var _lib_addUtmParams_mjs__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(34);
+/* harmony import */ var _ContentTiles__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(15);
+/* harmony import */ var _LanguageSwitcher__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(8);
+/* harmony import */ var _SubmenuButton__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(13);
+/* harmony import */ var _lib_addUtmParams_mjs__WEBPACK_IMPORTED_MODULE_7__ = __webpack_require__(35);
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -193,8 +195,11 @@ __webpack_require__.r(__webpack_exports__);
 
 
 
+
 // Amount of milliseconds for all transitions to complete (including delays).
 const TRANSITION_OUT_TIME = 1000;
+// Keep in sync with --card-stack-duration in _multistage.scss.
+const CARD_STACK_TRANSITION_OUT_TIME = 400;
 const LANGUAGE_MISMATCH_SCREEN_ID = "AW_LANGUAGE_MISMATCH";
 const MultiStageAboutWelcome = props => {
   const gateInitialPaint = props.gateInitialPaint ?? false;
@@ -258,7 +263,8 @@ const MultiStageAboutWelcome = props => {
             screen_family: props.message_id,
             screen_index: order,
             screen_id: screen.id,
-            screen_initials: screenInitials
+            screen_initials: screenInitials,
+            ...(0,_ContentTiles__WEBPACK_IMPORTED_MODULE_4__.getTileImpressionContext)(screen.content?.tiles)
           });
 
           // Impression actions should be fired before recording the
@@ -298,14 +304,24 @@ const MultiStageAboutWelcome = props => {
   const [transition, setTransition] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(props.transitions ? "in" : "");
   (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
     if (transition === "in") {
-      requestAnimationFrame(() => requestAnimationFrame(() => setTransition("")));
+      // Don't clobber an "out" transition started in the meantime.
+      requestAnimationFrame(() => requestAnimationFrame(() => setTransition(prev => prev === "in" ? "" : prev)));
     }
   }, [transition]);
+  const isCardStack = defaultScreens?.[0]?.content?.position === "card-stack";
+  const transitionOutTime = isCardStack ? CARD_STACK_TRANSITION_OUT_TIME : TRANSITION_OUT_TIME;
 
   // Transition to next screen, opening about:home on last screen button CTA
   const handleTransition = goBack => {
     // Only handle transitioning out from a screen once.
     if (transition === "out") {
+      return;
+    }
+
+    // The card stack plays a single exit animation on teardown, so finishing
+    // from its last screen would otherwise wait for that twice.
+    if (isCardStack && !goBack && index >= screens.length - 1) {
+      window.AWFinish();
       return;
     }
 
@@ -323,7 +339,7 @@ const MultiStageAboutWelcome = props => {
       } else {
         window.AWFinish();
       }
-    }, props.transitions ? TRANSITION_OUT_TIME : 0);
+    }, props.transitions ? transitionOutTime : 0);
   };
   (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
     // When about:welcome loads (on refresh or pressing back button
@@ -344,7 +360,7 @@ const MultiStageAboutWelcome = props => {
         setTimeout(() => {
           setTransition(props.transitions ? "in" : "");
           setScreenIndex(Math.min(state, screens.length - 1));
-        }, props.transitions ? TRANSITION_OUT_TIME : 0);
+        }, props.transitions ? transitionOutTime : 0);
       };
 
       // Handle page load, e.g., going back to about:welcome from about:home
@@ -360,7 +376,9 @@ const MultiStageAboutWelcome = props => {
       window.addEventListener("popstate", handler);
       return () => window.removeEventListener("popstate", handler);
     }
-    return false;
+    // React calls a non-undefined return value on unmount, so `false` here
+    // throws when the message is torn down.
+    return undefined;
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [multiSelects, setMultiSelects] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)({});
@@ -406,11 +424,27 @@ const MultiStageAboutWelcome = props => {
       setActiveTheme(theme);
     })();
   }, []);
+  const [activeThemeId, setActiveThemeId] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(null);
+  (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
+    let mounted = true;
+    const refreshActiveThemeId = async () => {
+      let themeId = await window.AWGetActiveThemeId?.();
+      if (mounted) {
+        setActiveThemeId(themeId);
+      }
+    };
+    refreshActiveThemeId();
+    window.addEventListener("LightweightTheme:Set", refreshActiveThemeId);
+    return () => {
+      mounted = false;
+      window.removeEventListener("LightweightTheme:Set", refreshActiveThemeId);
+    };
+  }, []);
   const {
     negotiatedLanguage,
     langPackInstallPhase,
     languageFilteredScreens
-  } = (0,_LanguageSwitcher__WEBPACK_IMPORTED_MODULE_4__.useLanguageSwitcher)(props.appAndSystemLocaleInfo, screens, index, setScreenIndex);
+  } = (0,_LanguageSwitcher__WEBPACK_IMPORTED_MODULE_5__.useLanguageSwitcher)(props.appAndSystemLocaleInfo, screens, index, setScreenIndex);
   (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
     setScreens(languageFilteredScreens);
   }, [languageFilteredScreens]);
@@ -503,11 +537,13 @@ const MultiStageAboutWelcome = props => {
       content: currentScreen.content,
       navigate: handleTransition,
       autoAdvance: currentScreen.auto_advance,
+      autoDismiss: currentScreen.auto_dismiss,
       advanceOnExperimentLoad: currentScreen.advance_on_experiment_load,
       messageId: `${props.message_id}_${order}_${currentScreen.id}`,
       UTMTerm: props.utm_term,
       flowParams: flowParams,
       activeTheme: activeTheme,
+      activeThemeId: activeThemeId,
       initialTheme: initialTheme,
       setActiveTheme: setActiveTheme,
       setInitialTheme: setInitialTheme,
@@ -556,7 +592,7 @@ const renderSingleSecondaryCTAButton = ({
 }) => {
   let buttonStyling = button?.has_arrow_icon ? `secondary arrow-icon` : `secondary`;
   const isPrimary = button?.style === "primary";
-  const isTextLink = !["split", "callout", "center-large"].includes(content.position) && content.tiles?.type !== "addons-picker" && !isPrimary;
+  const isTextLink = !["split", "callout", "center-large", "card-stack"].includes(content.position) && content.tiles?.type !== "addons-picker" && !isPrimary;
   const isSplitButton = content.submenu_button?.attached_to === targetElement;
   let className = "secondary-cta";
   if (position) {
@@ -617,7 +653,7 @@ const renderSingleSecondaryCTAButton = ({
     value: targetElement,
     disabled: computeDisabled(button?.disabled),
     onClick: shimmedHandleAction
-  })), isSplitButton ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_SubmenuButton__WEBPACK_IMPORTED_MODULE_5__.SubmenuButton, {
+  })), isSplitButton ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_SubmenuButton__WEBPACK_IMPORTED_MODULE_6__.SubmenuButton, {
     content: content,
     handleAction: handleAction
   }) : null);
@@ -727,7 +763,7 @@ class WelcomeScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCo
     } = action;
     if (type === "SHOW_FIREFOX_ACCOUNTS") {
       let params = {
-        ..._lib_addUtmParams_mjs__WEBPACK_IMPORTED_MODULE_6__.BASE_PARAMS,
+        ..._lib_addUtmParams_mjs__WEBPACK_IMPORTED_MODULE_7__.BASE_PARAMS,
         utm_term: `${UTMTerm}-screen`
       };
       if (action.addFlowParams && flowParams) {
@@ -745,7 +781,7 @@ class WelcomeScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCo
       };
     } else if (type === "OPEN_URL") {
       let url = new URL(data.args);
-      (0,_lib_addUtmParams_mjs__WEBPACK_IMPORTED_MODULE_6__.addUtmParams)(url, `${UTMTerm}-screen`);
+      (0,_lib_addUtmParams_mjs__WEBPACK_IMPORTED_MODULE_7__.addUtmParams)(url, `${UTMTerm}-screen`);
       if (action.addFlowParams && flowParams) {
         url.searchParams.append("device_id", flowParams.deviceId);
         url.searchParams.append("flow_id", flowParams.flowId);
@@ -1031,6 +1067,7 @@ class WelcomeScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCo
       order: this.props.order,
       previousOrder: this.props.previousOrder,
       activeTheme: this.props.activeTheme,
+      activeThemeId: this.props.activeThemeId,
       installedAddons: this.props.installedAddons,
       screenMultiSelects: this.props.screenMultiSelects,
       setScreenMultiSelects: this.props.setScreenMultiSelects,
@@ -1055,6 +1092,7 @@ class WelcomeScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCo
       isSingleScreen: this.props.isSingleScreen,
       startsWithCorner: this.props.startsWithCorner,
       autoAdvance: this.props.autoAdvance,
+      autoDismiss: this.props.autoDismiss,
       advanceOnExperimentLoad: this.props.advanceOnExperimentLoad,
       navigate: this.props.navigate,
       forceHideStepsIndicator: this.props.forceHideStepsIndicator,
@@ -1093,7 +1131,7 @@ __webpack_require__.r(__webpack_exports__);
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 
-const CONFIGURABLE_STYLES = ["background", "color", "display", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "marginBlock", "marginBlockStart", "marginBlockEnd", "marginInline", "paddingBlock", "paddingBlockStart", "paddingBlockEnd", "paddingInline", "paddingInlineStart", "paddingInlineEnd", "textAlign", "whiteSpace", "width", "height", "border", "borderBlockStart", "borderBlockEnd", "top", "bottom", "left", "right", "inset", "insetBlock", "insetInline", "minHeight", "minWidth", "maxWidth"];
+const CONFIGURABLE_STYLES = ["background", "color", "display", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "marginBlock", "marginBlockStart", "marginBlockEnd", "marginInline", "paddingBlock", "paddingBlockStart", "paddingBlockEnd", "paddingInline", "paddingInlineStart", "paddingInlineEnd", "textAlign", "textWrap", "whiteSpace", "width", "height", "border", "borderBlockStart", "borderBlockEnd", "top", "bottom", "left", "right", "inset", "insetBlock", "insetInline", "minHeight", "minWidth", "maxWidth"];
 const ZAP_SIZE_THRESHOLD = 160;
 
 /**
@@ -1286,8 +1324,71 @@ __webpack_require__.r(__webpack_exports__);
 
 
 const DEFAULT_AUTO_ADVANCE_MS = 20000;
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const CORNER_IMAGE_POSITIONS = new Set(["bottom-left", "bottom-right", "top-left", "top-right"]);
 const DEFAULT_CORNER_IMAGE_POSITION = "bottom-right";
+const CORNER_IMAGE_ENTRANCE_ANIMATIONS = new Set(["none", "fade", "slide-block", "slide-inline", "slide-corner", "zoom"]);
+const DEFAULT_CORNER_IMAGE_ENTRANCE_ANIMATION = "none";
+// Direction-relative aliases for the positions above, mapped to [ltr, rtl] so
+// that `*-end` follows the reading direction the way inset-inline-end would.
+const CORNER_IMAGE_LOGICAL_POSITIONS = new Map([["bottom-start", ["bottom-left", "bottom-right"]], ["bottom-end", ["bottom-right", "bottom-left"]], ["top-start", ["top-left", "top-right"]], ["top-end", ["top-right", "top-left"]]]);
+
+/**
+ * Resolves a corner_image position to one of CORNER_IMAGE_POSITIONS, so the
+ * rendered class is always a physical corner. Unsupported values fall back
+ * to bottom-right.
+ */
+function resolveCornerImagePosition(position) {
+  const logical = CORNER_IMAGE_LOGICAL_POSITIONS.get(position);
+  if (logical) {
+    const isRTL = typeof document !== "undefined" && document.documentElement.matches(":dir(rtl)");
+    return logical[isRTL ? 1 : 0];
+  }
+  return CORNER_IMAGE_POSITIONS.has(position) ? position : DEFAULT_CORNER_IMAGE_POSITION;
+}
+
+/**
+ * Applies an image's `rtl` overrides when the document is right-to-left.
+ */
+function resolveDirectionalImage(image) {
+  const isRTL = typeof document !== "undefined" && document.documentElement.matches(":dir(rtl)");
+  return isRTL && image?.rtl ? {
+    ...image,
+    ...image.rtl
+  } : image;
+}
+
+/**
+ * Dismisses the message once the screen has been shown for `autoDismiss.after`
+ * milliseconds. The countdown only runs while the page is visible and restarts
+ * when it becomes visible again, so the screen can't time out while invisible
+ * in the background.
+ */
+function useAutoDismiss(autoDismiss, messageId) {
+  const after = autoDismiss?.after;
+  (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
+    if (!Number.isFinite(after) || after < 0 || after > MAX_TIMEOUT_MS) {
+      return undefined;
+    }
+    let timer = null;
+    let dismissed = false;
+    const dismiss = () => {
+      dismissed = true;
+      _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.sendActionTelemetry(messageId, "auto_dismiss", "AUTO_DISMISS");
+      window.AWFinish();
+    };
+    const restartCountdown = () => {
+      clearTimeout(timer);
+      timer = !dismissed && document.visibilityState === "visible" ? setTimeout(dismiss, after) : null;
+    };
+    restartCountdown();
+    document.addEventListener("visibilitychange", restartCountdown);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", restartCountdown);
+    };
+  }, [after, messageId]);
+}
 const MultiStageProtonScreen = props => {
   const {
     autoAdvance,
@@ -1297,6 +1398,7 @@ const MultiStageProtonScreen = props => {
     navigate,
     order
   } = props;
+  useAutoDismiss(props.autoDismiss, messageId);
   (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
     if (!autoAdvance && !advanceOnExperimentLoad) {
       return () => {};
@@ -1414,6 +1516,7 @@ const MultiStageProtonScreen = props => {
     id: props.id,
     order: props.order,
     activeTheme: props.activeTheme,
+    activeThemeId: props.activeThemeId,
     installedAddons: props.installedAddons,
     screenMultiSelects: props.screenMultiSelects,
     setScreenMultiSelects: props.setScreenMultiSelects,
@@ -1641,19 +1744,22 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
       ref: titleRef
     }));
   }
-  renderPicture({
-    imageURL = "chrome://branding/content/about-logo.svg",
-    darkModeImageURL,
-    reducedMotionImageURL,
-    darkModeReducedMotionImageURL,
-    alt = "",
-    width,
-    height,
-    marginBlock,
-    marginInline,
-    style,
-    className = "logo-container"
-  }) {
+  renderPicture(image) {
+    const {
+      imageURL = "chrome://branding/content/about-logo.svg",
+      darkModeImageURL,
+      reducedMotionImageURL,
+      darkModeReducedMotionImageURL,
+      videoURL,
+      alt = "",
+      width,
+      height,
+      marginBlock,
+      marginInline,
+      style,
+      imgStyle,
+      className = "logo-container"
+    } = resolveDirectionalImage(image);
     function getLoadingStrategy() {
       for (let url of [imageURL, darkModeImageURL, reducedMotionImageURL, darkModeReducedMotionImageURL]) {
         if (_lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getLoadingStrategyFor(url) === "lazy") {
@@ -1662,14 +1768,41 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
       }
       return "eager";
     }
-    const pictureStyle = {
+    const containerStyle = {
       marginInline,
       marginBlock,
       ...style
     };
+
+    // videoURL lets this render a one-shot animation instead of a static image.
+    // It plays once and holds its last frame. Users who prefer reduced motion
+    // fall through to the static <picture>/<img> below.
+    const prefersReducedMotion = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (videoURL && !prefersReducedMotion) {
+      return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+        className: className,
+        style: containerStyle
+      }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
+        text: alt
+      }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+        className: "sr-only logo-alt"
+      })), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("video", {
+        className: "brand-logo",
+        style: {
+          height,
+          width,
+          ...imgStyle
+        },
+        src: videoURL,
+        autoPlay: true,
+        muted: true,
+        playsInline: true,
+        role: alt ? null : "presentation"
+      }));
+    }
     return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("picture", {
       className: className,
-      style: pictureStyle
+      style: containerStyle
     }, darkModeReducedMotionImageURL ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("source", {
       srcset: darkModeReducedMotionImageURL,
       media: "(prefers-color-scheme: dark) and (prefers-reduced-motion: reduce)"
@@ -1687,7 +1820,8 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
       className: "brand-logo",
       style: {
         height,
-        width
+        width,
+        ...imgStyle
       },
       src: imageURL,
       alt: "",
@@ -1708,9 +1842,49 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
       className: "noodle yellow-circle"
     }));
   }
-  renderCornerImage() {
+  renderLastCardImage(content) {
+    const {
+      width,
+      height,
+      marginBlock,
+      marginInline,
+      ...image
+    } = content.center_image ?? {};
+    return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+      className: "last-card-image",
+      style: {
+        "--last-card-image-width": width,
+        "--last-card-image-height": height,
+        "--last-card-picture-margin-block": marginBlock,
+        "--last-card-picture-margin-inline": marginInline
+      }
+    }, content.center_image ? this.renderPicture({
+      ...image,
+      className: "center-image"
+    }) : null);
+  }
+
+  // Draws the front card plus one back card for each screen still to come, up
+  // to two.
+  renderCardStackLayers() {
+    const {
+      order = 0,
+      totalNumberOfScreens = 1
+    } = this.props;
+    const cardsBehind = totalNumberOfScreens - order - 1;
+    return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement((react__WEBPACK_IMPORTED_MODULE_0___default().Fragment), null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+      className: "card-stack-front"
+    }), cardsBehind >= 1 ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+      className: "card-stack-layer-1"
+    }) : null, cardsBehind >= 2 ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+      className: "card-stack-layer-2"
+    }) : null);
+  }
+  renderCornerImage(anchor) {
     const cornerImage = this.props.content.corner_image;
-    const position = CORNER_IMAGE_POSITIONS.has(cornerImage.position) ? cornerImage.position : DEFAULT_CORNER_IMAGE_POSITION;
+    const position = resolveCornerImagePosition(cornerImage.position);
+    const entranceAnimation = cornerImage.entrance_animation ?? {};
+    const entranceType = CORNER_IMAGE_ENTRANCE_ANIMATIONS.has(entranceAnimation.type) ? entranceAnimation.type : DEFAULT_CORNER_IMAGE_ENTRANCE_ANIMATION;
     return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
       className: "corner-image-container"
     }, this.renderPicture({
@@ -1718,12 +1892,20 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
       darkModeImageURL: cornerImage.darkModeImageURL,
       reducedMotionImageURL: cornerImage.reducedMotionImageURL,
       darkModeReducedMotionImageURL: cornerImage.darkModeReducedMotionImageURL,
+      rtl: cornerImage.rtl,
       height: cornerImage.height,
       width: cornerImage.width,
       marginBlock: cornerImage.marginBlock,
       marginInline: cornerImage.marginInline,
-      style: cornerImage.style,
-      className: `corner-image ${position}`
+      style: {
+        // Read indirectly by _multistage.scss, so reduced motion can
+        // override them. Undefined values fall through to its defaults.
+        "--corner-image-entrance-distance": entranceAnimation.distance,
+        "--corner-image-entrance-duration": entranceAnimation.duration,
+        "--corner-image-entrance-delay": entranceAnimation.delay,
+        ...cornerImage.style
+      },
+      className: `corner-image ${position}${anchor === "screen" ? ` entrance-${entranceType}` : ""}`
     }));
   }
   renderLanguageSwitcher() {
@@ -1805,9 +1987,10 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
     return !!(content.background && content.background_static || content.hero_image?.url && content.hero_image?.static_url);
   }
   getEffectiveBackground(content) {
-    if (content.position !== "split") {
-      const combinedBackground = content.background && content.zap_border ? `linear-gradient(96deg, #B89CFF 20.68%, #FF9565 79.34%) border-box border-area, image(${content.background}) padding-box` : content.background;
-      const combinedBackgroundStatic = content.background_static && content.zap_border ? `linear-gradient(96deg, #B89CFF 20.68%, #FF9565 79.34%) border-box border-area, image(${content.background_static}) padding-box` : content.background_static;
+    if (!["split", "card-stack"].includes(content.position)) {
+      const gradient = content.zap_border_gradient || "linear-gradient(96deg, #B89CFF 20.68%, #FF9565 79.34%)";
+      const combinedBackground = content.background && content.zap_border ? `${gradient} border-box border-area, image(${content.background}) padding-box` : content.background;
+      const combinedBackgroundStatic = content.background_static && content.zap_border ? `${gradient} border-box border-area, image(${content.background_static}) padding-box` : content.background_static;
       return this.props.animationsPaused && content.background_static ? combinedBackgroundStatic : combinedBackground;
     }
     return this.props.animationsPaused && content.background_static ? content.background_static : content.background;
@@ -1835,17 +2018,31 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
   renderSecondarySection(content) {
     const background = this.getEffectiveBackground(content);
     const heroImageUrl = this.getEffectiveHeroImageUrl(content);
-    // pinnable_sites exposes its background through a custom property so the
-    // stylesheet can swap the wide-layout image for a narrow gradient without
-    // overriding an inline `background` shorthand.
+    const cardStackImageClass = content.card_stack_image ? `card-stack-image-${content.card_stack_image.type ?? "float"}` : "";
     const tiles = Array.isArray(content.tiles) ? content.tiles : [content.tiles];
     const isPinnableSites = tiles.some(tile => tile?.type === "pinnable_sites");
-    return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
-      className: `section-secondary ${content.hide_secondary_section ? "with-secondary-section-hidden" : ""}`,
-      style: background ? {
+    let style = {};
+    // compute the style prop depending on the message type
+    if (content.position === "card-stack" && content.card_stack_image) {
+      // set variables to use in the CSS
+      style = {
+        "--card-stack-bkg": background,
+        "--card-stack-bkg-uncropped": content.card_stack_image.background_uncropped ?? background,
+        "--card-stack-bkg-medium": content.card_stack_image.background_medium ?? background,
+        "--card-stack-bkg-small": content.card_stack_image.background_small ?? background
+      };
+    } else {
+      // pinnable_sites exposes its background through a custom property so the
+      // stylesheet can swap the wide-layout image for a narrow gradient without
+      // overriding an inline `background` shorthand.
+      style = background ? {
         [isPinnableSites ? "--pinnable-sites-bkg" : "background"]: background,
         "--mr-secondary-background-position-y": content.split_narrow_bkg_position
-      } : {}
+      } : {};
+    }
+    return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+      className: `section-secondary ${content.hide_secondary_section ? "with-secondary-section-hidden" : ""} ${cardStackImageClass}`,
+      style: style
     }, content.dismiss_button && content.reverse_split ? this.renderDismissButton() : null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
       text: content.image_alt_text
     }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
@@ -1890,16 +2087,19 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
   }
   renderOrderedContent(content) {
     const elements = [];
-    for (const item of content) {
+    for (const [index, item] of content.entries()) {
       switch (item.type) {
         case "text":
           elements.push(/*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_LinkParagraph__WEBPACK_IMPORTED_MODULE_9__.LinkParagraph, {
+            key: index,
             text_content: item,
             handleAction: this.props.handleAction
           }));
           break;
         case "image":
-          elements.push(this.renderPicture({
+          elements.push(/*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement((react__WEBPACK_IMPORTED_MODULE_0___default().Fragment), {
+            key: index
+          }, this.renderPicture({
             imageURL: item.url,
             darkModeImageURL: item.darkModeImageURL,
             height: item.height,
@@ -1907,12 +2107,29 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
             alt: item.alt_text,
             marginInline: item.marginInline,
             className: "inline-image"
-          }));
+          })));
       }
     }
     return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement((react__WEBPACK_IMPORTED_MODULE_0___default().Fragment), null, elements);
   }
-  renderRTAMOIcon(addonType, themeScreenshots, addonIconURL) {
+  renderRTAMOIcon(position, addonType, themeScreenshots, addonIconURL) {
+    if (position === "center-large") {
+      return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+        className: "rtamo-icon-wrapper"
+      }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+        className: "rtamo-icon"
+      }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("img", {
+        className: `${addonType?.includes("theme") ? "rtamo-theme-icon" : "brand-logo"}`,
+        src: addonType?.includes("theme") ? themeScreenshots[0].url : addonIconURL,
+        loading: _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getLoadingStrategyFor(addonIconURL),
+        alt: "",
+        role: "presentation"
+      })), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+        className: "logo-separator"
+      }), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+        className: "rtamo-logo"
+      }, this.renderPicture({})));
+    }
     return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
       className: "rtamo-icon"
     }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("img", {
@@ -1924,7 +2141,7 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
     }));
   }
   getCombinedInnerStyles(content, isWideScreen) {
-    const INNER_CONTENT_CONFIGURABLE_STYLES = ["overflow", "display", "paddingInline", "paddingInlineStart", "paddingInlineEnd", "paddingBlock", "paddingBlockStart", "paddingBlockEnd", "width"];
+    const INNER_CONTENT_CONFIGURABLE_STYLES = ["overflow", "display", "paddingInline", "paddingInlineStart", "paddingInlineEnd", "paddingBlock", "paddingBlockStart", "paddingBlockEnd", "width", "minHeight", "flexGrow"];
     const innerContentStyles = isWideScreen ? content.main_content_style || {} : content.main_content_style_narrow || {};
     const validInnerStyles = _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getValidStyle(innerContentStyles, INNER_CONTENT_CONFIGURABLE_STYLES) || {};
     return {
@@ -1975,7 +2192,14 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
     } = this.props;
     const includeNoodles = content.has_noodles;
     const isCenterLargeFullscreen = content.position === "center-large" && !!content.fullscreen;
-    const includeCornerImage = !!content.corner_image && isCenterLargeFullscreen;
+    // Where the corner image is anchored, which decides where it gets rendered.
+    // The fullscreen FRO layout anchors to the window, so its container stays a
+    // child of .screen. Every other layout anchors to the card instead, which
+    // means rendering inside .section-main (the positioned card wrapper).
+    let cornerImageAnchor = null;
+    if (content.corner_image) {
+      cornerImageAnchor = isCenterLargeFullscreen ? "screen" : "card";
+    }
     const secondaryCTATop = content.secondary_button_top ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MultiStageAboutWelcome__WEBPACK_IMPORTED_MODULE_3__.SecondaryCTA, {
       content: content,
       handleAction: this.props.handleAction,
@@ -1993,15 +2217,27 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
     const isEmbeddedMigration = content.tiles?.type === "migration-wizard";
     const isSystemPromptStyleSpotlight = content.isSystemPromptStyleSpotlight === true;
     const combinedStyles = this.getCombinedInnerStyles(content, isWideScreen);
+    // content.screen_style is a shared mix of screen-level layout tweaks
+    // consumed by three different elements below (.screen, .section-main,
+    // .main-content), each pulling its own allowlisted subset of it.
+    const screenStyleJustifyContent = content.screen_style && _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getValidStyle(content.screen_style, ["justifyContent"]).justifyContent;
     return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("main", {
       className: `screen ${this.props.id || ""}
           ${screenClassName} ${textColorClass}`,
       "reverse-split": content.reverse_split ? "" : null,
       fullscreen: content.fullscreen ? "" : null,
-      style: content.screen_style && _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getValidStyle(content.screen_style, ["overflow", "display"]),
+      style: {
+        ...(content.screen_style && _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getValidStyle(content.screen_style, ["overflow", "display"])),
+        // center-large-fullscreen renders its background here, at the
+        // full-viewport screen level, rather than on .main-content, so it
+        // isn't confined to that inset card and can show behind the
+        // blurred glow (see .main-content below).
+        background: isCenterLargeFullscreen ? this.getEffectiveBackground(content) : null
+      },
       role: ariaRole ?? "alertdialog",
       layout: content.layout,
       pos: content.position || "center",
+      "data-theme": content.position === "card-stack" && this.props.activeThemeId ? this.props.activeThemeId : null,
       tabIndex: "-1",
       "aria-labelledby": `mainContentHeader${content.subtitle ? " mainContentSubheader" : ""}`,
       "aria-describedby": "mainContentInner",
@@ -2009,27 +2245,31 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
         this.mainContentHeader = input;
       },
       "no-rdm": content.no_rdm ? "" : null
-    }, includeCornerImage ? this.renderCornerImage() : null, isCenterPosition ? null : this.renderSecondarySection(content), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+      // eslint-disable-next-line react/no-unknown-property
+      ,
+      "initial-card": content.position === "card-stack" && this.props.isFirstScreen && this.props.previousOrder < 0 ? "" : null
+    }, content.position === "card-stack" ? this.renderCardStackLayers() : null, cornerImageAnchor === "screen" ? this.renderCornerImage("screen") : null, isCenterPosition ? null : this.renderSecondarySection(content), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
       className: `section-main ${isEmbeddedMigration ? "embedded-migration" : ""}${isSystemPromptStyleSpotlight ? "system-prompt-spotlight" : ""}`,
       "hide-secondary-section": content.hide_secondary_section ? String(content.hide_secondary_section) : null,
       role: "document",
       style: content.screen_style && _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getValidStyle(content.screen_style, ["width", "padding", "height"])
-    }, isCenterLargeFullscreen ? null : secondaryCTATop, includeNoodles ? this.renderNoodles() : null, content.more_button ? this.renderMoreButton() : null, content.dismiss_button && !content.reverse_split ? this.renderDismissButton() : null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+    }, cornerImageAnchor === "card" ? this.renderCornerImage("card") : null, isCenterLargeFullscreen ? null : secondaryCTATop, includeNoodles ? this.renderNoodles() : null, content.more_button ? this.renderMoreButton() : null, content.dismiss_button && !content.reverse_split ? this.renderDismissButton() : null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
       className: `main-content ${hideStepsIndicator ? "no-steps" : ""}`,
       style: {
-        background: isCenterPosition && this.getEffectiveBackground(content) ? this.getEffectiveBackground(content) : null,
-        width: content.width && content.position !== "split" ? content.width : null,
+        background: isCenterPosition && !isCenterLargeFullscreen && this.getEffectiveBackground(content) ? this.getEffectiveBackground(content) : null,
+        width: content.width && !["split", "card-stack"].includes(content.position) ? content.width : null,
         paddingBlock: content.split_content_padding_block ? content.split_content_padding_block : null,
-        paddingInline: content.split_content_padding_inline ? content.split_content_padding_inline : null
+        paddingInline: content.split_content_padding_inline ? content.split_content_padding_inline : null,
+        justifyContent: screenStyleJustifyContent
       }
-    }, isCenterLargeFullscreen ? secondaryCTATop : null, isCenterPosition && this.hasAnimatedContent(content) ? this.renderAnimationPlayPauseButton() : null, content.logo && !content.fullscreen ? this.renderPicture(content.logo) : null, isRtamo && !content.fullscreen ? this.renderRTAMOIcon(addonType, this.props.themeScreenshots, this.props.addonIconURL) : null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+    }, isCenterLargeFullscreen ? secondaryCTATop : null, isCenterPosition && this.hasAnimatedContent(content) ? this.renderAnimationPlayPauseButton() : null, content.logo && !content.fullscreen ? this.renderPicture(content.logo) : null, isRtamo && !content.fullscreen ? this.renderRTAMOIcon(content.position, addonType, this.props.themeScreenshots, this.props.addonIconURL) : null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
       className: "main-content-inner",
       id: "mainContentInner",
       style: combinedStyles
-    }, content.logo && content.fullscreen ? this.renderPicture(content.logo) : null, isRtamo && content.fullscreen ? this.renderRTAMOIcon(addonType, this.props.themeScreenshots, this.props.addonIconURL) : null, content.title || content.subtitle ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+    }, content.logo && content.fullscreen ? this.renderPicture(content.logo) : null, isRtamo && content.fullscreen ? this.renderRTAMOIcon(content.position, addonType, this.props.themeScreenshots, this.props.addonIconURL) : null, content.title || content.subtitle ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
       id: "multi-stage-message-welcome-text",
       className: `welcome-text ${content.title_style || ""}`
-    }, content.title ? this.renderTitle(content) : null, content.subtitle ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
+    }, content.title ? this.renderTitle(content) : null, content.layout === "last-card" ? this.renderLastCardImage(content) : null, content.subtitle ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
       text: content.subtitle
     }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("h2", {
       "data-l10n-args": JSON.stringify({
@@ -2055,18 +2295,37 @@ class ProtonScreen extends (react__WEBPACK_IMPORTED_MODULE_0___default().PureCom
     })));
   }
 }
-const localizableThingPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
-  // A raw, untranslated string or a $l10n object.
-  raw: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)]),
+const localizableThingShape = {
+  // A raw, untranslated string (typically used for EN-only experiments) or
+  // an $l10n object.
+  raw: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    $l10n: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      // A unique identifier for the string. It can only contain letters,
+      // numbers, and hyphens (-).
+      id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      // The text of the string.
+      text: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      // A comment used to provide more context to localizers.
+      comment: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    })
+  })]),
   // Fluent string identifier from a .ftl file.
   string_id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
   // Arguments for Fluent strings that have variables.
   args: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
   // A string to use as the element's aria-label attribute value.
   aria_label: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // If true, uses the installed lang pack for the Fluent strings.
+  useLangPack: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // Inline icons inside localized strings. Each entry maps a Fluent
+  // data-l10n-name to an icon object.
+  inline_icons: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+  // Adds zap style and content.
+  zap: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)]),
   // CSS overrides for configurable styles.
   ...Object.fromEntries(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.CONFIGURABLE_STYLES.map(key => [key, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)])]))
-})]);
+};
+const localizableThingPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact(localizableThingShape)]);
 const actionPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
   // The special message action id.
   type: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
@@ -2080,21 +2339,21 @@ const actionPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___defa
   dismiss: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
   // If true, the action needs to be awaited. Must be true if 'dismiss' is
   // set to 'actionResult'.
-  needsAwait: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  needsAwait: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
   // If true, navigates to the next step.
   navigate: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
-  // If true, go back to the previous step.
+  // If true, goes back to the previous step.
   goBack: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
   // If true, the actions for selected checkbox/radio selections are
   // performed in series. Set to true if this action is for the primary
   // button and the 'multiselect' tile is used.
-  collectSelect: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  collectSelect: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
   // If true, collects all text input on action.
-  collectTextInput: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  collectTextInput: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
   // If true, collects content toggle state on action.
-  collectContentToggleState: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  collectContentToggleState: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
   // Indicates that the action should navigate to a different screen.
-  advance_screens: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  advance_screens: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     // The behavior of the screen navigation. Behaves like 'dismiss'.
     behavior: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
     // How many screens and in which direction to advance. Positive integers
@@ -2103,51 +2362,586 @@ const actionPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___defa
     // The id of the screen to advance to. Id takes priority if both id and
     // direction are provided.
     id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
-  })
+  }),
+  // If true, adds flow parameters to the action.
+  addFlowParams: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // If true, sends dismiss telemetry when the action is performed.
+  sendDismissTelemetry: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // page_event_listeners actions only. If true, repositions the callout.
+  reposition: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
+  // If true, only fires on the screen's first view.
+  once: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // For tile actions only. The theme to apply. '<event>' uses the selected
+  // element's value.
+  theme: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // For tile actions only. '<event>' handles the selected element's value as
+  // a picker selection.
+  picker: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // For tile actions only. If true, saves the active theme as the initial
+  // theme to revert to.
+  persistActiveTheme: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)
 });
 const buttonPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
-  // The text to show inside the button.
+  // The text to show inside the button. For dismiss buttons, it is optionally
+  // used to control the aria attributes and tooltip.
   label: localizableThingPropTypes,
-  // The JEXL targeting for conditional button display.
+  // The JEXL targeting for conditional button display. Only available for
+  // secondary buttons.
   targeting: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
   // The special message action invoked if the button is clicked.
   action: actionPropTypes,
-  // If true, shows an arrow icon next to the label.
+  // If true, shows an arrow icon next to the label. Only available for primary
+  // and secondary buttons.
   has_arrow_icon: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
   // If true, disables the button. If set to 'hasActiveMultiSelect', disables
   // the button until the user selects something in the multiselect tiles. If
   // set to 'hasTextInput', disables the button while the textarea tile is
   // empty or exceeds the character limit. If set to 'hasActiveSingleSelect',
   // disables the button until the user selects an option in the single-select
-  // tile.
-  disabled: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
-  // Overrides the style of the primary or secondary button.
+  // tile (only available for primary buttons). If set to 'hasPinnedSite',
+  // disables the button until the screen has had at least one successful pin
+  // (only available for primary buttons).
+  disabled: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["hasActiveMultiSelect", "hasTextInput", "hasActiveSingleSelect", "hasPinnedSite"]), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)]),
+  // Overrides the style of the button. "link" is only available for additional
+  // buttons.
   style: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["primary", "secondary", "link"]),
-  // The text for the RTAMO install button, provided in the primary_button.
+  // The text for the RTAMO install button, provided in the primary button.
   install_complete_label: localizableThingPropTypes,
-  // If true, the primary_button will be focused when the screen is displayed.
+  // If true, the primary button will be focused when the screen is displayed.
   should_focus_button: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
-  // If there are several buttons, this property of an additional_button can
+  // If there are several buttons, this property of an additional button can
   // control the orientation of all the buttons.
   flow: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["row", "column"]),
   // Extra text to show before a secondary button.
   text: localizableThingPropTypes,
-  // If there are several buttons, this property of an additional_button can
+  // If there are several buttons, this property of an additional button can
   // control the justification and alignment of the buttons row/column.
   // Defaults to 'end'.
   alignment: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["end", "start", "space-between"]),
   // The size of the dismiss_button (20px, 24px, 32px). Defaults to 32px.
   size: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["x-small", "small", "large"]),
-  // If true, adds a background to the dismiss_button.
+  // If true, adds a background to the dismiss button.
   background: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
   // CSS override for the marginBlock property.
   marginBlock: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
   // CSS override for the marginInline property.
   marginInline: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
 });
+const textPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([localizableThingPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([
+// Plain text.
+(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // Embedded URL link. Dispatches OPEN_URL with `args: href`.
+  href: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // OPEN_URL `where` argument. Defaults to "tab". Only meaningful
+  // alongside `href`.
+  where: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // Inline link key. Resolved against
+  // `screen.content[link_key].action`. Mutually exclusive with
+  // `href`; if both are set, `href` wins.
+  link_key: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // An action to dispatch when the link is clicked, specified
+  // inline rather than looked up by key. Takes precedence over
+  // `href` and `link_key`. When `href` is also set it is still
+  // rendered on the anchor (so the link has a visible target and
+  // context menu), but the click dispatches this action instead of
+  // OPEN_URL.
+  action: actionPropTypes,
+  // Reported as the telemetry `source` when this segment's link is
+  // clicked. Only used alongside `action`; `link_key` segments
+  // report the link key instead.
+  id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  ...localizableThingShape
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  // The URL of the inline image.
+  imageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // Optional alternative URL used in RTL locales.
+  rtlImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // Plain text, defaults to ''. For localized alt text, put the image in
+  // the Fluent string with data-l10n-name.
+  alt: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+})]))]);
+const sharedContentTilesProps = {
+  // CSS overrides of the content tile. Any CSS properties starting with '--'
+  // are also allowed.
+  style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+  // The content tile id.
+  id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The content tile header.
+  header: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The tile header title.
+    title: localizableThingPropTypes,
+    // The tile header subtitle.
+    subtitle: localizableThingPropTypes,
+    // The tile header title if the tile type is a textbox and the
+    // contentToggleChecked is false.
+    alternateTitle: localizableThingPropTypes,
+    // CSS overrides of the tile header.
+    style: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      ...Object.fromEntries(_ContentTiles__WEBPACK_IMPORTED_MODULE_10__.HEADER_STYLES.map(key => [key, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)])]))
+    }),
+    // If true, adds the link-style class to the tile header.
+    linkStyle: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)
+  }),
+  // The content tile title.
+  title: localizableThingPropTypes,
+  // The content tile subtitle.
+  subtitle: localizableThingPropTypes
+};
+const addonsPickerDataPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The addon container key ID.
+  id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The name of the addon.
+  name: localizableThingPropTypes,
+  // The type of the addon.
+  type: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The description of the addon.
+  description: localizableThingPropTypes,
+  // The icon of the addon.
+  icon: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The optional author of the addon.
+  author: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    byLine: localizableThingPropTypes,
+    id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    name: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+  }),
+  // The label for the addon install button.
+  install_label: localizableThingPropTypes,
+  // The complete label for the addon install button.
+  install_complete_label: localizableThingPropTypes,
+  // The action for the addon install button.
+  action: actionPropTypes,
+  // The source ID inside the click button telemetry ping sent by the
+  // addon install button.
+  source_id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+});
+const singleSelectDataPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // Optionally used to control the aria description.
+  description: localizableThingPropTypes,
+  // If true, prevents the single-select tile from being clickable and usable.
+  inert: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // The icon displayed for the single select tile.
+  icon: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+    background: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+  }),
+  // The id of the single select tile.
+  id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // Text displayed in the single select tile with label-text styling.
+  label: localizableThingPropTypes,
+  // Items or text displayed below the label text.
+  body: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([localizableThingPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    items: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      icon: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+      text: localizableThingPropTypes,
+      style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)
+    }))
+  })]),
+  // Text displayed below the label and body texts with subtitle-text
+  // styling.
+  subtitle: localizableThingPropTypes,
+  // The theme to be applied when the tile is clicked.
+  theme: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // Optional hover tooltip for the single select tile.
+  tooltip: localizableThingPropTypes,
+  // Optional type defined for the single select tile for styling.
+  type: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // Optional flair text.
+  flair: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+    centered: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+    spacer: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+    text: localizableThingPropTypes
+  }),
+  // CSS overrides for the single select tile.
+  style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+  // Optional button that can be added to the single select tile.
+  tilebutton: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+    label: localizableThingPropTypes,
+    style: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["primary", "secondary"]),
+    action: actionPropTypes
+  }),
+  // JEXL targeting evaluated to determine whether or not to display this
+  // single select tile item.
+  targeting: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The pill inside the pill navigation component corresponding to this single
+  // select tile.
+  pill: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    label: localizableThingPropTypes,
+    icon: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+  })
+});
+const multiSelectDataPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // A unique id for this multiselect item.
+  id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The type of multiselect item.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["checkbox", "radio"]),
+  // Required for radio types. Set the same group for radios to ensure
+  // only one of them can be selected at a time.
+  group: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The default checked/unchecked value of the multiselect item.
+  defaultValue: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // The JEXL targeting that determines whether or not to show this
+  // multiselect item.
+  targeting: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The label for the multiselect item.
+  label: localizableThingPropTypes,
+  // Supporting copy for the item, rendered as a paragraph after the
+  // label and wired to the checkbox with `aria-describedby`. In the
+  // "select-card" and "grouped-card" designs it becomes a second,
+  // deemphasized line beneath the label.
+  description: localizableThingPropTypes,
+  // The special message action performed when the user clicks the
+  // primary button.
+  action: actionPropTypes,
+  // If true, randomizes the order of the multiselect items. By
+  // default, the items appear in the order they're listed in the data
+  // array.
+  randomize: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // CSS overrides for the div box containing the item and label.
+  style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+  // An optional icon that can replace the checkbox/radio buttons using
+  // CSS overrides.
+  icon: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)
+  }),
+  // A note shown below the item when it is unchecked, which disappears
+  // when checked. The note is rendered in an `aria-live` region that
+  // is always present in the DOM, so assistive technology announces it
+  // when it appears. It is laid out as a full-width row beneath the
+  // item, so it is meant for wide surfaces such as about:welcome or a
+  // fullscreen Spotlight. It is not compatible with
+  // `multiSelectItemDesign: "picker"`, and is not recommended in a
+  // feature callout panel, which is too narrow for it.
+  uncheckedNotice: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    title: localizableThingPropTypes,
+    subtitle: localizableThingPropTypes,
+    iconURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+  })
+});
+const actionChecklistDataPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The key of the action checklist item.
+  id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The source ID used in telemetry pings.
+  source_id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // JEXL targeting that is evaluated to determine if this action item has been
+  // completed or not.
+  targeting: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // Text for the action checklist item.
+  label: localizableThingPropTypes,
+  // The special message action invoked when the action checklist item is
+  // clicked.
+  action: actionPropTypes,
+  // If true, shows the external link icon.
+  showExternalLinkIcon: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)
+});
+const pinnableSitesDataPropTypes = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The pinnable site item key.
+  id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The name of the pinnable site item.
+  name: localizableThingPropTypes,
+  // The description of the pinnable site item.
+  description: localizableThingPropTypes,
+  // The URL of the icon inside the pinnable site item.
+  iconUrl: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // The pinnable site URL.
+  url: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // Sent in PIN_SITE telemetry ping.
+  personalized: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // The title of the pinnable site item.
+  title: localizableThingPropTypes
+});
+const tilePropType = prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in ContentTiles.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["link"]).isRequired,
+  // The action for link, single-select, or theme tiles.
+  action: actionPropTypes,
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in AddonsPicker.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["addons-picker"]).isRequired,
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([addonsPickerDataPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(addonsPickerDataPropTypes)]),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in SingleSelect.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["theme", "single-select"]).isRequired,
+  category: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["theme", "single-select"])
+  }),
+  // The action for link, single-select, or theme tiles.
+  action: actionPropTypes,
+  // The id of an item inside `data` that will be the default selected
+  // item.
+  selected: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // If true and applicable, automatically triggers the action for the
+  // default selected tile.
+  autoTrigger: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // Optional visual layout for the tile's items. 'carousel' lays them out in
+  // a single row centered on the selected item, with pill navigation above.
+  layout: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["carousel"]),
+  // Only applies when 'layout' is 'carousel'. Accessible name for the
+  // carousel pill navigation.
+  pill_nav_label: localizableThingPropTypes,
+  // Screen-reader-only accessible name for the group of options. Unlike
+  // `subtitle`, it is not rendered visibly.
+  legend: localizableThingPropTypes,
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([singleSelectDataPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(singleSelectDataPropTypes)]),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in MobileDownloads.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["mobile_downloads"]).isRequired,
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // An optional QR code to display in the tile to encourage users to
+    // download Firefox.
+    QR_code: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      image_url: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      alt_text: localizableThingPropTypes
+    }),
+    // An optional email link that users can use to email themselves a
+    // download link.
+    email: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      link_text: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    })
+  }),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in MultiSelect.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["multiselect"]).isRequired,
+  // Alternate presentations for the multiselect items.
+  multiSelectItemDesign: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["picker", "select-card", "grouped-card"]),
+  // Optional text for a multistage multiselect label.
+  label: localizableThingPropTypes,
+  // Optional text for a multistage multiselect footer label.
+  footer: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    checkedLabel: localizableThingPropTypes,
+    unCheckAllLabel: localizableThingPropTypes
+  }),
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([multiSelectDataPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(multiSelectDataPropTypes)]),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in TextAreaTile.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["textarea"]).isRequired,
+  // Tile configurations needed for the tile type. Messages using this tile
+  // must set `write_in_microsurvey: true` in their content, which applies
+  // the write-in microsurvey data policy.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The textarea tile id.
+    id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The character limit set for the textarea.
+    character_limit: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number),
+    // CSS overrides for the textarea container div.
+    container_style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+    // CSS overrides for the textarea character counter div.
+    char_counter_style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+    // CSS overrides for the textarea.
+    textarea_style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+    // The number of rows for the textarea.
+    rows: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number),
+    // The number of columns for the textarea.
+    column: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number),
+    // Optional placeholder text in the textarea.
+    placeholder: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+  }),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in
+  // EmbeddedMigrationWizard.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["migration-wizard"]).isRequired,
+  // Optional configuration options for the migration wizard.
+  migration_wizard_options: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // If true, force show import all options.
+    force_show_import_all: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+    // The title string for the option expander.
+    option_expander_title_string: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // If true, hides the option expander subtitle.
+    hide_option_expander_subtitle: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+    // The success message string after import completion.
+    data_import_complete_success_string: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The header string for the selection section.
+    selection_header_string: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The subheader string for the selection section.
+    selection_subheader_string: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // If true, hides the select all option.
+    hide_select_all: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+    // The inline margin for checkboxes.
+    checkbox_margin_inline: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The block margin for checkboxes.
+    checkbox_margin_block: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The text string for the import button.
+    import_button_string: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The CSS class for the import button.
+    import_button_class: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The font size for the header.
+    header_font_size: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The font weight for the header.
+    header_font_weight: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The block margin for the header.
+    header_margin_block: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The font size for the subheader.
+    subheader_font_size: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The font weight for the subheader.
+    subheader_font_weight: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The block margin for the subheader.
+    subheader_margin_block: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+  }),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in
+  // EmbeddedThemePicker.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["theme-picker"]).isRequired,
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The install source for this theme picker component.
+    installSource: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+  }),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in ActionChecklist.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["action_checklist"]).isRequired,
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([actionChecklistDataPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(actionChecklistDataPropTypes)]),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in EmbeddedBrowser.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["embedded_browser"]).isRequired,
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The URL to open inside the embedded browser component.
+    url: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // CSS overrides for the embedded browser component.
+    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)
+  }),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in
+  // EmbeddedBackupRestore.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["backup_restore"]).isRequired,
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in
+  // EmbeddedFxBackupOptIn.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["fx_backup_file_path", "fx_backup_password"]).isRequired,
+  // Configuration options for the embedded Fx Backup opt-in component.
+  options: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // If true, then this is the file chooser screen.
+    hide_password_input: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+    // If true, hides the secondary button.
+    hide_secondary_button: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+    // The l10n id for the file path label.
+    file_path_label: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The l10n id for the turn on backup header.
+    turn_on_backup_header: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The l10n id for the create password label.
+    create_password_label: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The l10n id for the confirmation label for turning on backup.
+    turn_on_backup_confirm_btn_label: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The l10n id for the cancellation label for turning on backup.
+    turn_on_backup_cancel_btn_label: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+  }),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in
+  // ConfirmationChecklist.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["confirmation-checklist"]).isRequired,
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // CSS overrides for the confirmation checklist container.
+    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+    // The confirmation checklist items.
+    items: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      // The icon for this confirmation checklist item.
+      icon: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+        background: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+      }),
+      // The text for this confirmation checklist item.
+      text: localizableThingPropTypes,
+      // The subtext for this confirmation checklist item. Can support
+      // <a data-l10n-name></a> markers inside the Fluent string that can
+      // be paired with `link_keys`.
+      subtext: localizableThingPropTypes,
+      // Each item corresponds to a <a data-l10n-name></a> marker inside
+      // the subtext Fluent string.
+      link_keys: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf((prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string))
+    }))
+  }),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in PinnableSitesList.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["pinnable_sites"]).isRequired,
+  // Where the tile draws its sites from. 'curated' (the default) uses the
+  // authored 'data' array. 'topFrecentSites' replaces it with the user's
+  // own most-used origins, computed locally from history. Currently only
+  // supported in Spotlight.
+  source: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["curated", "topFrecentSites"]),
+  // How many tiles the surface shows. Defaults to 5.
+  slots: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number),
+  // Only when source is 'topFrecentSites'. The fewest personalized origins
+  // the tile must produce for the message to be shown at all. When the
+  // user's history yields fewer, the message is withheld and records no
+  // impression. Defaults to 0, which permits an entirely backfilled,
+  // curated tile. A value above 'slots' always withholds the message, as
+  // does a tile left with no sites at all.
+  minPersonalized: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number),
+  // When personalization yields fewer origins than 'slots', fill the
+  // remaining slots from the authored 'data' array rather than leaving
+  // them blank. Defaults to true.
+  backfill: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // A label for an optional pin button.
+  pinButtonLabel: localizableThingPropTypes,
+  // If true, applies the always-visible styling on the pinnable sites
+  // list.
+  alwaysShowPinButton: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([pinnableSitesDataPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(pinnableSitesDataPropTypes)]),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in ContentToggle.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["content-toggle"]).isRequired,
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The tile data id.
+    id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The content toggle label.
+    label: localizableThingPropTypes,
+    // If false, hides the content toggle label.
+    visible: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)
+  }),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in TextBoxTile.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["textbox"]).isRequired,
+  // Tile configurations needed for the tile type.
+  data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The tile data id.
+    id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // Content inside the textbox-input.
+    content: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // Alternate content inside the textbox-input when the content is
+    // toggled.
+    alternateContent: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // CSS overrides for the textbox-input.
+    style: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      backgroundColor: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      maxHeight: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    })
+  }),
+  ...sharedContentTilesProps
+}), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+  // The type of tile. More details can be found in LinkParagraph.jsx.
+  type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["text"]).isRequired,
+  // The paragraph text.
+  text: textPropTypes,
+  // Optional paragraph style.
+  font_styles: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // Each item corresponds to a <a data-l10n-name></a> marker inside
+  // the text Fluent string.
+  link_keys: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf((prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)),
+  ...sharedContentTilesProps
+})]);
 const screenContentShape = {
   // The layout position of the screen.
-  position: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["center", "split", "callout"]),
+  position: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["center", "center-large", "split", "callout", "card-stack"]),
   // If true, the screens are displayed in fullscreen.
   fullscreen: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
   // If true, the progress bar will be shown. Defaults to true.
@@ -2158,15 +2952,34 @@ const screenContentShape = {
   // background has any animated content.
   background_static: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
   // The hero image in the content.
-  hero_image: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  hero_image: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     // The default URL of the hero image.
-    static_url: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    url: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
     // The URL of the static hero image, provided if the default hero image
     // has animated content.
-    url: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    static_url: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+  }),
+  // The image to insert into the secondary section background
+  // if the screen is a card stack. "Float" is the default
+  // and uses the "background" property under the hood, so no
+  // extra URLs are needed.
+  card_stack_image: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The image type; 'float' is a centered floating image (default),
+    // 'bleed' is an image designed to bleed over the bottom edge of the
+    // card, and 'banner' is a wider image that will bleed over two edges,
+    // and convert to a centered image at smaller widths.
+    type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["float", "bleed", "banner"]),
+    // The static CSS background to use with the 'bleed' image type.
+    background_uncropped: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The static CSS background to use at the middle breakpoint
+    // for the 'banner' image type.
+    background_medium: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The static CSS background to use at the smallest breakpoint
+    // for the 'banner' image type.
+    background_small: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
   }),
   // A single checkbox action.
-  checkbox: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  checkbox: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     // The text to show next to the checkbox.
     label: localizableThingPropTypes,
     // The default value of the checkbox.
@@ -2180,13 +2993,13 @@ const screenContentShape = {
   secondary_button: buttonPropTypes,
   // The secondary button(s) that are displayed at the top of the screen, above
   // the main content.
-  secondary_button_top: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().array)]),
+  secondary_button_top: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([buttonPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(buttonPropTypes)]),
   // The additional button.
   additional_button: buttonPropTypes,
   // The dismiss button.
   dismiss_button: buttonPropTypes,
   // A submenu button that can be attached to another button.
-  submenu_button: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  submenu_button: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     // Optionally used to control the aria label and can be used to override
     // CSS styles.
     label: localizableThingPropTypes,
@@ -2194,9 +3007,9 @@ const screenContentShape = {
     // the button it's attached to.
     style: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["primary", "secondary"]),
     // The dropdown menu that appears when the user clicks the split button.
-    submenu: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
-      // Submenu can have 3 types of items.
-      type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["action", "menu", "separator"]),
+    submenu: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      // A submenu item can be one of three types.
+      type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["action", "menu", "separator"]).isRequired,
       // The id used to identify the submenu item in telemetry.
       id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
       // The text to show inside the submenu item.
@@ -2223,9 +3036,10 @@ const screenContentShape = {
   width: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
   // The callout card padding as a CSS value.
   padding: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
-  // Used when a single row with a more inline layout is desired. Works well in
-  // tandem with title_logo.
-  layout: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  // A layout variant for the screen. 'inline' is a single row layout that
+  // works well in tandem with title_logo. 'last-card' is the final card-stack
+  // screen, with the title and subtitle split around a centered image slot.
+  layout: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["inline", "last-card", "survey"]),
   // If true, adds a colorful gradient border to the screen. This is only
   // supported for screens with 'hide_arrow' set to true. There is no effect
   // if HCM or a custom theme add-on is enabled.
@@ -2235,9 +3049,13 @@ const screenContentShape = {
   // 'absolute_position' or 'arrow_position'. There is no effect if HCM or a
   // custom theme add-on is enabled.
   zap_shadow: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // If present, a custom gradient to use in conjunction with the
+  // 'background' and 'zap_border' properties. Only applied if
+  // both other properties are present.
+  zap_border_gradient: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
   // An optional object representing a large illustration to show above other
   // content.
-  logo: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  logo: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     // The image URL.
     imageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
     // The dark mode image URL.
@@ -2246,17 +3064,131 @@ const screenContentShape = {
     reducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
     // The dark mode reduced motion image URL.
     darkModeReducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // A video URL, played once, instead of the images above. Ignored (falls
+    // back to the image URLs above) for users who prefer reduced motion.
+    videoURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // Right-to-left replacements for any of the URLs above, applied over them
+    // when the document is RTL. Omitted keys keep their base value.
+    rtl: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      imageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      darkModeImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      reducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      darkModeReducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      videoURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    }),
     // The <img> alt text.
-    alt: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)]),
+    alt: localizableThingPropTypes,
     // The CSS style overriding the width property.
-    width: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    width: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
     // The CSS style overriding the height property.
-    height: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    height: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS style overriding the marginBlock property.
+    marginBlock: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS style overriding the marginInline property.
+    marginInline: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The style of the image container.
+    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+    // More style overrides applied to the <img> element.
+    imgStyle: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)
+  }),
+  // An optional object representing an illustration anchored to a corner of the
+  // screen. The fullscreen center-large layout anchors it to the window; every
+  // other layout anchors it to the card.
+  corner_image: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The image URL.
+    imageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The dark mode image URL.
+    darkModeImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The reduced motion image URL.
+    reducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The dark mode reduced motion image URL.
+    darkModeReducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // Right-to-left replacements for any of the URLs above, applied over them
+    // when the document is RTL. Omitted keys keep their base value.
+    rtl: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      imageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      darkModeImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      reducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      darkModeReducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    }),
+    // The corner the illustration is anchored to. Defaults to 'bottom-right'.
+    // The -start/-end values are direction-relative and resolve against the
+    // text direction, so they mirror in RTL; the left/right values are always
+    // that physical corner.
+    position: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["bottom-left", "bottom-right", "top-left", "top-right", "bottom-start", "bottom-end", "top-start", "top-end"]),
+    // The CSS style overriding the width property.
+    width: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS style overriding the height property.
+    height: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS style overriding the marginBlock property.
+    marginBlock: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS style overriding the marginInline property.
+    marginInline: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // CSS overrides applied to the illustration container. Avoid 'translate'
+    // and 'scale' when using 'entrance_animation', which animates those two
+    // properties and would be overridden by them. 'transform' is unaffected.
+    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+    // How the illustration animates in each time the screen is entered. The
+    // direction is derived from 'position', so a 'bottom-left' illustration
+    // rises and a 'top-left' one descends. Every type degrades to an
+    // opacity-only fade for users who prefer reduced motion.
+    entrance_animation: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      // The animation to run. Defaults to 'none'.
+      type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["none", "fade", "slide-block", "slide-inline", "slide-corner", "zoom"]),
+      // The CSS length the illustration travels, for the 'slide-*' types.
+      distance: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      // The CSS time the animation takes.
+      duration: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      // The CSS time to wait before starting, for staggering the illustration
+      // against the screen's other content.
+      delay: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    })
+  }),
+  // An optional image shown in the center image slot of the 'last-card'
+  // layout, revealed once the text split animation completes.
+  center_image: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The image URL.
+    imageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The dark mode image URL.
+    darkModeImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The reduced motion image URL.
+    reducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The dark mode reduced motion image URL.
+    darkModeReducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // Right-to-left replacements for any of the URLs above, applied over them
+    // when the document is RTL. Any keys omitted keep their base values.
+    rtl: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      imageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      darkModeImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      reducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      darkModeReducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    }),
+    // The <img> alt text.
+    alt: localizableThingPropTypes,
+    // A video URL, played once, instead of the images above. Ignored (falls
+    // back to the image URLs above) for users who prefer reduced motion.
+    videoURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // The CSS width of the image slot. The split animation and margins adapt
+    // to it. Defaults to 120px.
+    width: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS height of the image slot. Defaults to 120px.
+    height: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS style overriding the marginBlock property. Useful for aligning
+    // the image's focal point with the text. Only applies when the text is
+    // split around the image, not when stacked at narrow breakpoints.
+    marginBlock: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS style overriding the marginInline property. Only applies when
+    // the text is split around the image, not when stacked at narrow breakpoints.
+    marginInline: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The style of the image container.
+    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+    // More style overrides applied to the <img> element.
+    imgStyle: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)
   }),
   // The text for the headline.
   title: localizableThingPropTypes,
   // An optional object representing an icon to show next to the title.
-  title_logo: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  title_logo: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     // The image URL.
     imageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
     // The dark mode image URL.
@@ -2265,17 +3197,36 @@ const screenContentShape = {
     reducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
     // The dark mode reduced motion image URL.
     darkModeReducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // Right-to-left replacements for any of the URLs above, applied over them
+    // when the document is RTL. Any keys omitted keep their base values.
+    rtl: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      imageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      darkModeImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      reducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      darkModeReducedMotionImageURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    }),
     // The <img> alt text.
-    alt: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)]),
+    alt: localizableThingPropTypes,
+    // A video URL, played once, instead of the images above. Ignored (falls
+    // back to the image URLs above) for users who prefer reduced motion.
+    videoURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
     // The CSS style overriding the width property.
-    width: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    width: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
     // The CSS style overriding the height property.
-    height: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    height: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS style overriding the marginBlock property.
+    marginBlock: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    // The CSS style overriding the marginInline property.
+    marginInline: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
     // The logo alignment relative to the title.
-    alignment: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["top", "center", "bottom"])
+    alignment: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["top", "center", "bottom"]),
+    // The style of the image container.
+    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+    // More style overrides applied to the <img> element.
+    imgStyle: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)
   }),
   // Optional styling for the title.
-  title_style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  title_style: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["fancy", "shine", "fancy shine"]),
   // The text to show below the title.
   subtitle: localizableThingPropTypes,
   // An extra block of configurable content below the title/subtitle but above
@@ -2286,52 +3237,46 @@ const screenContentShape = {
     type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["text", "image"]),
     // The paragraph text. Can be either a localizableThing that can be
     // combined with 'link_key's to attach actions to the
-    // `<a data-l10n-name='...'> or an array of either raw strings or a
+    // `<a data-l10n-name='...'>` or an array of either raw strings or a
     // localizableThing with 'href'/'link_key'/neither.
-    text: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([localizableThingPropTypes, (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().array)]),
+    text: textPropTypes,
     // A list of the link keys that exist in screen.content. The value of
     // that key must be an object with an 'action' property and the
     // 'string_id' in the 'text' object must refer to a Fluent string that
     // contains an anchor element with `data-l10n-name='LINK_KEY_NAME'`.
     link_keys: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf((prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)),
     // Optional paragraph style.
-    font_styles: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    font_styles: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["legal"])
   })),
   // Optionally used to override the aria attributes or tooltip of the steps
   // indicator. Not recommended.
-  steps_indicator: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  steps_indicator: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     string_id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
   }),
-  // Tile object(s) to display in the screen.
-  tiles: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().array), prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
-    // The type of tile. More details can be found in ContentTiles.jsx.
-    type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["link", "textbox", "multiselect", "single-select", "theme", "backup_restore", "addons-picker", "migration-wizard", "mobile_downloads", "textarea", "theme-picker", "embedded_browser", "fx_backup_file_path", "fx_backup_password", "confirmation-checklist", "pinnable_sites", "content-toggle", "action_checklist"]).isRequired,
-    // CSS overrides of the tile container. Any CSS properties starting with
-    // '--' are also allowed.
-    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
-    // Array of tile configurations needed for the tile type.
-    data: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().array), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)])
-  })]),
+  // Tile object(s) to display on the screen, rendered in ContentTiles.jsx.
+  tiles: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(tilePropType), tilePropType]),
   // The tiles container.
-  tiles_container: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  tiles_container: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     // The position of the tiles container relative to supporting content like
     // 'above_button_content'. By default, it comes before the supporting
     // content.
-    position: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    position: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["after_supporting_content"]),
     // CSS overrides.
-    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object)
+    style: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      ...Object.fromEntries(_ContentTiles__WEBPACK_IMPORTED_MODULE_10__.CONTAINER_STYLES.map(key => [key, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)])]))
+    })
   }),
   // The header for a tiles container.
   tiles_header: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
-    title: localizableThingPropTypes
+    title: localizableThingPropTypes.isRequired
   }),
-  // If true, applies the reverse split layout onto the screen (i.e. inverts
+  // If true, applies the reverse split layout onto the screen (i.e., inverts
   // the visual order of the split screens).
   reverse_split: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
   // The <img> alt text.
   image_alt_text: localizableThingPropTypes,
   // The hero text.
-  hero_text: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([localizableThingPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  hero_text: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([localizableThingPropTypes, prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     title: localizableThingPropTypes,
     subtitle: localizableThingPropTypes
   })]),
@@ -2347,9 +3292,9 @@ const screenContentShape = {
   action_buttons_above_content: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)]),
   // If true, adds noodle illustrations that peek out behind the screen.
   has_noodles: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
-  // If true, sets narrow attribute to the outer element of the screen.
+  // If true, sets the narrow attribute on the outer element of the screen.
   narrow: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
-  // The language switcher component that appears of there is a language
+  // The language switcher component that appears if there is a language
   // mismatch screen.
   languageSwitcher: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     downloading: localizableThingPropTypes,
@@ -2361,38 +3306,53 @@ const screenContentShape = {
     action: actionPropTypes
   }),
   // Displays the OnboardingVideo component.
-  video_container: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
-  // Overrides all text color of the screen.
+  video_container: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The URL of the video to play.
+    video_url: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+    // If true, autoplay is enabled for the video.
+    autoPlay: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)
+  }),
+  // Overrides all text color on the screen.
   text_color: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["light", "dark"]),
-  // If true, overrides the spotlight screen styling to look like the system
+  // If true, overrides the Spotlight screen styling to look like the system
   // prompt style.
   isSystemPromptStyleSpotlight: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
   // CSS overrides for the screen style.
   screen_style: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
-    overflow: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
-    display: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
-    height: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
-    width: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
-    padding: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    overflow: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    display: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    height: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    width: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    padding: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
+    justifyContent: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)])
   }),
-  // If true, prevents the spotlight from entering responsive design mode at
+  // If true, prevents the Spotlight from entering responsive design mode at
   // widths less than 800px.
   no_rdm: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
   // The CSS override for the paddingBlock styling for split layout contents.
-  split_content_padding_block: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  split_content_padding_block: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
   // The CSS override for the paddingInline styling for split layout contents.
-  split_content_padding_inline: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  split_content_padding_inline: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOfType([(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string), (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number)]),
   // Text below the subtitle that can include hyperlinks.
-  cta_paragraph: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  cta_paragraph: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    // The text to be displayed.
     text: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
       // The Fluent string id for the paragraph text.
       string_id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
-      // The name of the '<a data-l10n-name'=''></a>' marker inside the
+      // The name of the `<a data-l10n-name=''></a>` marker inside the
       // string_id.
       string_name: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
     }),
-    // The special message action to be invoked when the cta text is clicked.
-    action: actionPropTypes
+    // The special message action to be invoked when the CTA text is clicked.
+    action: actionPropTypes,
+    // CSS style overrides for the paragraph text.
+    style: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
+    // The icon to be displayed next to the CTA text.
+    icon: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+      iconURL: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string)
+    }),
+    // If true, applies the info-tile styling to the CTA paragraph.
+    info_tile: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)
   }),
   // Info text displayed at the bottom of the screen.
   info_text: localizableThingPropTypes,
@@ -2401,18 +3361,18 @@ const screenContentShape = {
   isEncryptedBackup: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
   // The action for the migration start event as part of the embedded migration
   // wizard component within about:welcome.
-  migrate_start: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
-    action: actionPropTypes
+  migrate_start: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    action: actionPropTypes.isRequired
   }),
   // The action for the migration close event as part of the embedded migration
   // wizard component within about:welcome.
-  migrate_close: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
-    action: actionPropTypes
+  migrate_close: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    action: actionPropTypes.isRequired
   }),
   // The subtitle text for the action checklist.
   action_checklist_subtitle: localizableThingPropTypes,
   // The remove checklist button in the action checklist.
-  remove_checklist_button: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  remove_checklist_button: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
     // The text inside the remove checklist button.
     label: localizableThingPropTypes,
     // The id used to identify the button in telemetry.
@@ -2421,52 +3381,79 @@ const screenContentShape = {
     action: actionPropTypes
   }),
   // A submenu button with a button type of 'more'.
-  more_button: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
-    // Submenu can have 3 types of items.
-    type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["action", "menu", "separator"]),
-    // The id used to identify the submenu item in telemetry.
-    id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
-    // The text to show inside the submenu item.
-    label: localizableThingPropTypes,
-    // Used only for type 'action'. The special message action invoked if
-    // the submenu item is clicked.
-    action: actionPropTypes,
-    // An optional URL specifying an icon to show next to the label.
-    icon: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
-    // Used only for type 'menu'. The submenu items to show when the user
-    // hovers over this item. Recursive.
-    submenu: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf((prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object))
+  more_button: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    submenu: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+      // A submenu item can be one of three types.
+      type: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["action", "menu", "separator"]),
+      // The id used to identify the submenu item in telemetry.
+      id: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      // The text to show inside the submenu item.
+      label: localizableThingPropTypes,
+      // Used only for type 'action'. The special message action invoked if
+      // the submenu item is clicked.
+      action: actionPropTypes,
+      // An optional URL specifying an icon to show next to the label.
+      icon: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+      // Used only for type 'menu'. The submenu items to show when the user
+      // hovers over this item. Recursive.
+      submenu: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf((prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object))
+    })),
+    // Overrides the style of the button.
+    style: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().oneOf(["primary", "secondary"])
   }),
+  // A skip button that is passed into the EmbeddedBackupRestore content tile.
+  skip_button: buttonPropTypes,
   // An optional array of event listeners to add to the page where the screen
   // is shown.
-  page_event_listeners: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
-    params: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+  page_event_listeners: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().arrayOf(prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+    params: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
       // The event type string. Supports any DOM event type, timeout and
-      // interval for timers, internal feature callout events 'touradvance'
-      // and 'tourend'.
+      // interval for timers, and internal feature callout events
+      // 'touradvance' and 'tourend'.
       type: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
       // The target selector.
       selector: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
-      options: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
-        // If true, handles events in capturing phase.
+      // addEventListener options.
+      options: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().exact({
+        // If true, handles events in the capture phase.
         capture: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
-        // If true, removes listener after first event.
+        // If true, removes the listener after the first event.
         once: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
-        // If true, prevents default action in event handler.
+        // If true, prevents the default action in the event handler.
         preventDefault: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
         // Used only for timeout and interval event types to invoke the action
         // on a timer.
         interval: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().number),
-        // If true, extends addEventListener to all windows.
+        // If true, adds the listener to all windows.
         every_window: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool)
       })
     }),
+    // The special message action to be invoked.
     action: actionPropTypes
   })),
+  // A special message action that fires automatically when the screen is first
+  // shown.
+  impression_action: actionPropTypes,
+  // An action to perform when the Escape key is pressed, or when a page event
+  // listener invokes an action containing `dismiss: true`. Unnecessary if
+  // your message has a dismiss_button.
+  dismiss_action: actionPropTypes,
+  // By default, hitting Escape will dismiss the callout, whether it is focused
+  // or not. Setting this to true will stop keypresses from dispatching up to
+  // the callout from outside it, though they will still work when the callout
+  // is focused. Best to leave this as-is.
+  ignorekeys: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // If true, shows the Return to AMO (RTAMO) screen in about:welcome.
+  isRtamo: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().bool),
+  // The CSS backdrop for the content.
+  backdrop: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().string),
+  backup_show_filepicker: prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().shape({
+    action: actionPropTypes
+  }),
   // Add any `link_key` properties that are used in messages in
-  //    OnboardingMessageProvider.sys.mjs
-  //    FeatureCalloutMessages.sys.mjs
-  //    PanelTestProvider.sys.mjs
+  //    OnboardingMessageProvider.sys.mjs,
+  //    FeatureCalloutMessages.sys.mjs, and
+  //    PanelTestProvider.sys.mjs,
   // to prevent the propTypes validation unit test from throwing an invalid
   // prop error.
   here: (prop_types_prop_types__WEBPACK_IMPORTED_MODULE_13___default().object),
@@ -4101,6 +5088,7 @@ const CTAParagraph = props => {
     handleAction(event);
     event.preventDefault();
   }, [handleAction]);
+  const keyPressedRef = react__WEBPACK_IMPORTED_MODULE_0___default().useRef(false);
   return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("h2", {
     className: `cta-paragraph ${content?.info_tile ? "info-tile" : ""}`,
     style: {
@@ -4117,7 +5105,15 @@ const CTAParagraph = props => {
   }, content.text.string_name && typeof handleAction === "function" ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("span", {
     "data-l10n-id": content.text.string_id,
     onClick: onClick,
-    onKeyUp: event => ["Enter", " "].includes(event.key) ? onClick(event) : null,
+    onKeyDown: event => {
+      keyPressedRef.current = ["Enter", " "].includes(event.key);
+    },
+    onKeyUp: event => {
+      if (keyPressedRef.current && ["Enter", " "].includes(event.key)) {
+        onClick(event);
+      }
+      keyPressedRef.current = false;
+    },
     value: "cta_paragraph"
   }, " ", /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("a", {
     "data-l10n-name": content.text.string_name,
@@ -4193,7 +5189,7 @@ const OnboardingVideo = props => {
     });
   };
   return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("video", {
-    // eslint-disable-line jsx-a11y/media-has-caption
+    // eslint-disable-line jsx-a11y-x/media-has-caption
     controls: true,
     autoPlay: autoplay,
     src: vidUrl,
@@ -4496,6 +5492,28 @@ function renderSegment(segment, index, handleAction) {
       style: (0,_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.pickConfigurableStyles)(segment)
     });
   }
+  if (segment?.action) {
+    return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("a", {
+      key: index,
+      href: segment.href,
+      value: segment.id,
+      role: segment.href ? null : "link",
+      className: "text-link",
+      tabIndex: "0",
+      onClick: event => {
+        event.preventDefault();
+        handleAction(event, segment.action);
+      },
+      onKeyPress: event => {
+        if (event.key === "Enter" && !event.repeat) {
+          event.preventDefault();
+          handleAction(event, segment.action);
+        }
+      }
+    }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
+      text: segment
+    }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("span", null)));
+  }
   if (segment?.href) {
     const action = {
       type: "OPEN_URL",
@@ -4519,7 +5537,7 @@ function renderSegment(segment, index, handleAction) {
   if (segment?.link_key) {
     return (
       /*#__PURE__*/
-      // eslint-disable-next-line jsx-a11y/anchor-is-valid
+      // eslint-disable-next-line jsx-a11y-x/anchor-is-valid
       react__WEBPACK_IMPORTED_MODULE_0___default().createElement("a", {
         key: index,
         value: segment.link_key,
@@ -4595,27 +5613,31 @@ const LinkParagraph = props => {
 "use strict";
 __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
-/* harmony export */   ContentTiles: () => (/* binding */ ContentTiles)
+/* harmony export */   CONTAINER_STYLES: () => (/* binding */ CONTAINER_STYLES),
+/* harmony export */   ContentTiles: () => (/* binding */ ContentTiles),
+/* harmony export */   HEADER_STYLES: () => (/* binding */ HEADER_STYLES),
+/* harmony export */   getTileImpressionContext: () => (/* binding */ getTileImpressionContext)
 /* harmony export */ });
 /* harmony import */ var react__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(1);
 /* harmony import */ var react__WEBPACK_IMPORTED_MODULE_0___default = /*#__PURE__*/__webpack_require__.n(react__WEBPACK_IMPORTED_MODULE_0__);
 /* harmony import */ var _MSLocalized__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(5);
 /* harmony import */ var _AddonsPicker__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(16);
 /* harmony import */ var _SingleSelect__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(18);
-/* harmony import */ var _MobileDownloads__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(21);
-/* harmony import */ var _MultiSelect__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(22);
-/* harmony import */ var _TextAreaTile__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(23);
-/* harmony import */ var _EmbeddedMigrationWizard__WEBPACK_IMPORTED_MODULE_7__ = __webpack_require__(24);
-/* harmony import */ var _EmbeddedThemePicker__WEBPACK_IMPORTED_MODULE_8__ = __webpack_require__(25);
-/* harmony import */ var _EmbeddedFxBackupOptIn__WEBPACK_IMPORTED_MODULE_9__ = __webpack_require__(26);
-/* harmony import */ var _ActionChecklist__WEBPACK_IMPORTED_MODULE_10__ = __webpack_require__(27);
-/* harmony import */ var _EmbeddedBrowser__WEBPACK_IMPORTED_MODULE_11__ = __webpack_require__(28);
-/* harmony import */ var _ConfirmationChecklist__WEBPACK_IMPORTED_MODULE_12__ = __webpack_require__(29);
+/* harmony import */ var _MobileDownloads__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(22);
+/* harmony import */ var _MultiSelect__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(23);
+/* harmony import */ var _TextAreaTile__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(24);
+/* harmony import */ var _EmbeddedMigrationWizard__WEBPACK_IMPORTED_MODULE_7__ = __webpack_require__(25);
+/* harmony import */ var _EmbeddedThemePicker__WEBPACK_IMPORTED_MODULE_8__ = __webpack_require__(26);
+/* harmony import */ var _EmbeddedFxBackupOptIn__WEBPACK_IMPORTED_MODULE_9__ = __webpack_require__(27);
+/* harmony import */ var _ActionChecklist__WEBPACK_IMPORTED_MODULE_10__ = __webpack_require__(28);
+/* harmony import */ var _EmbeddedBrowser__WEBPACK_IMPORTED_MODULE_11__ = __webpack_require__(29);
+/* harmony import */ var _ConfirmationChecklist__WEBPACK_IMPORTED_MODULE_12__ = __webpack_require__(30);
 /* harmony import */ var _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_13__ = __webpack_require__(3);
-/* harmony import */ var _EmbeddedBackupRestore__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(30);
-/* harmony import */ var _PinnableSitesList__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(31);
-/* harmony import */ var _ContentToggle__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(32);
-/* harmony import */ var _TextBoxTile__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(33);
+/* harmony import */ var _EmbeddedBackupRestore__WEBPACK_IMPORTED_MODULE_14__ = __webpack_require__(31);
+/* harmony import */ var _PinnableSitesList__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(32);
+/* harmony import */ var _ContentToggle__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(33);
+/* harmony import */ var _TextBoxTile__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(34);
+/* harmony import */ var _LinkParagraph__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(14);
 function _extends() { return _extends = Object.assign ? Object.assign.bind() : function (n) { for (var e = 1; e < arguments.length; e++) { var t = arguments[e]; for (var r in t) ({}).hasOwnProperty.call(t, r) && (n[r] = t[r]); } return n; }, _extends.apply(null, arguments); }
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -4639,9 +5661,25 @@ function _extends() { return _extends = Object.assign ? Object.assign.bind() : f
 
 
 
+
 const HEADER_STYLES = ["backgroundColor", "border", "padding", "margin", "width", "height"];
 const TILE_STYLES = ["border", "borderRadius", "marginBlock", "marginInline", "paddingBlock", "paddingInline"];
 const CONTAINER_STYLES = ["padding", "margin", "marginBlock", "marginInline", "paddingBlock", "paddingInline", "flexDirection", "flexWrap", "flexFlow", "flexGrow", "flexShrink", "justifyContent", "alignItems", "gap"];
+
+/**
+ * @param {object|object[]} tiles - The tiles of the screen being shown.
+ * @returns {object} Impression context, if any.
+ */
+function getTileImpressionContext(tiles) {
+  const pinnableSites = (Array.isArray(tiles) ? tiles : [tiles]).find(tile => tile?.type === "pinnable_sites" && Array.isArray(tile.data));
+  if (!pinnableSites) {
+    return {};
+  }
+  return {
+    total_sites: pinnableSites.data.length,
+    personalized_sites: pinnableSites.data.filter(item => item?.personalized).length
+  };
+}
 const ContentTiles = props => {
   const {
     content
@@ -4810,7 +5848,7 @@ const ContentTiles = props => {
       className: `content-tile ${header ? "has-header" : ""}`,
       style: _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_13__.MultiStageUtils.getTileStyle(tile, TILE_STYLES)
     }, header?.title && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("button", _extends({
-      className: "tile-header secondary",
+      className: `tile-header secondary${header.linkStyle ? " link-style" : ""}`,
       onClick: () => toggleTile(index, tile)
     }, tileHeaderProps, {
       style: _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_13__.MultiStageUtils.getValidStyle(header.style, HEADER_STYLES)
@@ -4857,7 +5895,8 @@ const ContentTiles = props => {
       handleAction: props.handleAction,
       activeSingleSelectSelections: props.activeSingleSelectSelections,
       setActiveSingleSelectSelection: props.setActiveSingleSelectSelection,
-      singleSelectId: `single-select-${index}`
+      singleSelectId: `single-select-${index}`,
+      messageId: props.messageId
     }), tile.type === "mobile_downloads" && tile.data && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MobileDownloads__WEBPACK_IMPORTED_MODULE_4__.MobileDownloads, {
       data: tile.data,
       handleAction: props.handleAction
@@ -4883,7 +5922,8 @@ const ContentTiles = props => {
         tiles: tile
       }
     }), tile.type === "theme-picker" && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_EmbeddedThemePicker__WEBPACK_IMPORTED_MODULE_8__.EmbeddedThemePicker, {
-      handleAction: props.handleAction
+      handleAction: props.handleAction,
+      installSource: tile.data?.installSource
     }), tile.type === "action_checklist" && tile.data && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_ActionChecklist__WEBPACK_IMPORTED_MODULE_10__.ActionChecklist, {
       content: content,
       message_id: props.messageId,
@@ -4896,7 +5936,8 @@ const ContentTiles = props => {
       content: {
         tiles: tile
       },
-      skipButton: props.content.skip_button
+      skipButton: props.content.skip_button,
+      layout: content.position
     }), tile.type === "fx_backup_file_path" && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_EmbeddedFxBackupOptIn__WEBPACK_IMPORTED_MODULE_9__.EmbeddedFxBackupOptIn, {
       handleAction: props.handleAction,
       isEncryptedBackup: content.isEncryptedBackup,
@@ -4926,6 +5967,9 @@ const ContentTiles = props => {
         tiles: tile
       },
       contentToggled: props.contentToggleChecked
+    }), tile.type === "text" && tile.text && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_LinkParagraph__WEBPACK_IMPORTED_MODULE_18__.LinkParagraph, {
+      text_content: tile,
+      handleAction: props.handleAction
     })) : null);
   };
   const renderContentTiles = () => {
@@ -5192,7 +6236,9 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _MSLocalized__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(5);
 /* harmony import */ var _TileButton__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(19);
 /* harmony import */ var _TileList__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(20);
-/* harmony import */ var _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(3);
+/* harmony import */ var _LinkParagraph__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(14);
+/* harmony import */ var _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(3);
+/* harmony import */ var _CarouselNav__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(21);
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -5203,6 +6249,42 @@ __webpack_require__.r(__webpack_exports__);
 
 
 
+
+
+/**
+ * A note shown under single select tiles when a tile with a `selectedNotice` is
+ * selected.
+ *
+ * The live region wrapper is always rendered, even when the notice is hidden,
+ * so that assistive technology announces the notice when it later appears.
+ *
+ * @param {object} [notice] the selected tile's `selectedNotice` config. `text`
+ *   is a LinkParagraph text value: a Localized object, or an array of segments
+ *   where a segment with an `href` renders as a link.
+ * @param {Function} handleAction the screen's action handler
+ */
+const SelectedNotice = ({
+  notice,
+  handleAction
+}) => /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+  className: "single-select-notice-region",
+  role: "status"
+}, notice?.text ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+  className: "single-select-notice"
+}, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+  className: "single-select-notice-icon-wrapper"
+}, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("img", {
+  className: "single-select-notice-icon",
+  src: notice.iconURL || "chrome://global/skin/icons/info-filled.svg",
+  alt: "",
+  role: "presentation"
+})), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_LinkParagraph__WEBPACK_IMPORTED_MODULE_4__.LinkParagraph, {
+  text_content: {
+    text: notice.text
+  },
+  handleAction: handleAction
+})) : null);
+
 // This component was formerly "Themes" and continues to support theme
 const SingleSelect = ({
   activeSingleSelectSelections = {},
@@ -5210,11 +6292,22 @@ const SingleSelect = ({
   activeTheme,
   content,
   handleAction,
+  messageId,
   setActiveSingleSelectSelection,
   singleSelectId
 }) => {
   const category = content.tiles?.category?.type || content.tiles?.type;
   const isSingleSelect = category === "single-select";
+  const isCarousel = isSingleSelect && content.tiles?.layout === "carousel";
+  const {
+    scrollerRef,
+    registerCard,
+    isSmallLayout
+  } = (0,_CarouselNav__WEBPACK_IMPORTED_MODULE_6__.useCarouselScroll)(activeSingleSelectSelections[singleSelectId], isCarousel);
+  const handlePillSelect = id => {
+    setActiveSingleSelectSelection(id, singleSelectId);
+    _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_5__.MultiStageUtils.sendActionTelemetry(messageId, `carousel-pill-${id}`, "CLICK_BUTTON");
+  };
   const autoTriggerAllowed = itemAction => {
     // Currently only enabled for sidebar experiment prefs
     const allowedActions = ["SET_PREF"];
@@ -5254,13 +6347,24 @@ const SingleSelect = ({
     }
   }, [activeSingleSelectSelections]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const CONFIGURABLE_STYLES = ["background", "border", "borderRadius", "height", "marginBlock", "marginBlockStart", "marginBlockEnd", "marginInline", "paddingBlock", "paddingBlockStart", "paddingBlockEnd", "paddingInline", "paddingInlineStart", "paddingInlineEnd", "width"];
+  const CONFIGURABLE_STYLES = ["background", "backgroundImage", "border", "borderRadius", "height", "marginBlock", "marginBlockStart", "marginBlockEnd", "marginInline", "paddingBlock", "paddingBlockStart", "paddingBlockEnd", "paddingInline", "paddingInlineStart", "paddingInlineEnd", "width", "fill"];
+  const hasSelectedNotice = isSingleSelect && content.tiles?.data.some(tile => tile.selectedNotice);
+  const selectedNotice = content.tiles?.data.find(tile => tile.id === activeSingleSelectSelections[singleSelectId])?.selectedNotice;
   return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
-    className: `tiles-single-select-container`
-  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("fieldset", {
-    className: `tiles-single-select-section ${category}`
+    className: `tiles-single-select-container ${isCarousel ? "carousel" : ""}`
+  }, isCarousel ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_CarouselNav__WEBPACK_IMPORTED_MODULE_6__.CarouselNav, {
+    items: content.tiles?.data,
+    activeId: activeSingleSelectSelections[singleSelectId],
+    onSelect: handlePillSelect,
+    navLabel: content.tiles?.pill_nav_label,
+    compact: isSmallLayout
+  }) : null, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+    className: "tiles-single-select-wrapper"
+  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("fieldset", {
+    className: `tiles-single-select-section ${category} ${isCarousel ? "carousel" : ""}`,
+    ref: scrollerRef
   }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
-    text: content.tiles?.subtitle || content.subtitle
+    text: content.tiles?.legend || content.tiles?.subtitle || content.subtitle
   }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("legend", {
     className: "sr-only"
   })), content.tiles.data.map(({
@@ -5285,6 +6389,15 @@ const SingleSelect = ({
     }
     const selected = theme && theme === activeTheme || isSingleSelect && activeSingleSelectSelections[singleSelectId] === value;
     const valOrObj = val => typeof val === "object" ? val : {};
+    const iconStyle = _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_5__.MultiStageUtils.getValidStyle(icon, CONFIGURABLE_STYLES);
+    if (icon?.darkModeBackground) {
+      iconStyle["--single-select-icon-background"] = icon.background;
+      iconStyle["--single-select-icon-background-dark"] = icon.darkModeBackground;
+      delete iconStyle.background;
+    }
+    if (isCarousel && iconStyle) {
+      iconStyle.backgroundSize = "100% 100%";
+    }
     const handleClick = evt => {
       if (isSingleSelect) {
         setActiveSingleSelectSelection(value, singleSelectId); // Update selection for the specific component
@@ -5302,10 +6415,11 @@ const SingleSelect = ({
       key: value + (isSingleSelect ? "" : label),
       text: valOrObj(tooltip)
     }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("label", {
-      className: `select-item ${type}`,
+      className: `select-item ${type} ${selected ? " selected" : ""}`,
+      ref: el => registerCard(value, el),
       onKeyDown: e => handleKeyDown(e),
       style: {
-        ..._lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_4__.MultiStageUtils.getValidStyle(style, CONFIGURABLE_STYLES),
+        ..._lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_5__.MultiStageUtils.getValidStyle(style, CONFIGURABLE_STYLES),
         ...(icon?.width ? {
           minWidth: icon.width
         } : {})
@@ -5319,14 +6433,14 @@ const SingleSelect = ({
     }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("input", {
       type: "radio",
       value: value,
-      name: inputName,
+      name: isSingleSelect ? `select-item-${singleSelectId}` : inputName,
       checked: selected,
       className: "sr-only input",
       disabled: inert,
       onClick: e => handleClick(e)
     })), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
-      className: `icon ${selected ? " selected" : ""} ${value}`,
-      style: _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_4__.MultiStageUtils.getValidStyle(icon, CONFIGURABLE_STYLES)
+      className: `icon ${icon?.darkModeBackground ? " has-dark-background" : ""} ${selected ? " selected" : ""} ${value}`,
+      style: iconStyle
     }), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
       text: label
     }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
@@ -5344,9 +6458,13 @@ const SingleSelect = ({
     })) : "", tilebutton ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_TileButton__WEBPACK_IMPORTED_MODULE_2__.TileButton, {
       content: tilebutton,
       handleAction: handleAction,
-      inputName: inputName
+      inputName: inputName,
+      inert: isCarousel && !selected
     }) : ""));
-  }))));
+  }))), hasSelectedNotice ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(SelectedNotice, {
+    notice: selectedNotice,
+    handleAction: handleAction
+  }) : null);
 };
 
 /***/ }),
@@ -5371,7 +6489,8 @@ const TileButton = props => {
   const {
     content,
     handleAction,
-    inputName
+    inputName,
+    inert
   } = props;
   const ref = (0,react__WEBPACK_IMPORTED_MODULE_0__.useRef)(null);
   if (!content) {
@@ -5381,7 +6500,6 @@ const TileButton = props => {
     let mockEvent = {
       currentTarget: ref.current,
       source: event.target.id,
-      name: "command",
       action: content.action
     };
     handleAction(mockEvent);
@@ -5393,6 +6511,7 @@ const TileButton = props => {
     onClick: onClick,
     value: "tile_button",
     ref: ref,
+    inert: inert ? "" : undefined,
     className: `${content.style} tile-button slim`
   }));
 };
@@ -5424,15 +6543,17 @@ const TileList = props => {
   if (!content) {
     return null;
   }
-  const CONFIGURABLE_STYLES = ["background", "borderRadius", "height", "marginBlock", "marginBlockStart", "marginBlockEnd", "marginInline", "paddingBlock", "paddingBlockStart", "paddingBlockEnd", "paddingInline", "paddingInlineStart", "paddingInlineEnd", "width"];
+  const CONFIGURABLE_STYLES = ["background", "borderRadius", "color", "display", "height", "listStyle", "marginBlock", "marginBlockStart", "marginBlockEnd", "marginInline", "marginInlineStart", "paddingBlock", "paddingBlockStart", "paddingBlockEnd", "paddingInline", "paddingInlineStart", "paddingInlineEnd", "width"];
   return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
     className: "tile-list-container"
   }, content.items.map(({
     icon,
-    text
+    text,
+    style
   }, index) => /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
     key: index,
-    className: "tile-list-item"
+    className: "tile-list-item",
+    style: _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_1__.MultiStageUtils.getValidStyle(style, CONFIGURABLE_STYLES)
   }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
     className: "tile-list-icon-wrapper"
   }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
@@ -5454,7 +6575,215 @@ const TileList = props => {
 "use strict";
 __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
-/* harmony export */   MarketplaceButtons: () => (/* binding */ MarketplaceButtons),
+/* harmony export */   CarouselNav: () => (/* binding */ CarouselNav),
+/* harmony export */   useCarouselScroll: () => (/* binding */ useCarouselScroll)
+/* harmony export */ });
+/* harmony import */ var react__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(1);
+/* harmony import */ var react__WEBPACK_IMPORTED_MODULE_0___default = /*#__PURE__*/__webpack_require__.n(react__WEBPACK_IMPORTED_MODULE_0__);
+function _extends() { return _extends = Object.assign ? Object.assign.bind() : function (n) { for (var e = 1; e < arguments.length; e++) { var t = arguments[e]; for (var r in t) ({}).hasOwnProperty.call(t, r) && (n[r] = t[r]); } return n; }, _extends.apply(null, arguments); }
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
+ * You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+
+
+// Matches --carousel-resize-duration, so the card finishes growing and
+// arriving at the same moment.
+const CAROUSEL_SCROLL_MS = 500;
+
+/**
+ * Centres the selected carousel card and reports which layout the row is in.
+ * Belongs in the component that owns the row, since it needs the scroller and
+ * every card element; the pill row only says which card to centre.
+ */
+function useCarouselScroll(activeId, isCarousel) {
+  const cardRefs = (0,react__WEBPACK_IMPORTED_MODULE_0__.useRef)(new Map());
+  const scrollerRef = (0,react__WEBPACK_IMPORTED_MODULE_0__.useRef)(null);
+  const glidingRef = (0,react__WEBPACK_IMPORTED_MODULE_0__.useRef)(false);
+  const [isSmallLayout, setIsSmallLayout] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(false);
+  const registerCard = (0,react__WEBPACK_IMPORTED_MODULE_0__.useCallback)((id, el) => {
+    if (el) {
+      cardRefs.current.set(id, el);
+    } else {
+      cardRefs.current.delete(id);
+    }
+  }, []);
+
+  // The scroll position that centres a card. Measured such that
+  // it holds regardless of text direction, padding or offset parent.
+  const centredScrollLeft = (0,react__WEBPACK_IMPORTED_MODULE_0__.useCallback)(id => {
+    const card = cardRefs.current.get(id);
+    const scroller = scrollerRef.current;
+    if (!card || !scroller) {
+      return null;
+    }
+    const cardRect = card.getBoundingClientRect();
+    const rowRect = scroller.getBoundingClientRect();
+    const offset = cardRect.left + cardRect.width / 2 - (rowRect.left + rowRect.width / 2);
+    return {
+      scroller,
+      left: scroller.scrollLeft + offset
+    };
+  }, []);
+  const settle = (0,react__WEBPACK_IMPORTED_MODULE_0__.useCallback)(id => {
+    const end = centredScrollLeft(id);
+    end?.scroller.scrollTo({
+      left: end.left,
+      behavior: "auto"
+    });
+  }, [centredScrollLeft]);
+
+  // Glide the selected card to the centre, re-measures the destination each
+  // frame because the card is still growing. Progress comes from elapsed time
+  // so the journey takes the same duration whatever its length or the display
+  // refresh rate.
+  (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
+    if (!isCarousel || !activeId) {
+      return undefined;
+    }
+    let frame;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches || !window.performance) {
+      frame = window.requestAnimationFrame(() => settle(activeId));
+      return () => window.cancelAnimationFrame(frame);
+    }
+    const start = window.performance.now();
+    let easedBefore = 0;
+    glidingRef.current = true;
+    const step = now => {
+      const elapsed = Math.max(0, now - start);
+      const progress = Math.min(1, elapsed / CAROUSEL_SCROLL_MS);
+      if (progress >= 1) {
+        settle(activeId);
+        glidingRef.current = false;
+        return;
+      }
+      const target = centredScrollLeft(activeId);
+      if (target) {
+        const eased = 1 - Math.pow(1 - progress, 3);
+        // Cover this frame's share of whatever distance is left.
+        // Both follow the same curve, but this one still
+        // converges if something else scrolls the row.
+        const share = (eased - easedBefore) / (1 - easedBefore);
+        easedBefore = eased;
+        const current = target.scroller.scrollLeft;
+        target.scroller.scrollTo({
+          left: current + (target.left - current) * share,
+          behavior: "auto"
+        });
+      }
+      frame = window.requestAnimationFrame(step);
+    };
+    frame = window.requestAnimationFrame(step);
+    return () => {
+      glidingRef.current = false;
+      window.cancelAnimationFrame(frame);
+    };
+  }, [activeId, isCarousel, centredScrollLeft, settle]);
+  (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
+    const scroller = scrollerRef.current;
+    if (!isCarousel || !scroller || !activeId || !window.ResizeObserver) {
+      return undefined;
+    }
+    let frame = 0;
+    // Which layout the row is in is decided by a container query, read the
+    // marker it sets rather than duplicating the breakpoint here.
+    const readLayout = () => setIsSmallLayout(window.getComputedStyle(scroller).getPropertyValue("--carousel-layout").trim() === "small");
+    readLayout();
+    // Re-centre the card when the row is resized.
+    // Initialize a observer to watch for size changes and ignore callbacks
+    // that do not reflect an actual change.
+    let {
+      width,
+      height
+    } = scroller.getBoundingClientRect();
+    const observer = new window.ResizeObserver(() => {
+      readLayout();
+      const box = scroller.getBoundingClientRect();
+      if (glidingRef.current || box.width === width && box.height === height) {
+        return;
+      }
+      ({
+        width,
+        height
+      } = box);
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(() => {
+        settle(activeId);
+        // Crossing the breakpoint restarts the card's size transition which causes the
+        // centre keeps moving after this frame so settle again once it stops.
+        const running = cardRefs.current.get(activeId)?.getAnimations?.() ?? [];
+        if (running.length) {
+          Promise.allSettled(running.map(anim => anim.finished)).then(() => settle(activeId));
+        }
+      });
+    });
+    observer.observe(scroller, {
+      box: "border-box"
+    });
+    return () => {
+      observer.disconnect();
+      window.cancelAnimationFrame(frame);
+    };
+  }, [activeId, isCarousel, settle]);
+  return {
+    scrollerRef,
+    registerCard,
+    isSmallLayout
+  };
+}
+const CarouselNav = ({
+  items = [],
+  activeId,
+  onSelect,
+  navLabel,
+  compact
+}) => {
+  const groupRef = (0,react__WEBPACK_IMPORTED_MODULE_0__.useRef)(null);
+  const onSelectRef = (0,react__WEBPACK_IMPORTED_MODULE_0__.useRef)(onSelect);
+  onSelectRef.current = onSelect;
+  (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
+    const group = groupRef.current;
+    if (!group) {
+      return undefined;
+    }
+    const handleChange = () => onSelectRef.current?.(group.value);
+    group.addEventListener("change", handleChange);
+    return () => group.removeEventListener("change", handleChange);
+  }, []);
+  const pillItems = items.filter(item => item?.pill && item.id);
+  if (pillItems.length < 2) {
+    return null;
+  }
+  const labelProps = navLabel?.raw ? {
+    "aria-label": navLabel.raw
+  } : {
+    "data-l10n-id": navLabel?.string_id ?? "onboarding-carousel-nav"
+  };
+  return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+    className: "carousel-nav"
+  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("moz-segmented-control", _extends({
+    ref: groupRef,
+    value: activeId
+  }, labelProps), pillItems.map(({
+    id,
+    pill
+  }) => /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("moz-segmented-control-item", {
+    key: id,
+    value: id,
+    size: "small",
+    label: pill.label?.raw,
+    "data-l10n-id": pill.label?.string_id,
+    iconsrc: compact ? undefined : pill.icon
+  }))));
+};
+
+/***/ }),
+/* 22 */
+/***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
 /* harmony export */   MobileDownloads: () => (/* binding */ MobileDownloads)
 /* harmony export */ });
 /* harmony import */ var react__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(1);
@@ -5468,23 +6797,6 @@ __webpack_require__.r(__webpack_exports__);
 
 
 
-const MarketplaceButtons = props => {
-  return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("ul", {
-    className: "mobile-download-buttons"
-  }, props.buttons.includes("ios") ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("li", {
-    className: "ios"
-  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("button", {
-    "data-l10n-id": "spotlight-ios-marketplace-button",
-    value: "ios",
-    onClick: props.handleAction
-  })) : null, props.buttons.includes("android") ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("li", {
-    className: "android"
-  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("button", {
-    "data-l10n-id": "spotlight-android-marketplace-button",
-    value: "android",
-    onClick: props.handleAction
-  })) : null);
-};
 const MobileDownloads = props => {
   const {
     QR_code: QRCode
@@ -5504,14 +6816,11 @@ const MobileDownloads = props => {
     className: "email-link",
     value: "email_link",
     onClick: props.handleAction
-  }))) : null, props.data.marketplace_buttons ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(MarketplaceButtons, {
-    buttons: props.data.marketplace_buttons,
-    handleAction: props.handleAction
-  }) : null);
+  }))) : null);
 };
 
 /***/ }),
-/* 22 */
+/* 23 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -5540,6 +6849,52 @@ for (let i = MULTI_SELECT_STYLES.length - 1; i >= 0; i--) {
   }
 }
 const MULTI_SELECT_ICON_STYLES = [..._MSLocalized__WEBPACK_IMPORTED_MODULE_1__.CONFIGURABLE_STYLES, "width", "height", "background", "backgroundColor", "backgroundImage", "backgroundSize", "backgroundPosition", "backgroundRepeat", "backgroundOrigin", "backgroundClip", "border", "borderRadius", "appearance", "fill", "stroke", "outline", "outlineOffset", "boxShadow"];
+
+/**
+ * A note shown beneath a multi select item while that item is unchecked, used
+ * to explain what the user gives up by leaving it unchecked.
+ *
+ * The live region wrapper is always rendered, even when the notice is hidden,
+ * so that assistive technology announces the notice when it later appears.
+ *
+ * The notice is laid out as a full-width row beneath its item, so it is not
+ * compatible with `multiSelectItemDesign: "picker"`, whose items are
+ * pill-shaped chips.
+ *
+ * @param {object} notice the item's `uncheckedNotice` config
+ * @param {boolean} isShown whether the notice content should be rendered
+ */
+const UncheckedNotice = ({
+  notice,
+  isShown
+}) => {
+  const {
+    title,
+    subtitle,
+    iconURL
+  } = notice;
+  return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+    className: "multi-select-notice-region",
+    role: "status"
+  }, isShown ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+    className: "multi-select-notice"
+  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+    className: "multi-select-notice-icon",
+    style: iconURL ? {
+      backgroundImage: `url("${iconURL}")`
+    } : null
+  }), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+    className: "multi-select-notice-content"
+  }, title ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
+    text: title
+  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("p", {
+    className: "multi-select-notice-title"
+  })) : null, subtitle ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
+    text: subtitle
+  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("p", {
+    className: "multi-select-notice-subtitle"
+  })) : null)) : null);
+};
 const MultiSelect = ({
   content,
   screenMultiSelects,
@@ -5661,43 +7016,56 @@ const MultiSelect = ({
     group,
     style,
     pickerEmoji,
-    pickerEmojiBackgroundColor
-  }) => /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
-    key: id + label,
-    className: "checkbox-container multi-select-item",
-    style: _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getValidStyle(style, MULTI_SELECT_STYLES),
-    tabIndex: isPicker ? "0" : null,
-    onClick: isPicker ? handleCheckboxContainerInteraction : null,
-    onKeyDown: isPicker ? handleCheckboxContainerInteraction : null,
-    role: isPicker ? "checkbox" : null,
-    "aria-checked": isPicker ? activeMultiSelect?.includes(id) : null
-  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("input", {
-    type: type // checkbox or radio
-    ,
-    id: id,
-    value: id,
-    name: group,
-    checked: activeMultiSelect?.includes(id),
-    style: _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getValidStyle(icon?.style, MULTI_SELECT_ICON_STYLES),
-    onChange: handleChange,
-    ref: el => refs.current[id] = el,
-    "aria-describedby": description ? `${id}-description` : null,
-    "aria-labelledby": description ? `${id}-label` : null,
-    tabIndex: isPicker ? "-1" : "0"
-  }), isPicker && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(PickerIcon, {
-    emoji: pickerEmoji,
-    bgColor: pickerEmojiBackgroundColor,
-    isChecked: activeMultiSelect?.includes(id)
-  }), label ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
-    text: label
-  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("label", {
-    id: `${id}-label`,
-    htmlFor: id
-  })) : null, description ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
-    text: description
-  }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("p", {
-    id: `${id}-description`
-  })) : null)), content.tiles.footer ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
+    pickerEmojiBackgroundColor,
+    uncheckedNotice
+  }) => {
+    const checkboxContainer = /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+      key: id + label,
+      className: "checkbox-container multi-select-item",
+      style: _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getValidStyle(style, MULTI_SELECT_STYLES),
+      tabIndex: isPicker ? "0" : null,
+      onClick: isPicker ? handleCheckboxContainerInteraction : null,
+      onKeyDown: isPicker ? handleCheckboxContainerInteraction : null,
+      role: isPicker ? "checkbox" : null,
+      "aria-checked": isPicker ? activeMultiSelect?.includes(id) : null
+    }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("input", {
+      type: type // checkbox or radio
+      ,
+      id: id,
+      value: id,
+      name: group,
+      checked: activeMultiSelect?.includes(id),
+      style: _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.getValidStyle(icon?.style, MULTI_SELECT_ICON_STYLES),
+      onChange: handleChange,
+      ref: el => refs.current[id] = el,
+      "aria-describedby": description ? `${id}-description` : null,
+      "aria-labelledby": description ? `${id}-label` : null,
+      tabIndex: isPicker ? "-1" : "0"
+    }), isPicker && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(PickerIcon, {
+      emoji: pickerEmoji,
+      bgColor: pickerEmojiBackgroundColor,
+      isChecked: activeMultiSelect?.includes(id)
+    }), label ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
+      text: label
+    }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("label", {
+      id: `${id}-label`,
+      htmlFor: id
+    })) : null, description ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
+      text: description
+    }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("p", {
+      id: `${id}-description`
+    })) : null);
+    if (!uncheckedNotice) {
+      return checkboxContainer;
+    }
+    return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
+      className: "multi-select-item-group",
+      key: id + label
+    }, checkboxContainer, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(UncheckedNotice, {
+      notice: uncheckedNotice,
+      isShown: !activeMultiSelect?.includes(id)
+    }));
+  }), content.tiles.footer ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
     text: items.some(i => activeMultiSelect?.includes(i.id)) ? content.tiles.footer.checkedLabel : content.tiles.footer.unCheckAllLabel
   }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("h2", {
     id: "multi-stage-multi-select-footer-label"
@@ -5705,7 +7073,7 @@ const MultiSelect = ({
 };
 
 /***/ }),
-/* 23 */
+/* 24 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -5781,7 +7149,7 @@ const TextAreaTile = ({
 };
 
 /***/ }),
-/* 24 */
+/* 25 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -5861,7 +7229,7 @@ const EmbeddedMigrationWizard = ({
     "force-show-import-all": options?.force_show_import_all || "false",
     "auto-request-state": "",
     ref: ref,
-    "option-expander-title-string": options?.option_expander_title_string || "",
+    "option-expander-title-string": options?.option_expander_title_string,
     "hide-option-expander-subtitle": options?.hide_option_expander_subtitle || false,
     "data-import-complete-success-string": options?.data_import_complete_success_string || "",
     "selection-header-string": options?.selection_header_string || "",
@@ -5881,7 +7249,7 @@ const EmbeddedMigrationWizard = ({
 };
 
 /***/ }),
-/* 25 */
+/* 26 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -5896,12 +7264,28 @@ __webpack_require__.r(__webpack_exports__);
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 
-const EmbeddedThemePicker = () => {
-  return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("theme-picker", null);
+const EmbeddedThemePicker = ({
+  installSource
+}) => {
+  const themePickerRef = (0,react__WEBPACK_IMPORTED_MODULE_0__.useRef)(null);
+  (0,react__WEBPACK_IMPORTED_MODULE_0__.useEffect)(() => {
+    if (installSource !== "about:welcome") {
+      return;
+    }
+    // The widget may not be upgraded from a plain element yet when this
+    // mounts, so wait for its class definition before calling `shown()`.
+    customElements.whenDefined("theme-picker").then(() => {
+      themePickerRef.current?.shown();
+    });
+  }, [installSource]);
+  return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("theme-picker", {
+    ref: themePickerRef,
+    installsource: installSource
+  });
 };
 
 /***/ }),
-/* 26 */
+/* 27 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -6005,7 +7389,7 @@ const EmbeddedFxBackupOptIn = ({
 };
 
 /***/ }),
-/* 27 */
+/* 28 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -6181,7 +7565,7 @@ const ActionChecklist = ({
 };
 
 /***/ }),
-/* 28 */
+/* 29 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -6249,7 +7633,7 @@ const EmbeddedBrowserInner = ({
 /* harmony default export */ const __WEBPACK_DEFAULT_EXPORT__ = (EmbeddedBrowser);
 
 /***/ }),
-/* 29 */
+/* 30 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -6312,7 +7696,7 @@ const ConfirmationChecklist = props => {
 };
 
 /***/ }),
-/* 30 */
+/* 31 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -6333,7 +7717,8 @@ __webpack_require__.r(__webpack_exports__);
 
 const EmbeddedBackupRestore = ({
   handleAction,
-  skipButton
+  skipButton,
+  layout
 }) => {
   const [recoveryInProgress, setRecoveryInProgress] = (0,react__WEBPACK_IMPORTED_MODULE_0__.useState)(false);
   const ref = (0,react__WEBPACK_IMPORTED_MODULE_0__.useRef)(null);
@@ -6372,6 +7757,7 @@ const EmbeddedBackupRestore = ({
   }, /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("restore-from-backup", {
     aboutWelcomeEmbedded: "true",
     labelFontWeight: "600",
+    layout: layout,
     ref: ref
   }), skipButton ? /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("div", {
     className: "action-buttons"
@@ -6390,7 +7776,7 @@ const EmbeddedBackupRestore = ({
 };
 
 /***/ }),
-/* 31 */
+/* 32 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -6431,9 +7817,8 @@ const PinnableSitesList = ({
     ...prev,
     [id]: state
   }));
-  const handlePin = async (event, item) => {
+  const handlePin = async (event, item, position) => {
     setItemState(item.id, PENDING);
-    _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.sendActionTelemetry(messageId, item.id, "CLICK_BUTTON");
     const result = await handleAction(event, {
       type: "PIN_TASKBAR_TAB",
       needsAwait: true,
@@ -6452,7 +7837,9 @@ const PinnableSitesList = ({
       pinResultLabel = "failure";
     }
     _lib_multistage_utils_mjs__WEBPACK_IMPORTED_MODULE_2__.MultiStageUtils.sendActionTelemetry(messageId, item.id, "PIN_SITE", {
-      result: pinResultLabel
+      result: pinResultLabel,
+      position,
+      personalized: !!item.personalized
     });
 
     // Re-enable the button only on explicit failure so the user can retry.
@@ -6466,7 +7853,7 @@ const PinnableSitesList = ({
   };
   return /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("ul", {
     className: `pinnable-sites-list${alwaysShow ? " always-visible" : ""}`
-  }, items.map(item => {
+  }, items.map((item, index) => {
     const nameId = `pinnable-site-name-${item.id}`;
     const state = itemStates[item.id] ?? IDLE;
     const isPendingOrPinned = state === PENDING || state === PINNED;
@@ -6490,8 +7877,9 @@ const PinnableSitesList = ({
       className: "pinnable-sites-description"
     }))), /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement("button", {
       className: "pinnable-sites-pin-button primary",
+      value: item.id,
       disabled: isPendingOrPinned,
-      onClick: e => handlePin(e, item),
+      onClick: e => handlePin(e, item, index + 1),
       "aria-describedby": nameId
     }, pinButtonLabel && /*#__PURE__*/react__WEBPACK_IMPORTED_MODULE_0___default().createElement(_MSLocalized__WEBPACK_IMPORTED_MODULE_1__.Localized, {
       text: pinButtonLabel
@@ -6500,7 +7888,7 @@ const PinnableSitesList = ({
 };
 
 /***/ }),
-/* 32 */
+/* 33 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -6541,7 +7929,7 @@ const ContentToggle = ({
 };
 
 /***/ }),
-/* 33 */
+/* 34 */
 /***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
 
 "use strict";
@@ -6576,7 +7964,7 @@ const TextBoxTile = ({
 };
 
 /***/ }),
-/* 34 */
+/* 35 */
 /***/ ((__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) => {
 
 "use strict";

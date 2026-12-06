@@ -17,6 +17,13 @@ dictionary SetHTMLUnsafeOptions {
   // TODO: = {}; (Using optional to easily detect a missing sanitizer)
   [Pref="dom.security.sanitizer.enabled"]
   (Sanitizer or SanitizerConfig or SanitizerPresets) sanitizer;
+  [Pref="dom.element.set-html-unsafe.run-scripts.enabled"]
+  boolean runScripts = false;
+};
+dictionary ParseHTMLUnsafeOptions {
+  // TODO: = {}; (Using optional to easily detect a missing sanitizer)
+  [Pref="dom.security.sanitizer.enabled"]
+  (Sanitizer or SanitizerConfig or SanitizerPresets) sanitizer;
 };
 
 dictionary SanitizerElementNamespace {
@@ -59,6 +66,7 @@ dictionary SanitizerConfig {
 
   boolean comments;
   boolean dataAttributes;
+  boolean javascriptURLs;
 };
 
 [Exposed=Window, Pref="dom.security.sanitizer.enabled"]
@@ -81,7 +89,9 @@ interface Sanitizer {
   boolean removeAttribute(SanitizerAttribute attribute);
   boolean setComments(boolean allow);
   boolean setDataAttributes(boolean allow);
+  boolean setJavascriptURLs(boolean allow);
 
   // Remove markup that executes script. May modify multiple lists:
+  [UseCounter]
   boolean removeUnsafe();
 };

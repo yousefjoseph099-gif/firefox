@@ -121,8 +121,7 @@ int64_t CanvasDrawEventRecorder::CreateCheckpoint() {
   NS_ASSERT_OWNINGTHREAD(CanvasDrawEventRecorder);
   int64_t checkpoint = mHeader->eventCount;
   RecordEvent(RecordedCheckpoint());
-  ClearProcessedExternalSurfaces();
-  ClearProcessedExternalImages();
+  ClearProcessedExternalResources();
   return checkpoint;
 }
 
@@ -222,7 +221,7 @@ gfx::ContiguousBuffer& CanvasDrawEventRecorder::GetContiguousBuffer(
         mCurrentBuffer =
             CanvasBuffer(std::move(mRecycledBuffers.front().shmem));
         mRecycledBuffers.pop();
-        mDropBufferOnZero = 1;
+        mDropBufferOnZero = mDropBufferLimit;
       }
     } else {
       mDropBufferOnZero = mDropBufferLimit;
@@ -260,19 +259,17 @@ gfx::ContiguousBuffer& CanvasDrawEventRecorder::GetContiguousBuffer(
 }
 
 void CanvasDrawEventRecorder::DropFreeBuffers() {
-  while (mRecycledBuffers.size() > 1 &&
+  // If we encountered an error, we may have invalidated mCurrentBuffer in
+  // GetContiguousBuffer. We must not make it valid again, because the reader
+  // would not know to switch to the new buffer.
+  while (mCurrentBuffer.IsValid() && mRecycledBuffers.size() > 1 &&
          mRecycledBuffers.front().eventCount < mHeader->processedCount) {
-    // If we encountered an error, we may have invalidated mCurrentBuffer in
-    // GetContiguousBuffer. No need to write the DROP_BUFFER event.
-    if (mCurrentBuffer.IsValid()) {
-      WriteInternalEvent(DROP_BUFFER);
-    }
+    WriteInternalEvent(DROP_BUFFER);
     mCurrentBuffer = CanvasBuffer(std::move(mRecycledBuffers.front().shmem));
     mRecycledBuffers.pop();
   }
 
-  ClearProcessedExternalSurfaces();
-  ClearProcessedExternalImages();
+  ClearProcessedExternalResources();
 }
 
 void CanvasDrawEventRecorder::IncrementEventCount() {
@@ -296,25 +293,28 @@ void CanvasDrawEventRecorder::CheckAndSignalReader() {
         }
         continue;
       case State::Waiting:
-        if (mHeader->processedCount < mHeader->eventCount) {
-          // We have to use compareExchange here because the reader can change
-          // from Waiting to Stopped.
-          if (mHeader->readerState.compareExchange(State::Waiting,
-                                                   State::Processing)) {
-            mReaderSemaphore->Signal();
-            return;
-          }
-
-          MOZ_ASSERT(mHeader->readerState == State::Stopped);
-          continue;
+        if (mHeader->processedCount >= mHeader->eventCount) {
+          return;
         }
-        return;
+
+        // We have to use compareExchange here because the reader can change
+        // from Waiting to Stopped.
+        if (mHeader->readerState.compareExchange(State::Waiting,
+                                                 State::Processing)) {
+          mReaderSemaphore->Signal();
+          return;
+        }
+
+        MOZ_ASSERT(mHeader->readerState == State::Stopped);
+        continue;
       case State::Stopped:
-        if (mHeader->processedCount < mHeader->eventCount) {
-          mHeader->readerState = State::Processing;
-          if (!mHelpers->RestartReader()) {
-            mHeader->writerState = State::Failed;
-          }
+        if (mHeader->processedCount >= mHeader->eventCount) {
+          return;
+        }
+
+        mHeader->readerState = State::Processing;
+        if (!mHelpers->RestartReader()) {
+          mHeader->writerState = State::Failed;
         }
         return;
       default:
@@ -402,10 +402,12 @@ void CanvasDrawEventRecorder::AddPendingDeletion(
     MOZ_RELEASE_ASSERT(!mIsOnWorker || mWorkerRef,
                        "AddPendingDeletion called after worker shutdown!");
 
-    // If we are not on the owning thread, we must queue an event to run the
-    // deletions, if we transitioned from empty to non-empty.
-    if ((mWorkerRef && !mWorkerRef->Private()->IsOnCurrentThread()) ||
-        (!mWorkerRef && !NS_IsMainThread())) {
+    const bool isOnOwningThread =
+        mWorkerRef ? mWorkerRef->Private()->IsOnCurrentThread()
+                   : NS_IsMainThread();
+    if (!isOnOwningThread) {
+      // We must queue an event to run the deletions, if we transitioned from
+      // empty to non-empty.
       if (wasEmpty) {
         RefPtr<CanvasDrawEventRecorder> self(this);
         QueueProcessPendingDeletionsLocked(std::move(self));
@@ -449,22 +451,21 @@ void CanvasDrawEventRecorder::StoreImageRecording(
   ClearProcessedExternalImages();
 }
 
-void CanvasDrawEventRecorder::ClearProcessedExternalSurfaces() {
-  while (!mExternalSurfaces.empty()) {
-    if (mExternalSurfaces.front().mEventCount > mHeader->processedCount) {
-      break;
-    }
-    mExternalSurfaces.pop_front();
-  }
+template <typename Holder>
+static void ClearProcessedEntries(Holder& aEntries, int64_t aProcessedCount) {
+  auto firstUnprocessed = std::find_if(
+      aEntries.begin(), aEntries.end(),
+      [&](const auto& aEntry) { return aEntry.mEventCount > aProcessedCount; });
+  aEntries.erase(aEntries.begin(), firstUnprocessed);
+}
+
+void CanvasDrawEventRecorder::ClearProcessedExternalResources() {
+  ClearProcessedEntries(mExternalSurfaces, mHeader->processedCount);
+  ClearProcessedExternalImages();
 }
 
 void CanvasDrawEventRecorder::ClearProcessedExternalImages() {
-  while (!mExternalImages.empty()) {
-    if (mExternalImages.front().mEventCount > mHeader->processedCount) {
-      break;
-    }
-    mExternalImages.pop_front();
-  }
+  ClearProcessedEntries(mExternalImages, mHeader->processedCount);
 }
 
 }  // namespace layers

@@ -15,7 +15,6 @@
 
 #include <algorithm>
 
-#include "AltServiceChild.h"
 #include "CacheControlParser.h"
 #include "Http2Session.h"
 #include "Http2Stream.h"
@@ -23,6 +22,8 @@
 #include "Http2StreamTunnel.h"
 #include "Http2WebTransportSession.h"
 #include "LoadContextInfo.h"
+#include "NSSErrorsService.h"
+#include "mozilla/CheckedInt.h"
 #include "mozilla/EndianUtils.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/Sprintf.h"
@@ -227,8 +228,8 @@ Http2Session::Http2Session(nsISocketTransport* aSocketTransport,
 
   LOG3(("Http2Session::Http2Session %p serial=0x%" PRIX64 "\n", this, mSerial));
 
-  mInputFrameBuffer = MakeUnique<char[]>(mInputFrameBufferSize);
-  mOutputQueueBuffer = MakeUnique<char[]>(mOutputQueueSize);
+  mInputFrameBuffer = std::make_unique<char[]>(mInputFrameBufferSize);
+  mOutputQueueBuffer = std::make_unique<char[]>(mOutputQueueSize);
   mDecompressBuffer.SetCapacity(kDefaultBufferSize);
 
   mPushAllowance = gHttpHandler->SpdyPushAllowance();
@@ -271,6 +272,11 @@ void Http2Session::ShutdownStream(Http2StreamBase* aStream, nsresult aReason) {
     CloseStream(aStream, NS_ERROR_NET_RESET);  // can be restarted
   } else if (aStream->RecvdData()) {
     CloseStream(aStream, NS_ERROR_NET_PARTIAL_TRANSFER);
+  } else if (aReason ==
+             psm::GetXPCOMFromNSSError(SSL_ERROR_RENEGOTIATION_NOT_ALLOWED)) {
+    // RFC 9113 Section 9.2.1: renegotiation is a connection error, not a
+    // retryable one.
+    CloseStream(aStream, aReason);
   } else if (mGoAwayReason == INADEQUATE_SECURITY) {
     CloseStream(aStream, NS_ERROR_NET_INADEQUATE_SECURITY);
   } else if (!mCleanShutdown && (mGoAwayReason != NO_HTTP_ERROR)) {
@@ -278,7 +284,10 @@ void Http2Session::ShutdownStream(Http2StreamBase* aStream, nsresult aReason) {
   } else if (!mCleanShutdown && PossibleZeroRTTRetryError(aReason)) {
     CloseStream(aStream, aReason);
   } else {
-    CloseStream(aStream, NS_ERROR_ABORT);
+    // The connection went away without a clean GOAWAY-based shutdown, but
+    // this stream never received any response data, so it is safe to retry
+    // it on a new connection.
+    CloseStream(aStream, NS_ERROR_NET_UNCLEAN_SHUTDOWN);
   }
 }
 
@@ -648,14 +657,18 @@ void Http2Session::SwapTransaction(nsAHttpTransaction* aOld,
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
   MOZ_ASSERT(aOld && aNew);
   RefPtr<Http2StreamBase> stream = mStreamTransactionHash.Get(aOld);
+  // The new transaction already points at this session, so without the swap
+  // it would wait for a stream that never feeds it.
   if (!stream) {
     LOG3(("Http2Session::SwapTransaction %p aOld=%p not in hash", this, aOld));
+    MOZ_DIAGNOSTIC_ASSERT(false, "SwapTransaction: no stream for aOld");
     return;
   }
   Http2Stream* http2Stream = stream->GetHttp2Stream();
   if (!http2Stream) {
     LOG3(("Http2Session::SwapTransaction %p aOld=%p not a plain Http2Stream",
           this, aOld));
+    MOZ_DIAGNOSTIC_ASSERT(false, "SwapTransaction: not a plain Http2Stream");
     return;
   }
   LOG3(("Http2Session::SwapTransaction %p aOld=%p -> aNew=%p stream=%p", this,
@@ -927,8 +940,13 @@ void Http2Session::CreateFrameHeader(charType dest, uint16_t frameLength,
 char* Http2Session::EnsureOutputBuffer(uint32_t spaceNeeded) {
   // this is an infallible allocation (if an allocation is
   // needed, which is probably isn't)
-  EnsureBuffer(mOutputQueueBuffer, mOutputQueueUsed + spaceNeeded,
-               mOutputQueueUsed, mOutputQueueSize);
+  CheckedInt<uint32_t> newSize =
+      CheckedInt<uint32_t>(mOutputQueueUsed) + spaceNeeded;
+  if (!newSize.isValid()) {
+    NS_ABORT_OOM(UINT32_MAX);
+  }
+  EnsureBuffer(mOutputQueueBuffer, newSize.value(), mOutputQueueUsed,
+               mOutputQueueSize);
   return mOutputQueueBuffer.get() + mOutputQueueUsed;
 }
 
@@ -1063,10 +1081,10 @@ void Http2Session::SendHello() {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
   LOG3(("Http2Session::SendHello %p\n", this));
 
-  // sized for magic + 6 settings and a session window update and 6 priority
+  // sized for magic + 7 settings and a session window update and 6 priority
   // frames 24 magic, 33 for settings (9 header + 4 settings @6), 13 for window
   // update, 6 priority frames at 14 (9 + 5) each
-  static const uint32_t maxSettings = 6;
+  static const uint32_t maxSettings = 7;
   static const uint32_t prioritySize =
       kPriorityGroupCount * (kFrameHeaderBytes + 5);
   static const uint32_t maxDataLen =
@@ -1132,6 +1150,19 @@ void Http2Session::SendHello() {
   NetworkEndian::writeUint32(
       packet + kFrameHeaderBytes + (6 * numberOfEntries) + 2, kMaxFrameData);
   numberOfEntries++;
+
+  uint32_t maxHeaderListSize =
+      StaticPrefs::network_http_http2_max_header_list_size();
+  if (maxHeaderListSize &&
+      StaticPrefs::network_http_http2_send_max_header_list_size()) {
+    NetworkEndian::writeUint16(
+        packet + kFrameHeaderBytes + (6 * numberOfEntries),
+        SETTINGS_TYPE_MAX_HEADER_LIST);
+    NetworkEndian::writeUint32(
+        packet + kFrameHeaderBytes + (6 * numberOfEntries) + 2,
+        maxHeaderListSize);
+    numberOfEntries++;
+  }
 
   bool disableRFC7540Priorities =
       !StaticPrefs::network_http_http2_enabled_deps() ||
@@ -1289,7 +1320,6 @@ bool Http2Session::VerifyStream(Http2StreamBase* aStream,
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
 
 #ifndef MOZ_DIAGNOSTIC_ASSERT_ENABLED
-  // Only do the real verification in early beta builds
   return true;
 #else   // MOZ_DIAGNOSTIC_ASSERT_ENABLED
 
@@ -1400,6 +1430,8 @@ void Http2Session::CleanupStream(Http2StreamBase* aStream, nsresult aResult,
     LOG3(("Http2Session::CleanupStream failed to verify stream\n"));
     return;
   }
+
+  RefPtr<Http2Session> self(this);
 
   // don't reset a stream that has recevied a fin or rst
   if (!aStream->RecvdFin() && !aStream->RecvdReset() && aStream->StreamID() &&
@@ -1533,6 +1565,14 @@ nsresult Http2Session::RecvHeaders(Http2Session* self) {
     self->mExpectedHeaderID = self->mInputFrameID;
   }
 
+  // END_STREAM is only set on the HEADERS frame but applies to the whole header
+  // block, so carry it over to the CONTINUATION frames.
+  if (isContinuation) {
+    self->mInputFrameFinal = self->mHeaderBlockEndStream;
+  } else {
+    self->mHeaderBlockEndStream = self->mInputFrameFinal;
+  }
+
   uint32_t priorityLen = 0;
   if (self->mInputFrameFlags & kFlag_PRIORITY) {
     priorityLen = 5;
@@ -1610,7 +1650,7 @@ nsresult Http2Session::RecvHeaders(Http2Session* self) {
 
   // make sure this is either the first headers or a trailer
   if (self->mInputFrameDataStream->AllHeadersReceived() &&
-      !(self->mInputFrameFlags & kFlag_END_STREAM)) {
+      !self->mInputFrameFinal) {
     // Any header block after the first that does *not* end the stream is
     // illegal.
     LOG3(("Http2Session::Illegal Extra HeaderBlock %p 0x%X\n", self,
@@ -1635,6 +1675,8 @@ nsresult Http2Session::RecvHeaders(Http2Session* self) {
   }
 
   if (!endHeadersFlag) {  // more are coming - don't process yet
+    // Keep the stream open until the header block is complete.
+    self->mInputFrameFinal = false;
     self->ResetDownstreamState();
     return NS_OK;
   }
@@ -1673,7 +1715,7 @@ nsresult Http2Session::ResponseHeadersComplete() {
   // so we don't have to use the nasty chunked parser for all h2, just in case).
   if (mInputFrameDataStream->AllHeadersReceived()) {
     LOG3(("Http2Session::ResponseHeadersComplete processing trailers"));
-    MOZ_ASSERT(mInputFrameFlags & kFlag_END_STREAM);
+    MOZ_ASSERT(mInputFrameFinal);
     nsresult rv = mInputFrameDataStream->ConvertResponseTrailers(
         &mDecompressor, mDecompressBuffer);
     if (NS_FAILED(rv)) {
@@ -2267,14 +2309,6 @@ class UpdateAltSvcEvent : public Runnable {
     uri->GetScheme(originScheme);
     uri->GetHost(originHost);
     uri->GetPort(&originPort);
-
-    if (XRE_IsSocketProcess()) {
-      AltServiceChild::ProcessHeader(
-          mHeader, originScheme, originHost, originPort, mCI->GetUsername(),
-          mCI->GetPrivate(), nullptr, mCI->ProxyInfo(), 0,
-          mCI->GetOriginAttributes(), mCI);
-      return NS_OK;
-    }
 
     AltSvcMapping::ProcessHeader(mHeader, originScheme, originHost, originPort,
                                  mCI->GetUsername(), mCI->GetPrivate(), nullptr,
@@ -3148,6 +3182,10 @@ nsresult Http2Session::WriteSegmentsAgain(nsAHttpSegmentWriter* writer,
       mInputFrameDataStream->DisableSpdy();
       // actually allow restart by unsticking
       mInputFrameDataStream->MakeNonSticky();
+    } else if (mDownstreamRstReason == NO_HTTP_ERROR &&
+               mInputFrameDataStream->RecvdFin()) {
+      // Server asks to stop sending after a complete response (RFC 9113 8.1).
+      streamCleanupCode = NS_OK;
     } else if (mDownstreamRstReason == CANCEL_ERROR ||
                mDownstreamRstReason == NO_HTTP_ERROR) {
       // The server cancelled or gracefully closed this stream; do not retry.
@@ -3599,7 +3637,9 @@ void Http2Session::Close(nsresult aReason) {
     goAwayReason = mGoAwayReason;
   } else if (NS_SUCCEEDED(aReason)) {
     goAwayReason = NO_HTTP_ERROR;
-  } else if (aReason == NS_ERROR_NET_HTTP2_SENT_GOAWAY) {
+  } else if (aReason == NS_ERROR_NET_HTTP2_SENT_GOAWAY ||
+             aReason == psm::GetXPCOMFromNSSError(
+                            SSL_ERROR_RENEGOTIATION_NOT_ALLOWED)) {
     goAwayReason = PROTOCOL_ERROR;
   } else if (mCleanShutdown) {
     goAwayReason = NO_HTTP_ERROR;
@@ -3695,7 +3735,7 @@ nsresult Http2Session::OnReadSegment(const char* buf, uint32_t count,
   // for other routines to use - but this is an all-or-nothing function,
   // so if it will not all fit just return WOULD_BLOCK
 
-  if ((mOutputQueueUsed + count) > (mOutputQueueSize - kQueueReserved)) {
+  if (!OutputQueueHasRoom(count)) {
     return NS_BASE_STREAM_WOULD_BLOCK;
   }
 
@@ -3708,12 +3748,18 @@ nsresult Http2Session::OnReadSegment(const char* buf, uint32_t count,
   return NS_OK;
 }
 
+bool Http2Session::OutputQueueHasRoom(uint32_t aCount) const {
+  CheckedInt<uint32_t> needed =
+      CheckedInt<uint32_t>(mOutputQueueUsed) + aCount + kQueueReserved;
+  return needed.isValid() && needed.value() <= mOutputQueueSize;
+}
+
 nsresult Http2Session::CommitToSegmentSize(uint32_t count,
                                            bool forceCommitment) {
   if (mOutputQueueUsed && !mAttemptingEarlyData) FlushOutputQueue();
 
   // would there be enough room to buffer this if needed?
-  if ((mOutputQueueUsed + count) <= (mOutputQueueSize - kQueueReserved)) {
+  if (OutputQueueHasRoom(count)) {
     return NS_OK;
   }
 
@@ -3727,16 +3773,28 @@ nsresult Http2Session::CommitToSegmentSize(uint32_t count,
     RealignOutputQueue();
 
     // is there enough room now?
-    if ((mOutputQueueUsed + count) <= (mOutputQueueSize - kQueueReserved)) {
+    if (OutputQueueHasRoom(count)) {
       return NS_OK;
     }
   }
 
   // resize the buffers as needed
-  EnsureOutputBuffer(count + kQueueReserved);
+  CheckedInt<uint32_t> newSize =
+      CheckedInt<uint32_t>(mOutputQueueUsed) + count + kQueueReserved;
+  if (!newSize.isValid() ||
+      newSize.value() >
+          StaticPrefs::network_http_http2_max_output_queue_size()) {
+    LOG3(
+        ("Http2Session::CommitToSegmentSize %p output queue would exceed "
+         "the limit used=%u count=%u",
+         this, mOutputQueueUsed, count));
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
 
-  MOZ_ASSERT((mOutputQueueUsed + count) <= (mOutputQueueSize - kQueueReserved),
-             "buffer not as large as expected");
+  EnsureBuffer(mOutputQueueBuffer, newSize.value(), mOutputQueueUsed,
+               mOutputQueueSize);
+
+  MOZ_ASSERT(OutputQueueHasRoom(count), "buffer not as large as expected");
 
   return NS_OK;
 }
@@ -3942,7 +4000,14 @@ nsresult Http2Session::ConfirmTLSProfile() {
     return SessionError(INADEQUATE_SECURITY);
   }
 
-  if (kea != ssl_kea_dh && kea != ssl_kea_ecdh && kea != ssl_kea_ecdh_hybrid) {
+  if (kea == ssl_kea_kem && !StaticPrefs::security_tls_enable_mlkem1024()) {
+    LOG3(("Http2Session::ConfirmTLSProfile %p FAILED due to disabled KEA %d\n",
+          this, kea));
+    return SessionError(INADEQUATE_SECURITY);
+  }
+
+  if (kea != ssl_kea_dh && kea != ssl_kea_ecdh && kea != ssl_kea_ecdh_hybrid &&
+      kea != ssl_kea_kem) {
     LOG3(("Http2Session::ConfirmTLSProfile %p FAILED due to invalid KEA %d\n",
           this, kea));
     return SessionError(INADEQUATE_SECURITY);
@@ -4354,9 +4419,7 @@ ExtendedCONNECTSupport Http2Session::GetExtendedCONNECTSupport() {
   return ExtendedCONNECTSupport::NO_SUPPORT;
 }
 
-PRIntervalTime Http2Session::LastWriteTime() {
-  return mConnection->LastWriteTime();
-}
+TimeStamp Http2Session::LastWriteTime() { return mConnection->LastWriteTime(); }
 
 }  // namespace net
 }  // namespace mozilla

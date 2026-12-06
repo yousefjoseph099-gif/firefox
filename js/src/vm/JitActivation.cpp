@@ -48,7 +48,8 @@ js::jit::JitActivation::~JitActivation() {
   }
   cx_->jitActivation = prevJitActivation_;
 
-  // All reocvered value are taken from activation during the bailout.
+  // Recover instruction results must have been removed by either the bailout
+  // code or the exception handler.
   MOZ_ASSERT(ionRecovery_.empty());
 
   // The BailoutFrameInfo should have unregistered itself from the
@@ -235,8 +236,8 @@ void js::jit::JitActivation::startWasmTrap(wasm::Trap trap,
   wasm::UnwindState unwindState;
   MOZ_RELEASE_ASSERT(wasm::StartUnwinding(state, &unwindState, &unwound));
   // With return calls, it is possible to not unwind when there is only an
-  // entry left on the stack, e.g. the return call trampoline that is created
-  // to restore realm before returning to the interpreter entry stub.
+  // entry left on the stack, e.g. after a return call collapsed the frame of a
+  // function called from an entry stub; see CanUnwindSignatureCheck.
   MOZ_ASSERT_IF(unwound, trap == wasm::Trap::IndirectCallBadSig);
 
   void* pc = unwindState.pc;
@@ -252,6 +253,14 @@ void js::jit::JitActivation::startWasmTrap(wasm::Trap trap,
   MOZ_RELEASE_ASSERT(code);
   MOZ_ASSERT_IF(!unwound,
                 code == &wasm::GetNearestEffectiveInstance(fp)->code());
+
+  // The cross-instance return_call switched cx->realm to the callee and
+  // collapsed the caller, so on unwind no live frame keeps that realm alive.
+  // Restore it to the frame we unwound to, as the exception handler will.
+  if (unwound) {
+    cx()->setRealmForJitExceptionHandler(
+        wasm::GetNearestEffectiveInstance(fp)->realm());
+  }
 
   // Keep the trapping code alive across a GC. For an IndirectCallBadSig trap
   // reached through a tail call, this code can belong to a different instance
@@ -279,6 +288,7 @@ void js::jit::JitActivation::startWasmTrap(wasm::Trap trap,
   wasmTrapData_->resumePC = resumePC;
   wasmTrapData_->unwoundPC = pc;
   wasmTrapData_->trap = trap;
+  wasmTrapData_->unwoundFrame = unwound;
   // If the frame was unwound, the source location must be recovered from the
   // callsite so that it is accurate.
   if (unwound) {

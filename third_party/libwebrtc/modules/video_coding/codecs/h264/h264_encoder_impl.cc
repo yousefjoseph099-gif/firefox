@@ -12,15 +12,18 @@
 // Everything declared/defined in this header is only required when WebRTC is
 // build with H264 support, please do not move anything out of the
 // #ifdef unless needed and tested.
-#ifdef WEBRTC_USE_H264
+#include <span>
 
-#include "modules/video_coding/codecs/h264/h264_encoder_impl.h"
+#include "api/units/time_delta.h"
+#include "modules/video_coding/utility/frame_sampler.h"
+#ifdef WEBRTC_USE_H264
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -40,8 +43,9 @@
 #include "api/video_codecs/scalability_mode.h"
 #include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_encoder.h"
+#include "common_video/h264/h264_common.h"
 #include "common_video/libyuv/include/webrtc_libyuv.h"
-#include "modules/video_coding/codecs/h264/include/h264.h"
+#include "modules/video_coding/codecs/h264/h264_encoder_impl.h"
 #include "modules/video_coding/codecs/h264/include/h264_globals.h"
 #include "modules/video_coding/codecs/interface/common_constants.h"
 #include "modules/video_coding/include/video_codec_interface.h"
@@ -51,18 +55,25 @@
 #include "modules/video_coding/utility/simulcast_rate_allocator.h"
 #include "modules/video_coding/utility/simulcast_utility.h"
 #include "rtc_base/checks.h"
-#include "rtc_base/experiments/psnr_experiment.h"
 #include "rtc_base/logging.h"
 #include "system_wrappers/include/metrics.h"
 #include "third_party/libyuv/include/libyuv/scale.h"
+
+#ifdef RUST_OPENH264_BUILD
+#include "absl/base/nullability.h"
+#else
 #include "third_party/openh264/src/codec/api/wels/codec_api.h"
 #include "third_party/openh264/src/codec/api/wels/codec_app_def.h"
 #include "third_party/openh264/src/codec/api/wels/codec_def.h"
-#include "third_party/openh264/src/codec/api/wels/codec_ver.h"
+#endif
 
 namespace webrtc {
 
 namespace {
+
+#ifndef RUST_OPENH264_BUILD
+using c_void = void;
+#endif
 
 const bool kOpenH264EncoderDetailedLogging = false;
 
@@ -117,7 +128,8 @@ VideoFrameType ConvertToVideoFrameType(EVideoFrameType type) {
     case videoFrameTypeInvalid:
       break;
   }
-  RTC_DCHECK_NOTREACHED() << "Unexpected/invalid frame type: " << type;
+  RTC_DCHECK_NOTREACHED() << "Unexpected/invalid frame type: "
+                          << static_cast<int>(type);
   return VideoFrameType::kEmptyFrame;
 }
 
@@ -137,29 +149,6 @@ std::optional<ScalabilityMode> ScalabilityModeFromTemporalLayers(
   }
   return std::nullopt;
 }
-
-bool IsValidResolution(int width, int height) {
-  // H.264 Level 5.2 limits:
-  // Max macroblocks per frame (MaxFS) = 36864
-  // Max width/height in macroblocks = Sqrt(MaxFS * 8) = 543
-  // A macroblock is 16x16.
-  const int64_t width_in_mbs = (static_cast<int64_t>(width) + 15) / 16;
-  const int64_t height_in_mbs = (static_cast<int64_t>(height) + 15) / 16;
-
-  if (width_in_mbs * height_in_mbs > 36864) {
-    return false;
-  }
-
-  // Aspect ratio check:
-  // PicWidthInMbs <= Sqrt(MaxFS * 8)
-  // FrameHeightInMbs <= Sqrt(MaxFS * 8)
-  if (width_in_mbs > 543 || height_in_mbs > 543) {
-    return false;
-  }
-
-  return true;
-}
-
 }  // namespace
 
 // Helper method used by H264EncoderImpl::Encode.
@@ -214,16 +203,15 @@ static void RtpFragmentize(EncodedImage* encoded_image, SFrameBSInfo* info) {
 }
 
 H264EncoderImpl::H264EncoderImpl(const Environment& env,
-                                 H264EncoderSettings settings)
+                                 H264PacketizationMode packetization_mode)
     : env_(env),
-      packetization_mode_(settings.packetization_mode),
+      packetization_mode_(packetization_mode),
       max_payload_size_(0),
       number_of_cores_(0),
       encoded_image_callback_(nullptr),
       has_reported_init_(false),
       has_reported_error_(false),
-      psnr_experiment_(env.field_trials()),
-      psnr_frame_sampler_(psnr_experiment_.SamplingInterval()) {
+      psnr_frame_sampler_(FrameSampler::kDefaultPsnrFrameSamplingInterval) {
   downscaled_buffers_.reserve(kMaxSimulcastStreams - 1);
   encoded_images_.reserve(kMaxSimulcastStreams);
   encoders_.reserve(kMaxSimulcastStreams);
@@ -287,8 +275,8 @@ int32_t H264EncoderImpl::InitEncode(const VideoCodec* inst,
   }
 
   for (int i = 0; i < number_of_streams; ++i) {
-    if (!IsValidResolution(codec_.simulcastStream[i].width,
-                           codec_.simulcastStream[i].height)) {
+    if (!H264::IsValidResolution(codec_.simulcastStream[i].width,
+                                 codec_.simulcastStream[i].height)) {
       RTC_LOG(LS_ERROR) << "InitEncode: Invalid stream resolution: "
                         << codec_.simulcastStream[i].width << "x"
                         << codec_.simulcastStream[i].height;
@@ -300,7 +288,7 @@ int32_t H264EncoderImpl::InitEncode(const VideoCodec* inst,
 
   for (int i = 0, idx = number_of_streams - 1; i < number_of_streams;
        ++i, --idx) {
-    ISVCEncoder* openh264_encoder;
+    ISVCEncoder* openh264_encoder = nullptr;
     // Create encoder.
     if (WelsCreateSVCEncoder(&openh264_encoder) != 0) {
       // Failed to create encoder.
@@ -312,8 +300,9 @@ int32_t H264EncoderImpl::InitEncode(const VideoCodec* inst,
     }
     RTC_DCHECK(openh264_encoder);
     if (kOpenH264EncoderDetailedLogging) {
-      int trace_level = WELS_LOG_DETAIL;
-      openh264_encoder->SetOption(ENCODER_OPTION_TRACE_LEVEL, &trace_level);
+      int trace_level = static_cast<int>(WELS_LOG_DETAIL);
+      openh264_encoder->SetOption(ENCODER_OPTION_TRACE_LEVEL,
+                                  reinterpret_cast<c_void*>(&trace_level));
     }
     // else WELS_LOG_DEFAULT is used by default.
 
@@ -335,9 +324,7 @@ int32_t H264EncoderImpl::InitEncode(const VideoCodec* inst,
     // Create downscaled image buffers.
     if (i > 0) {
       downscaled_buffers_[i - 1] = I420Buffer::Create(
-          configurations_[i].width, configurations_[i].height,
-          configurations_[i].width, configurations_[i].width / 2,
-          configurations_[i].width / 2);
+          configurations_[i].width, configurations_[i].height);
     }
 
     // Codec_settings uses kbits/second; encoder uses bits/second.
@@ -356,7 +343,8 @@ int32_t H264EncoderImpl::InitEncode(const VideoCodec* inst,
     }
     // TODO(pbos): Base init params on these values before submitting.
     int video_format = EVideoFormatType::videoFormatI420;
-    openh264_encoder->SetOption(ENCODER_OPTION_DATAFORMAT, &video_format);
+    openh264_encoder->SetOption(ENCODER_OPTION_DATAFORMAT,
+                                reinterpret_cast<c_void*>(&video_format));
 
     // Initialize encoded image. Default buffer size: size of unencoded data.
 
@@ -447,17 +435,66 @@ void H264EncoderImpl::SetRates(const RateControlParameters& parameters) {
       configurations_[i].SetStreamState(true);
 
       // Update h264 encoder.
-      SBitrateInfo target_bitrate;
-      memset(&target_bitrate, 0, sizeof(SBitrateInfo));
-      target_bitrate.iLayer = SPATIAL_LAYER_ALL,
+      SBitrateInfo target_bitrate = {};
+      target_bitrate.iLayer = SPATIAL_LAYER_ALL;
       target_bitrate.iBitrate = configurations_[i].target_bps;
-      encoders_[i]->SetOption(ENCODER_OPTION_BITRATE, &target_bitrate);
-      encoders_[i]->SetOption(ENCODER_OPTION_FRAME_RATE,
-                              &configurations_[i].max_frame_rate);
+      encoders_[i]->SetOption(ENCODER_OPTION_BITRATE,
+                              reinterpret_cast<c_void*>(&target_bitrate));
+      encoders_[i]->SetOption(
+          ENCODER_OPTION_FRAME_RATE,
+          reinterpret_cast<c_void*>(&configurations_[i].max_frame_rate));
     } else {
       configurations_[i].SetStreamState(false);
     }
   }
+}
+
+void H264EncoderImpl::SetComplexity(
+    std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+    ComplexityControlMode /*complexity_control_mode*/) {
+  if (encoders_.empty()) {
+    return;
+  }
+  size_t stream_idx = encoders_.size() - 1;
+  for (size_t i = 0; i < encoders_.size(); ++i, --stream_idx) {
+    const VideoCodecComplexity complexity =
+        complexity_by_spatial_layer.empty()
+            ? VideoCodecComplexity::kComplexityNormal
+            : complexity_by_spatial_layer[std::min(
+                  stream_idx, complexity_by_spatial_layer.size() - 1)];
+    ECOMPLEXITY_MODE complexity_mode = LOW_COMPLEXITY;
+    switch (complexity) {
+      case VideoCodecComplexity::kComplexityLow:
+      case VideoCodecComplexity::kComplexityNormal:
+        complexity_mode = LOW_COMPLEXITY;
+        break;
+      case VideoCodecComplexity::kComplexityHigh:
+        complexity_mode = MEDIUM_COMPLEXITY;
+        break;
+      case VideoCodecComplexity::kComplexityHigher:
+      case VideoCodecComplexity::kComplexityMax:
+        complexity_mode = HIGH_COMPLEXITY;
+        break;
+    }
+    int32_t complexity_option = static_cast<int32_t>(complexity_mode);
+    encoders_[i]->SetOption(ENCODER_OPTION_COMPLEXITY,
+                            reinterpret_cast<c_void*>(&complexity_option));
+  }
+}
+
+std::optional<ECOMPLEXITY_MODE> H264EncoderImpl::ComplexityModeForTesting(
+    size_t stream_idx) const {
+  if (stream_idx >= encoders_.size()) {
+    return std::nullopt;
+  }
+  size_t encoder_idx = encoders_.size() - 1 - stream_idx;
+  int32_t complexity_mode = 0;
+  if (encoders_[encoder_idx]->GetOption(
+          ENCODER_OPTION_COMPLEXITY,
+          reinterpret_cast<c_void*>(&complexity_mode)) != 0) {
+    return std::nullopt;
+  }
+  return static_cast<ECOMPLEXITY_MODE>(complexity_mode);
 }
 
 int32_t H264EncoderImpl::Encode(
@@ -507,8 +544,7 @@ int32_t H264EncoderImpl::Encode(
   RTC_DCHECK_EQ(configurations_[0].height, frame_buffer->height());
 
 #ifdef WEBRTC_ENCODER_PSNR_STATS
-  bool calculate_psnr = psnr_experiment_.IsEnabled() &&
-                        psnr_frame_sampler_.ShouldBeSampled(input_frame);
+  bool calculate_psnr = psnr_frame_sampler_.ShouldBeSampled(input_frame);
 #endif
 
   int num_layers_to_send = 0;
@@ -586,12 +622,11 @@ int32_t H264EncoderImpl::Encode(
       // API doc says ForceIntraFrame(false) does nothing, but calling this
       // function forces a key frame regardless of the `bIDR` argument's value.
       // (If every frame is a key frame we get lag/delays.)
-      encoders_[i]->ForceIntraFrame(true);
+      encoders_[i]->ForceIntraFrame(true, /*iLayerId=*/-1);
       configurations_[i].key_frame_request = false;
     }
     // EncodeFrame output.
-    SFrameBSInfo info;
-    memset(&info, 0, sizeof(SFrameBSInfo));
+    SFrameBSInfo info = {};
 
     std::vector<ScalableVideoController::LayerFrameConfig> layer_frames;
     if (svc_controllers_[i]) {
@@ -766,8 +801,9 @@ SEncParamExt H264EncoderImpl::CreateEncoderParams(size_t i) const {
     // theoretically use all available reference buffers.
     encoder_params.iNumRefFrame = encoder_params.iTemporalLayerNum - 1;
   }
-  RTC_LOG(LS_INFO) << "OpenH264 version is " << OPENH264_MAJOR << "."
-                   << OPENH264_MINOR;
+  OpenH264Version version = WelsGetCodecVersion();
+  RTC_LOG(LS_INFO) << "OpenH264 version is " << version.uMajor << "."
+                   << version.uMinor;
   switch (packetization_mode_) {
     case H264PacketizationMode::SingleNalUnit:
       // Limit the size of the packets produced.
@@ -811,7 +847,11 @@ void H264EncoderImpl::ReportError() {
 VideoEncoder::EncoderInfo H264EncoderImpl::GetEncoderInfo() const {
   EncoderInfo info;
   info.supports_native_handle = false;
+#ifdef RUST_OPENH264_BUILD
+  info.implementation_name = "OpenH264rs";
+#else
   info.implementation_name = "OpenH264";
+#endif
   info.scaling_settings =
       VideoEncoder::ScalingSettings(kLowH264QpThreshold, kHighH264QpThreshold);
   if (!configurations_.empty()) {
@@ -831,6 +871,25 @@ void H264EncoderImpl::LayerConfig::SetStreamState(bool send_stream) {
   }
   sending = send_stream;
 }
+
+// When OpenH264rs is enabled, this file is compiled twice:
+// 1. Without `RUST_OPENH264_BUILD` (in `:webrtc_h264`): builds Cisco's C++
+//    `H264EncoderImpl`.
+// 2. With `RUST_OPENH264_BUILD` (in `:webrtc_h264rs`): `h264_encoder_impl.h`
+//    includes `third_party/openh264rs/codec_api.h` and `#define`s
+//    `H264EncoderImpl` to `H264RsEncoderImpl`, and this file defines
+//    `CreateH264RsEncoder()` to instantiate it.
+//
+// `CreateH264Encoder()` in `h264.cc` checks the `WebRTC-RustOpenH264Encoding`
+// field trial at runtime to return `H264RsEncoderImpl` when enabled, or fall
+// back to Cisco's C++ `H264EncoderImpl` otherwise.
+#ifdef RUST_OPENH264_BUILD
+absl_nonnull std::unique_ptr<VideoEncoder> CreateH264RsEncoder(
+    const Environment& env,
+    H264PacketizationMode packetization_mode) {
+  return std::make_unique<H264EncoderImpl>(env, packetization_mode);
+}
+#endif
 
 }  // namespace webrtc
 

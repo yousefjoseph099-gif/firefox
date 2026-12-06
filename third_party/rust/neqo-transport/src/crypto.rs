@@ -21,15 +21,11 @@ use std::{
     mem,
     ops::Range,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use enum_map::EnumMap;
-use neqo_common::{
-    Buffer, Encoder, Role,
-    hex::{Hex, HexSnipMiddle},
-    qdebug, qinfo, qtrace, to_u64,
-};
+use enum_map::{Enum as _, EnumMap};
+use neqo_common::{Buffer, Decoder, Encoder, Role, hex::Hex, to_u64};
 pub use nss::Epoch;
 use nss::{
     Agent, AntiReplay, Cipher, Error as CryptoError, HandshakeState, Mode, PrivateKey, PublicKey,
@@ -39,20 +35,20 @@ use nss::{
     TLS_GRP_EC_X25519, TLS_GRP_KEM_MLKEM768X25519, TLS_VERSION_1_3, ZeroRttChecker, hkdf, hp,
     random,
 };
+use tracing::{debug, info, trace};
 
 use crate::{
     ConnectionParameters, Error, Res,
     cid::ConnectionIdRef,
     frame::{FrameEncoder as _, FrameType},
-    packet::{self},
-    recovery,
+    packet, recovery,
     recv_stream::RxStreamOrderer,
     send_stream::TxBuffer,
     sni::find_sni,
     stats::FrameStats,
     tparams::{TpZeroRttChecker, TransportParameters, TransportParametersHandler},
     tracking::PacketNumberSpace,
-    version::Version,
+    version::{self, Version},
 };
 
 /// The number of invocations remaining on a write cipher before we try
@@ -60,6 +56,9 @@ use crate::{
 /// by `CryptoDxState::limit` or updates will happen too often.  As we don't
 /// need to ask permission to update, this can be quite small.
 pub const UPDATE_WRITE_KEYS_AT: packet::Number = 100;
+
+/// RFC 9001, Section 4.6.1.
+const MAX_EARLY_DATA_SIZE: u32 = 0xffff_ffff;
 
 // This is a testing kludge that allows for overwriting the number of
 // invocations of the next cipher to operate.  With this, it is possible
@@ -76,6 +75,8 @@ pub struct Crypto {
     tls: Agent,
     streams: CryptoStreams,
     states: CryptoStates,
+    /// Whether the resend-early allowance in Section 6.2.3 of RFC 9002 has been used.
+    early_resend_used: bool,
 }
 
 type TpHandler = Rc<RefCell<TransportParametersHandler>>;
@@ -118,6 +119,9 @@ impl Crypto {
             // Always enable 0-RTT on the client, but the server needs
             // more configuration passed to server_enable_0rtt.
             c.enable_0rtt()?;
+            c.enable_plaintext_resumption_export(
+                conn_params.plaintext_resumption_export_enabled(),
+            )?;
         }
         agent.set_alpn(&protocols)?;
         agent.disable_end_of_early_data()?;
@@ -133,6 +137,7 @@ impl Crypto {
             tls: agent,
             streams: CryptoStreams::default(),
             states: CryptoStates::default(),
+            early_resend_used: false,
         })
     }
 
@@ -150,6 +155,11 @@ impl Crypto {
         &self.protocols
     }
 
+    /// Whether the local role is that of a server.
+    const fn is_server(&self) -> bool {
+        matches!(self.tls, Agent::Server(_))
+    }
+
     pub fn server_enable_0rtt<Z: ZeroRttChecker + 'static>(
         &mut self,
         tphandler: TpHandler,
@@ -159,7 +169,7 @@ impl Crypto {
         if let Agent::Server(s) = &mut self.tls {
             Ok(s.enable_0rtt(
                 anti_replay,
-                0xffff_ffff,
+                MAX_EARLY_DATA_SIZE,
                 TpZeroRttChecker::wrap(tphandler, zero_rtt_checker),
             )?)
         } else {
@@ -204,7 +214,7 @@ impl Crypto {
     ) -> Res<&HandshakeState> {
         let input = data.map(|d| {
             #[cfg(feature = "build-fuzzing-corpus")]
-            if space == PacketNumberSpace::Initial && matches!(self.tls, Agent::Server(_)) {
+            if space == PacketNumberSpace::Initial && self.is_server() {
                 neqo_common::write_item_to_fuzzing_corpus("find_sni", d);
             }
             let rec = Record {
@@ -212,7 +222,7 @@ impl Crypto {
                 epoch: space.into(),
                 data: d.to_vec(),
             };
-            qtrace!("Handshake record received {rec:?} ");
+            trace!("Handshake record received {rec:?} ");
             rec
         });
 
@@ -223,7 +233,7 @@ impl Crypto {
             }
             Err(CryptoError::EchRetry(v)) => Err(Error::EchRetry(v)),
             Err(e) => {
-                qinfo!("Handshake failed {e:?}");
+                info!("Handshake failed {e:?}");
                 Err(self
                     .tls
                     .alert()
@@ -233,26 +243,31 @@ impl Crypto {
     }
 
     /// Enable 0-RTT and return `true` if it is enabled successfully.
-    pub fn enable_0rtt(&mut self, version: Version, role: Role) -> Res<bool> {
+    pub fn enable_0rtt(&mut self, version: Version) -> Res<bool> {
         let info = self.tls.preinfo()?;
         // `info.early_data()` returns false for a server,
         // so use `early_data_cipher()` to tell if 0-RTT is enabled.
         let Some(cipher) = info.early_data_cipher() else {
             return Ok(false);
         };
-        let (dir, secret) = match role {
-            Role::Client => (
-                CryptoDxDirection::Write,
-                self.tls.write_secret(Epoch::ZeroRtt),
-            ),
-            Role::Server => (
+        let (dir, secret) = if self.is_server() {
+            (
                 CryptoDxDirection::Read,
                 self.tls.read_secret(Epoch::ZeroRtt),
-            ),
+            )
+        } else {
+            (
+                CryptoDxDirection::Write,
+                self.tls.write_secret(Epoch::ZeroRtt),
+            )
         };
         let secret = secret.ok_or(Error::Internal)?;
         self.states.set_0rtt_keys(version, dir, &secret, cipher)?;
         Ok(true)
+    }
+
+    pub const fn set_version(&mut self, version: Version) {
+        self.version = version;
     }
 
     /// Lock in a compatible upgrade.
@@ -263,12 +278,12 @@ impl Crypto {
     }
 
     /// Returns true if new handshake keys were installed.
-    pub fn install_keys(&mut self, role: Role) -> Res<bool> {
+    pub fn install_keys(&mut self) -> Res<bool> {
         if self.tls.state().is_final() {
             Ok(false)
         } else {
             let installed_hs = self.install_handshake_keys()?;
-            if role == Role::Server {
+            if self.is_server() {
                 self.maybe_install_application_write_key(self.version)?;
             }
             Ok(installed_hs)
@@ -276,7 +291,7 @@ impl Crypto {
     }
 
     fn install_handshake_keys(&mut self) -> Res<bool> {
-        qtrace!("[{self}] Attempt to install handshake keys");
+        trace!("[{self}] Attempt to install handshake keys");
         let Some(write_secret) = self.tls.write_secret(Epoch::Handshake) else {
             // No keys is fine.
             return Ok(false);
@@ -292,7 +307,7 @@ impl Crypto {
         .ok_or(Error::Internal)?;
         self.states
             .set_handshake_keys(self.version, &write_secret, &read_secret, cipher)?;
-        qdebug!("[{self}] Handshake keys installed");
+        debug!("[{self}] Handshake keys installed");
         Ok(true)
     }
 
@@ -302,10 +317,10 @@ impl Crypto {
     }
 
     fn maybe_install_application_write_key(&mut self, version: Version) -> Res<()> {
-        qtrace!("[{self}] Attempt to install application write key");
+        trace!("[{self}] Attempt to install application write key");
         if let Some(secret) = self.tls.write_secret(Epoch::ApplicationData) {
             self.states.set_application_write_key(version, &secret)?;
-            qdebug!("[{self}] Application write key installed");
+            debug!("[{self}] Application write key installed");
         }
         Ok(())
     }
@@ -321,7 +336,7 @@ impl Crypto {
             .ok_or(Error::Internal)?;
         self.states
             .set_application_read_key(version, &read_secret, expire_0rtt)?;
-        qdebug!("[{self}] application read keys installed");
+        debug!("[{self}] application read keys installed");
         Ok(())
     }
 
@@ -331,7 +346,7 @@ impl Crypto {
             if r.ct != TLS_CT_HANDSHAKE {
                 return Err(Error::ProtocolViolation);
             }
-            qtrace!("[{self}] Adding CRYPTO data {r:?}");
+            trace!("[{self}] Adding CRYPTO data {r:?}");
             self.streams.send(r.epoch.into(), &r.data)?;
         }
         Ok(())
@@ -349,30 +364,50 @@ impl Crypto {
             .write_frame(space, sni_slicing, builder, tokens, stats);
     }
 
-    pub fn acked(&mut self, token: &CryptoRecoveryToken) {
-        qdebug!(
-            "Acked crypto frame space={} offset={} length={}",
-            token.space,
-            token.offset,
-            token.length
+    pub fn acked(&mut self, space: PacketNumberSpace, token: &CryptoRecoveryToken) {
+        debug!(
+            "Acked crypto frame space={space} offset={} length={}",
+            token.offset, token.length
         );
-        self.streams.acked(token);
+        self.streams.acked(space, token);
     }
 
-    pub fn lost(&mut self, token: &CryptoRecoveryToken) {
-        qinfo!(
-            "Lost crypto frame space={} offset={} length={}",
-            token.space,
-            token.offset,
-            token.length
+    pub fn lost(&mut self, space: PacketNumberSpace, token: &CryptoRecoveryToken) {
+        info!(
+            "Lost crypto frame space={space} offset={} length={}",
+            token.offset, token.length
         );
-        self.streams.lost(token);
+        self.streams.lost(space, token);
     }
 
     /// Mark any outstanding frames in the indicated space as "lost" so
     /// that they can be sent again.
     pub fn resend_unacked(&mut self, space: PacketNumberSpace) {
         self.streams.resend_unacked(space);
+    }
+
+    /// Resend unACK'ed Initial and Handshake data earlier than PTO, per Section 6.2.3 of RFC 9002.
+    /// Does nothing after the first call that finds data, until [`Self::reset_early_resend`].
+    pub fn resend_unacked_early(&mut self) {
+        if self.early_resend_used {
+            return;
+        }
+        let initial = self.streams.resend_unacked(PacketNumberSpace::Initial);
+        let handshake = self.streams.resend_unacked(PacketNumberSpace::Handshake);
+        self.early_resend_used = initial || handshake;
+        if self.early_resend_used {
+            debug!("Resending unACK'ed CRYPTO ahead of the PTO");
+        }
+    }
+
+    /// A Retry effectively restarts the connection (Section 6.3 of RFC 9002), so re-arm allowance.
+    pub const fn reset_early_resend(&mut self) {
+        self.early_resend_used = false;
+    }
+
+    #[cfg(test)]
+    pub const fn early_resend_used(&self) -> bool {
+        self.early_resend_used
     }
 
     /// Discard state for a packet number space and return true
@@ -391,21 +426,38 @@ impl Crypto {
     ) -> Option<ResumptionToken> {
         if let Agent::Client(ref mut c) = self.tls {
             c.resumption_token().as_ref().map(|t| {
-                qtrace!("TLS token {}", Hex::new(t.as_ref()));
+                trace!("TLS token {t:?}");
+                let mut enc_tps = Encoder::default();
+                tps.encode(&mut enc_tps);
                 let mut enc = Encoder::default();
-                enc.encode_uint(4, version.wire_version());
-                enc.encode_varint(rtt);
-                enc.encode_vvec_with(|enc_inner| {
-                    tps.encode(enc_inner);
-                });
-                enc.encode_vvec(new_token.unwrap_or(&[]));
-                enc.encode(t.as_ref());
-                qdebug!("resumption token {}", HexSnipMiddle::new(enc.as_ref()));
-                ResumptionToken::new(enc.into(), t.expiration_time())
+                ResumptionTokenFields {
+                    version: version.wire_version(),
+                    rtt,
+                    tps: enc_tps.as_ref(),
+                    new_token: new_token.unwrap_or(&[]),
+                    tls_token: t.as_ref(),
+                }
+                .encode(&mut enc);
+                let token = t.clone_with_bytes(enc.into());
+                debug!("resumption token {token:?}");
+                token
             })
         } else {
             unreachable!("It is a server");
         }
+    }
+
+    /// RFC 9001, Section 4.6.1; NSS reports `max_early_data_size` 0 without `early_data`.
+    pub fn check_resumption_tokens(&mut self) -> Res<()> {
+        if let Agent::Client(c) = &mut self.tls
+            && c.resumption_tokens()
+                .iter()
+                .any(|t| !matches!(t.max_early_data_size(), 0 | MAX_EARLY_DATA_SIZE))
+        {
+            while c.resumption_token().is_some() {}
+            return Err(Error::ProtocolViolation);
+        }
+        Ok(())
     }
 
     pub fn has_resumption_token(&self) -> bool {
@@ -450,6 +502,61 @@ impl Crypto {
 impl Display for Crypto {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "Crypto")
+    }
+}
+
+/// The fields of a resumption token.
+pub struct ResumptionTokenFields<'a> {
+    version: version::Wire,
+    rtt: u64,
+    tps: &'a [u8],
+    new_token: &'a [u8],
+    tls_token: &'a [u8],
+}
+
+impl<'a> ResumptionTokenFields<'a> {
+    pub(crate) fn encode<B: Buffer>(&self, enc: &mut Encoder<B>) {
+        enc.encode_uint(4, self.version)
+            .encode_varint(self.rtt)
+            .encode_vvec(self.tps)
+            .encode_vvec(self.new_token)
+            .encode(self.tls_token);
+    }
+
+    /// Decodes a token from [`ConnectionEvent::ResumptionToken`](crate::ConnectionEvent::ResumptionToken),
+    /// or returns `None` if it is malformed.
+    #[must_use]
+    pub fn decode(token: &'a [u8]) -> Option<Self> {
+        let mut dec = Decoder::from(token);
+        Some(Self {
+            version: dec.decode_uint()?,
+            rtt: dec.decode_varint()?,
+            tps: dec.decode_vvec()?,
+            new_token: dec.decode_vvec()?,
+            tls_token: dec.decode_remainder(),
+        })
+    }
+
+    pub(crate) fn version(&self) -> Res<Version> {
+        Version::try_from(self.version)
+    }
+
+    pub(crate) const fn rtt(&self) -> Duration {
+        Duration::from_millis(self.rtt)
+    }
+
+    pub(crate) const fn tps(&self) -> &'a [u8] {
+        self.tps
+    }
+
+    pub(crate) const fn new_token(&self) -> &'a [u8] {
+        self.new_token
+    }
+
+    /// The TLS resumption token.
+    #[must_use]
+    pub const fn tls_token(&self) -> &'a [u8] {
+        self.tls_token
     }
 }
 
@@ -505,7 +612,7 @@ impl CryptoDxState {
         cipher: Cipher,
         min_pn: packet::Number,
     ) -> Res<Self> {
-        qdebug!(
+        debug!(
             "Making {direction:?} {epoch:?} CryptoDxState, v={version:?} cipher={cipher} min_pn={min_pn}",
         );
         let hplabel = String::from(version.label_prefix()) + "hp";
@@ -535,7 +642,7 @@ impl CryptoDxState {
         dcid: &[u8],
         min_pn: packet::Number,
     ) -> Res<Self> {
-        qtrace!("new_initial {version:?} {}", ConnectionIdRef::from(dcid));
+        trace!("new_initial {version:?} {}", ConnectionIdRef::from(dcid));
         let salt = version.initial_salt();
         let cipher = TLS_AES_128_GCM_SHA256;
         let initial_secret = hkdf::extract(
@@ -572,12 +679,10 @@ impl CryptoDxState {
 
     fn invoked(&mut self) -> Res<()> {
         #[cfg(test)]
-        OVERWRITE_INVOCATIONS.with(|v| {
-            if let Some(i) = v.borrow_mut().take() {
-                log::warn!("Setting {:?} invocations to {i}", self.direction);
-                self.invocations = i;
-            }
-        });
+        if let Some(i) = OVERWRITE_INVOCATIONS.take() {
+            tracing::warn!("Setting {:?} invocations to {i}", self.direction);
+            self.invocations = i;
+        }
         self.invocations = self
             .invocations
             .checked_sub(1)
@@ -632,6 +737,11 @@ impl CryptoDxState {
         self.epoch & 1 != 1
     }
 
+    #[must_use]
+    pub const fn epoch(&self) -> usize {
+        self.epoch
+    }
+
     /// This is a continuation of a previous, so adjust the range accordingly.
     /// Fail if the two ranges overlap.  Do nothing if the directions don't match.
     pub fn continuation(&mut self, prev: &Self) -> Res<()> {
@@ -642,10 +752,9 @@ impl CryptoDxState {
             self.used_pn = next..next;
             Ok(())
         } else if prev.used_pn.end > self.used_pn.start {
-            qdebug!(
+            debug!(
                 "[{self}] Found packet with too new packet number {} > {}, compared to {prev}",
-                self.used_pn.start,
-                prev.used_pn.end,
+                self.used_pn.start, prev.used_pn.end,
             );
             Err(Error::PacketNumberOverlap)
         } else {
@@ -654,12 +763,19 @@ impl CryptoDxState {
         }
     }
 
+    /// Like `continuation`, for unused keys whose predecessor is already discarded.
+    pub fn skip_to(&mut self, next: packet::Number) {
+        debug_assert!(self.used_pn.is_empty());
+        self.min_pn = next;
+        self.used_pn = next..next;
+    }
+
     /// Mark a packet number as used.  If this is too low, reject it.
     /// Note that this won't catch a value that is too high if packets protected with
     /// old keys are received after a key update.  That needs to be caught elsewhere.
     pub fn used(&mut self, pn: packet::Number) -> Res<()> {
         if pn < self.min_pn {
-            qdebug!(
+            debug!(
                 "[{self}] Found packet with too old packet number: {pn} < {}",
                 self.min_pn
             );
@@ -693,7 +809,7 @@ impl CryptoDxState {
         sample: &[u8; hp::Key::SAMPLE_SIZE],
     ) -> Res<[u8; hp::Key::SAMPLE_SIZE]> {
         let mask = self.hpkey.mask(sample)?;
-        qtrace!(
+        trace!(
             "[{self}] HP sample={} mask={}",
             Hex::new(sample),
             Hex::new(mask)
@@ -713,7 +829,7 @@ impl CryptoDxState {
         data: &mut [u8],
     ) -> Res<usize> {
         debug_assert_eq!(self.direction, CryptoDxDirection::Write);
-        qtrace!(
+        trace!(
             "[{self}] encrypt_in_place pn={pn} hdr={} body={}",
             Hex::new(data[hdr.clone()].as_ref()),
             Hex::new(data[hdr.end..].as_ref())
@@ -736,7 +852,7 @@ impl CryptoDxState {
         // Use only the actual current header for AAD.
         let len = self.aead.encrypt_in_place(pn, &prev[hdr], data)?;
 
-        qtrace!("[{self}] encrypt ct={}", Hex::new(&data[..len]));
+        trace!("[{self}] encrypt ct={}", Hex::new(&data[..len]));
         debug_assert_eq!(pn, self.next_pn());
         self.used(pn)?;
         Ok(len)
@@ -754,7 +870,7 @@ impl CryptoDxState {
         data: &mut [u8],
     ) -> Res<usize> {
         debug_assert_eq!(self.direction, CryptoDxDirection::Read);
-        qtrace!(
+        trace!(
             "[{self}] decrypt_in_place pn={pn} hdr={} body={}",
             Hex::new(data[hdr.clone()].as_ref()),
             Hex::new(data[hdr.end..].as_ref())
@@ -824,12 +940,13 @@ impl CryptoDxAppData {
         Ok(Self {
             dx: CryptoDxState::new(version, dir, Epoch::ApplicationData, secret, cipher, 0)?,
             cipher,
-            next_secret: Self::update_secret(cipher, secret)?,
+            next_secret: Self::update_secret(version, cipher, secret)?,
         })
     }
 
-    fn update_secret(cipher: Cipher, secret: &SymKey) -> Res<SymKey> {
-        let next = hkdf::expand_label(TLS_VERSION_1_3, cipher, secret, &[], "quic ku")?;
+    fn update_secret(version: Version, cipher: Cipher, secret: &SymKey) -> Res<SymKey> {
+        let label = String::from(version.label_prefix()) + "ku";
+        let next = hkdf::expand_label(TLS_VERSION_1_3, cipher, secret, &[], &label)?;
         Ok(next)
     }
 
@@ -838,7 +955,7 @@ impl CryptoDxAppData {
             // Guard against too many key updates.
             return Err(Error::KeysExhausted);
         }
-        let next_secret = Self::update_secret(self.cipher, &self.next_secret)?;
+        let next_secret = Self::update_secret(self.dx.version, self.cipher, &self.next_secret)?;
         Ok(Self {
             dx: self.dx.next(&self.next_secret, self.cipher)?,
             cipher: self.cipher,
@@ -861,6 +978,8 @@ pub struct CryptoStates {
     initials: EnumMap<Version, Option<CryptoState>>,
     handshake: Option<CryptoState>,
     zero_rtt: Option<CryptoDxState>, // One direction only!
+    /// Where 1-RTT packet numbers continue after discarding 0-RTT write keys.
+    zero_rtt_next_pn: packet::Number,
     cipher: Cipher,
     app_write: Option<CryptoDxAppData>,
     app_read: Option<CryptoDxAppData>,
@@ -868,6 +987,11 @@ pub struct CryptoStates {
     // If this is set, then we have noticed a genuine update.
     // Once this time passes, we should switch in new keys.
     read_update_time: Option<Instant>,
+    // The read epoch of the most recent key update we have responded to.
+    // A duplicate of the packet that carried an update decrypts with the same
+    // keys and would otherwise be detected as that update again; comparing
+    // against this stops us from responding to the same update twice.
+    read_update_epoch: Option<usize>,
 }
 
 impl CryptoStates {
@@ -1082,7 +1206,7 @@ impl CryptoStates {
         };
 
         for v in versions {
-            qdebug!(
+            debug!(
                 "[{self}] Creating initial cipher state v={v:?}, role={role:?} dcid={}",
                 Hex::new(dcid)
             );
@@ -1092,7 +1216,7 @@ impl CryptoStates {
                 rx: CryptoDxState::new_initial(*v, CryptoDxDirection::Read, read, dcid, 0)?,
             };
             if let Some(prev) = &self.initials[*v] {
-                qinfo!(
+                info!(
                     "[{self}] Continue packet numbers for initial after retry (write is {:?})",
                     prev.rx.used_pn,
                 );
@@ -1124,17 +1248,16 @@ impl CryptoStates {
 
     pub fn confirm_version(&mut self, orig: Version, confirmed: Version) -> Res<()> {
         if orig != confirmed {
-            // This part where the old data is removed and then re-added is to
-            // appease the borrow checker.
             // Note that on the server, we might not have initials for |orig| if it
             // was configured for |orig| and only |confirmed| Initial packets arrived.
-            if let Some(prev) = self.initials[orig].take() {
-                let next = self.initials[confirmed]
-                    .as_mut()
-                    .ok_or(Error::VersionNegotiation)?;
+            if let Ok([Some(prev), next]) = self
+                .initials
+                .as_mut_slice()
+                .get_disjoint_mut([orig.into_usize(), confirmed.into_usize()])
+            {
+                let next = next.as_mut().ok_or(Error::VersionNegotiation)?;
                 next.rx.continuation(&prev.rx)?;
                 next.tx.continuation(&prev.tx)?;
-                self.initials[orig] = Some(prev);
             }
         }
         Ok(())
@@ -1147,7 +1270,7 @@ impl CryptoStates {
         secret: &SymKey,
         cipher: Cipher,
     ) -> Res<()> {
-        qtrace!("[{self}] install 0-RTT keys");
+        trace!("[{self}] install 0-RTT keys");
         self.zero_rtt = Some(CryptoDxState::new(
             version,
             dir,
@@ -1173,12 +1296,14 @@ impl CryptoStates {
     }
 
     pub fn discard_0rtt_keys(&mut self) {
-        qtrace!("[{self}] discard 0-RTT keys");
+        trace!("[{self}] discard 0-RTT keys");
         assert!(
             self.app_read.is_none(),
             "Can't discard 0-RTT after setting application keys"
         );
-        self.zero_rtt = None;
+        if let Some(z) = self.zero_rtt.take() {
+            self.zero_rtt_next_pn = z.next_pn(); // Only clients discard, so these are write keys.
+        }
     }
 
     pub fn set_handshake_keys(
@@ -1218,6 +1343,8 @@ impl CryptoStates {
             && z.direction == CryptoDxDirection::Write
         {
             app.dx.continuation(z)?;
+        } else {
+            app.dx.skip_to(self.zero_rtt_next_pn);
         }
         self.zero_rtt = None;
         self.app_write = Some(app);
@@ -1257,11 +1384,11 @@ impl CryptoStates {
             if self.maybe_update_write()? {
                 Ok(())
             } else {
-                qdebug!("[{self}] Write keys already updated");
+                debug!("[{self}] Write keys already updated");
                 Err(Error::KeyUpdateBlocked)
             }
         } else {
-            qdebug!("[{self}] Waiting for ACK or blocked on read key timer");
+            debug!("[{self}] Waiting for ACK or blocked on read key timer");
             Err(Error::KeyUpdateBlocked)
         }
     }
@@ -1275,7 +1402,7 @@ impl CryptoStates {
         let write = &self.app_write.as_ref().ok_or(Error::Internal)?;
         let read = &self.app_read.as_ref().ok_or(Error::Internal)?;
         if write.epoch() == read.epoch() {
-            qdebug!("[{self}] Update write keys to epoch={}", write.epoch() + 1);
+            debug!("[{self}] Update write keys to epoch={}", write.epoch() + 1);
             self.app_write = Some(write.next()?);
             Ok(true)
         } else {
@@ -1290,7 +1417,7 @@ impl CryptoStates {
         if let Some(app_write) = self.app_write.as_ref()
             && app_write.dx.should_update()
         {
-            qinfo!("[{self}] Initiating automatic key update");
+            info!("[{self}] Initiating automatic key update");
             if !self.maybe_update_write()? {
                 return Err(Error::KeysExhausted);
             }
@@ -1307,8 +1434,18 @@ impl CryptoStates {
     /// Prepare to update read keys.  This doesn't happen immediately as
     /// we want to ensure that we can continue to receive any delayed
     /// packets that use the old keys.  So we just set a timer.
-    pub fn key_update_received(&mut self, expiration: Instant) -> Res<()> {
-        qtrace!("[{self}] Key update received");
+    pub fn key_update_received(&mut self, epoch: usize, expiration: Instant) -> Res<()> {
+        // Respond to each key update once. A duplicate of the packet that
+        // carried the update decrypts with the same keys and is detected as
+        // the same update again; responding twice would advance the write keys
+        // a second time and trip an assertion in `maybe_update_write`.
+        if self.read_update_epoch.is_some_and(|e| epoch <= e) {
+            trace!("[{self}] Ignoring duplicate key update for epoch {epoch}");
+            return Ok(());
+        }
+        self.read_update_epoch = Some(epoch);
+
+        trace!("[{self}] Key update received");
         // If we received a key update, then we assume that the peer has
         // acknowledged a packet we sent in this epoch. It's OK to do that
         // because they aren't allowed to update without first having received
@@ -1338,10 +1475,10 @@ impl CryptoStates {
             // If enough time has passed, then install new keys and clear the timer.
             if now >= expiry {
                 if self.has_0rtt_read() {
-                    qtrace!("[{self}] Discarding 0-RTT keys");
+                    trace!("[{self}] Discarding 0-RTT keys");
                     self.zero_rtt = None;
                 } else {
-                    qtrace!("[{self}] Rotating read keys");
+                    trace!("[{self}] Rotating read keys");
                     mem::swap(&mut self.app_read, &mut self.app_read_next);
                     self.app_read_next =
                         Some(self.app_read.as_ref().ok_or(Error::Internal)?.next()?);
@@ -1366,7 +1503,7 @@ impl CryptoStates {
     pub fn check_pn_overlap(&mut self) -> Res<()> {
         // We only need to do the check while we are waiting for read keys to be updated.
         if self.read_update_time.is_some() {
-            qtrace!("[{self}] Checking for PN overlap");
+            trace!("[{self}] Checking for PN overlap");
             let next_dx = &mut self.app_read_next.as_mut().ok_or(Error::Internal)?.dx;
             next_dx.continuation(&self.app_read.as_ref().ok_or(Error::Internal)?.dx)?;
         }
@@ -1396,12 +1533,14 @@ impl CryptoStates {
             initials,
             handshake: None,
             zero_rtt: None,
+            zero_rtt_next_pn: 0,
             cipher: TLS_AES_128_GCM_SHA256,
             // This isn't used, but the epoch is read to check for a key update.
             app_write: Some(app_read(3)),
             app_read: Some(app_read(3)),
             app_read_next: Some(app_read(4)),
             read_update_time: None,
+            read_update_epoch: None,
         }
     }
 
@@ -1446,11 +1585,13 @@ impl CryptoStates {
             initials: EnumMap::default(),
             handshake: None,
             zero_rtt: None,
+            zero_rtt_next_pn: 0,
             cipher: TLS_CHACHA20_POLY1305_SHA256,
             app_write: Some(app_read(3)),
             app_read: Some(app_read(3)),
             app_read_next: Some(app_read(4)),
             read_update_time: None,
+            read_update_epoch: None,
         }
     }
 }
@@ -1465,6 +1606,8 @@ impl Display for CryptoStates {
 pub struct CryptoStream {
     tx: TxBuffer,
     rx: RxStreamOrderer,
+    /// The end of the highest range ever sent; unlike `tx`, losses don't lower it.
+    sent: u64,
 }
 
 #[derive(Debug)]
@@ -1525,11 +1668,25 @@ impl CryptoStreams {
         Ok(())
     }
 
-    pub fn inbound_frame(&mut self, space: PacketNumberSpace, offset: u64, data: &[u8]) -> Res<()> {
+    /// Buffer a CRYPTO frame. Returns whether all of it had already been received.
+    /// # Errors
+    /// `CryptoBufferExceeded` when too much data is buffered, or when it is in too many ranges.
+    pub fn inbound_frame(
+        &mut self,
+        space: PacketNumberSpace,
+        offset: u64,
+        data: &[u8],
+    ) -> Res<bool> {
         let rx = &mut self.get_mut(space).ok_or(Error::Internal)?.rx;
-        rx.inbound_frame(offset, data);
+        // Nothing this far ahead can ever be delivered.
+        if !data.is_empty() && offset > rx.retired() + Self::BUFFER_LIMIT {
+            return Err(Error::CryptoBufferExceeded);
+        }
+        let duplicate = !data.is_empty() && rx.already_received(offset, data.len());
+        rx.inbound_frame(offset, data)
+            .map_err(|_| Error::CryptoBufferExceeded)?;
         if rx.received() - rx.retired() <= Self::BUFFER_LIMIT {
-            Ok(())
+            Ok(duplicate)
         } else {
             Err(Error::CryptoBufferExceeded)
         }
@@ -1547,31 +1704,33 @@ impl CryptoStreams {
             .read_to_end(buf))
     }
 
-    pub fn acked(&mut self, token: &CryptoRecoveryToken) {
-        if let Some(cs) = self.get_mut(token.space) {
+    pub fn acked(&mut self, space: PacketNumberSpace, token: &CryptoRecoveryToken) {
+        if let Some(cs) = self.get_mut(space) {
             cs.tx.mark_as_acked(token.offset, token.length);
         }
     }
 
-    pub fn lost(&mut self, token: &CryptoRecoveryToken) {
+    pub fn lost(&mut self, space: PacketNumberSpace, token: &CryptoRecoveryToken) {
         // See BZ 1624800, ignore lost packets in spaces we've dropped keys
-        if let Some(cs) = self.get_mut(token.space) {
+        if let Some(cs) = self.get_mut(space) {
             cs.tx.mark_as_lost(token.offset, token.length);
         }
     }
 
     /// Resend any Initial or Handshake CRYPTO frames that might be outstanding.
-    /// This can help speed up handshake times.
-    pub fn resend_unacked(&mut self, space: PacketNumberSpace) {
-        if space != PacketNumberSpace::ApplicationData
-            && let Some(cs) = self.get_mut(space)
-        {
-            cs.tx.unmark_sent();
-        }
+    /// This can help speed up handshake times. Returns whether anything was queued to resend.
+    pub fn resend_unacked(&mut self, space: PacketNumberSpace) -> bool {
+        space != PacketNumberSpace::ApplicationData
+            && self.get_mut(space).is_some_and(|cs| cs.tx.unmark_sent())
     }
 
     pub fn is_empty(&mut self, space: PacketNumberSpace) -> bool {
         self.get_mut(space).is_none_or(|cs| cs.tx.is_empty())
+    }
+
+    /// Whether everything written to `space` has been sent at least once.
+    pub fn sent_all(&self, space: PacketNumberSpace) -> bool {
+        self.get(space).is_none_or(|cs| cs.sent >= cs.tx.used())
     }
 
     const fn get(&self, space: PacketNumberSpace) -> Option<&CryptoStream> {
@@ -1657,9 +1816,9 @@ impl CryptoStreams {
             stats: &mut FrameStats,
         ) {
             cs.tx.mark_as_sent(offset, len);
-            qdebug!("CRYPTO for {space} offset={offset}, len={len}");
+            cs.sent = max(cs.sent, offset + to_u64(len));
+            debug!("CRYPTO for {space} offset={offset}, len={len}");
             tokens.push(recovery::Token::Crypto(CryptoRecoveryToken {
-                space,
                 offset,
                 length: len,
             }));
@@ -1706,7 +1865,7 @@ impl CryptoStreams {
             let written = if sni_slicing && offset == 0 {
                 if let Some(sni) = find_sni(data) {
                     // Cut the crypto data in two at the midpoint of the SNI and swap the chunks.
-                    let mid = sni.start + (sni.end - sni.start) / 2;
+                    let mid = sni.start.midpoint(sni.end);
                     let (left, right) = data.split_at(mid);
 
                     // Truncate the chunks so we can fit them into roughly evenly-filled packets.
@@ -1754,9 +1913,10 @@ impl Default for CryptoStreams {
     }
 }
 
+/// The packet number space is not recorded because it can be derived from the carrying packet's
+/// type.
 #[derive(Debug, Clone)]
 pub struct CryptoRecoveryToken {
-    space: PacketNumberSpace,
     offset: u64,
     length: usize,
 }
@@ -1764,14 +1924,132 @@ pub struct CryptoRecoveryToken {
 #[cfg(all(test, not(feature = "disable-encryption")))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use neqo_common::hex::Hex;
+    use nss::{TLS_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_3, hkdf};
     use test_fixture::fixture_init;
 
-    use super::CryptoDxState;
+    use super::{CryptoDxAppData, CryptoDxDirection, CryptoDxState};
+    use crate::Version;
+
+    #[test]
+    fn key_update_secrets() {
+        // The initial secret and first update are from RFC 9001, Appendix A.5,
+        // and RFC 9369, Appendix A.5. The second update applies HKDF-Expand-Label
+        // again with SHA-256 and the respective "quic ku" or "quicv2 ku" label.
+        const SECRET: &[u8] = &[
+            0x9a, 0xc3, 0x12, 0xa7, 0xf8, 0x77, 0x46, 0x8e, 0xbe, 0x69, 0x42, 0x27, 0x48, 0xad,
+            0x00, 0xa1, 0x54, 0x43, 0xf1, 0x82, 0x03, 0xa0, 0x7d, 0x60, 0x60, 0xf6, 0x88, 0xf3,
+            0x0f, 0x21, 0x63, 0x2b,
+        ];
+        const V1_SECRETS: [&str; 2] = [
+            "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9",
+            "ef172661d26526b8adddf9497f88649df5786fa7d2f49a2341da624e8d7f3f94",
+        ];
+        const V2_SECRETS: [&str; 2] = [
+            "c69374c49e3d2a9466fa689e49d476db5d0dfbc87d32ceeaa6343fd0ae4c7d88",
+            "7f81b8fa265dac8413d60045461c28d11a0b70300c479c44310d34284fd780bc",
+        ];
+
+        fixture_init();
+        let secret = hkdf::import_key(TLS_VERSION_1_3, SECRET).unwrap();
+        for version in Version::all() {
+            let expected = match version {
+                Version::Version2 => V2_SECRETS,
+                Version::Version1 => V1_SECRETS,
+                #[cfg(feature = "draft-29")]
+                Version::Draft29 => V1_SECRETS,
+            };
+            for direction in [CryptoDxDirection::Read, CryptoDxDirection::Write] {
+                let mut app =
+                    CryptoDxAppData::new(version, direction, &secret, TLS_CHACHA20_POLY1305_SHA256)
+                        .unwrap();
+                for expected_secret in expected {
+                    assert_eq!(
+                        Hex::new(app.next_secret.key_data().unwrap()).to_string(),
+                        expected_secret,
+                        "{version:?} {direction:?} epoch {}",
+                        app.epoch(),
+                    );
+                    app = app.next().unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn crypto_dx_state_display() {
         fixture_init();
         let dx = CryptoDxState::test_default_write();
         assert_eq!(dx.to_string(), "epoch 0 Write");
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod buffer_limits {
+    use neqo_common::{Encoder, to_u64};
+
+    use super::{CryptoStreams, PacketNumberSpace, RxStreamOrderer};
+    use crate::{Error, packet, recovery, stats::FrameStats};
+
+    /// How many one-byte ranges, each separated by a one-byte gap, to offer.
+    const RANGES: u64 = to_u64(RxStreamOrderer::MAX_GAPS) * 2;
+
+    // Offsets have to stay inside `BUFFER_LIMIT`.
+    const _: () = assert!(2 * RANGES < CryptoStreams::BUFFER_LIMIT);
+
+    #[test]
+    fn crypto_offset_beyond_buffer() {
+        let offset = CryptoStreams::BUFFER_LIMIT + 1;
+        assert_eq!(
+            CryptoStreams::default().inbound_frame(PacketNumberSpace::Initial, offset, &[0; 1]),
+            Err(Error::CryptoBufferExceeded)
+        );
+        assert_eq!(
+            CryptoStreams::default().inbound_frame(PacketNumberSpace::Initial, offset, &[]),
+            Ok(false) // Empty data is not duplicate data.
+        );
+    }
+
+    /// The same bytes twice are duplicate; a partial overlap is not.
+    #[test]
+    fn crypto_duplicate_data() {
+        const SPACE: PacketNumberSpace = PacketNumberSpace::Initial;
+        let mut cs = CryptoStreams::default();
+        assert_eq!(cs.inbound_frame(SPACE, 0, &[0; 2]), Ok(false));
+        assert_eq!(cs.inbound_frame(SPACE, 0, &[0; 2]), Ok(true), "duplicate");
+        assert_eq!(cs.inbound_frame(SPACE, 1, &[0; 2]), Ok(false), "partial");
+    }
+
+    #[test]
+    fn crypto_too_many_ranges() {
+        let mut cs = CryptoStreams::default();
+        let rejected = (0..RANGES).find_map(|i| {
+            cs.inbound_frame(PacketNumberSpace::Initial, 2 * i + 1, &[0; 1])
+                .err()
+        });
+        assert_eq!(rejected, Some(Error::CryptoBufferExceeded));
+    }
+
+    /// Lost data still counts as sent.
+    #[test]
+    fn crypto_sent_all_after_loss() {
+        let hs = PacketNumberSpace::Handshake;
+        let mut cs = CryptoStreams::default();
+        cs.send(hs, &[0; 4]).unwrap();
+        assert!(!cs.sent_all(hs));
+
+        let mut builder =
+            packet::Builder::short(Encoder::default(), false, None::<&[u8]>, packet::LIMIT);
+        let (mut tokens, mut stats) = (Vec::new(), FrameStats::default());
+        cs.write_frame(hs, false, &mut builder, &mut tokens, &mut stats);
+        assert!(cs.sent_all(hs));
+
+        let Some(recovery::Token::Crypto(token)) = tokens.pop() else {
+            panic!("expected a CRYPTO token");
+        };
+        cs.lost(hs, &token);
+        assert!(!cs.is_empty(hs));
+        assert!(cs.sent_all(hs));
     }
 }

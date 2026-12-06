@@ -4,7 +4,7 @@
 "use strict";
 
 const { ChromeProfileMigrator } = ChromeUtils.importESModule(
-  "resource:///modules/ChromeProfileMigrator.sys.mjs"
+  "moz-src:///browser/components/migration/ChromeProfileMigrator.sys.mjs"
 );
 const { LoginCSVImport } = ChromeUtils.importESModule(
   "resource://gre/modules/LoginCSVImport.sys.mjs"
@@ -93,6 +93,9 @@ async function testChromePasswordHelper(
   // Have the migrator claim that only BOOKMARKS are available.
   sandbox
     .stub(ChromeProfileMigrator.prototype, "getMigrateData")
+    .resolves(MigrationUtils.resourceTypes.BOOKMARKS);
+  sandbox
+    .stub(ChromeProfileMigrator.prototype, "getImportableMigrateData")
     .resolves(MigrationUtils.resourceTypes.BOOKMARKS);
 
   let migrateStub;

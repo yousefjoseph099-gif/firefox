@@ -32,14 +32,11 @@
 #include "api/rtp_sender_interface.h"
 #include "api/scoped_refptr.h"
 #include "api/sequence_checker.h"
-#include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
 #include "api/task_queue/task_queue_factory.h"
 #include "api/units/data_rate.h"
 #include "api/units/time_delta.h"
 #include "api/video/encoded_image.h"
-#include "api/video/video_bitrate_allocation.h"
-#include "api/video/video_codec_constants.h"
 #include "api/video/video_codec_type.h"
 #include "api/video/video_frame.h"
 #include "api/video/video_frame_type.h"
@@ -70,7 +67,6 @@
 #include "rtc_base/numerics/safe_conversions.h"
 #include "rtc_base/task_utils/repeating_task.h"
 #include "rtc_base/trace_event.h"
-#include "system_wrappers/include/clock.h"
 #include "video/adaptation/overuse_frame_detector.h"
 #include "video/config/video_encoder_config.h"
 #include "video/encoder_rtcp_feedback.h"
@@ -84,11 +80,6 @@ namespace webrtc {
 namespace internal {
 namespace {
 
-// Max positive size difference to treat allocations as "similar".
-constexpr int kMaxVbaSizeDifferencePercent = 10;
-// Max time we will throttle similar video bitrate allocations.
-constexpr int64_t kMaxVbaThrottleTimeMs = 500;
-
 constexpr TimeDelta kEncoderTimeOut = TimeDelta::Seconds(2);
 
 constexpr double kVideoHysteresis = 1.2;
@@ -96,20 +87,6 @@ constexpr double kScreenshareHysteresis = 1.35;
 
 constexpr int kMinDefaultAv1BitrateBps =
     15000;  // This value acts as an absolute minimum AV1 bitrate limit.
-
-// When send-side BWE is used a stricter 1.1x pacing factor is used, rather than
-// the 2.5x which is used with receive-side BWE. Provides a more careful
-// bandwidth rampup with less risk of overshoots causing adverse effects like
-// packet loss. Not used for receive side BWE, since there we lack the probing
-// feature and so may result in too slow initial rampup.
-constexpr double kStrictPacingMultiplier = 1.1;
-
-bool TransportSeqNumExtensionConfigured(const VideoSendStream::Config& config) {
-  const std::vector<RtpExtension>& extensions = config.rtp.extensions;
-  return absl::c_any_of(extensions, [](const RtpExtension& ext) {
-    return ext.uri == RtpExtension::kTransportSequenceNumberUri;
-  });
-}
 
 // Calculate max padding bitrate for a multi layer codec.
 int CalculateMaxPadBitrateBps(const std::vector<VideoStream>& streams,
@@ -193,18 +170,6 @@ std::optional<AlrExperimentSettings> GetAlrSettings(
       AlrExperimentSettings::kStrictPacingAndProbingExperimentName);
 }
 
-bool SameStreamsEnabled(const VideoBitrateAllocation& lhs,
-                        const VideoBitrateAllocation& rhs) {
-  for (size_t si = 0; si < kMaxSpatialLayers; ++si) {
-    for (size_t ti = 0; ti < kMaxTemporalStreams; ++ti) {
-      if (lhs.HasBitrate(si, ti) != rhs.HasBitrate(si, ti)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
 // Calculates the maximum bitrate across a set of layers (spatial or simulcast).
 // If there are active layers but they lack individual bitrate caps, falls back
 // to the provided global maximum bitrate. Returns std::nullopt if there are no
@@ -233,38 +198,6 @@ std::optional<DataRate> CalculateMaxBitrate(const std::vector<T>& layers,
     return max_bitrate_sum;
   }
   return std::nullopt;
-}
-
-// Returns an optional that has value iff TransportSeqNumExtensionConfigured
-// is `true` for the given video send stream config.
-std::optional<float> GetConfiguredPacingFactor(
-    const VideoSendStream::Config& config,
-    VideoEncoderConfig::ContentType content_type,
-    const PacingConfig& default_pacing_config,
-    const FieldTrialsView& field_trials) {
-  if (!TransportSeqNumExtensionConfigured(config))
-    return std::nullopt;
-
-  std::optional<AlrExperimentSettings> alr_settings =
-      GetAlrSettings(field_trials, content_type);
-  if (alr_settings)
-    return alr_settings->pacing_factor;
-
-  return RateControlSettings(field_trials)
-      .GetPacingFactor()
-      .value_or(default_pacing_config.pacing_factor);
-}
-
-int GetEncoderPriorityBitrate(std::string codec_name,
-                              const FieldTrialsView& field_trials) {
-  int priority_bitrate = 0;
-  if (PayloadStringToCodecType(codec_name) == VideoCodecType::kVideoCodecAV1) {
-    FieldTrialParameter<int> av1_priority_bitrate("bitrate", 0);
-    ParseFieldTrial({&av1_priority_bitrate},
-                    field_trials.Lookup("WebRTC-AV1-OverridePriorityBitrate"));
-    priority_bitrate = av1_priority_bitrate;
-  }
-  return priority_bitrate;
 }
 
 DataRate GetDefaultMinVideoBitrate(VideoCodecType codec_type) {
@@ -350,12 +283,7 @@ GetBitrateAllocationCallbackType(const VideoSendStream::Config& config,
     return VideoStreamEncoder::BitrateAllocationCallbackType::
         kVideoLayersAllocation;
   }
-  if (field_trials.IsEnabled("WebRTC-Target-Bitrate-Rtcp")) {
-    return VideoStreamEncoder::BitrateAllocationCallbackType::
-        kVideoBitrateAllocation;
-  }
-  return VideoStreamEncoder::BitrateAllocationCallbackType::
-      kVideoBitrateAllocationWhenScreenSharing;
+  return VideoStreamEncoder::BitrateAllocationCallbackType::kNone;
 }
 
 RtpSenderFrameEncryptionConfig CreateFrameEncryptionConfig(
@@ -373,7 +301,6 @@ RtpSenderObservers CreateObservers(RtcpRttStats* call_stats,
   RtpSenderObservers observers;
   observers.rtcp_rtt_stats = call_stats;
   observers.intra_frame_callback = encoder_feedback;
-  observers.rtcp_loss_notification_observer = encoder_feedback;
   observers.report_block_data_observer = stats_proxy;
   observers.rtp_stats = stats_proxy;
   observers.bitrate_observer = stats_proxy;
@@ -397,11 +324,11 @@ std::unique_ptr<VideoStreamEncoderInterface> CreateVideoStreamEncoder(
   std::unique_ptr<TaskQueueBase, TaskQueueDeleter> encoder_queue =
       env.task_queue_factory().CreateTaskQueue(
           "VideoEncoderQueue",
-          env.field_trials().IsEnabled("WebRTC-MediaTaskQueuePriorities")
+          !env.field_trials().IsDisabled("WebRTC-MediaTaskQueuePriorities")
               ? TaskQueueFactory::Priority::kVideo
               : TaskQueueFactory::Priority::kNormal);
   TaskQueueBase* encoder_queue_ptr = encoder_queue.get();
-  return std::make_unique<VideoStreamEncoder>(
+  return VideoStreamEncoder::Create(
       env, num_cpu_cores, stats_proxy, std::move(encoder_settings),
       std::make_unique<OveruseFrameDetector>(env, stats_proxy),
       FrameCadenceAdapterInterface::Create(
@@ -431,9 +358,8 @@ bool HasActiveEncodings(const VideoEncoderConfig& config) {
 }  // namespace
 
 PacingConfig::PacingConfig(const FieldTrialsView& field_trials)
-    : pacing_factor("factor", kStrictPacingMultiplier),
-      max_pacing_delay("max_delay", PacingController::kMaxExpectedQueueLength) {
-  ParseFieldTrial({&pacing_factor, &max_pacing_delay},
+    : max_pacing_delay("max_delay", PacingController::kMaxExpectedQueueLength) {
+  ParseFieldTrial({&max_pacing_delay},
                   field_trials.Lookup("WebRTC-Video-Pacing"));
 }
 PacingConfig::PacingConfig(const PacingConfig&) = default;
@@ -456,10 +382,7 @@ VideoSendStreamImpl::VideoSendStreamImpl(
     std::unique_ptr<VideoStreamEncoderInterface> video_stream_encoder_for_test)
     : env_(env),
       transport_(transport),
-      stats_proxy_(&env_.clock(),
-                   config,
-                   encoder_config.content_type,
-                   env_.field_trials()),
+      stats_proxy_(env_, config, encoder_config.content_type),
       send_packet_observer_(&stats_proxy_, send_delay_stats),
       config_(std::move(config)),
       content_type_(encoder_config.content_type),
@@ -482,10 +405,7 @@ VideoSendStreamImpl::VideoSendStreamImpl(
               encoder_config.video_format.parameters) ||
               env_.field_trials().IsEnabled("WebRTC-Video-PerSsrcKeyframes"),
           config_.rtp.ssrcs,
-          video_stream_encoder_.get(),
-          [this](uint32_t ssrc, const std::vector<uint16_t>& seq_nums) {
-            return rtp_video_sender_->GetSentRtpPacketInfos(ssrc, seq_nums);
-          }),
+          video_stream_encoder_.get()),
       rtp_video_sender_(transport->CreateRtpVideoSender(
           suspended_ssrcs,
           suspended_payload_states,
@@ -499,11 +419,12 @@ VideoSendStreamImpl::VideoSendStreamImpl(
           std::move(fec_controller),
           CreateFrameEncryptionConfig(&config_),
           config_.frame_transformer)),
+      rtp_timestamp_offsets_(rtp_video_sender_->GetRtpTimestampOffsets()),
       has_alr_probing_(
           config_.periodic_alr_bandwidth_probing ||
           GetAlrSettings(env_.field_trials(), encoder_config.content_type)),
       pacing_config_(PacingConfig(env_.field_trials())),
-      worker_queue_(TaskQueueBase::Current()),
+      network_queue_(TaskQueueBase::Current()),
       timed_out_(false),
       bitrate_allocator_(bitrate_allocator),
       has_active_encodings_(HasActiveEncodings(encoder_config)),
@@ -514,56 +435,28 @@ VideoSendStreamImpl::VideoSendStreamImpl(
       configured_max_bitrate_(
           DataRate::BitsPerSec(std::max(0, encoder_config.max_bitrate_bps))),
       encoder_target_rate_(DataRate::Zero()),
-      encoder_bitrate_priority_(encoder_config.bitrate_priority),
-      encoder_av1_priority_bitrate_override_bps_(
-          GetEncoderPriorityBitrate(config_.rtp.payload_name,
-                                    env_.field_trials())) {
+      encoder_bitrate_priority_(encoder_config.bitrate_priority) {
   RTC_DCHECK_GE(config_.rtp.payload_type, 0);
   RTC_DCHECK_LE(config_.rtp.payload_type, 127);
   RTC_DCHECK(!config_.rtp.ssrcs.empty());
+  RTC_DCHECK_EQ(rtp_timestamp_offsets_.size(), config_.rtp.ssrcs.size());
   RTC_DCHECK(transport_);
   RTC_LOG(LS_INFO) << "VideoSendStreamImpl: " << config_.ToString();
 
   RTC_CHECK(
       AlrExperimentSettings::MaxOneFieldTrialEnabled(env_.field_trials()));
 
-  std::optional<bool> enable_alr_bw_probing;
+  std::optional<AlrExperimentSettings> alr_settings =
+      GetAlrSettings(env_.field_trials(), content_type_);
+  int queue_time_limit_ms = alr_settings
+                                ? alr_settings->max_paced_queue_time
+                                : pacing_config_.max_pacing_delay.Get().ms();
+  transport_->SetQueueTimeLimit(queue_time_limit_ms);
 
-  bool rfc8888_experiment_enabled =
-      env_.field_trials().IsEnabled("WebRTC-RFC8888CongestionControlFeedback");
-
-  // If send-side BWE, or RFC8888 congestion control feedback experiment is
-  // enabled, check if we should apply updated probing and pacing settings.
-  std::optional<float> pacing_factor_override = GetConfiguredPacingFactor(
-      config_, content_type_, pacing_config_, env_.field_trials());
-  if (pacing_factor_override.has_value() || rfc8888_experiment_enabled) {
-    std::optional<AlrExperimentSettings> alr_settings =
-        GetAlrSettings(env_.field_trials(), content_type_);
-    int queue_time_limit_ms;
-    if (alr_settings) {
-      enable_alr_bw_probing = true;
-      queue_time_limit_ms = alr_settings->max_paced_queue_time;
-    } else {
-      enable_alr_bw_probing =
-          RateControlSettings(env_.field_trials()).UseAlrProbing();
-      queue_time_limit_ms = pacing_config_.max_pacing_delay.Get().ms();
-    }
-
-    transport_->SetQueueTimeLimit(queue_time_limit_ms);
-    if (!rfc8888_experiment_enabled) {
-      // In the RFC8888 experiment, the pacing factor is decided exclusively in
-      // the congestion controller, and SetPacingFactor is not allowed.
-      transport_->SetPacingFactor(*pacing_factor_override);
-    }
-  }
-
-  if (config_.periodic_alr_bandwidth_probing) {
-    enable_alr_bw_probing = config_.periodic_alr_bandwidth_probing;
-  }
-
-  if (enable_alr_bw_probing) {
-    transport->EnablePeriodicAlrProbing(*enable_alr_bw_probing);
-  }
+  bool enable_alr_bw_probing =
+      config_.periodic_alr_bandwidth_probing || alr_settings.has_value() ||
+      RateControlSettings(env_.field_trials()).UseAlrProbing();
+  transport_->EnablePeriodicAlrProbing(enable_alr_bw_probing);
 
   // Only request rotation at the source when we positively know that the
   // remote side doesn't support the rotation extension. This allows us to
@@ -592,13 +485,14 @@ VideoSendStreamImpl::~VideoSendStreamImpl() {
 void VideoSendStreamImpl::AddAdaptationResource(
     scoped_refptr<Resource> resource) {
   RTC_DCHECK_RUN_ON(&thread_checker_);
-  video_stream_encoder_->AddAdaptationResource(resource);
+  adaptation_resources_.push_back(resource);
+  video_stream_encoder_->AddAdaptationResource(std::move(resource));
 }
 
 std::vector<scoped_refptr<Resource>>
 VideoSendStreamImpl::GetAdaptationResources() {
   RTC_DCHECK_RUN_ON(&thread_checker_);
-  return video_stream_encoder_->GetAdaptationResources();
+  return adaptation_resources_;
 }
 
 void VideoSendStreamImpl::SetSource(
@@ -729,7 +623,7 @@ void VideoSendStreamImpl::StartupVideoSendStream() {
     activity_ = false;
     timed_out_ = false;
     check_encoder_activity_task_ = RepeatingTaskHandle::DelayedStart(
-        worker_queue_, kEncoderTimeOut, [this] {
+        network_queue_, kEncoderTimeOut, [this] {
           RTC_DCHECK_RUN_ON(&thread_checker_);
           if (!activity_) {
             if (!timed_out_) {
@@ -783,60 +677,15 @@ void VideoSendStreamImpl::SignalEncoderTimedOut() {
   }
 }
 
-void VideoSendStreamImpl::OnBitrateAllocationUpdated(
-    const VideoBitrateAllocation& allocation) {
-  // OnBitrateAllocationUpdated is invoked from  the encoder task queue or
-  // the worker_queue_.
-  auto task = [this, allocation] {
-    RTC_DCHECK_RUN_ON(&thread_checker_);
-    if (encoder_target_rate_.IsZero()) {
-      return;
-    }
-    int64_t now_ms = env_.clock().TimeInMilliseconds();
-    if (video_bitrate_allocation_context_) {
-      // If new allocation is within kMaxVbaSizeDifferencePercent larger
-      // than the previously sent allocation and the same streams are still
-      // enabled, it is considered "similar". We do not want send similar
-      // allocations more once per kMaxVbaThrottleTimeMs.
-      const VideoBitrateAllocation& last =
-          video_bitrate_allocation_context_->last_sent_allocation;
-      const bool is_similar =
-          allocation.get_sum_bps() >= last.get_sum_bps() &&
-          allocation.get_sum_bps() <
-              (last.get_sum_bps() * (100 + kMaxVbaSizeDifferencePercent)) /
-                  100 &&
-          SameStreamsEnabled(allocation, last);
-      if (is_similar &&
-          (now_ms - video_bitrate_allocation_context_->last_send_time_ms) <
-              kMaxVbaThrottleTimeMs) {
-        // This allocation is too similar, cache it and return.
-        video_bitrate_allocation_context_->throttled_allocation = allocation;
-        return;
-      }
-    } else {
-      video_bitrate_allocation_context_.emplace();
-    }
-
-    video_bitrate_allocation_context_->last_sent_allocation = allocation;
-    video_bitrate_allocation_context_->throttled_allocation.reset();
-    video_bitrate_allocation_context_->last_send_time_ms = now_ms;
-
-    // Send bitrate allocation metadata only if encoder is not paused.
-    rtp_video_sender_->OnBitrateAllocationUpdated(allocation);
-  };
-  if (!worker_queue_->IsCurrent()) {
-    worker_queue_->PostTask(
-        SafeTask(worker_queue_safety_.flag(), std::move(task)));
-  } else {
-    task();
-  }
-}
-
 void VideoSendStreamImpl::OnVideoLayersAllocationUpdated(
     VideoLayersAllocation allocation) {
-  // OnVideoLayersAllocationUpdated is handled on the encoder task queue in
-  // order to not race with OnEncodedImage callbacks.
+  RTC_DCHECK_RUN_ON(&thread_checker_);
   rtp_video_sender_->OnVideoLayersAllocationUpdated(allocation);
+}
+
+std::vector<uint32_t> VideoSendStreamImpl::GetRtpTimestampOffsets() const {
+  RTC_DCHECK_RUN_ON(&thread_checker_);
+  return rtp_timestamp_offsets_;
 }
 
 void VideoSendStreamImpl::SignalEncoderActive() {
@@ -854,7 +703,7 @@ MediaStreamAllocationConfig VideoSendStreamImpl::GetAllocationConfig() const {
           encoder_max_bitrate_.value_or(DataRate::Zero()).bps<uint32_t>(),
       .pad_up_bitrate_bps =
           static_cast<uint32_t>(disable_padding_ ? 0 : max_padding_bitrate_),
-      .priority_bitrate_bps = encoder_av1_priority_bitrate_override_bps_,
+      .priority_bitrate_bps = 0,
       .enforce_min_bitrate = !config_.suspend_below_min_bitrate,
       .bitrate_priority = encoder_bitrate_priority_,
       .rate_elasticity =
@@ -868,116 +717,93 @@ void VideoSendStreamImpl::OnEncoderConfigurationChanged(
     bool is_svc,
     VideoEncoderConfig::ContentType content_type,
     int min_transmit_bitrate_bps) {
-  // Currently called on the encoder TQ
-  RTC_DCHECK(!worker_queue_->IsCurrent());
-  auto closure = [this, streams = std::move(streams), is_svc, content_type,
-                  min_transmit_bitrate_bps]() mutable {
-    RTC_DCHECK_GE(config_.rtp.ssrcs.size(), streams.size());
-    TRACE_EVENT0("webrtc", "VideoSendStream::OnEncoderConfigurationChanged");
-    RTC_DCHECK_RUN_ON(&thread_checker_);
+  RTC_DCHECK_RUN_ON(&thread_checker_);
+  RTC_DCHECK_GE(config_.rtp.ssrcs.size(), streams.size());
+  TRACE_EVENT0("webrtc", "VideoSendStream::OnEncoderConfigurationChanged");
 
-    const VideoCodecType codec_type =
-        PayloadStringToCodecType(config_.rtp.payload_name);
+  const VideoCodecType codec_type =
+      PayloadStringToCodecType(config_.rtp.payload_name);
 
-    const std::optional<DataRate> experimental_min_bitrate =
-        GetExperimentalMinVideoBitrate(env_.field_trials(), codec_type);
-    if (experimental_min_bitrate.has_value()) {
-      encoder_min_bitrate_ = *experimental_min_bitrate;
-    } else {
-      DataRate min_bitrate =
-          streams[0].min_bitrate_bps > 0
-              ? DataRate::BitsPerSec(streams[0].min_bitrate_bps)
-              : DataRate::Zero();
-      encoder_min_bitrate_ =
-          std::max(min_bitrate, GetDefaultMinVideoBitrate(codec_type));
+  const std::optional<DataRate> experimental_min_bitrate =
+      GetExperimentalMinVideoBitrate(env_.field_trials(), codec_type);
+  if (experimental_min_bitrate.has_value()) {
+    encoder_min_bitrate_ = *experimental_min_bitrate;
+  } else {
+    DataRate min_bitrate =
+        streams[0].min_bitrate_bps > 0
+            ? DataRate::BitsPerSec(streams[0].min_bitrate_bps)
+            : DataRate::Zero();
+    encoder_min_bitrate_ =
+        std::max(min_bitrate, GetDefaultMinVideoBitrate(codec_type));
+  }
+  double stream_bitrate_priority_sum = 0;
+  for (const auto& stream : streams) {
+    if (stream.bitrate_priority) {
+      RTC_DCHECK_GT(*stream.bitrate_priority, 0);
+      stream_bitrate_priority_sum += *stream.bitrate_priority;
     }
-    double stream_bitrate_priority_sum = 0;
-    for (const auto& stream : streams) {
-      if (stream.bitrate_priority) {
-        RTC_DCHECK_GT(*stream.bitrate_priority, 0);
-        stream_bitrate_priority_sum += *stream.bitrate_priority;
-      }
-    }
-    RTC_DCHECK_GT(stream_bitrate_priority_sum, 0);
-    encoder_bitrate_priority_ = stream_bitrate_priority_sum;
+  }
+  RTC_DCHECK_GT(stream_bitrate_priority_sum, 0);
+  encoder_bitrate_priority_ = stream_bitrate_priority_sum;
 
-    // Aggregate maximum bitrate from all active streams. Active streams missing
-    // individual caps will fall back to the global maximum configured bitrate
-    // cap.
-    encoder_max_bitrate_ = CalculateMaxBitrate(
-        streams, [](const VideoStream& s) { return s.active; },
-        [](const VideoStream& s) {
-          return s.max_bitrate_bps > 0 ? DataRate::BitsPerSec(s.max_bitrate_bps)
-                                       : DataRate::Zero();
-        },
-        configured_max_bitrate_);
+  // Aggregate maximum bitrate from all active streams. Active streams missing
+  // individual caps will fall back to the global maximum configured bitrate
+  // cap.
+  encoder_max_bitrate_ = CalculateMaxBitrate(
+      streams, [](const VideoStream& s) { return s.active; },
+      [](const VideoStream& s) {
+        return s.max_bitrate_bps > 0 ? DataRate::BitsPerSec(s.max_bitrate_bps)
+                                     : DataRate::Zero();
+      },
+      configured_max_bitrate_);
 
-    if (encoder_max_bitrate_.has_value()) {
-      encoder_max_bitrate_ =
-          std::max(encoder_min_bitrate_, *encoder_max_bitrate_);
-    }
+  if (encoder_max_bitrate_.has_value()) {
+    encoder_max_bitrate_ =
+        std::max(encoder_min_bitrate_, *encoder_max_bitrate_);
+  }
 
-    // TODO(bugs.webrtc.org/10266): Query the VideoBitrateAllocator instead.
-    max_padding_bitrate_ = CalculateMaxPadBitrateBps(
-        streams, is_svc, content_type, min_transmit_bitrate_bps,
-        config_.suspend_below_min_bitrate, has_alr_probing_);
+  // TODO(bugs.webrtc.org/10266): Query the VideoBitrateAllocator instead.
+  max_padding_bitrate_ = CalculateMaxPadBitrateBps(
+      streams, is_svc, content_type, min_transmit_bitrate_bps,
+      config_.suspend_below_min_bitrate, has_alr_probing_);
 
-    // Clear stats for disabled layers.
-    for (size_t i = streams.size(); i < config_.rtp.ssrcs.size(); ++i) {
-      stats_proxy_.OnInactiveSsrc(config_.rtp.ssrcs[i]);
-    }
+  // Clear stats for disabled layers.
+  for (size_t i = streams.size(); i < config_.rtp.ssrcs.size(); ++i) {
+    stats_proxy_.OnInactiveSsrc(config_.rtp.ssrcs[i]);
+  }
 
-    const size_t num_temporal_layers =
-        streams.back().num_temporal_layers.value_or(1);
+  const size_t num_temporal_layers =
+      streams.back().num_temporal_layers.value_or(1);
 
-    rtp_video_sender_->SetEncodingData(streams[0].width, streams[0].height,
-                                       num_temporal_layers);
+  rtp_video_sender_->SetEncodingData(streams[0].width, streams[0].height,
+                                     num_temporal_layers);
 
-    if (IsRunning()) {
-      // The send stream is started already. Update the allocator with new
-      // bitrate limits.
-      bitrate_allocator_->AddObserver(this, GetAllocationConfig());
-    }
-  };
-
-  worker_queue_->PostTask(
-      SafeTask(worker_queue_safety_.flag(), std::move(closure)));
+  if (IsRunning()) {
+    // The send stream is started already. Update the allocator with new
+    // bitrate limits.
+    bitrate_allocator_->AddObserver(this, GetAllocationConfig());
+  }
 }
 
 EncodedImageCallback::Result VideoSendStreamImpl::OnEncodedImage(
     const EncodedImage& encoded_image,
     const CodecSpecificInfo* codec_specific_info) {
-  // Encoded is called on whatever thread the real encoder implementation run
-  // on. In the case of hardware encoders, there might be several encoders
-  // running in parallel on different threads.
-
+  RTC_DCHECK_RUN_ON(&thread_checker_);
   // Indicate that there still is activity going on.
   activity_ = true;
-  RTC_DCHECK(!worker_queue_->IsCurrent());
 
-  auto task_to_run_on_worker = [this]() {
-    RTC_DCHECK_RUN_ON(&thread_checker_);
-    if (disable_padding_) {
-      disable_padding_ = false;
-      // To ensure that padding bitrate is propagated to the bitrate allocator.
-      SignalEncoderActive();
-    }
-    // Check if there's a throttled VideoBitrateAllocation that we should try
-    // sending.
-    auto& context = video_bitrate_allocation_context_;
-    if (context && context->throttled_allocation) {
-      OnBitrateAllocationUpdated(*context->throttled_allocation);
-    }
-  };
-  worker_queue_->PostTask(
-      SafeTask(worker_queue_safety_.flag(), std::move(task_to_run_on_worker)));
-
+  if (disable_padding_) {
+    disable_padding_ = false;
+    // To ensure that padding bitrate is propagated to the bitrate allocator.
+    SignalEncoderActive();
+  }
   return rtp_video_sender_->OnEncodedImage(encoded_image, codec_specific_info);
 }
 
 void VideoSendStreamImpl::OnFrameDropped(uint32_t rtp_timestamp,
                                          int spatial_id,
                                          bool is_end_of_temporal_unit) {
+  RTC_DCHECK_RUN_ON(&thread_checker_);
   activity_ = true;
 }
 

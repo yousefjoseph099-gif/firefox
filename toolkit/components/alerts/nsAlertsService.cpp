@@ -56,8 +56,9 @@ class AlertCaptureCallbacks final : public nsIAlertCallbacks {
     return mCallbacks ? mCallbacks->OnAlertShow() : NS_OK;
   }
 
-  NS_IMETHOD OnAlertClick(nsIAlertAction* aAction) override {
-    return mCallbacks ? mCallbacks->OnAlertClick(aAction) : NS_OK;
+  NS_IMETHOD OnAlertClick(nsIAlertAction* aAction,
+                          nsIAlertCallbacks::ApplicationState aState) override {
+    return mCallbacks ? mCallbacks->OnAlertClick(aAction, aState) : NS_OK;
   }
 
   NS_IMETHOD OnAlertDismissedFromForeground() override {
@@ -80,6 +81,10 @@ class AlertCaptureCallbacks final : public nsIAlertCallbacks {
 
   NS_IMETHOD OnAlertDisable() override {
     return mCallbacks ? mCallbacks->OnAlertDisable() : NS_OK;
+  }
+
+  NS_IMETHOD OnAlertDisableWhenClosed() override {
+    return mCallbacks ? mCallbacks->OnAlertDisableWhenClosed() : NS_OK;
   }
 
  private:
@@ -205,7 +210,8 @@ class AlertObserverToCallbacks : public nsIAlertCallbacks {
     return mObserver->Observe(nullptr, "alertshow", mCookie.get());
   }
 
-  NS_IMETHOD OnAlertClick(nsIAlertAction* aAction) override {
+  NS_IMETHOD OnAlertClick(nsIAlertAction* aAction,
+                          nsIAlertCallbacks::ApplicationState aState) override {
     return mObserver->Observe(aAction, "alertclickcallback", mCookie.get());
   }
 
@@ -225,6 +231,11 @@ class AlertObserverToCallbacks : public nsIAlertCallbacks {
 
   NS_IMETHOD OnAlertDisable() override {
     return mObserver->Observe(nullptr, "alertdisablecallback", mCookie.get());
+  }
+
+  NS_IMETHOD OnAlertDisableWhenClosed() override {
+    return mObserver->Observe(nullptr, "alertdisablewhenclosedcallback",
+                              mCookie.get());
   }
 
  private:

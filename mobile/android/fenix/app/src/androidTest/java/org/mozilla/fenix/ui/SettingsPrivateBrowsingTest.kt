@@ -35,22 +35,6 @@ class SettingsPrivateBrowsingTest {
 
     @get:Rule(order = 2) val memoryLeaksRule = DetectMemoryLeaksRule(composeTestRule = { composeTestRule })
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/555822
-    @Test
-    fun verifyPrivateBrowsingMenuItemsTest() {
-        homeScreen(composeTestRule) {}
-            .openThreeDotMenu {}
-            .clickSettingsButton {}
-            .openPrivateBrowsingSubMenu {
-                verifyAddPrivateBrowsingShortcutButton()
-                verifyOpenLinksInPrivateTab()
-                verifyOpenLinksInPrivateTabOff()
-            }
-            .goBack {
-                verifySettingsView()
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/420086
     @Test
     fun launchLinksInAPrivateTabTest() {

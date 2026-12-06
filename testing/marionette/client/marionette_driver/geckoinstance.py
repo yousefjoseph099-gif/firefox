@@ -16,6 +16,8 @@ import codecs
 import io
 import json
 import os
+import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -34,6 +36,10 @@ if sys.platform.startswith("darwin"):
 
 
 class GeckoInstance:
+    # Force-kill instead of mozprocess' SIGTERM-first fallback,
+    # which Firefox on Linux handles as a clean shutdown.
+    kill_signal = getattr(signal, "SIGKILL", None)
+
     required_prefs = {
         # Make sure Shield doesn't hit the network.
         "app.normandy.api_url": "",
@@ -47,6 +53,11 @@ class GeckoInstance:
         # and causing false-positive test failures. See bug 1176798, bug 1177018,
         # bug 1210465.
         "apz.content_response_timeout": 60000,
+        # Use zero movement tolerance before a touch is treated as a pan, so that in
+        # automation touch events scroll from exactly the position they are dispatched
+        # without small movements first being absorbed.
+        "apz.touch_move_tolerance": "0.0",
+        "apz.touch_start_tolerance": "0.0",
         # Disable extension discovery
         "browser.discovery.enabled": False,
         # Make sure error page is not shown for blank pages with 4xx or 5xx response code
@@ -200,6 +211,8 @@ class GeckoInstance:
         # Disable window occlusion on Windows, see Bug 1802473.
         "widget.windows.window_occlusion_tracking.enabled": False,
     }
+
+    _appdata_tmpdir = None
 
     def __init__(
         self,
@@ -437,6 +450,18 @@ class GeckoInstance:
             "MOZ_CRASHREPORTER_SHUTDOWN": "1",
         })
 
+        if "MOZ_APP_DATA" not in env:
+            if not self._appdata_tmpdir:
+                self._appdata_tmpdir = tempfile.mkdtemp(
+                    suffix=".moz-appdata", dir=self.workspace
+                )
+            env["MOZ_APP_DATA"] = os.path.normpath(
+                os.path.join(self._appdata_tmpdir, "AppData", "Roaming")
+            )
+            env["MOZ_LOCAL_APP_DATA"] = os.path.normpath(
+                os.path.join(self._appdata_tmpdir, "Local")
+            )
+
         # Default to allow system access unless it is already set.
         if env.get("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS") is None:
             env.update({"MOZ_REMOTE_ALLOW_SYSTEM_ACCESS": "1"})
@@ -459,7 +484,7 @@ class GeckoInstance:
 
     def close(self, clean=False):
         """
-        Close the managed Gecko process.
+        Kill the managed Gecko process.
 
         Depending on self.runner_class, setting `clean` to True may also kill
         the emulator process in which this instance is running.
@@ -467,7 +492,7 @@ class GeckoInstance:
         :param clean: If True, also perform runner cleanup.
         """
         if self.runner:
-            self.runner.stop()
+            self.runner.stop(sig=self.kill_signal)
             if clean:
                 self.runner.cleanup()
 
@@ -475,6 +500,11 @@ class GeckoInstance:
             if isinstance(self.profile, Profile):
                 self.profile.cleanup()
             self.profile = None
+
+    def __del__(self):
+        if self._appdata_tmpdir and os.path.exists(self._appdata_tmpdir):
+            shutil.rmtree(self._appdata_tmpdir, ignore_errors=True)
+            self._appdata_tmpdir = None
 
     def restart(self, prefs=None, clean=True):
         """
@@ -506,6 +536,10 @@ class GeckoInstance:
 
 
 class FennecInstance(GeckoInstance):
+    # Without a signal, the device runner stops the application through the
+    # activity manager, which force-stops it.
+    kill_signal = None
+
     fennec_prefs = {
         # Enable output for dump() and chrome console API
         "browser.dom.window.dump.enabled": True,
@@ -608,7 +642,7 @@ class FennecInstance(GeckoInstance):
 
     def close(self, clean=False):
         """
-        Close the managed Gecko process.
+        Kill the managed Gecko process.
 
         If `clean` is True and the Fennec instance is running in an
         emulator managed by mozrunner, this will stop the emulator.
@@ -639,10 +673,6 @@ class DesktopInstance(GeckoInstance):
         "app.update.auto": False,
         # Disable the profile backup service.
         "browser.backup.enabled": False,
-        # Don't show the content blocking introduction panel
-        # We use a larger number than the default 22 to have some buffer
-        # This can be removed once Firefox 69 and 68 ESR and are no longer supported.
-        "browser.contentblocking.introCount": 99,
         # Enable output for dump() and chrome console API
         "browser.dom.window.dump.enabled": True,
         "devtools.console.stdout.chrome": True,
@@ -660,6 +690,8 @@ class DesktopInstance(GeckoInstance):
         "browser.ml.enable": False,
         # Do not initialize any activitystream features
         "browser.newtabpage.activity-stream.testing.shouldInitializeFeeds": False,
+        # Do not render or load any New Tab widget
+        "browser.newtabpage.activity-stream.widgets.enabled": False,
         # Background thumbnails in particular cause grief, and disabling thumbnails
         # in general can"t hurt - we re-enable them when tests need them
         "browser.pagethumbnails.capturing_disabled": True,

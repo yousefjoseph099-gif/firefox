@@ -30,6 +30,7 @@
 #include "mozilla/Casting.h"
 #include "mozilla/IntegerPrintfMacros.h"
 
+#include <cmath>
 #include <float.h>
 #include <limits>
 
@@ -1488,8 +1489,11 @@ bool Simulator::setFCSRRoundError(double original, double rounded) {
     ret = true;
   }
 
-  if ((long double)rounded > (long double)std::numeric_limits<T>::max() ||
-      (long double)rounded < (long double)std::numeric_limits<T>::min()) {
+  // When T is int64_t, the true value of max(T) is not representable as double,
+  // but max(T)+1 is. Construct it with ldexp to avoid overflow. min(T) is
+  // always representable as double, so simply cast it.
+  if (rounded >= std::ldexp(1.0, std::numeric_limits<T>::digits) ||
+      rounded < static_cast<double>(std::numeric_limits<T>::min())) {
     setFCSRBit(kFCSROverflowFlagBit, true);
     setFCSRBit(kFCSROverflowCauseBit, true);
     // The reference is not really clear but it seems this is required:
@@ -1900,7 +1904,11 @@ bool Simulator::overRecursed(uintptr_t newsp) const {
 }
 
 bool Simulator::overRecursedWithExtra(uint32_t extra) const {
-  uintptr_t newsp = getRegister(sp) - extra;
+  uintptr_t cursp = getRegister(sp);
+  if (extra >= cursp) {
+    return true;
+  }
+  uintptr_t newsp = cursp - extra;
   return newsp <= stackLimit();
 }
 
@@ -2341,6 +2349,7 @@ void Simulator::configureTypeRegister(SimInstruction* instr, int64_t& alu_out,
           alu_out = U64(rs) < U64(rt) ? 1 : 0;
           break;
         case ff_sync:
+          MOZ_ASSERT(sa == 0, "Only SYNC 0 is implemented");
           break;
           // Break and trap instructions.
         case ff_break:
@@ -3164,6 +3173,8 @@ void Simulator::decodeTypeRegister(SimInstruction* instr) {
           setRegister(HI, I64(i128hilo >> 64));
           break;
         case ff_sync:
+          // Only SYNC 0 is implemented. See also configureTypeRegister().
+          AtomicOperations::fenceSeqCst();
           break;
           // Break and trap instructions.
         case ff_break:

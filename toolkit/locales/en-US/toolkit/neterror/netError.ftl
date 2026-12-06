@@ -13,6 +13,7 @@ neterror-dns-not-found-title = Server Not Found
 neterror-malformed-uri-page-title = Invalid URL
 general-body-title = Be careful. Something doesn’t look right.
 problem-with-this-site-title = Looks like there’s a problem with this site
+neterror-http-auth-scheme-disabled-title = This site’s sign-in method is turned off
 
 ## Error page actions
 
@@ -36,9 +37,9 @@ neterror-view-certificate-link = View Certificate
 
 neterror-search-cta-title = This site can’t be reached
 
-# $domain (String) - The host of the address that failed to load, including any
-# subdomains, for example "docs.example.com".
-neterror-search-cta-intro = Could not connect to the server at { $domain }.
+# $hostname (String) - The host of the address that failed to load, including
+# any subdomains, for example "docs.example.com". The host is emphasized.
+neterror-search-cta-intro2 = Could not connect to the server at <strong>{ $hostname }</strong>.
 
 # Heading above the list of recovery hints on the search CTA error page.
 neterror-search-cta-things-to-try = Try these steps:
@@ -50,23 +51,20 @@ neterror-search-cta-hint-search = Search the web to find the site
 
 # Shown when the Search button is offered, naming the exact query it will run.
 # $query (String) - The search query derived from the address that failed to
-# load, for example "best hiking boots reviews". The query and the quotation
-# marks around it are emphasized.
+# load, beginning with the site's name, for example "example best hiking
+# boots". The query and the quotation marks around it are emphasized.
 neterror-search-cta-hint-search-query = Search the web for <strong>“{ $query }”</strong>
 
 # .tooltiptext doubles as the button's accessible description, so it explains
 # that results open in a new tab.
 neterror-search-cta-search-button =
     .label = Search
-    .accesskey = S
+    .accesskey = c
     .tooltiptext = Opens search results in a new tab
 
 neterror-search-cta-reload-button =
     .label = Reload
     .accesskey = R
-
-# Shown in place of the Search button while the search option is being prepared.
-neterror-search-cta-loading = Loading
 
 # Shown in place of the Search button when the user clicks it but connectivity
 # has dropped since the page loaded, so the search cannot be performed.
@@ -92,8 +90,6 @@ neterror-sslkeylogging-warning =
 
 ## Specific error messages
 
-neterror-generic-error = { -brand-short-name } can’t load this page for some reason.
-
 neterror-load-error-try-again = The site could be temporarily unavailable or too busy. Try again in a few moments.
 neterror-load-error-connection = If you are unable to load any pages, check your computer’s network connection.
 neterror-load-error-firewall = If your computer or network is protected by a firewall or proxy, make sure that { -brand-short-name } is permitted to access the web.
@@ -102,9 +98,6 @@ neterror-load-osx-permission = If you are trying to load a local network page, p
 
 neterror-http-error-page = Check to make sure you’ve typed the website address correctly.
 neterror-http-empty-response = Check to make sure you’ve typed the website address correctly and try again in a few moments.
-# Variables:
-#   $hostname (String) - Hostname of the website to which the user was trying to connect.
-neterror-http-empty-response-description = { $hostname } sent back an empty page.
 
 neterror-captive-portal = You must log in to this network before you can access the internet.
 
@@ -121,6 +114,19 @@ neterror-dns-not-found-offline-hint-header = <strong>What can you do about it?</
 neterror-dns-not-found-offline-hint-different-device = Try connecting on a different device.
 neterror-dns-not-found-offline-hint-modem = Check your modem or router.
 neterror-dns-not-found-offline-hint-reconnect = Disconnect and reconnect to Wi-Fi.
+
+## Hints shown, as one list of steps, when a connection to this computer
+## (localhost) is refused.
+## Variables:
+##   $port (String) - The port number the connection was refused on.
+
+neterror-loopback-refused-not-running = Nothing is accepting connections on port { $port }. Check that your local server is running.
+# "it" is the local server that the user is trying to reach.
+neterror-loopback-refused-wrong-port = If it is running, check that it is using port { $port }.
+# "this address" is the IP address of the page that failed to load, for example
+# 127.0.0.1 or [::1]. Do not translate or reformat the literal addresses [::1]
+# and 127.0.0.1 in the text.
+neterror-loopback-refused-address = Check that the server accepts connections on this address. Some servers listen only on [::1] or only on 127.0.0.1.
 
 ## TRR-only specific messages
 ## Variables:
@@ -176,6 +182,8 @@ neterror-unsafe-content-type = Please contact the website owners to inform them 
 # Variables:
 # $hostname (String) - Hostname of the website to which the user was trying to connect.
 neterror-basic-http-auth = { -brand-short-name } doesn’t trust { $hostname } because the connection isn’t secure. Try changing the URL to HTTPS.
+
+neterror-http-auth-scheme-disabled = If you need to sign in to this site, contact your system administrator.
 
 neterror-nss-failure-not-verified = The page you are trying to view cannot be shown because the authenticity of the received data could not be verified.
 neterror-nss-failure-contact-website = Please contact the website owners to inform them of this problem.
@@ -279,6 +287,9 @@ fp-neterror-coop-coep-intro = { -brand-short-name } didn’t load this page beca
 fp-neterror-blocked-by-policy-intro = Your organization has blocked access to this page or website.
 fp-neterror-http-auth-disabled-intro = Someone pretending to be the site could try to steal things like your username, password, or email.
 fp-neterror-http-auth-disabled-secure-connection = This site requires a secure connection, and you can’t add an exception to visit it.
+# Variables:
+#   $hostname (String) - Hostname of the website to which the user was trying to connect.
+fp-neterror-http-auth-scheme-disabled-intro = <strong>{ $hostname }</strong> asked you to sign in using a method that has been turned off in your connection settings.
 
 fp-neterror-why-did-this-happen = Why did this happen?
 
@@ -295,6 +306,10 @@ fp-neterror-coop-coep-why-did-this-happen-body = Sometimes websites set up prote
 fp-learn-more-about-https-connections = Learn about HTTPS connections
 
 fp-neterror-vpn-error-title = Couldn’t connect to VPN
-fp-neterror-vpn-error-description = Try again in a few minutes.
+# Variables:
+# $hostname (String) - Hostname of the website to which the user was trying to connect.
+fp-neterror-vpn-error-description-1 = Try connecting again. Without VPN connected, { $hostname } can see your location.
+fp-neterror-vpn-error-continue-button = Continue without VPN
+    .accesskey = C
 
 fp-neterror-denied-port-access = This address uses a network port which is normally used for purposes other than Web browsing. { -brand-short-name } has canceled the request for your protection.

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "absl/container/inlined_vector.h"
@@ -35,18 +36,28 @@
 #include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_encoder.h"
 #include "common_video/h264/h264_bitstream_parser.h"
-#include "modules/video_coding/codecs/h264/include/h264.h"
 #include "modules/video_coding/codecs/h264/include/h264_globals.h"
 #include "modules/video_coding/svc/scalable_video_controller.h"
 #include "modules/video_coding/utility/frame_sampler.h"
-#include "rtc_base/experiments/psnr_experiment.h"
+
+#if defined(WEBRTC_USE_RUST_OPENH264)
+#include "absl/base/nullability.h"
+#endif
+
+#ifdef RUST_OPENH264_BUILD
+#include "third_party/openh264rs/codec_api.h"  // nogncheck
+#define H264EncoderImpl H264RsEncoderImpl
+#else
 #include "third_party/openh264/src/codec/api/wels/codec_app_def.h"
+#endif
 
 #if defined(WEBRTC_WIN) && !defined(__clang__)
 #error "See: bugs.webrtc.org/9213#c13."
 #endif
 
+#ifndef RUST_OPENH264_BUILD
 class ISVCEncoder;
+#endif
 
 namespace webrtc {
 
@@ -68,7 +79,9 @@ class H264EncoderImpl : public VideoEncoder {
     void SetStreamState(bool send_stream);
   };
 
-  H264EncoderImpl(const Environment& env, H264EncoderSettings settings);
+  explicit H264EncoderImpl(const Environment& env,
+                           H264PacketizationMode packetization_mode =
+                               H264PacketizationMode::NonInterleaved);
 
   ~H264EncoderImpl() override;
 
@@ -86,6 +99,9 @@ class H264EncoderImpl : public VideoEncoder {
   int32_t RegisterEncodeCompleteCallback(
       EncodedImageCallback* callback) override;
   void SetRates(const RateControlParameters& parameters) override;
+  void SetComplexity(
+      std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+      ComplexityControlMode complexity_control_mode) override;
 
   // The result of encoding - an EncodedImage and CodecSpecificInfo - are
   // passed to the encode complete callback.
@@ -98,6 +114,8 @@ class H264EncoderImpl : public VideoEncoder {
   H264PacketizationMode PacketizationModeForTesting() const {
     return packetization_mode_;
   }
+  std::optional<ECOMPLEXITY_MODE> ComplexityModeForTesting(
+      size_t stream_idx = 0) const;
 
  private:
   SEncParamExt CreateEncoderParams(size_t i) const;
@@ -130,10 +148,14 @@ class H264EncoderImpl : public VideoEncoder {
   std::vector<uint8_t> tl0sync_limit_;
 
   // Determine whether the frame should be sampled for PSNR.
-  // TODO(webrtc:388070060): Remove after rollout.
-  const PsnrExperiment psnr_experiment_;
   FrameSampler psnr_frame_sampler_;
 };
+
+#if defined(WEBRTC_USE_RUST_OPENH264)
+absl_nonnull std::unique_ptr<VideoEncoder> CreateH264RsEncoder(
+    const Environment& env,
+    H264PacketizationMode packetization_mode);
+#endif
 
 }  // namespace webrtc
 

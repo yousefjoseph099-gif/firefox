@@ -5,12 +5,42 @@ import React, { useRef, useEffect, useCallback, useState } from "react";
 import { useSelector, useDispatch } from "react-redux";
 import { actionTypes as at, actionCreators as ac } from "common/Actions.mjs";
 
+export const PREF_REPORT_ADS_NEW_REASONS_ENABLED =
+  "discoverystream.reportAds.newReasons.enabled";
+
+const LEGACY_AD_REPORT_REASONS = [
+  {
+    l10nId: "newtab-report-ads-reason-not-interested",
+    value: "not_interested",
+  },
+  { l10nId: "newtab-report-ads-reason-inappropriate", value: "inappropriate" },
+  {
+    l10nId: "newtab-report-ads-reason-seen-it-too-many-times",
+    value: "seen_too_many_times",
+  },
+];
+
+/**
+ * The main process maps these values to MozAdsReportReason.
+ */
+const AD_REPORT_REASONS = [
+  { l10nId: "newtab-report-ads-reason-scam", value: "scam" },
+  { l10nId: "newtab-report-ads-reason-misleading", value: "misleading" },
+  { l10nId: "newtab-report-ads-reason-offensive", value: "offensive" },
+];
+
 export const ReportContent = spocs => {
   const dispatch = useDispatch();
   const modal = useRef(null);
   const radioGroupRef = useRef(null);
   const submitButtonRef = useRef(null);
   const report = useSelector(state => state.DiscoveryStream.report);
+  const newReportReasonsEnabled = useSelector(
+    state => state.Prefs.values[PREF_REPORT_ADS_NEW_REASONS_ENABLED]
+  );
+  const adReportReasons = newReportReasonsEnabled
+    ? AD_REPORT_REASONS
+    : LEGACY_AD_REPORT_REASONS;
   const [valueSelected, setValueSelected] = useState(false);
   const [selectedReason, setSelectedReason] = useState(null);
   const spocData = spocs.spocs.data;
@@ -172,6 +202,7 @@ export const ReportContent = spocs => {
     <dialog
       className="report-content-form"
       id="dialog-report"
+      data-l10n-id="newtab-report-dialog-label"
       ref={modal}
       onClose={() => dispatch({ type: at.REPORT_CLOSE })}
     >
@@ -184,22 +215,17 @@ export const ReportContent = spocs => {
               name="report"
               ref={radioGroupRef}
               id="report-group"
-              data-l10n-id="newtab-report-ads-why-reporting"
+              data-l10n-id="newtab-report-content-why-reporting-this"
               className="report-ads-options"
               headingLevel="3"
             >
-              <moz-radio
-                data-l10n-id="newtab-report-ads-reason-not-interested"
-                value="not_interested"
-              ></moz-radio>
-              <moz-radio
-                data-l10n-id="newtab-report-ads-reason-inappropriate"
-                value="inappropriate"
-              ></moz-radio>
-              <moz-radio
-                data-l10n-id="newtab-report-ads-reason-seen-it-too-many-times"
-                value="seen_too_many_times"
-              ></moz-radio>
+              {adReportReasons.map(({ l10nId, value }) => (
+                <moz-radio
+                  key={value}
+                  data-l10n-id={l10nId}
+                  value={value}
+                ></moz-radio>
+              ))}
             </moz-radio-group>
           </>
         ) : (

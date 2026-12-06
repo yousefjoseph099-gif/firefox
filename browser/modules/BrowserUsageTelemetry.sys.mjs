@@ -8,6 +8,7 @@ import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
+  AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
   ClientID: "resource://gre/modules/ClientID.sys.mjs",
   CustomizableUI:
     "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
@@ -23,7 +24,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
   TabMetrics: "moz-src:///browser/components/tabbrowser/TabMetrics.sys.mjs",
   WindowsInstallsInfo:
-    "resource://gre/modules/components-utils/WindowsInstallsInfo.sys.mjs",
+    "moz-src:///toolkit/components/utils/WindowsInstallsInfo.sys.mjs",
 
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
@@ -103,7 +104,6 @@ const UI_TARGET_COMMAND_ELEMENTS = new Set([
   "moz-button",
   "moz-box-button",
   "moz-box-link",
-  "dialog-button",
 ]);
 const UI_TARGET_ELEMENTS = new Map([
   ["change", UI_TARGET_CHANGE_ELEMENTS],
@@ -278,6 +278,10 @@ function getOpenTabsAndWinsCounts() {
 
   for (let win of Services.wm.getEnumerator("navigator:browser")) {
     winCount++;
+    // Windows that are still opening don't have a gBrowser yet.
+    if (!win.gBrowser) {
+      continue;
+    }
     tabCount += win.gBrowser.tabs.length;
     for (const tab of win.gBrowser.tabs) {
       if (tab.getAttribute("pending") !== "true") {
@@ -305,6 +309,9 @@ function getPinnedTabsCount() {
   let pinnedTabs = 0;
 
   for (let win of Services.wm.getEnumerator("navigator:browser")) {
+    if (!win.gBrowser) {
+      continue;
+    }
     pinnedTabs += [...win.gBrowser.tabs].filter(t => t.pinned).length;
   }
 
@@ -500,6 +507,9 @@ export let URICountListener = {
 };
 
 let gInstallationTelemetryPromise = null;
+
+const NEW_PROFILE_PING_SUBMITTED_PREF = "toolkit.profiles.newProfileSubmitted";
+const NEW_PROFILE_INSTALLATION_TELEMETRY_SHUTDOWN_TIMEOUT_MS = 5000;
 
 export let BrowserUsageTelemetry = {
   /**
@@ -849,8 +859,8 @@ export let BrowserUsageTelemetry = {
       return "microsoft-system-share";
     }
 
-    if (node.hasAttribute("data-share-name")) {
-      return "share-macos-provider";
+    if (node.classList?.contains("share-mac-picker-item")) {
+      return "macos-share-picker";
     }
 
     // See if this is a customizable widget.
@@ -1283,7 +1293,7 @@ export let BrowserUsageTelemetry = {
    */
   _recordPrefValues() {
     this._recordOpenNextToActiveTabSettingValue();
-    this._recordNovaEnabledValue();
+    this._recordThemePickerValues();
   },
 
   /**
@@ -1305,9 +1315,22 @@ export let BrowserUsageTelemetry = {
     );
   },
 
-  _recordNovaEnabledValue() {
-    Glean.nova.enabled.set(
-      Services.prefs.getBoolPref("browser.nova.enabled", false)
+  _recordThemePickerValues() {
+    let appearance = "device";
+    if (Services.prefs.prefHasUserValue("ui.systemUsesDarkTheme")) {
+      let systemUsesDark = Services.prefs.getIntPref(
+        "ui.systemUsesDarkTheme",
+        -1
+      );
+      if (systemUsesDark === 0) {
+        appearance = "light";
+      } else if (systemUsesDark === 1) {
+        appearance = "dark";
+      }
+    }
+    Glean.themePicker.appearance.set(appearance);
+    Glean.themePicker.nativeTheme.set(
+      Services.prefs.getBoolPref("browser.theme.native-theme", false)
     );
   },
 
@@ -1587,6 +1610,9 @@ export let BrowserUsageTelemetry = {
     let tabGroupLengths = [];
 
     for (let win of Services.wm.getEnumerator("navigator:browser")) {
+      if (!win.gBrowser) {
+        continue;
+      }
       totalTabs += win.gBrowser.tabs.length;
       for (let group of win.gBrowser.tabGroups) {
         totalTabsInGroups += group.tabs.length;
@@ -1633,6 +1659,9 @@ export let BrowserUsageTelemetry = {
       collapsed = 0;
 
     for (let win of Services.wm.getEnumerator("navigator:browser")) {
+      if (!win.gBrowser) {
+        continue;
+      }
       for (let group of win.gBrowser.tabGroups) {
         if (group.collapsed) {
           collapsed += 1;
@@ -1964,18 +1993,12 @@ export let BrowserUsageTelemetry = {
    * if so then collect installation telemetry.
    *
    * @param {nsIFile} [dataPathOverride] Optional, full data file path, for tests.
-   * @param {Array<string>} [msixPackagePrefixes] Optional, list of prefixes to
-            consider "existing" installs when looking at installed MSIX packages.
-            Defaults to prefixes for builds produced in Firefox automation.
    * @returns {Promise<object>}
    *   Resolves to a JSON object containing install telemetry when the event has
    *   been recorded, or if the data file was not found.
    * @rejects JavaScript exception on any failure.
    */
-  async collectInstallationTelemetry(
-    dataPathOverride,
-    msixPackagePrefixes = ["Mozilla.Firefox", "Mozilla.MozillaFirefox"]
-  ) {
+  async collectInstallationTelemetry(dataPathOverride) {
     if (AppConstants.platform != "win") {
       // This is a windows-only feature.
       return {};
@@ -1992,30 +2015,6 @@ export let BrowserUsageTelemetry = {
       pfn = Services.sysinfo.getProperty("winPackageFamilyName");
     } catch (e) {}
 
-    function getInstallData() {
-      // We only care about where _any_ other install existed - no
-      // need to count more than 1.
-      const installPaths = lazy.WindowsInstallsInfo.getInstallPaths(
-        1,
-        new Set([Services.dirsvc.get("GreBinD", Ci.nsIFile).path])
-      );
-      const msixInstalls = new Set();
-      // We're just going to eat all errors here -- we don't want the event
-      // to go unsent if we were unable to look for MSIX installs.
-      try {
-        wpm
-          .findUserInstalledPackages(msixPackagePrefixes)
-          .forEach(i => msixInstalls.add(i));
-        if (pfn) {
-          msixInstalls.delete(pfn);
-        }
-      } catch (ex) {}
-      return {
-        installPaths,
-        msixInstalls,
-      };
-    }
-
     let extra = {};
 
     if (pfn) {
@@ -2026,7 +2025,6 @@ export let BrowserUsageTelemetry = {
 
       // First time seeing this install, record the timestamp.
       Services.prefs.setStringPref(TIMESTAMP_PREF, wpm.getInstalledDate());
-      let install_data = getInstallData();
 
       installer_type = "msix";
 
@@ -2046,30 +2044,17 @@ export let BrowserUsageTelemetry = {
       extra.silent = "false";
       // There's no way to change the install path for an MSIX package
       extra.default_path = "true";
-      extra.install_existed = install_data.msixInstalls.has(pfn).toString();
-      install_data.msixInstalls.delete(pfn);
-      extra.other_inst = (!!install_data.installPaths.size).toString();
-      extra.other_msix_inst = (!!install_data.msixInstalls.size).toString();
+      extra.install_existed = "false";
     } else {
-      let dataPath = dataPathOverride;
-      if (!dataPath) {
-        dataPath = Services.dirsvc.get("GreD", Ci.nsIFile);
-        dataPath.append("installation_telemetry.json");
+      const data =
+        await lazy.WindowsInstallsInfo.readInstallationTelemetry(
+          dataPathOverride
+        );
+      if (!data) {
+        // Many systems will not have the data file, return silently if not found as
+        // there is nothing to record.
+        return {};
       }
-
-      let dataBytes;
-      try {
-        dataBytes = await IOUtils.read(dataPath.path);
-      } catch (ex) {
-        if (ex.name == "NotFoundError") {
-          // Many systems will not have the data file, return silently if not found as
-          // there is nothing to record.
-          return {};
-        }
-        throw ex;
-      }
-      const dataString = new TextDecoder("utf-16").decode(dataBytes);
-      const data = JSON.parse(dataString);
 
       if (lastInstallTime && data.install_timestamp == lastInstallTime) {
         // We've already seen this install
@@ -2078,7 +2063,6 @@ export let BrowserUsageTelemetry = {
 
       // First time seeing this install, record the timestamp.
       Services.prefs.setStringPref(TIMESTAMP_PREF, data.install_timestamp);
-      let install_data = getInstallData();
 
       installer_type = data.installer_type;
 
@@ -2092,8 +2076,6 @@ export let BrowserUsageTelemetry = {
       extra.admin_user = data.admin_user.toString();
       extra.install_existed = data.install_existed.toString();
       extra.profdir_existed = data.profdir_existed.toString();
-      extra.other_inst = (!!install_data.installPaths.size).toString();
-      extra.other_msix_inst = (!!install_data.msixInstalls.size).toString();
 
       if (data.installer_type == "full") {
         extra.silent = data.silent.toString();
@@ -2104,10 +2086,7 @@ export let BrowserUsageTelemetry = {
     return { installer_type, extra };
   },
 
-  async reportInstallationTelemetry(
-    dataPathOverride,
-    msixPackagePrefixes = ["Mozilla.Firefox", "Mozilla.MozillaFirefox"]
-  ) {
+  async reportInstallationTelemetry(dataPathOverride) {
     // The optional dataPathOverride is only used for testing purposes.
     // Use this as a proxy for whether we're in a testing environment.
     // If we're in a testing environment we don't want to return the
@@ -2118,15 +2097,15 @@ export let BrowserUsageTelemetry = {
     }
 
     gInstallationTelemetryPromise = (async () => {
-      let data = await BrowserUsageTelemetry.collectInstallationTelemetry(
-        dataPathOverride,
-        msixPackagePrefixes
-      );
+      let data =
+        await BrowserUsageTelemetry.collectInstallationTelemetry(
+          dataPathOverride
+        );
 
       if (data?.installer_type) {
         let { installer_type, extra } = data;
 
-        // Record the event (mirrored to legacy telemetry using GIFFT)
+        // Record the event
         if (installer_type == "full") {
           Glean.installation.firstSeenFull.record(extra);
         } else if (installer_type == "stub") {
@@ -2135,8 +2114,7 @@ export let BrowserUsageTelemetry = {
           Glean.installation.firstSeenMsix.record(extra);
         }
 
-        // Scalars for the new-profile ping. We don't need to collect the build version
-        // These are mirrored to legacy telemetry using GIFFT
+        // Metrics for the new-profile ping. We don't need to collect the build version
         Glean.installationFirstSeen.installerType.set(installer_type);
         Glean.installationFirstSeen.version.set(extra.version);
         // Convert "true" or "false" strings back into booleans
@@ -2146,10 +2124,6 @@ export let BrowserUsageTelemetry = {
         );
         Glean.installationFirstSeen.profdirExisted.set(
           extra.profdir_existed === "true"
-        );
-        Glean.installationFirstSeen.otherInst.set(extra.other_inst === "true");
-        Glean.installationFirstSeen.otherMsixInst.set(
-          extra.other_msix_inst === "true"
         );
         if (installer_type == "full") {
           Glean.installationFirstSeen.silent.set(extra.silent === "true");
@@ -2163,6 +2137,72 @@ export let BrowserUsageTelemetry = {
     })();
 
     return gInstallationTelemetryPromise;
+  },
+
+  /**
+   * Reports installation telemetry for the new-profile ping and sets
+   * `installation.first_seen.failure_reason`.
+   *
+   * @returns {Promise} Resolves once the metrics are set.
+   */
+  async reportNewProfileInstallationTelemetry() {
+    let failureReason = "UnknownError";
+    try {
+      await this.reportInstallationTelemetry();
+      failureReason = "NoError";
+    } catch (ex) {
+      console.warn(
+        "reportNewProfileInstallationTelemetry - reportInstallationTelemetry failed",
+        ex
+      );
+      failureReason = ex.name;
+    }
+
+    let dataPath = Services.dirsvc.get("GreD", Ci.nsIFile);
+    dataPath.append("installation_telemetry.json");
+    if (!(await IOUtils.exists(dataPath.path))) {
+      failureReason = "NotFoundError";
+    }
+    Glean.installationFirstSeen.failureReason.set(failureReason);
+  },
+
+  /**
+   * On a profile that hasn't submitted the Glean new-profile ping yet, starts
+   * reporting installation telemetry and makes shutdown wait for it, so that
+   * the ping, which is submitted during profile-before-change, includes it.
+   */
+  initNewProfileInstallationTelemetry() {
+    if (Services.prefs.getBoolPref(NEW_PROFILE_PING_SUBMITTED_PREF, false)) {
+      return;
+    }
+
+    let reported = this.reportNewProfileInstallationTelemetry();
+    if (
+      Services.startup.isInOrBeyondShutdownPhase(
+        Ci.nsIAppStartup.SHUTDOWN_PHASE_APPSHUTDOWNCONFIRMED
+      )
+    ) {
+      return;
+    }
+    lazy.AsyncShutdown.appShutdownConfirmed.addBlocker(
+      "BrowserUsageTelemetry: report installation telemetry for the new-profile ping",
+      async () => {
+        let timer;
+        try {
+          await Promise.race([
+            reported,
+            new Promise(resolve => {
+              timer = lazy.setTimeout(
+                resolve,
+                NEW_PROFILE_INSTALLATION_TELEMETRY_SHUTDOWN_TIMEOUT_MS
+              );
+            }),
+          ]);
+        } finally {
+          lazy.clearTimeout(timer);
+        }
+      }
+    );
   },
 };
 

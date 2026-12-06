@@ -164,7 +164,7 @@ bool ExtensionPolicyService::IsExtensionProcess() const {
 
   if (isRemote && XRE_IsContentProcess()) {
     auto& remoteType = dom::ContentChild::GetSingleton()->GetRemoteType();
-    return remoteType == EXTENSION_REMOTE_TYPE;
+    return remoteType.IsExtension();
   }
   return !isRemote && XRE_IsParentProcess();
 }
@@ -375,7 +375,8 @@ static bool IsTabOrExtensionBrowser(dom::BrowsingContext* aBC) {
 
 #ifdef MOZ_THUNDERBIRD
   // ...unless it's Thunderbird, which has extra groups for unrelated reasons.
-  rv = rv || group == u"single-site"_ns || group == u"single-page"_ns;
+  rv = rv || group == u"mail-message"_ns || group == u"single-site"_ns ||
+       group == u"single-page"_ns;
 #endif
 
   return rv;
@@ -754,7 +755,9 @@ nsresult ExtensionPolicyService::AddonMayLoadURI(const nsAString& aAddonId,
                                                  nsIURI* aURI, bool aExplicit,
                                                  bool* aResult) {
   if (WebExtensionPolicy* policy = GetByID(aAddonId)) {
-    *aResult = policy->CanAccessURI(aURI, aExplicit);
+    *aResult = policy->CanAccessURI(
+        aURI, extensions::ACCESS_OWN_EXTENSION |
+                  (aExplicit ? extensions::ACCESS_REQUIRE_EXPLICIT_DOMAIN : 0));
     return NS_OK;
   }
   return NS_ERROR_INVALID_ARG;

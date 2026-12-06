@@ -24,6 +24,7 @@ add_task(async function () {
         "X-Custom-Header-1": "Custom value",
         "X-Custom-Header-2": "8.8.8.8",
         "X-Custom-Header-3": "Mon, 3 Mar 2014 11:11:11 GMT",
+        "Priority": "i",
         "Pragma": "no-cache",
         "Cache-Control": "no-cache"
     },
@@ -56,7 +57,7 @@ add_task(async function () {
     const { document } = monitor.panelWin;
 
     const items = document.querySelectorAll(".request-list-item");
-    EventUtils.sendMouseEvent({ type: "mousedown" }, items[items.length - 1]);
+    clickOnRequestRow(items[items.length - 1]);
     EventUtils.sendMouseEvent(
       { type: "contextmenu" },
       document.querySelectorAll(".request-list-item")[0]

@@ -4,6 +4,7 @@
 
 package org.mozilla.gecko.process;
 
+import android.annotation.SuppressLint;
 import android.content.ComponentCallbacks2;
 import android.content.res.Configuration;
 import android.util.Log;
@@ -21,6 +22,7 @@ public class MemoryController implements ComponentCallbacks2 {
   private static final int MODERATE = 1;
   private static final int CRITICAL = 2;
 
+  @SuppressWarnings("deprecation")
   private int memoryLevelFromTrim(final int level) {
     if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
@@ -31,6 +33,8 @@ public class MemoryController implements ComponentCallbacks2 {
     return LOW;
   }
 
+  // Logs in release builds on purpose, to help read users' logs.
+  @SuppressLint("LogConditional")
   public void onTrimMemory(final int level) {
     Log.i(LOGTAG, "onTrimMemory(" + level + ")");
     onMemoryNotification(memoryLevelFromTrim(level));
@@ -39,6 +43,7 @@ public class MemoryController implements ComponentCallbacks2 {
   @Override
   public void onConfigurationChanged(final @NonNull Configuration newConfig) {}
 
+  @SuppressWarnings("deprecation")
   public void onLowMemory() {
     Log.i(LOGTAG, "onLowMemory");
     onMemoryNotification(CRITICAL);

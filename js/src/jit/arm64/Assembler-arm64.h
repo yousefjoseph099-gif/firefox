@@ -35,6 +35,10 @@ static constexpr ARMRegister ScratchReg64 = {ScratchReg, 64};
 static constexpr Register ScratchReg2{Registers::ip1};
 static constexpr ARMRegister ScratchReg2_64 = {ScratchReg2, 64};
 
+// Holds the snapshot offset of an Ion bailout between
+// CodeGeneratorShared::emitBailoutOOL and deoptLabel_, where it is pushed.
+static constexpr Register BailoutSnapshotOffsetReg = ScratchReg2;
+
 static constexpr FloatRegister ReturnDoubleReg = {FloatRegisters::d0,
                                                   FloatRegisters::Double};
 static constexpr FloatRegister ScratchDoubleReg_ = {FloatRegisters::d31,
@@ -53,7 +57,7 @@ struct ScratchFloat32Scope : public AutoFloatRegisterScope {
       : AutoFloatRegisterScope(masm, ScratchFloat32Reg_) {}
 };
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 static constexpr FloatRegister ReturnSimd128Reg = {FloatRegisters::v0,
                                                    FloatRegisters::Simd128};
 static constexpr FloatRegister ScratchSimd128Reg = {FloatRegisters::v31,
@@ -90,6 +94,7 @@ static constexpr Register ReturnReg{Registers::x0};
 static constexpr Register64 ReturnReg64(ReturnReg);
 static constexpr Register JSReturnReg{Registers::x2};
 static constexpr Register FramePointer{Registers::fp};
+static constexpr Register LinkRegister{Registers::x30};
 static constexpr ARMRegister FramePointer64{FramePointer, 64};
 static constexpr Register ZeroRegister{Registers::sp};
 static constexpr ARMRegister ZeroRegister64{Registers::sp, 64};
@@ -402,6 +407,10 @@ static constexpr Register RegExpSearcherRegExpReg = CallTempReg0;
 static constexpr Register RegExpSearcherStringReg = CallTempReg1;
 static constexpr Register RegExpSearcherLastIndexReg = CallTempReg2;
 
+// Register used by the bailout tail and bailout stubs during stack
+// reconstruction.
+static constexpr Register BailoutStubHandlerReg = CallTempReg0;
+
 static constexpr Register JSReturnReg_Type = r3;
 static constexpr Register JSReturnReg_Data = r2;
 
@@ -455,12 +464,13 @@ class Assembler : public vixl::Assembler {
   void executableCopy(uint8_t* buffer);
 
   BufferOffset immPool(ARMRegister dest, uint8_t* value, vixl::LoadLiteralOp op,
-                       const LiteralDoc& doc);
-  BufferOffset immPool64(ARMRegister dest, uint64_t value);
+                       PoolEntryKind kind, const LiteralDoc& doc);
+  BufferOffset immPool64(ARMRegister dest, uint64_t value, PoolEntryKind kind);
   BufferOffset fImmPool(ARMFPRegister dest, uint8_t* value,
                         vixl::LoadLiteralOp op, const LiteralDoc& doc);
   BufferOffset fImmPool64(ARMFPRegister dest, double value);
   BufferOffset fImmPool32(ARMFPRegister dest, float value);
+  BufferOffset fImmPool128(ARMFPRegister dest, const uint8_t* value);
 
   uint32_t currentOffset() const { return nextOffset().getOffset(); }
 
@@ -538,6 +548,7 @@ class Assembler : public vixl::Assembler {
   static bool SupportsWasmSimd() { return true; }
   static bool SupportsFloat64To16() { return true; }
   static bool SupportsFloat32To16() { return true; }
+  static bool SupportsAndNot() { return true; }
 
   static bool HasRoundInstruction(RoundingMode mode) {
     switch (mode) {
@@ -697,6 +708,12 @@ static constexpr Register ABINonArgReturnVolatileReg = r8;
 // WasmFrame.h for more information.
 static constexpr Register InstanceReg{Registers::x23};
 static constexpr Register HeapReg{Registers::x21};
+
+// Holds the JSContext while JIT code, wasm code and regexp code run. No code
+// allocates it, and it is callee-saved in the native ABI, so it only has to be
+// set where C++ enters generated code: the EnterJIT trampoline, the wasm
+// interpreter entry and the regexp prologue.
+static constexpr Register ContextReg{Registers::x28};
 
 // Registers used for wasm table calls. These registers must be disjoint
 // from the ABI argument registers, InstanceReg and each other.

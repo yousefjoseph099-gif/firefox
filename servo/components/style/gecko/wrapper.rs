@@ -14,6 +14,9 @@
 //! style system it's kind of pointless in the Stylo case, and only Servo forces
 //! the separation between the style system implementation and everything else.
 
+use crate::CaseSensitivityExt;
+use crate::FxHashMap;
+use crate::LocalName;
 use crate::applicable_declarations::ApplicableDeclarationBlock;
 use crate::bloom::each_relevant_element_hash;
 use crate::context::{QuirksMode, SharedStyleContext, UpdateAnimationsTasks};
@@ -27,37 +30,29 @@ use crate::gecko_bindings::bindings::Gecko_ElementHasAnimations;
 use crate::gecko_bindings::bindings::Gecko_ElementHasCSSAnimations;
 use crate::gecko_bindings::bindings::Gecko_ElementHasCSSTransitions;
 use crate::gecko_bindings::bindings::Gecko_ElementState;
-use crate::gecko_bindings::bindings::Gecko_GetActiveLinkAttrDeclarationBlock;
 use crate::gecko_bindings::bindings::Gecko_GetAnimationEffectCount;
 use crate::gecko_bindings::bindings::Gecko_GetAnimationRule;
 use crate::gecko_bindings::bindings::Gecko_GetExtraContentStyleDeclarations;
-use crate::gecko_bindings::bindings::Gecko_GetHTMLPresentationAttrDeclarationBlock;
 use crate::gecko_bindings::bindings::Gecko_GetStyleAttrDeclarationBlock;
-use crate::gecko_bindings::bindings::Gecko_GetUnvisitedLinkAttrDeclarationBlock;
-use crate::gecko_bindings::bindings::Gecko_GetVisitedLinkAttrDeclarationBlock;
 use crate::gecko_bindings::bindings::Gecko_IsSignificantChild;
 use crate::gecko_bindings::bindings::Gecko_MatchLang;
 use crate::gecko_bindings::bindings::Gecko_UpdateAnimations;
 use crate::gecko_bindings::structs;
-use crate::gecko_bindings::structs::nsChangeHint;
 use crate::gecko_bindings::structs::EffectCompositor_CascadeLevel as CascadeLevel;
-use crate::gecko_bindings::structs::ELEMENT_HANDLED_SNAPSHOT;
-use crate::gecko_bindings::structs::ELEMENT_HAS_ANIMATION_ONLY_DIRTY_DESCENDANTS_FOR_SERVO;
-use crate::gecko_bindings::structs::ELEMENT_HAS_DIRTY_DESCENDANTS_FOR_SERVO;
-use crate::gecko_bindings::structs::ELEMENT_HAS_SNAPSHOT;
-use crate::gecko_bindings::structs::NODE_DESCENDANTS_NEED_FRAMES;
-use crate::gecko_bindings::structs::NODE_NEEDS_FRAME;
+use crate::gecko_bindings::structs::NodeStyleFlags;
+use crate::gecko_bindings::structs::nsChangeHint;
+use crate::gecko_bindings::structs::{Element as RawGeckoElement, nsINode as RawGeckoNode};
 use crate::gecko_bindings::structs::{nsAtom, nsIContent, nsINode_BooleanFlag};
-use crate::gecko_bindings::structs::{nsINode as RawGeckoNode, Element as RawGeckoElement};
 use crate::global_style_data::GLOBAL_STYLE_DATA;
 use crate::invalidation::element::restyle_hints::RestyleHint;
 use crate::properties::{
+    ComputedValues, OwnedPropertyDeclarationId, PropertyDeclarationBlock, PropertyDeclarationId,
+    PropertyDeclarationIdSet,
     animated_properties::{AnimationValue, AnimationValueMap},
-    ComputedValues, Importance, OwnedPropertyDeclarationId, PropertyDeclaration,
-    PropertyDeclarationBlock, PropertyDeclarationId, PropertyDeclarationIdSet,
 };
 use crate::rule_tree::CascadeLevel as ServoCascadeLevel;
 use crate::rule_tree::CascadeOrigin as ServoCascadeOrigin;
+use crate::rule_tree::StyleSourceBorrow;
 use crate::selector_parser::{AttrValue, Lang};
 use crate::shared_lock::{Locked, SharedRwLock};
 use crate::string_cache::{Atom, Namespace, WeakAtom, WeakNamespace};
@@ -65,16 +60,12 @@ use crate::stylesheets::scope_rule::ImplicitScopeRoot;
 use crate::stylist::CascadeData;
 use crate::values::computed::Display;
 use crate::values::{AtomIdent, AtomString};
-use crate::CaseSensitivityExt;
-use crate::LocalName;
 use app_units::Au;
 use dom::{DocumentState, ElementState};
 use euclid::default::Size2D;
 use nsstring::nsString;
-use rustc_hash::FxHashMap;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
-use selectors::bloom::{BloomFilter, BLOOM_HASH_MASK};
-use selectors::matching::VisitedHandlingMode;
+use selectors::bloom::{BLOOM_HASH_MASK, BloomFilter};
 use selectors::matching::{ElementSelectorFlags, MatchingContext};
 use selectors::sink::Push;
 use selectors::{Element, OpaqueElement};
@@ -96,7 +87,9 @@ fn elements_with_id<'a, 'le>(
         // GeckoElement<'ld> and *const RawGeckoElement being the same.
         #[allow(dead_code)]
         unsafe fn static_assert() {
-            mem::transmute::<*mut RawGeckoElement, GeckoElement<'static>>(0xbadc0de as *mut _);
+            unsafe {
+                mem::transmute::<*mut RawGeckoElement, GeckoElement<'static>>(0xbadc0de as *mut _);
+            }
         }
 
         mem::transmute(elements)
@@ -154,7 +147,7 @@ impl<'ln> fmt::Debug for GeckoShadowRoot<'ln> {
 impl<'lr> PartialEq for GeckoShadowRoot<'lr> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.0 as *const _ == other.0 as *const _
+        std::ptr::eq(self.0, other.0)
     }
 }
 
@@ -195,11 +188,15 @@ impl<'lr> TShadowRoot for GeckoShadowRoot<'lr> {
     where
         Self: 'a,
     {
-        let slice: &[*const RawGeckoElement] = &*self.0.mParts;
+        let slice: &[*const RawGeckoElement] = &self.0.mParts;
 
         #[allow(dead_code)]
         unsafe fn static_assert() {
-            mem::transmute::<*const RawGeckoElement, GeckoElement<'static>>(0xbadc0de as *const _);
+            unsafe {
+                mem::transmute::<*const RawGeckoElement, GeckoElement<'static>>(
+                    0xbadc0de as *const _,
+                );
+            }
         }
 
         unsafe { mem::transmute(slice) }
@@ -215,6 +212,10 @@ impl<'lr> TShadowRoot for GeckoShadowRoot<'lr> {
     }
 }
 
+/// Matches `Element::kAllServoDescendantBits`.
+const ALL_DESCENDANT_BITS: NodeStyleFlags =
+    NodeStyleFlags(NodeStyleFlags::HasDirtyDescendants.0 | NodeStyleFlags::DescendantsNeedFrames.0);
+
 /// A simple wrapper over a non-null Gecko node (`nsINode`) pointer.
 ///
 /// Important: We don't currently refcount the DOM, because the wrapper lifetime
@@ -229,7 +230,7 @@ pub struct GeckoNode<'ln>(pub &'ln RawGeckoNode);
 impl<'ln> PartialEq for GeckoNode<'ln> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.0 as *const _ == other.0 as *const _
+        std::ptr::eq(self.0, other.0)
     }
 }
 
@@ -273,11 +274,6 @@ impl<'ln> GeckoNode<'ln> {
         GeckoNode(&content._base)
     }
 
-    #[inline]
-    fn set_flags(&self, flags: u32) {
-        self.flags_atomic().fetch_or(flags, Ordering::Relaxed);
-    }
-
     fn flags_atomic_for(flags: &Cell<u32>) -> &AtomicU32 {
         const_assert!(mem::size_of::<Cell<u32>>() == mem::size_of::<AtomicU32>());
         const_assert!(mem::align_of::<Cell<u32>>() == mem::align_of::<AtomicU32>());
@@ -305,19 +301,24 @@ impl<'ln> GeckoNode<'ln> {
     }
 
     #[inline]
-    fn selector_flags_atomic(&self) -> &AtomicU32 {
-        Self::flags_atomic_for(&self.0.mSelectorFlags)
+    fn style_flags_atomic(&self) -> &AtomicU32 {
+        Self::flags_atomic_for(&self.0.mStyleFlags)
     }
 
     #[inline]
-    fn selector_flags(&self) -> u32 {
-        self.selector_flags_atomic().load(Ordering::Relaxed)
+    fn style_flags(&self) -> u32 {
+        self.style_flags_atomic().load(Ordering::Relaxed)
     }
 
     #[inline]
-    fn set_selector_flags(&self, flags: u32) {
-        self.selector_flags_atomic()
-            .fetch_or(flags, Ordering::Relaxed);
+    fn set_style_flags(&self, flags: u32) {
+        self.style_flags_atomic().fetch_or(flags, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn unset_style_flags(&self, flags: u32) {
+        self.style_flags_atomic()
+            .fetch_and(!flags, Ordering::Relaxed);
     }
 
     #[inline]
@@ -446,10 +447,7 @@ impl<'ln> GeckoNode<'ln> {
     /// Returns last child sibling of this node that is an element.
     #[inline]
     pub fn last_child_element(&self) -> Option<GeckoElement<'ln>> {
-        let last = match self.last_child() {
-            Some(n) => n,
-            None => return None,
-        };
+        let last = self.last_child()?;
         if let Some(e) = last.as_element() {
             return Some(e);
         }
@@ -655,6 +653,37 @@ impl<'le> GeckoElement<'le> {
         unsafe { self.0.mServoData.get().as_ref() }
     }
 
+    /// Like `TElement::clear_data`, but hands the detached data (if any) to the
+    /// caller instead of dropping it.
+    ///
+    /// # Safety
+    /// The caller must have exclusive access to the element and its style data.
+    pub unsafe fn take_data(&self) -> Option<Box<ElementDataWrapper>> {
+        #[cfg(debug_assertions)]
+        {
+            // Perform a mutable borrow of the data in debug builds. This serves as an assertion
+            // that there are no outstanding borrows when we detach the data.
+            let _ = self.mutate_data();
+        }
+        let ptr = self.0.mServoData.get();
+        unsafe {
+            // NOTE: When adding flags here consider whether they need to be dropped in
+            // Element::ClearServoData.
+            self.unset_style_flags(
+                NodeStyleFlags::HasSnapshot
+                    | NodeStyleFlags::HandledSnapshot
+                    | ALL_DESCENDANT_BITS
+                    | NodeStyleFlags::NeedsFrame,
+            );
+            if ptr.is_null() {
+                return None;
+            }
+            debug!("Detaching ElementData for {self:?}");
+            self.0.mServoData.set(ptr::null_mut());
+            Some(Box::from_raw(ptr))
+        }
+    }
+
     /// Returns whether any animation applies to this element.
     #[inline]
     pub fn has_any_animation(&self) -> bool {
@@ -717,27 +746,30 @@ impl<'le> GeckoElement<'le> {
     }
 
     #[inline]
-    fn set_flags(&self, flags: u32) {
-        self.as_node().set_flags(flags);
+    fn has_style_flags(&self, flags: NodeStyleFlags) -> bool {
+        self.as_node().style_flags() & flags.0 != 0
     }
 
     #[inline]
-    unsafe fn unset_flags(&self, flags: u32) {
-        self.as_node()
-            .flags_atomic()
-            .fetch_and(!flags, Ordering::Relaxed);
+    fn set_style_flags(&self, flags: NodeStyleFlags) {
+        self.as_node().set_style_flags(flags.0);
+    }
+
+    #[inline]
+    unsafe fn unset_style_flags(&self, flags: NodeStyleFlags) {
+        self.as_node().unset_style_flags(flags.0);
     }
 
     /// Returns true if this element has descendants for lazy frame construction.
     #[inline]
     pub fn descendants_need_frames(&self) -> bool {
-        self.flags() & NODE_DESCENDANTS_NEED_FRAMES != 0
+        self.has_style_flags(NodeStyleFlags::DescendantsNeedFrames)
     }
 
     /// Returns true if this element needs lazy frame construction.
     #[inline]
     pub fn needs_frame(&self) -> bool {
-        self.flags() & NODE_NEEDS_FRAME != 0
+        self.has_style_flags(NodeStyleFlags::NeedsFrame)
     }
 
     /// Returns a reference to the DOM slots for this Element, if they exist.
@@ -824,11 +856,7 @@ impl<'le> GeckoElement<'le> {
             "note_explicit_hints: {:?}, restyle_hint={:?}, change_hint={:?}",
             self, restyle_hint, change_hint
         );
-        debug_assert!(bindings::Gecko_IsMainThread());
-        debug_assert!(
-            !(restyle_hint.has_animation_hint() && restyle_hint.has_non_animation_hint()),
-            "Animation restyle hints should not appear with non-animation restyle hints"
-        );
+        debug_assert!(unsafe { bindings::Gecko_IsMainThread() });
 
         let Some(mut data) = self.mutate_data() else {
             debug!("(Element not styled, discarding hints)");
@@ -836,9 +864,7 @@ impl<'le> GeckoElement<'le> {
         };
 
         // Propagate the bit up the chain.
-        if restyle_hint.has_animation_hint() {
-            bindings::Gecko_NoteAnimationOnlyDirtyElement(self.0);
-        } else {
+        unsafe {
             bindings::Gecko_NoteDirtyElement(self.0);
         }
 
@@ -849,7 +875,7 @@ impl<'le> GeckoElement<'le> {
     /// This logic is duplicated in Gecko's nsIContent::IsRootOfNativeAnonymousSubtree.
     #[inline]
     fn is_root_of_native_anonymous_subtree(&self) -> bool {
-        return self.flags() & structs::NODE_IS_NATIVE_ANONYMOUS_ROOT != 0;
+        self.flags() & structs::NODE_IS_NATIVE_ANONYMOUS_ROOT != 0
     }
 
     /// Whether the element is in an anonymous subtree. Note that this includes UA widgets!
@@ -868,7 +894,7 @@ impl<'le> GeckoElement<'le> {
         use crate::gecko_bindings::bindings::Gecko_ElementTransitions_EndValueAt;
         use crate::gecko_bindings::bindings::Gecko_ElementTransitions_Length;
 
-        let collection_length = unsafe { Gecko_ElementTransitions_Length(self.0) } as usize;
+        let collection_length = unsafe { Gecko_ElementTransitions_Length(self.0) };
         let mut map = FxHashMap::with_capacity_and_hasher(collection_length, Default::default());
 
         for i in 0..collection_length {
@@ -897,14 +923,14 @@ impl<'le> GeckoElement<'le> {
         // If the end value has not changed, we should leave the currently
         // running transition as-is since we don't want to interrupt its timing
         // function.
-        if let Some(ref existing) = existing_transitions.get(&property_declaration_id.to_owned()) {
+        if let Some(existing) = existing_transitions.get(&property_declaration_id.to_owned()) {
             let after_value =
                 AnimationValue::from_computed_values(property_declaration_id, after_change_style);
             debug_assert!(
                 after_value.is_some()
                     || matches!(property_declaration_id, PropertyDeclarationId::Custom(..))
             );
-            return after_value.is_none() || ***existing != after_value.unwrap();
+            return after_value.is_none() || **existing != after_value.unwrap();
         }
 
         if combined_duration_seconds <= 0.0f32 {
@@ -920,64 +946,57 @@ impl<'le> GeckoElement<'le> {
 
     /// Get slow selector flags required for nth-of invalidation.
     pub fn slow_selector_flags(&self) -> ElementSelectorFlags {
-        slow_selector_flags_from_node_selector_flags(self.as_node().selector_flags())
+        slow_selector_flags_from_node_selector_flags(self.as_node().style_flags())
     }
 }
 
-/// Convert slow selector flags from the raw `NodeSelectorFlags`.
-pub fn slow_selector_flags_from_node_selector_flags(flags: u32) -> ElementSelectorFlags {
-    use crate::gecko_bindings::structs::NodeSelectorFlags;
-    let mut result = ElementSelectorFlags::empty();
-    if flags & NodeSelectorFlags::HasSlowSelector.0 != 0 {
-        result.insert(ElementSelectorFlags::HAS_SLOW_SELECTOR);
-    }
-    if flags & NodeSelectorFlags::HasSlowSelectorLaterSiblings.0 != 0 {
-        result.insert(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS);
-    }
-    result
+macro_rules! assert_selector_flags_match {
+    ($($rust:ident => $gecko:ident,)*) => {
+        $(
+            const_assert_eq!(
+                ElementSelectorFlags::$rust.bits(),
+                NodeStyleFlags::$gecko.0 as usize
+            );
+        )*
+        const_assert_eq!(
+            ElementSelectorFlags::all().bits(),
+            0 $(| NodeStyleFlags::$gecko.0 as usize)*
+        );
+    };
 }
 
-/// Converts flags from the layout used by rust-selectors to the layout used
-/// by Gecko. We could align these and then do this without conditionals, but
-/// it's probably not worth the trouble.
+assert_selector_flags_match! {
+    HAS_SLOW_SELECTOR => HasSlowSelector,
+    HAS_SLOW_SELECTOR_LATER_SIBLINGS => HasSlowSelectorLaterSiblings,
+    HAS_SLOW_SELECTOR_NTH => HasSlowSelectorNth,
+    HAS_SLOW_SELECTOR_NTH_OF => HasSlowSelectorNthOf,
+    HAS_EDGE_CHILD_SELECTOR => HasEdgeChildSelector,
+    HAS_EMPTY_SELECTOR => HasEmptySelector,
+    ANCHORS_RELATIVE_SELECTOR => RelativeSelectorAnchor,
+    ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT => RelativeSelectorAnchorNonSubject,
+    RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING => RelativeSelectorSearchDirectionSibling,
+    RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR => RelativeSelectorSearchDirectionAncestor,
+    MAY_HAVE_TREE_COUNTING_FUNCTION => MayHaveTreeCountingFunction,
+    CONTAINER_QUERY_WITH_UNPARSED_ATTR => ContainerQueryWithUnparsedAttr,
+}
+
+const_assert!(ElementSelectorFlags::all().bits() < NodeStyleFlags::HasSnapshot.0 as usize);
+
+#[inline]
+fn node_flags_to_selector_flags(flags: u32) -> ElementSelectorFlags {
+    ElementSelectorFlags::from_bits_truncate(flags as usize)
+}
+
+#[inline]
 fn selector_flags_to_node_flags(flags: ElementSelectorFlags) -> u32 {
-    use crate::gecko_bindings::structs::NodeSelectorFlags;
-    let mut gecko_flags = 0u32;
-    if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
-        gecko_flags |= NodeSelectorFlags::HasSlowSelector.0;
-    }
-    if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
-        gecko_flags |= NodeSelectorFlags::HasSlowSelectorLaterSiblings.0;
-    }
-    if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH) {
-        gecko_flags |= NodeSelectorFlags::HasSlowSelectorNth.0;
-    }
-    if flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF) {
-        gecko_flags |= NodeSelectorFlags::HasSlowSelectorNthOf.0;
-    }
-    if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
-        gecko_flags |= NodeSelectorFlags::HasEdgeChildSelector.0;
-    }
-    if flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR) {
-        gecko_flags |= NodeSelectorFlags::HasEmptySelector.0;
-    }
-    if flags.contains(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR) {
-        gecko_flags |= NodeSelectorFlags::RelativeSelectorAnchor.0;
-    }
-    if flags.contains(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT) {
-        gecko_flags |= NodeSelectorFlags::RelativeSelectorAnchorNonSubject.0;
-    }
-    if flags.contains(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR) {
-        gecko_flags |= NodeSelectorFlags::RelativeSelectorSearchDirectionAncestor.0;
-    }
-    if flags.contains(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) {
-        gecko_flags |= NodeSelectorFlags::RelativeSelectorSearchDirectionSibling.0;
-    }
-    if flags.contains(ElementSelectorFlags::MAY_HAVE_TREE_COUNTING_FUNCTION) {
-        gecko_flags |= NodeSelectorFlags::MayHaveTreeCountingFunction.0;
-    }
+    flags.bits() as u32
+}
 
-    gecko_flags
+/// Convert slow selector flags from the raw `NodeStyleFlags`.
+pub fn slow_selector_flags_from_node_selector_flags(flags: u32) -> ElementSelectorFlags {
+    node_flags_to_selector_flags(flags)
+        & (ElementSelectorFlags::HAS_SLOW_SELECTOR
+            | ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS)
 }
 
 fn get_animation_rule(
@@ -1024,26 +1043,16 @@ impl<'le> TElement for GeckoElement<'le> {
     ) -> Option<ImplicitScopeRoot> {
         // As long as this "unopaqued" element does not escape this function, we're not leaking
         // potentially-mutable elements from opaque elements.
-        let e = unsafe {
-            Self(
-                opaque_host
-                    .as_const_ptr::<RawGeckoElement>()
-                    .as_ref()
-                    .unwrap(),
-            )
-        };
-        let shadow_root = match e.shadow_root() {
-            None => return None,
-            Some(r) => r,
-        };
+        let e = unsafe { Self(opaque_host.to_ptr().cast::<RawGeckoElement>().as_ref()) };
+        let shadow_root = e.shadow_root()?;
         shadow_root.implicit_scope_for_sheet(sheet_index)
     }
 
     fn inheritance_parent(&self) -> Option<Self> {
-        if let Some(pseudo) = self.implemented_pseudo_element() {
-            if !pseudo.is_element_backed() {
-                return self.pseudo_element_originating_element();
-            }
+        if let Some(pseudo) = self.implemented_pseudo_element()
+            && !pseudo.is_element_backed()
+        {
+            return self.pseudo_element_originating_element();
         }
 
         self.as_node()
@@ -1073,6 +1082,11 @@ impl<'le> TElement for GeckoElement<'le> {
     }
 
     #[inline]
+    fn random_seed(&self) -> u64 {
+        unsafe { bindings::Gecko_Element_GetRandomSeed(self.0) }
+    }
+
+    #[inline]
     fn is_html_element(&self) -> bool {
         self.namespace_id() == structs::kNameSpaceID_XHTML as i32
     }
@@ -1097,11 +1111,6 @@ impl<'le> TElement for GeckoElement<'le> {
         self.is_html_element()
             && (self.local_name().as_ptr() == local_name!("video").as_ptr()
                 || self.local_name().as_ptr() == local_name!("audio").as_ptr())
-    }
-
-    #[inline]
-    fn subtree_bloom_filter(&self) -> u64 {
-        unsafe { bindings::Gecko_Element_GetSubtreeBloomFilter(self.0) }
     }
 
     #[inline]
@@ -1153,7 +1162,9 @@ impl<'le> TElement for GeckoElement<'le> {
             // GeckoNode<'ld> and *const RawGeckoNode being the same.
             #[allow(dead_code)]
             unsafe fn static_assert() {
-                mem::transmute::<*mut RawGeckoNode, GeckoNode<'static>>(0xbadc0de as *mut _);
+                unsafe {
+                    mem::transmute::<*mut RawGeckoNode, GeckoNode<'static>>(0xbadc0de as *mut _);
+                }
             }
             mem::transmute(nodes)
         }
@@ -1177,7 +1188,9 @@ impl<'le> TElement for GeckoElement<'le> {
         if !self.as_node().is_in_shadow_tree() {
             return None;
         }
-        let sr = self.as_node().0.mSubtreeRoot as *const structs::ShadowRoot;
+        let sr = (self.as_node().0.mSubtreeRootAndObserverBits
+            & !(structs::NODE_OBSERVER_BITS_MASK as usize))
+            as *const structs::ShadowRoot;
         Some(GeckoShadowRoot(unsafe { &*sr }))
     }
 
@@ -1209,7 +1222,7 @@ impl<'le> TElement for GeckoElement<'le> {
     }
 
     fn owner_doc_matches_for_testing(&self, device: &Device) -> bool {
-        self.as_node().owner_doc().0 as *const structs::Document == device.document() as *const _
+        std::ptr::eq(self.as_node().owner_doc().0, device.document())
     }
 
     fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
@@ -1328,53 +1341,45 @@ impl<'le> TElement for GeckoElement<'le> {
 
     #[inline]
     fn has_snapshot(&self) -> bool {
-        self.flags() & ELEMENT_HAS_SNAPSHOT != 0
+        self.has_style_flags(NodeStyleFlags::HasSnapshot)
     }
 
     #[inline]
     fn handled_snapshot(&self) -> bool {
-        self.flags() & ELEMENT_HANDLED_SNAPSHOT != 0
+        self.has_style_flags(NodeStyleFlags::HandledSnapshot)
     }
 
     unsafe fn set_handled_snapshot(&self) {
         debug_assert!(self.has_data());
-        self.set_flags(ELEMENT_HANDLED_SNAPSHOT)
+        self.set_style_flags(NodeStyleFlags::HandledSnapshot)
+    }
+
+    #[inline]
+    fn may_have_slotted_snapshots(&self) -> bool {
+        self.has_style_flags(NodeStyleFlags::MayHaveSlottedSnapshots)
+    }
+
+    unsafe fn unset_may_have_slotted_snapshots(&self) {
+        unsafe { self.unset_style_flags(NodeStyleFlags::MayHaveSlottedSnapshots) }
     }
 
     #[inline]
     fn has_dirty_descendants(&self) -> bool {
-        self.flags() & ELEMENT_HAS_DIRTY_DESCENDANTS_FOR_SERVO != 0
+        self.has_style_flags(NodeStyleFlags::HasDirtyDescendants)
     }
 
     unsafe fn set_dirty_descendants(&self) {
         debug_assert!(self.has_data());
         debug!("Setting dirty descendants: {:?}", self);
-        self.set_flags(ELEMENT_HAS_DIRTY_DESCENDANTS_FOR_SERVO)
+        self.set_style_flags(NodeStyleFlags::HasDirtyDescendants)
     }
 
     unsafe fn unset_dirty_descendants(&self) {
-        self.unset_flags(ELEMENT_HAS_DIRTY_DESCENDANTS_FOR_SERVO)
-    }
-
-    #[inline]
-    fn has_animation_only_dirty_descendants(&self) -> bool {
-        self.flags() & ELEMENT_HAS_ANIMATION_ONLY_DIRTY_DESCENDANTS_FOR_SERVO != 0
-    }
-
-    unsafe fn set_animation_only_dirty_descendants(&self) {
-        self.set_flags(ELEMENT_HAS_ANIMATION_ONLY_DIRTY_DESCENDANTS_FOR_SERVO)
-    }
-
-    unsafe fn unset_animation_only_dirty_descendants(&self) {
-        self.unset_flags(ELEMENT_HAS_ANIMATION_ONLY_DIRTY_DESCENDANTS_FOR_SERVO)
+        unsafe { self.unset_style_flags(NodeStyleFlags::HasDirtyDescendants) }
     }
 
     unsafe fn clear_descendant_bits(&self) {
-        self.unset_flags(
-            ELEMENT_HAS_DIRTY_DESCENDANTS_FOR_SERVO
-                | ELEMENT_HAS_ANIMATION_ONLY_DIRTY_DESCENDANTS_FOR_SERVO
-                | NODE_DESCENDANTS_NEED_FRAMES,
-        )
+        unsafe { self.unset_style_flags(ALL_DESCENDANT_BITS) }
     }
 
     fn is_visited_link(&self) -> bool {
@@ -1429,24 +1434,7 @@ impl<'le> TElement for GeckoElement<'le> {
     }
 
     unsafe fn clear_data(&self) {
-        #[cfg(debug_assertions)]
-        {
-            // Perform a mutable borrow of the data in debug builds. This serves as an assertion
-            // that there are no outstanding borrows when we destroy the data.
-            let _ = self.mutate_data();
-        }
-        let ptr = self.0.mServoData.get();
-        self.unset_flags(
-            ELEMENT_HAS_SNAPSHOT
-                | ELEMENT_HANDLED_SNAPSHOT
-                | structs::Element_kAllServoDescendantBits
-                | NODE_NEEDS_FRAME,
-        );
-        if !ptr.is_null() {
-            debug!("Dropping ElementData for {:?}", self);
-            let _data = Box::from_raw(self.0.mServoData.get());
-            self.0.mServoData.set(ptr::null_mut());
-        }
+        drop(unsafe { self.take_data() });
     }
 
     #[inline]
@@ -1460,15 +1448,14 @@ impl<'le> TElement for GeckoElement<'le> {
 
     #[inline]
     fn may_have_animations(&self) -> bool {
-        if let Some(pseudo) = self.implemented_pseudo_element() {
-            if pseudo.animations_stored_in_parent() {
-                // FIXME(emilio): When would the parent of a ::before / ::after
-                // pseudo-element be null?
-                return self.parent_element().map_or(false, |p| {
-                    p.as_node()
-                        .get_bool_flag(nsINode_BooleanFlag::ElementHasAnimations)
-                });
-            }
+        if let Some(pseudo) = self.implemented_pseudo_element()
+            && pseudo.animations_stored_in_originating_element()
+        {
+            // FIXME(emilio): When would the originating element be null here?
+            return self.pseudo_element_originating_element().is_some_and(|p| {
+                p.as_node()
+                    .get_bool_flag(nsINode_BooleanFlag::ElementHasAnimations)
+            });
         }
         self.as_node()
             .get_bool_flag(nsINode_BooleanFlag::ElementHasAnimations)
@@ -1533,8 +1520,8 @@ impl<'le> TElement for GeckoElement<'le> {
         let after_change_ui_style = after_change_style.get_ui();
         let existing_transitions = self.css_transitions_info();
 
-        if after_change_style.get_box().clone_display().is_none()
-            && !static_prefs::pref!("layout.css.display-animations.enabled")
+        if after_change_style.get_box().get_display().is_none()
+            && !crate::pref!("layout.css.display-animations.enabled")
         {
             // We need to cancel existing transitions.
             return !existing_transitions.is_empty();
@@ -1622,195 +1609,78 @@ impl<'le> TElement for GeckoElement<'le> {
         unsafe { bindings::Gecko_IsDocumentBody(self.0) }
     }
 
-    fn synthesize_view_transition_dynamic_rules<V>(&self, rules: &mut V)
+    fn synthesize_view_transition_dynamic_rules<'a, V>(&self, rules: &mut V)
     where
-        V: Push<ApplicableDeclarationBlock>,
+        V: Push<ApplicableDeclarationBlock<'a>>,
+        Self: 'a,
     {
         use crate::stylesheets::layer_rule::LayerOrder;
-        let declarations = unsafe { bindings::Gecko_GetViewTransitionDynamicRule(self.0).as_ref() };
-        if let Some(decl) = declarations {
+        // SAFETY: The dynamic rule is owned by the active view transition, which is alive as long
+        // as the element is (and can't change during selector matching).
+        let declarations = unsafe {
+            bindings::Gecko_GetViewTransitionDynamicRule(self.0)
+                .as_ref()
+                .map(|d| StyleSourceBorrow::from_declarations(ArcBorrow::from_ref(d)))
+        };
+        if let Some(source) = declarations {
             rules.push(ApplicableDeclarationBlock::from_declarations(
-                unsafe { Arc::from_raw_addrefed(decl) },
+                source,
                 ServoCascadeLevel::new(ServoCascadeOrigin::UA),
                 LayerOrder::root(),
             ));
         }
     }
 
-    fn synthesize_presentational_hints_for_legacy_attributes<V>(
-        &self,
-        visited_handling: VisitedHandlingMode,
-        hints: &mut V,
-    ) where
-        V: Push<ApplicableDeclarationBlock>,
+    #[inline]
+    fn has_unique_presentational_hints(&self) -> bool {
+        // Mapped blocks are per-element.
+        self.has_attr_impl() && unsafe { (*self.0.mAttrs.mImpl.mPtr).mMappedAttributeBits != 0 }
+    }
+
+    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(&self, hints: &mut V)
+    where
+        V: Push<ApplicableDeclarationBlock<'a>>,
+        Self: 'a,
     {
-        use crate::properties::longhands::_x_lang::SpecifiedValue as SpecifiedLang;
-        use crate::properties::longhands::color::SpecifiedValue as SpecifiedColor;
-        use crate::stylesheets::layer_rule::LayerOrder;
-        use crate::values::specified::{color::Color, font::XTextScale};
-        use std::sync::LazyLock;
+        /// # Safety
+        ///
+        /// The declarations must outlive `'a`. That's the case for the presentational hints below,
+        /// which are owned by the element / document, and which can't change while we're matching.
+        unsafe fn pres_hint_from_raw<'a>(
+            declarations: *const Locked<PropertyDeclarationBlock>,
+        ) -> Option<ApplicableDeclarationBlock<'a>> {
+            use crate::stylesheets::layer_rule::LayerOrder;
 
-        static TABLE_COLOR_RULE: LazyLock<ApplicableDeclarationBlock> = LazyLock::new(|| {
-            let global_style_data = &*GLOBAL_STYLE_DATA;
-            let pdb = PropertyDeclarationBlock::with_one(
-                PropertyDeclaration::Color(SpecifiedColor(Color::InheritFromBodyQuirk.into())),
-                Importance::Normal,
-            );
-            let arc = Arc::new_leaked(global_style_data.shared_lock.wrap(pdb));
-            ApplicableDeclarationBlock::from_declarations(
-                arc,
-                ServoCascadeLevel::new(ServoCascadeOrigin::PresHints),
-                LayerOrder::root(),
-            )
-        });
-        static MATHML_LANG_RULE: LazyLock<ApplicableDeclarationBlock> = LazyLock::new(|| {
-            let global_style_data = &*GLOBAL_STYLE_DATA;
-            let pdb = PropertyDeclarationBlock::with_one(
-                PropertyDeclaration::XLang(SpecifiedLang(atom!("x-math"))),
-                Importance::Normal,
-            );
-            let arc = Arc::new_leaked(global_style_data.shared_lock.wrap(pdb));
-            ApplicableDeclarationBlock::from_declarations(
-                arc,
-                ServoCascadeLevel::new(ServoCascadeOrigin::PresHints),
-                LayerOrder::root(),
-            )
-        });
-        static SVG_TEXT_DISABLE_SCALE_RULE: LazyLock<ApplicableDeclarationBlock> =
-            LazyLock::new(|| {
-                let global_style_data = &*GLOBAL_STYLE_DATA;
-                let pdb = PropertyDeclarationBlock::with_one(
-                    PropertyDeclaration::XTextScale(XTextScale::None),
-                    Importance::Normal,
-                );
-                let arc = Arc::new_leaked(global_style_data.shared_lock.wrap(pdb));
-                ApplicableDeclarationBlock::from_declarations(
-                    arc,
-                    ServoCascadeLevel::new(ServoCascadeOrigin::PresHints),
-                    LayerOrder::root(),
-                )
-            });
-
-        let ns = self.namespace_id();
-        // <th> elements get a default MozCenterOrInherit which may get overridden
-        if ns == structs::kNameSpaceID_XHTML as i32 {
-            if self.local_name().as_ptr() == atom!("table").as_ptr()
-                && self.as_node().owner_doc().quirks_mode() == QuirksMode::Quirks
-            {
-                hints.push(TABLE_COLOR_RULE.clone());
-            }
-        }
-        if ns == structs::kNameSpaceID_SVG as i32 {
-            if self.local_name().as_ptr() == atom!("text").as_ptr() {
-                hints.push(SVG_TEXT_DISABLE_SCALE_RULE.clone());
-            }
-        }
-        let declarations =
-            unsafe { Gecko_GetHTMLPresentationAttrDeclarationBlock(self.0).as_ref() };
-        if let Some(decl) = declarations {
-            hints.push(ApplicableDeclarationBlock::from_declarations(
-                unsafe { Arc::from_raw_addrefed(decl) },
-                ServoCascadeLevel::new(ServoCascadeOrigin::PresHints),
-                LayerOrder::root(),
-            ));
-        }
-        let declarations = unsafe { Gecko_GetExtraContentStyleDeclarations(self.0).as_ref() };
-        if let Some(decl) = declarations {
-            hints.push(ApplicableDeclarationBlock::from_declarations(
-                unsafe { Arc::from_raw_addrefed(decl) },
-                ServoCascadeLevel::new(ServoCascadeOrigin::PresHints),
-                LayerOrder::root(),
-            ));
-        }
-
-        // Support for link, vlink, and alink presentation hints on <body>
-        if self.is_link() {
-            // Unvisited vs. visited styles are computed up-front based on the
-            // visited mode (not the element's actual state).
-            let declarations = match visited_handling {
-                VisitedHandlingMode::AllLinksVisitedAndUnvisited => {
-                    unreachable!(
-                        "We should never try to selector match with \
-                         AllLinksVisitedAndUnvisited"
-                    );
-                },
-                VisitedHandlingMode::AllLinksUnvisited => unsafe {
-                    Gecko_GetUnvisitedLinkAttrDeclarationBlock(self.0).as_ref()
-                },
-                VisitedHandlingMode::RelevantLinkVisited => unsafe {
-                    Gecko_GetVisitedLinkAttrDeclarationBlock(self.0).as_ref()
-                },
-            };
-            if let Some(decl) = declarations {
-                hints.push(ApplicableDeclarationBlock::from_declarations(
-                    unsafe { Arc::from_raw_addrefed(decl) },
-                    ServoCascadeLevel::new(ServoCascadeOrigin::PresHints),
-                    LayerOrder::root(),
-                ));
-            }
-
-            let active = self
-                .state()
-                .intersects(NonTSPseudoClass::Active.state_flag());
-            if active {
-                let declarations =
-                    unsafe { Gecko_GetActiveLinkAttrDeclarationBlock(self.0).as_ref() };
-                if let Some(decl) = declarations {
-                    hints.push(ApplicableDeclarationBlock::from_declarations(
-                        unsafe { Arc::from_raw_addrefed(decl) },
-                        ServoCascadeLevel::new(ServoCascadeOrigin::PresHints),
-                        LayerOrder::root(),
-                    ));
-                }
-            }
-        }
-
-        // xml:lang has precedence over lang, which can be
-        // set by Gecko_GetHTMLPresentationAttrDeclarationBlock
-        //
-        // http://www.whatwg.org/specs/web-apps/current-work/multipage/elements.html#language
-        let ptr = unsafe { bindings::Gecko_GetXMLLangValue(self.0) };
-        if !ptr.is_null() {
-            let global_style_data = &*GLOBAL_STYLE_DATA;
-
-            let pdb = PropertyDeclarationBlock::with_one(
-                PropertyDeclaration::XLang(SpecifiedLang(unsafe { Atom::from_addrefed(ptr) })),
-                Importance::Normal,
-            );
-            let arc = Arc::new(global_style_data.shared_lock.wrap(pdb));
-            hints.push(ApplicableDeclarationBlock::from_declarations(
-                arc,
+            let declarations = unsafe { declarations.as_ref()? };
+            Some(ApplicableDeclarationBlock::from_declarations(
+                StyleSourceBorrow::from_declarations(unsafe { ArcBorrow::from_ref(declarations) }),
                 ServoCascadeLevel::new(ServoCascadeOrigin::PresHints),
                 LayerOrder::root(),
             ))
         }
-        // MathML's default lang has precedence over both `lang` and `xml:lang`
-        if !static_prefs::pref!("mathml.font_family_math.enabled")
-            && ns == structs::kNameSpaceID_MathML as i32
+
+        if let Some(hint) =
+            unsafe { pres_hint_from_raw(bindings::Gecko_GetMappedAttributeDeclarations(self.0)) }
         {
-            if self.local_name().as_ptr() == atom!("math").as_ptr() {
-                hints.push(MATHML_LANG_RULE.clone());
-            }
+            hints.push(hint);
+        }
+
+        if let Some(hint) =
+            unsafe { pres_hint_from_raw(Gecko_GetExtraContentStyleDeclarations(self.0)) }
+        {
+            hints.push(hint);
         }
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
         let node_flags = selector_flags_to_node_flags(flags);
-        self.as_node().selector_flags() & node_flags == node_flags
+        self.as_node().style_flags() & node_flags == node_flags
     }
 
     fn relative_selector_search_direction(&self) -> ElementSelectorFlags {
-        use crate::gecko_bindings::structs::NodeSelectorFlags;
-        let flags = self.as_node().selector_flags();
-        if (flags & NodeSelectorFlags::RelativeSelectorSearchDirectionAncestorSibling.0) != 0 {
-            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING
-        } else if (flags & NodeSelectorFlags::RelativeSelectorSearchDirectionAncestor.0) != 0 {
-            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR
-        } else if (flags & NodeSelectorFlags::RelativeSelectorSearchDirectionSibling.0) != 0 {
-            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING
-        } else {
-            ElementSelectorFlags::empty()
-        }
+        let flags = node_flags_to_selector_flags(self.as_node().style_flags());
+        flags
+            .intersection(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING)
     }
 
     fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String> {
@@ -1834,7 +1704,7 @@ impl<'le> TElement for GeckoElement<'le> {
 impl<'le> PartialEq for GeckoElement<'le> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.0 as *const _ == other.0 as *const _
+        std::ptr::eq(self.0, other.0)
     }
 }
 
@@ -1865,7 +1735,7 @@ impl<'le> ::selectors::Element for GeckoElement<'le> {
     fn parent_node_is_shadow_root(&self) -> bool {
         self.as_node()
             .parent_node()
-            .map_or(false, |p| p.is_shadow_root())
+            .is_some_and(|p| p.is_shadow_root())
     }
 
     #[inline]
@@ -1944,17 +1814,16 @@ impl<'le> ::selectors::Element for GeckoElement<'le> {
         let self_flags = flags.for_self();
         if !self_flags.is_empty() {
             self.as_node()
-                .set_selector_flags(selector_flags_to_node_flags(self_flags))
+                .set_style_flags(selector_flags_to_node_flags(self_flags))
         }
 
         // Handle flags that apply to the parent.
         let parent_flags = flags.for_parent();
-        if !parent_flags.is_empty() {
-            if let Some(p) = self.as_node().parent_node() {
-                if p.is_element() || p.is_shadow_root() {
-                    p.set_selector_flags(selector_flags_to_node_flags(parent_flags));
-                }
-            }
+        if !parent_flags.is_empty()
+            && let Some(p) = self.as_node().parent_node()
+            && (p.is_element() || p.is_shadow_root())
+        {
+            p.set_style_flags(selector_flags_to_node_flags(parent_flags));
         }
     }
 
@@ -1989,10 +1858,11 @@ impl<'le> ::selectors::Element for GeckoElement<'le> {
             return false;
         }
 
-        debug_assert!(self
-            .as_node()
-            .parent_node()
-            .map_or(false, |p| p.is_document()));
+        debug_assert!(
+            self.as_node()
+                .parent_node()
+                .is_some_and(|p| p.is_document())
+        );
         // XXX this should always return true at this point, shouldn't it?
         unsafe { bindings::Gecko_IsRootElement(self.0) }
     }
@@ -2242,8 +2112,8 @@ impl<'le> ::selectors::Element for GeckoElement<'le> {
             return false;
         }
         let check_state_ptr: *const nsAtom = state.as_ptr();
-        self.extended_slots().map_or(false, |slot| {
-            (&slot.mCustomStates).iter().any(|setstate| {
+        self.extended_slots().is_some_and(|slot| {
+            slot.mCustomStates.iter().any(|setstate| {
                 let setstate_ptr: *const nsAtom = setstate.mRawPtr;
                 setstate_ptr == check_state_ptr
             })
@@ -2268,5 +2138,10 @@ impl<'le> ::selectors::Element for GeckoElement<'le> {
     fn add_element_unique_hashes(&self, filter: &mut BloomFilter) -> bool {
         each_relevant_element_hash(*self, |hash| filter.insert_hash(hash & BLOOM_HASH_MASK));
         true
+    }
+
+    #[inline]
+    fn subtree_filter(&self) -> u64 {
+        unsafe { bindings::Gecko_Element_GetSubtreeBloomFilter(self.0) }
     }
 }

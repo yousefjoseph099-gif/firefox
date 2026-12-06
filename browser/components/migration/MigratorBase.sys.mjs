@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
+
 const TOPIC_WILL_IMPORT_BOOKMARKS =
   "initial-migration-will-import-default-bookmarks";
 const TOPIC_DID_IMPORT_BOOKMARKS =
@@ -13,8 +15,10 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   BookmarkHTMLUtils: "resource://gre/modules/BookmarkHTMLUtils.sys.mjs",
   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
-  FirefoxProfileMigrator: "resource:///modules/FirefoxProfileMigrator.sys.mjs",
-  MigrationUtils: "resource:///modules/MigrationUtils.sys.mjs",
+  FirefoxProfileMigrator:
+    "moz-src:///browser/components/migration/FirefoxProfileMigrator.sys.mjs",
+  MigrationUtils:
+    "moz-src:///browser/components/migration/MigrationUtils.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
 });
 
@@ -29,6 +33,16 @@ ChromeUtils.defineESModuleGetters(lazy, {
  * @property {Function} migrate
  *   A function that will actually perform the migration of this resource's
  *   data into this browser.
+ * @property {number} [available]
+ *   The number of items the other browser has available to migrate for this
+ *   resource. Can be set before or during migrate, and is reported in
+ *   telemetry. Leave unset if the number of items cannot be counted.
+ * @property {Function} [hasImportableItems]
+ *   An async function resolving to false if this resource turns out to have
+ *   nothing worth importing. Unlike `getResources`, it may do slow work such
+ *   as network requests, so it is only called by `getImportableMigrateData`
+ *   when the migration wizard lists resources. Only implement this for checks
+ *   that can't be done locally in `getResources`.
  */
 
 /**
@@ -66,6 +80,20 @@ export class MigratorBase {
    */
   static get displayNameL10nID() {
     throw new Error("MigratorBase.displayNameL10nID must be overridden.");
+  }
+
+  /**
+   * Returns true if the data of other browsers is only read after the user
+   * has selected its folder in getPermissions. On macOS 27, reading it
+   * without that can show a "Data Access Blocked" notification. macOS 26
+   * reports kernel version 25, and macOS 27 reports kernel version 27.
+   *
+   * This is a static method so that tests can stub it.
+   *
+   * @returns {boolean}
+   */
+  static needsFolderSelectionToReadData() {
+    return AppConstants.isPlatformAndVersionAtLeast("macosx", "26.0.0");
   }
 
   /**
@@ -230,9 +258,12 @@ export class MigratorBase {
    *   The top-level DOM window hosting the UI that is requesting the permission.
    *   This can be used to, for example, anchor a file picker window to the
    *   same window that is hosting the migration UI.
+   * @param {object} [_options]
+   * @param {Function} [_options.onFilePickerShown]
+   *   Called each time a file picker is shown to ask for access.
    * @returns {Promise<boolean>}
    */
-  async getPermissions(_win) {
+  async getPermissions(_win, _options) {
     return Promise.resolve(true);
   }
 
@@ -276,6 +307,37 @@ export class MigratorBase {
   }
 
   /**
+   * Like `getMigrateData`, but leaves out resource types whose resources all
+   * report nothing to import through `hasImportableItems`. This may hit the
+   * network (extensions), so only use it when showing resources to the user.
+   *
+   * @param {object|string} aProfile
+   *   The profile from which data may be imported, or an empty string
+   *   in the case of a single-profile migrator.
+   * @returns {Promise<number>}
+   */
+  async getImportableMigrateData(aProfile) {
+    let resources = await this.#getMaybeCachedResources(aProfile);
+    if (!resources) {
+      return 0;
+    }
+    let importable = await Promise.all(
+      resources.map(async r => {
+        try {
+          return !r.hasImportableItems || (await r.hasImportableItems());
+        } catch (ex) {
+          console.error(ex);
+          return true;
+        }
+      })
+    );
+    return resources.reduce(
+      (types, r, i) => (importable[i] ? types | r.type : types),
+      0
+    );
+  }
+
+  /**
    * @see MigrationUtils
    *
    * @param {number} aItems
@@ -289,14 +351,17 @@ export class MigratorBase {
    *   An optional callback that will be fired once a resourceType has finished
    *   migrating. The callback will be passed the numeric representation of the
    *   resource type followed by a boolean indicating whether or not the resource
-   *   was migrated successfully and optionally an object containing additional
-   *   details.
+   *   was migrated successfully, optionally an object containing additional
+   *   details, and the number of items that were available to migrate for the
+   *   resource type, or undefined if that number is not known.
    */
   async migrate(aItems, aStartup, aProfile, aProgressCallback = () => {}) {
     let resources = await this.#getMaybeCachedResources(aProfile);
     if (!resources.length) {
       throw new Error("migrate called for a non-existent source");
     }
+
+    lazy.MigrationUtils.recordImportImprovementsExposure().catch(console.error);
 
     if (aItems != lazy.MigrationUtils.resourceTypes.ALL) {
       resources = resources.filter(r => aItems & r.type);
@@ -316,6 +381,9 @@ export class MigratorBase {
         lazy.MigrationUtils._importQuantities
       )) {
         let metricName = resourceType + "Quantity";
+        if (!Glean.browserMigration[metricName]) {
+          continue;
+        }
         try {
           Glean.browserMigration[metricName][browserKey].accumulateSingleSample(
             lazy.MigrationUtils._importQuantities[resourceType]
@@ -357,6 +425,22 @@ export class MigratorBase {
       }
     };
 
+    let getDurationMetricForResourceType = resourceType => {
+      switch (resourceType) {
+        case lazy.MigrationUtils.resourceTypes.BOOKMARKS:
+          return Glean.browserMigration.bookmarksImportDuration[browserKey];
+        case lazy.MigrationUtils.resourceTypes.HISTORY:
+          return Glean.browserMigration.historyImportDuration[browserKey];
+        case lazy.MigrationUtils.resourceTypes.PASSWORDS:
+          return Glean.browserMigration.loginsImportDuration[browserKey];
+        case lazy.MigrationUtils.resourceTypes.PAYMENT_METHODS:
+          return Glean.browserMigration.cardsImportDuration[browserKey];
+        case lazy.MigrationUtils.resourceTypes.EXTENSIONS:
+          return Glean.browserMigration.extensionsImportDuration[browserKey];
+      }
+      return null;
+    };
+
     // Called either directly or through the bookmarks import callback.
     let doMigrate = async function () {
       let resourcesGroupedByItems = new Map();
@@ -380,14 +464,19 @@ export class MigratorBase {
       )) {
         lazy.MigrationUtils._importQuantities[resourceType] = 0;
       }
+      lazy.MigrationUtils._oldestImportedVisitDate = null;
       notify("Migration:Started");
       for (let [migrationType, itemResources] of resourcesGroupedByItems) {
         notify("Migration:ItemBeforeMigrate", migrationType);
 
         let itemSuccess = false;
+        let allItemResources = [...itemResources];
+        let durationMetric = getDurationMetricForResourceType(migrationType);
         for (let res of itemResources) {
+          let timerId = durationMetric?.start();
           let completeDeferred = Promise.withResolvers();
           let resourceDone = function (aSuccess, details) {
+            durationMetric?.stopAndAccumulate(timerId);
             itemResources.delete(res);
             itemSuccess |= aSuccess;
             if (itemResources.size == 0) {
@@ -399,7 +488,17 @@ export class MigratorBase {
               );
               collectMigrationTelemetry(migrationType);
 
-              aProgressCallback(migrationType, itemSuccess, details);
+              let availableQuantity = allItemResources.every(r =>
+                Number.isInteger(r.available)
+              )
+                ? allItemResources.reduce((sum, r) => sum + r.available, 0)
+                : undefined;
+              aProgressCallback(
+                migrationType,
+                itemSuccess,
+                details,
+                availableQuantity
+              );
 
               resourcesGroupedByItems.delete(migrationType);
 

@@ -61,6 +61,7 @@ export class UrlbarValueFormatter {
     // Cleanup that must be done in any case, even if there's no value.
     this.#urlbarInput.removeAttribute("domaindir");
     this.#scheme.value = "";
+    this.#inputField.style.setProperty("--urlbar-scheme-size", "0px");
 
     if (!this.#urlbarInput.value) {
       return;
@@ -86,10 +87,13 @@ export class UrlbarValueFormatter {
    */
   #urlbarInput;
 
-  #hostRange = null;
+  /**
+   * The range of the registrable domain in the input field.
+   */
+  #baseDomainRange = null;
 
   get #document() {
-    return this.#urlbarInput.document;
+    return this.#inputField.ownerDocument;
   }
 
   get #inputField() {
@@ -97,7 +101,7 @@ export class UrlbarValueFormatter {
   }
 
   get #window() {
-    return this.#urlbarInput.window;
+    return /** @type {BrowserWindow} */ (this.#urlbarInput.documentGlobal);
   }
 
   get #scheme() {
@@ -107,22 +111,48 @@ export class UrlbarValueFormatter {
   }
 
   #scrollHostIntoView(isRTL) {
-    if (this.#hostRange) {
-      const hostRect = this.#hostRange.getBoundingClientRect();
-      const urlbarRect = this.#inputField.getBoundingClientRect();
-
-      const scrollDelta = isRTL
-        ? hostRect.left - urlbarRect.left
-        : hostRect.right - urlbarRect.right;
-
-      const scrollTarget = this.#inputField.scrollLeft + scrollDelta;
-
-      this.#inputField.scrollLeft = isRTL
-        ? Math.min(this.#inputField.scrollLeftMax, scrollTarget)
-        : Math.max(0, scrollTarget);
-    } else {
+    if (!this.#baseDomainRange) {
       this.#inputField.scrollLeft = isRTL ? this.#inputField.scrollLeftMax : 0;
+      return;
     }
+
+    const baseRect = this.#baseDomainRange.getBoundingClientRect();
+    const urlbarRect = this.#inputField.getBoundingClientRect();
+    const style = this.#window.getComputedStyle(this.#inputField);
+    const fadeSize = parseFloat(
+      style.getPropertyValue("--urlbar-overflow-fade-size")
+    );
+    const schemeSize = isRTL
+      ? parseFloat(style.getPropertyValue("--urlbar-scheme-size"))
+      : 0;
+    const visibleLeft = urlbarRect.left + fadeSize + schemeSize;
+    const visibleRight = urlbarRect.right - fadeSize;
+
+    // Align the registrable domain rather than the whole host, as in a mixed
+    // direction host it may not be at the host's edge. If it doesn't fit, keep
+    // the end next to the public suffix visible.
+    let alignLeft = isRTL;
+    if (baseRect.width > visibleRight - visibleLeft) {
+      const tldRange = this.#baseDomainRange.cloneRange();
+      const baseDomain = tldRange.toString();
+      tldRange.setStart(
+        tldRange.startContainer,
+        tldRange.startOffset +
+          baseDomain.lastIndexOf(".", baseDomain.length - 2) +
+          1
+      );
+      const tldRect = tldRange.getBoundingClientRect();
+      alignLeft = tldRect.left - baseRect.left < baseRect.right - tldRect.right;
+    }
+    const scrollDelta = alignLeft
+      ? baseRect.left - visibleLeft
+      : baseRect.right - visibleRight;
+
+    const scrollTarget = this.#inputField.scrollLeft + scrollDelta;
+
+    this.#inputField.scrollLeft = isRTL
+      ? Math.min(this.#inputField.scrollLeftMax, scrollTarget)
+      : Math.max(0, scrollTarget);
   }
 
   #ensureFormattedHostVisible(urlMetaData) {
@@ -275,7 +305,7 @@ export class UrlbarValueFormatter {
       }
       try {
         this.#inGetUrlMetaData = true;
-        this.#window.gBrowser.userTypedValue = null;
+        this.#window.gBrowser.urlbarOverrideValue = null;
         this.#urlbarInput.setURI({ uri });
         return this.#getUrlMetaData();
       } finally {
@@ -294,7 +324,7 @@ export class UrlbarValueFormatter {
   }
 
   #removeURLFormat() {
-    this.#hostRange = null;
+    this.#baseDomainRange = null;
     if (!this.#formattingApplied) {
       return;
     }
@@ -443,15 +473,33 @@ export class UrlbarValueFormatter {
     let editor = this.#urlbarInput.editor;
     let textNode = editor.rootElement.firstChild;
 
+    let baseDomain = domain;
+    let subDomain = "";
+    try {
+      baseDomain = Services.eTLD.getBaseDomainFromHost(origin);
+      if (!domain.endsWith(baseDomain)) {
+        // The domain may be displayed in a different encoding (e.g., mixed
+        // punycode/unicode) than the ACE baseDomain from origin. Get the
+        // baseDomain in the same encoding as the displayed domain.
+        let IDNService = Cc["@mozilla.org/network/idn-service;1"].getService(
+          Ci.nsIIDNService
+        );
+        baseDomain = IDNService.domainToDisplay(baseDomain);
+      }
+    } catch (e) {}
+    if (baseDomain != domain && domain.endsWith(baseDomain)) {
+      subDomain = domain.slice(0, -baseDomain.length);
+    }
+
     const hostStart = preDomain.length - trimmedLength;
     const hostEnd = hostStart + domain.length;
 
     if (hostStart < hostEnd) {
-      this.#hostRange = this.#document.createRange();
-      this.#hostRange.setStart(textNode, hostStart);
-      this.#hostRange.setEnd(textNode, hostEnd);
+      this.#baseDomainRange = this.#document.createRange();
+      this.#baseDomainRange.setStart(textNode, hostStart + subDomain.length);
+      this.#baseDomainRange.setEnd(textNode, hostEnd);
     } else {
-      this.#hostRange = null;
+      this.#baseDomainRange = null;
     }
 
     this.#ensureFormattedHostVisible(urlMetaData);
@@ -475,24 +523,6 @@ export class UrlbarValueFormatter {
       );
       strikeOut.addRange(range);
       this.#formatScheme(controller.SELECTION_URLSTRIKEOUT);
-    }
-
-    let baseDomain = domain;
-    let subDomain = "";
-    try {
-      baseDomain = Services.eTLD.getBaseDomainFromHost(origin);
-      if (!domain.endsWith(baseDomain)) {
-        // The domain may be displayed in a different encoding (e.g., mixed
-        // punycode/unicode) than the ACE baseDomain from origin. Get the
-        // baseDomain in the same encoding as the displayed domain.
-        let IDNService = Cc["@mozilla.org/network/idn-service;1"].getService(
-          Ci.nsIIDNService
-        );
-        baseDomain = IDNService.domainToDisplay(baseDomain);
-      }
-    } catch (e) {}
-    if (baseDomain != domain) {
-      subDomain = domain.slice(0, -baseDomain.length);
     }
 
     let selection = controller.getSelection(controller.SELECTION_URLSECONDARY);
@@ -692,10 +722,10 @@ export class UrlbarValueFormatter {
       this.#window.requestAnimationFrame(() => {
         if (instance == this.#resizeInstance) {
           if (
-            this.#hostRange &&
-            !this.#hostRange.commonAncestorContainer.isConnected
+            this.#baseDomainRange &&
+            !this.#baseDomainRange.commonAncestorContainer.isConnected
           ) {
-            // The host range is no longer valid.
+            // The registrable domain range is no longer valid.
             this.#removeURLFormat();
             this.#formatURL();
           } else {

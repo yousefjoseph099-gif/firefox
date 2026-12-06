@@ -21,8 +21,7 @@ using namespace mozilla::image;
 
 nsContainerFrame* NS_NewSVGMarkerFrame(mozilla::PresShell* aPresShell,
                                        mozilla::ComputedStyle* aStyle) {
-  return new (aPresShell)
-      mozilla::SVGMarkerFrame(aStyle, aPresShell->GetPresContext());
+  return new mozilla::SVGMarkerFrame(aStyle, aPresShell->GetPresContext());
 }
 
 namespace mozilla {
@@ -109,7 +108,7 @@ void SVGMarkerFrame::PaintMark(gfxContext& aContext,
 
   const SVGViewBox viewBox = marker->GetViewBox();
 
-  if (viewBox.IsEmpty()) {
+  if (viewBox.IsEmpty() || !viewBox.IsFinite()) {
     // We must disable rendering if the viewBox width or height are zero.
     return;
   }
@@ -165,7 +164,7 @@ SVGBBox SVGMarkerFrame::GetMarkBBoxContribution(const Matrix& aToBBoxUserspace,
 
   const SVGViewBox viewBox = content->GetViewBox();
 
-  if (viewBox.IsEmpty()) {
+  if (viewBox.IsEmpty() || !viewBox.IsFinite()) {
     return bbox;
   }
 
@@ -224,8 +223,8 @@ SVGMarkerFrame::AutoMarkerReferencer::~AutoMarkerReferencer() {
 
 nsContainerFrame* NS_NewSVGMarkerAnonChildFrame(
     mozilla::PresShell* aPresShell, mozilla::ComputedStyle* aStyle) {
-  return new (aPresShell)
-      mozilla::SVGMarkerAnonChildFrame(aStyle, aPresShell->GetPresContext());
+  return new mozilla::SVGMarkerAnonChildFrame(aStyle,
+                                              aPresShell->GetPresContext());
 }
 
 namespace mozilla {

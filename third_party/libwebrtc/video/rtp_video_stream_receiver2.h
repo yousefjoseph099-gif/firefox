@@ -12,14 +12,16 @@
 #define VIDEO_RTP_VIDEO_STREAM_RECEIVER2_H_
 
 #include <array>
-#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <vector>
 
+#include "absl/base/nullability.h"
+#include "absl/functional/any_invocable.h"
 #include "api/crypto/frame_decryptor_interface.h"
 #include "api/environment/environment.h"
 #include "api/frame_transformer_interface.h"
@@ -35,9 +37,11 @@
 #include "api/video/color_space.h"
 #include "api/video/corruption_detection/frame_instrumentation_data_reader.h"
 #include "api/video/encoded_frame.h"
+#include "api/video/encoded_image.h"
 #include "api/video/video_codec_constants.h"
 #include "api/video/video_codec_type.h"
 #include "call/rtp_packet_sink_interface.h"
+#include "call/sframe_options.h"
 #include "call/syncable.h"
 #include "call/video_receive_stream.h"
 #include "modules/include/module_common_types.h"
@@ -57,16 +61,17 @@
 #include "modules/rtp_rtcp/source/video_rtp_depacketizer.h"
 #include "modules/video_coding/h264_sps_pps_tracker.h"
 #include "modules/video_coding/h26x_packet_buffer.h"
-#include "modules/video_coding/loss_notification_controller.h"
 #include "modules/video_coding/nack_requester.h"
 #include "modules/video_coding/packet_buffer.h"
 #include "modules/video_coding/rtp_frame_reference_finder.h"
+#include "modules/video_coding/sframe_packet_buffer.h"
 #include "rtc_base/copy_on_write_buffer.h"
 #include "rtc_base/experiments/field_trial_parser.h"
 #include "rtc_base/numerics/sequence_number_unwrapper.h"
 #include "rtc_base/system/no_unique_address.h"
 #include "rtc_base/thread_annotations.h"
 #include "video/buffered_frame_decryptor.h"
+#include "video/sframe_video_receive_delegate.h"
 #include "video/unique_timestamp_counter.h"
 #include "video/video_stream_buffer_controller.h"
 
@@ -80,8 +85,7 @@ class RtpPacketReceived;
 class Transport;
 class UlpfecReceiver;
 
-class RtpVideoStreamReceiver2 : public LossNotificationSender,
-                                public RecoveredPacketReceiver,
+class RtpVideoStreamReceiver2 : public RecoveredPacketReceiver,
                                 public RtpPacketSinkInterface,
                                 public KeyFrameRequestSender,
                                 public NackSender,
@@ -99,7 +103,7 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
 
   RtpVideoStreamReceiver2(
       const Environment& env,
-      TaskQueueBase* current_queue,
+      TaskQueueBase* network_queue,
       Transport* transport,
       RtcpRttStats* rtt_stats,
       // The packet router is optional; if provided, the RtpRtcp module for this
@@ -107,6 +111,7 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
       // feedback.
       PacketRouter* packet_router,
       const VideoReceiveStreamInterface::Config* config,
+      TimeDelta max_wait_for_keyframe,
       ReceiveStatistics* rtp_receive_statistics,
       RtcpPacketTypeCounterObserver* rtcp_packet_type_counter_observer,
       RtcpCnameCallback* rtcp_cname_callback,
@@ -116,16 +121,32 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
       // requests are sent via the internal RtpRtcp module.
       OnCompleteFrameCallback* complete_frame_callback,
       scoped_refptr<FrameDecryptorInterface> frame_decryptor,
-      scoped_refptr<FrameTransformerInterface> frame_transformer);
+      scoped_refptr<FrameTransformerInterface> frame_transformer,
+      absl::AnyInvocable<void(uint32_t ssrc) &&> on_first_packet);
   ~RtpVideoStreamReceiver2() override;
+
+  struct ReceiveCodec {
+    uint8_t payload_type = 0;
+    VideoCodecType video_codec = kVideoCodecGeneric;
+    CodecParameterMap codec_params;
+    bool raw_payload = false;
+  };
 
   void AddReceiveCodec(uint8_t payload_type,
                        VideoCodecType video_codec,
                        const CodecParameterMap& codec_params,
                        bool raw_payload);
 
+  // Configures receive codecs in-place by updating registered payload types.
+  // Payload types no longer present in `codecs` are removed. Retained payload
+  // types and packet buffers are preserved without clearing state or dropping
+  // in-flight packets.
+  void SetReceiveCodecs(const std::vector<ReceiveCodec>& codecs);
+
   // Clears state for all receive codecs added via `AddReceiveCodec`.
   void RemoveReceiveCodecs();
+
+  void SetRawPayloadTypes(const std::set<int>& raw_payload_types);
 
   void StartReceive();
   void StopReceive();
@@ -143,7 +164,7 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
 
   // Returns number of different frames seen.
   int GetUniqueFramesSeen() const {
-    RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+    RTC_DCHECK_RUN_ON(network_queue_);
     return frame_counter_.GetUniqueSeen();
   }
 
@@ -151,11 +172,14 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
   void OnRtpPacket(const RtpPacketReceived& packet) override;
 
   // Public only for tests.
-  // Returns true if the packet should be stashed and retried at a later stage.
-  bool OnReceivedPayloadData(CopyOnWriteBuffer codec_payload,
-                             const RtpPacketReceived& rtp_packet,
-                             const RTPVideoHeader& video,
-                             int times_nacked);
+  const std::map<int64_t, uint16_t>& last_seq_num_for_pic_id() const {
+    RTC_DCHECK_RUN_ON(network_queue_);
+    return last_seq_num_for_pic_id_;
+  }
+  const std::map<int64_t, uint32_t>& last_timestamp_for_pic_id() const {
+    RTC_DCHECK_RUN_ON(network_queue_);
+    return last_timestamp_for_pic_id_;
+  }
 
   // Implements RecoveredPacketReceiver.
   void OnRecoveredPacket(const RtpPacketReceived& packet) override;
@@ -166,12 +190,6 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
   // Implements NackSender.
   void SendNack(const std::vector<uint16_t>& sequence_numbers,
                 bool buffering_allowed) override;
-
-  // Implements LossNotificationSender.
-  void SendLossNotification(uint16_t last_decoded_seq_num,
-                            uint16_t last_received_seq_num,
-                            bool decodability_flag,
-                            bool buffering_allowed) override;
 
   // Returns true if a decryptor is attached and frames can be decrypted.
   // Updated by OnDecryptionStatusChangeCallback. Note this refers to Frame
@@ -190,8 +208,11 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
   void SetFrameDecryptor(
       scoped_refptr<FrameDecryptorInterface> frame_decryptor);
 
-  // Sets a frame transformer after a stream has started, if no transformer
-  // has previously been set. Does not reset the decoder state.
+  // Updates the Sframe options after a stream has started.
+  void UpdateSframeOptions(const SframeReceiveOptions& options);
+
+  // Sets or clears the frame transformer after a stream has started. Does not
+  // reset the decoder state.
   void SetDepacketizerToDecoderFrameTransformer(
       scoped_refptr<FrameTransformerInterface> frame_transformer);
 
@@ -208,16 +229,12 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
 
   // Sets or clears the callback sink that gets called for RTP packets. Used for
   // packet handlers such as FlexFec. Must be called on the packet delivery
-  // thread (same context as `OnRtpPacket` is called on).
-  // TODO(bugs.webrtc.org/11993): Packet delivery thread today means `worker
-  // thread` but will be `network thread`.
+  // thread (same context as `OnRtpPacket` is called on, i.e. the network
+  // thread).
   void SetPacketSink(RtpPacketSinkInterface* packet_sink);
 
-  // Turns on/off loss notifications. Must be called on the packet delivery
-  // thread.
-  void SetLossNotificationEnabled(bool enabled);
-
   void SetNackHistory(TimeDelta history);
+  void SetMaxWaitForKeyframe(TimeDelta max_wait_for_keyframe);
 
   int ulpfec_payload_type() const;
   int red_payload_type() const;
@@ -232,6 +249,12 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
   std::optional<RtpRtcpInterface::NonSenderRttStats> GetNonSenderRttStats()
       const;
 
+  // Instead of composing `rtp_packet` payload and passing result to
+  // `OnRtpPacket`, tests may pass parsed parts of an rtp packet directly.
+  void OnReceivedPayloadDataForTesting(CopyOnWriteBuffer codec_payload,
+                                       const RtpPacketReceived& rtp_packet,
+                                       const RTPVideoHeader& video);
+
   // Mozilla modification: VideoReceiveStream2 and friends do not surface RTCP
   // stats at all, and even on the most recent libwebrtc code there does not
   // seem to be any support for these stats right now. So, we hack this in.
@@ -244,21 +267,16 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
   void ManageFrame(std::unique_ptr<RtpFrameObject> frame) override;
 
   void OnCompleteFrames(RtpFrameReferenceFinder::ReturnVector frame)
-      RTC_RUN_ON(packet_sequence_checker_);
+      RTC_RUN_ON(network_queue_);
 
   // Used for buffering RTCP feedback messages and sending them all together.
-  // Note:
-  // 1. Key frame requests and NACKs are mutually exclusive, with the
-  //    former taking precedence over the latter.
-  // 2. Loss notifications are orthogonal to either. (That is, may be sent
-  //    alongside either.)
-  class RtcpFeedbackBuffer : public KeyFrameRequestSender,
-                             public NackSender,
-                             public LossNotificationSender {
+  // Note: Key frame requests and NACKs are mutually exclusive, with the
+  // former taking precedence over the latter.
+  class RtcpFeedbackBuffer : public KeyFrameRequestSender, public NackSender {
    public:
     RtcpFeedbackBuffer(KeyFrameRequestSender* key_frame_request_sender,
                        NackSender* nack_sender,
-                       LossNotificationSender* loss_notification_sender);
+                       TaskQueueBase* network_queue);
 
     ~RtcpFeedbackBuffer() override = default;
 
@@ -269,87 +287,122 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
     void SendNack(const std::vector<uint16_t>& sequence_numbers,
                   bool buffering_allowed) override;
 
-    // LossNotificationSender implementation.
-    void SendLossNotification(uint16_t last_decoded_seq_num,
-                              uint16_t last_received_seq_num,
-                              bool decodability_flag,
-                              bool buffering_allowed) override;
-
     // Send all RTCP feedback messages buffered thus far.
     void SendBufferedRtcpFeedback();
 
-    void ClearLossNotificationState();
-
    private:
-    // LNTF-related state.
-    struct LossNotificationState {
-      LossNotificationState(uint16_t last_decoded_seq_num,
-                            uint16_t last_received_seq_num,
-                            bool decodability_flag)
-          : last_decoded_seq_num(last_decoded_seq_num),
-            last_received_seq_num(last_received_seq_num),
-            decodability_flag(decodability_flag) {}
-
-      uint16_t last_decoded_seq_num;
-      uint16_t last_received_seq_num;
-      bool decodability_flag;
-    };
-
-    RTC_NO_UNIQUE_ADDRESS SequenceChecker packet_sequence_checker_;
+    RTC_NO_UNIQUE_ADDRESS SequenceChecker network_task_checker_;
     KeyFrameRequestSender* const key_frame_request_sender_;
     NackSender* const nack_sender_;
-    LossNotificationSender* const loss_notification_sender_;
 
     // Key-frame-request-related state.
-    bool request_key_frame_ RTC_GUARDED_BY(packet_sequence_checker_);
+    bool request_key_frame_ RTC_GUARDED_BY(network_task_checker_);
 
     // NACK-related state.
     std::vector<uint16_t> nack_sequence_numbers_
-        RTC_GUARDED_BY(packet_sequence_checker_);
-
-    std::optional<LossNotificationState> lntf_state_
-        RTC_GUARDED_BY(packet_sequence_checker_);
+        RTC_GUARDED_BY(network_task_checker_);
   };
   enum ParseGenericDependenciesResult {
     kStashPacket,
     kDropPacket,
+    kNewVideoStructure,  // implies 'HasGenericDescriptor'
     kHasGenericDescriptor,
     kNoGenericDescriptor
   };
 
+  enum class StashResult {
+    kIgnore,   // No stash-related action should be performed.
+    kStash,    // The packet should be stashed for later processing.
+    kUnstash,  // Previously stashed packets should be retried.
+  };
+  StashResult OnReceivedPayloadData(
+      const RtpPacketReceived& rtp_packet,
+      absl_nonnull std::unique_ptr<video_coding::PacketBuffer::Packet>& packet);
+  ParseGenericDependenciesResult ParsePacketHeaderExtensions(
+      const RtpPacketReceived& rtp_packet,
+      video_coding::PacketBuffer::Packet& packet) RTC_RUN_ON(network_queue_);
+
+  // Returns nullopt for packets dropped during sequence number recovery.
+  // `video_header` is null for padding and FEC packets.
+  std::optional<int64_t> UnwrapSequenceNumberOrRecover(
+      const RtpPacketReceived& rtp_packet,
+      const RTPVideoHeader* absl_nullable video_header)
+      RTC_RUN_ON(network_queue_);
+
+  // Updates the newest media sequence number and RTP timestamp independently,
+  // so that a packet with a newer sequence number but an older RTP timestamp
+  // cannot make previously received media look newer.
+  void UpdateNewestMediaSeqNumAndTimestamp(int64_t unwrapped_seq_num,
+                                           uint32_t rtp_timestamp)
+      RTC_RUN_ON(network_queue_);
+
   // Entry point doing non-stats work for a received packet. Called
   // for the same packet both before and after RED decapsulation.
-  void ReceivePacket(const RtpPacketReceived& packet)
-      RTC_RUN_ON(packet_sequence_checker_);
+  void ReceivePacket(const RtpPacketReceived& rtp_packet)
+      RTC_RUN_ON(network_queue_);
+  // Reports an Sframe packet to the NACK module, inserts it with
+  // InsertSframePacket() and sends the resulting RTCP feedback.
+  void ReceiveSframePacket(const RtpPacketReceived& rtp_packet)
+      RTC_RUN_ON(network_queue_);
+  // Buffers an Sframe packet until the S->E run of its frame is complete, then
+  // inserts the frame according to its Sframe encryption level.
+  void InsertSframePacket(const RtpPacketReceived& rtp_packet, int times_nacked)
+      RTC_RUN_ON(network_queue_);
+  // Decrypts each packet of a per-packet Sframe frame and inserts the
+  // plaintext into the packet buffer. Drops the whole frame if any packet
+  // fails to decrypt or to parse.
+  void InsertPerPacketSframeFrame(SFramePacketBuffer::AssembledFrame frame)
+      RTC_RUN_ON(network_queue_);
+  // Returns whether `rtp_packet` starts a key frame according to its dependency
+  // descriptor or its generic frame descriptor.
+  bool StartsKeyFrame(const RtpPacketReceived& rtp_packet) const
+      RTC_RUN_ON(network_queue_);
+  // Requests a key frame after a per-packet Sframe frame has been dropped, at
+  // most once per `max_wait_for_keyframe_`.
+  void RequestKeyFrameForDroppedSframeFrame() RTC_RUN_ON(network_queue_);
+  // Reports `rtp_packet` to the NACK module and returns the number of times it
+  // was NACKed, or -1 if NACK is not used.
+  int ReportPacketToNackModule(const RtpPacketReceived& rtp_packet)
+      RTC_RUN_ON(network_queue_);
+  // Inserts the depacketized `rtp_packet` into the packet buffer, or stashes
+  // it until its dependency descriptor can be parsed.
+  void InsertDepacketizedPacket(
+      const RtpPacketReceived& rtp_packet,
+      int64_t unwrapped_seq_num,
+      VideoRtpDepacketizer::ParsedRtpPayload parsed_payload,
+      int times_nacked) RTC_RUN_ON(network_queue_);
 
   // Parses and handles RED headers.
   // This function assumes that it's being called from only one thread.
   void ParseAndHandleEncapsulatingHeader(const RtpPacketReceived& packet)
-      RTC_RUN_ON(packet_sequence_checker_);
+      RTC_RUN_ON(network_queue_);
   void NotifyReceiverOfEmptyPacket(int64_t seq_number,
                                    std::optional<VideoCodecType> codec)
-      RTC_RUN_ON(packet_sequence_checker_);
+      RTC_RUN_ON(network_queue_);
   bool IsRedEnabled() const;
-  void InsertSpsPpsIntoTracker(uint8_t payload_type)
-      RTC_RUN_ON(packet_sequence_checker_);
+  void InsertSpsPpsIntoTracker(uint8_t payload_type) RTC_RUN_ON(network_queue_);
   void OnInsertedPacket(video_coding::PacketBuffer::InsertResult result)
-      RTC_RUN_ON(packet_sequence_checker_);
+      RTC_RUN_ON(network_queue_);
+  std::unique_ptr<RtpFrameObject> CreateRtpFrameObject(
+      std::span<const std::unique_ptr<video_coding::PacketBuffer::Packet>>
+          packets,
+      scoped_refptr<EncodedImageBuffer> bitstream) RTC_RUN_ON(network_queue_);
   ParseGenericDependenciesResult ParseGenericDependenciesExtension(
       const RtpPacketReceived& rtp_packet,
-      RTPVideoHeader* video_header) RTC_RUN_ON(packet_sequence_checker_);
+      RTPVideoHeader* video_header) RTC_RUN_ON(network_queue_);
   void OnAssembledFrame(std::unique_ptr<RtpFrameObject> frame)
-      RTC_RUN_ON(packet_sequence_checker_);
+      RTC_RUN_ON(network_queue_);
   void UpdatePacketReceiveTimestamps(const RtpPacketReceived& packet,
                                      bool is_keyframe)
-      RTC_RUN_ON(packet_sequence_checker_);
+      RTC_RUN_ON(network_queue_);
 
   std::optional<VideoCodecType> GetCodecFromPayloadType(
-      uint8_t payload_type) const RTC_RUN_ON(packet_sequence_checker_);
+      uint8_t payload_type) const RTC_RUN_ON(network_queue_);
   bool UseH26xPacketBuffer(std::optional<VideoCodecType> codec) const
-      RTC_RUN_ON(packet_sequence_checker_);
+      RTC_RUN_ON(network_queue_);
 
   const Environment env_;
-  TaskQueueBase* const worker_queue_;
+  TaskQueueBase* const network_queue_;
 
   // Ownership of this object lies with VideoReceiveStreamInterface, which owns
   // `this`.
@@ -364,21 +417,12 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
   FieldTrialOptional<int> forced_playout_delay_min_ms_;
   ReceiveStatistics* const rtp_receive_statistics_;
   std::unique_ptr<UlpfecReceiver> ulpfec_receiver_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  int red_payload_type_ RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
+  int red_payload_type_ RTC_GUARDED_BY(network_queue_);
 
-  RTC_NO_UNIQUE_ADDRESS SequenceChecker worker_task_checker_;
-  // TODO(bugs.webrtc.org/11993): This checker conceptually represents
-  // operations that belong to the network thread. The Call class is currently
-  // moving towards handling network packets on the network thread and while
-  // that work is ongoing, this checker may in practice represent the worker
-  // thread, but still serves as a mechanism of grouping together concepts
-  // that belong to the network thread. Once the packets are fully delivered
-  // on the network thread, this comment will be deleted.
-  RTC_NO_UNIQUE_ADDRESS SequenceChecker packet_sequence_checker_;
-  RtpPacketSinkInterface* packet_sink_ RTC_GUARDED_BY(packet_sequence_checker_);
-  bool receiving_ RTC_GUARDED_BY(packet_sequence_checker_);
-  int64_t last_packet_log_ms_ RTC_GUARDED_BY(packet_sequence_checker_);
+  RtpPacketSinkInterface* packet_sink_ RTC_GUARDED_BY(network_queue_);
+  bool receiving_ RTC_GUARDED_BY(network_queue_);
+  int64_t last_packet_log_ms_ RTC_GUARDED_BY(network_queue_);
 
   const std::unique_ptr<ModuleRtpRtcpImpl2> rtp_rtcp_;
 
@@ -389,101 +433,117 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
   RtcpFeedbackBuffer rtcp_feedback_buffer_;
   // TODO(tommi): Consider std::optional<NackRequester> instead of unique_ptr
   // since nack is usually configured.
-  std::unique_ptr<NackRequester> nack_module_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  std::unique_ptr<LossNotificationController> loss_notification_controller_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+  std::unique_ptr<NackRequester> nack_module_ RTC_GUARDED_BY(network_queue_);
 
   VideoStreamBufferControllerStatsObserver* const vcm_receive_statistics_;
-  video_coding::PacketBuffer packet_buffer_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+  video_coding::PacketBuffer packet_buffer_ RTC_GUARDED_BY(network_queue_);
+  bool sframe_required_by_negotiation_ RTC_GUARDED_BY(network_queue_) = false;
+  std::unique_ptr<SframeVideoReceiveDelegate> sframe_delegate_
+      RTC_GUARDED_BY(network_queue_);
+  // Collects the S->E runs of the Sframe packets ahead of decryption. Set
+  // while Sframe is required.
+  std::unique_ptr<SFramePacketBuffer> sframe_packet_buffer_
+      RTC_GUARDED_BY(network_queue_);
   // h26x_packet_buffer_ is applicable to H.264 and H.265. For H.265 it is
   // always used but for H.264 it is only used if WebRTC-Video-H26xPacketBuffer
   // is enabled, see condition inside UseH26xPacketBuffer().
   std::unique_ptr<H26xPacketBuffer> h26x_packet_buffer_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  UniqueTimestampCounter frame_counter_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  SeqNumUnwrapper<uint16_t> frame_id_unwrapper_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
+  UniqueTimestampCounter frame_counter_ RTC_GUARDED_BY(network_queue_);
+  SeqNumUnwrapper<uint16_t> frame_id_unwrapper_ RTC_GUARDED_BY(network_queue_);
 
   // Video structure provided in the dependency descriptor in a first packet
   // of a key frame. It is required to parse dependency descriptor in the
   // following delta packets.
   std::unique_ptr<FrameDependencyStructure> video_structure_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
   // Frame id of the last frame with the attached video structure.
   // std::nullopt when `video_structure_ == nullptr`;
   std::optional<int64_t> video_structure_frame_id_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  Timestamp last_logged_failed_to_parse_dd_
-      RTC_GUARDED_BY(packet_sequence_checker_) = Timestamp::MinusInfinity();
+      RTC_GUARDED_BY(network_queue_);
+  Timestamp last_logged_failed_to_parse_dd_ RTC_GUARDED_BY(network_queue_) =
+      Timestamp::MinusInfinity();
 
   std::unique_ptr<RtpFrameReferenceFinder> reference_finder_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  std::optional<VideoCodecType> current_codec_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  uint32_t last_assembled_frame_rtp_timestamp_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
+  std::optional<VideoCodecType> current_codec_ RTC_GUARDED_BY(network_queue_);
+  uint32_t last_assembled_frame_rtp_timestamp_ RTC_GUARDED_BY(network_queue_);
 
   std::map<int64_t, uint16_t> last_seq_num_for_pic_id_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
   std::map<int64_t, uint32_t> last_timestamp_for_pic_id_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  video_coding::H264SpsPpsTracker tracker_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
+  video_coding::H264SpsPpsTracker tracker_ RTC_GUARDED_BY(network_queue_);
 
   // Maps payload id to the depacketizer.
   std::map<uint8_t, std::unique_ptr<VideoRtpDepacketizer>> payload_type_map_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
 
   // TODO(johan): Remove pt_codec_params_ once
   // https://bugs.chromium.org/p/webrtc/issues/detail?id=6883 is resolved.
   // Maps a payload type to a map of out-of-band supplied codec parameters.
   std::map<uint8_t, CodecParameterMap> pt_codec_params_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
 
-  // Maps payload type to the VideoCodecType.
-  std::map<uint8_t, VideoCodecType> pt_codec_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+  struct CodecTypeAndRaw {
+    VideoCodecType video_codec = kVideoCodecGeneric;
+    bool raw_payload = false;
 
-  int16_t last_payload_type_ RTC_GUARDED_BY(packet_sequence_checker_) = -1;
+    bool operator==(const CodecTypeAndRaw& other) const = default;
+  };
 
-  bool has_received_frame_ RTC_GUARDED_BY(packet_sequence_checker_);
+  // Maps payload type to the VideoCodecType and raw state.
+  std::map<uint8_t, CodecTypeAndRaw> pt_codec_ RTC_GUARDED_BY(network_queue_);
+
+  int16_t last_payload_type_ RTC_GUARDED_BY(network_queue_) = -1;
+
+  bool has_received_frame_ RTC_GUARDED_BY(network_queue_);
 
   std::optional<uint32_t> last_received_rtp_timestamp_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
   std::optional<uint32_t> last_received_keyframe_rtp_timestamp_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
   std::optional<Timestamp> last_received_rtp_system_time_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
   std::optional<Timestamp> last_received_keyframe_rtp_system_time_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
 
   // Handles incoming encrypted frames and forwards them to the
   // rtp_reference_finder if they are decryptable.
   std::unique_ptr<BufferedFrameDecryptor> buffered_frame_decryptor_
-      RTC_PT_GUARDED_BY(packet_sequence_checker_);
-  bool frames_decryptable_ RTC_GUARDED_BY(worker_task_checker_);
+      RTC_PT_GUARDED_BY(network_queue_);
+  bool frames_decryptable_ RTC_GUARDED_BY(network_queue_);
   std::optional<ColorSpace> last_color_space_;
 
   AbsoluteCaptureTimeInterpolator absolute_capture_time_interpolator_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
 
   CaptureClockOffsetUpdater capture_clock_offset_updater_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
 
   int64_t last_completed_picture_id_ = 0;
 
   scoped_refptr<RtpVideoStreamReceiverFrameTransformerDelegate>
-      frame_transformer_delegate_;
+      frame_transformer_delegate_ RTC_GUARDED_BY(network_queue_);
 
   SeqNumUnwrapper<uint16_t> rtp_seq_num_unwrapper_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  std::map<int64_t, RtpPacketInfo> packet_infos_
-      RTC_GUARDED_BY(packet_sequence_checker_);
-  std::vector<RtpPacketReceived> stashed_packets_
-      RTC_GUARDED_BY(packet_sequence_checker_);
+      RTC_GUARDED_BY(network_queue_);
+  std::optional<int64_t> newest_media_seq_num_ RTC_GUARDED_BY(network_queue_);
+  std::optional<uint32_t> newest_media_rtp_timestamp_
+      RTC_GUARDED_BY(network_queue_);
+  bool waiting_for_keyframe_after_seq_num_discontinuity_
+      RTC_GUARDED_BY(network_queue_) = false;
+  TimeDelta max_wait_for_keyframe_ RTC_GUARDED_BY(network_queue_);
+  Timestamp next_keyframe_request_for_seq_num_discontinuity_
+      RTC_GUARDED_BY(network_queue_) = Timestamp::MinusInfinity();
+  Timestamp next_keyframe_request_for_dropped_sframe_frame_
+      RTC_GUARDED_BY(network_queue_) = Timestamp::MinusInfinity();
+
+  struct StashedPacket {
+    RtpPacketReceived rtp_packet;
+    absl_nonnull std::unique_ptr<video_coding::PacketBuffer::Packet> packet;
+  };
+  std::vector<StashedPacket> stashed_packets_ RTC_GUARDED_BY(network_queue_);
 
   Timestamp next_keyframe_request_for_missing_video_structure_ =
       Timestamp::MinusInfinity();
@@ -492,6 +552,9 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
   // TODO: bugs.webrtc.org/358039777 - Move this to after the frame assembler.
   std::array<FrameInstrumentationDataReader, kMaxSpatialLayers>
       last_corruption_detection_state_by_layer_;
+
+  absl::AnyInvocable<void(uint32_t ssrc) &&> on_first_packet_
+      RTC_GUARDED_BY(network_queue_);
 };
 
 }  // namespace webrtc

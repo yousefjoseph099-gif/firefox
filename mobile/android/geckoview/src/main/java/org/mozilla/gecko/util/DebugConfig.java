@@ -32,12 +32,15 @@ import org.yaml.snakeyaml.error.YAMLException;
 @ReflectionTarget
 public class DebugConfig {
   private static final String LOGTAG = "GeckoDebugConfig";
+  private static final boolean DEBUG = false;
 
   protected Map<String, Object> prefs;
   protected Map<String, String> env;
   protected List<String> args;
 
   public static class ConfigException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
     public ConfigException(final String message) {
       super(message);
     }
@@ -48,9 +51,9 @@ public class DebugConfig {
     final LoaderOptions options = new LoaderOptions();
     final Constructor constructor = new Constructor(DebugConfig.class, options);
     final TypeDescription description = new TypeDescription(DebugConfig.class);
-    description.putMapPropertyType("prefs", String.class, Object.class);
-    description.putMapPropertyType("env", String.class, String.class);
-    description.putListPropertyType("args", String.class);
+    description.addPropertyParameters("prefs", String.class, Object.class);
+    description.addPropertyParameters("env", String.class, String.class);
+    description.addPropertyParameters("args", String.class);
 
     final Yaml yaml = new Yaml(constructor);
     yaml.addTypeDescription(description);
@@ -76,7 +79,7 @@ public class DebugConfig {
       return extras;
     }
 
-    Log.d(LOGTAG, "Adding environment variables from debug config: " + env);
+    if (DEBUG) Log.d(LOGTAG, "Adding environment variables from debug config: " + env);
 
     final Bundle result = extras != null ? extras : new Bundle();
 
@@ -99,7 +102,7 @@ public class DebugConfig {
       return initArgs;
     }
 
-    Log.d(LOGTAG, "Adding arguments from debug config: " + args);
+    if (DEBUG) Log.d(LOGTAG, "Adding arguments from debug config: " + args);
 
     final ArrayList<String> combinedArgs = new ArrayList<>();
     if (initArgs != null) {
@@ -116,7 +119,7 @@ public class DebugConfig {
       return initPrefs;
     }
 
-    Log.d(LOGTAG, "Adding prefs from debug config: " + prefs);
+    if (DEBUG) Log.d(LOGTAG, "Adding prefs from debug config: " + prefs);
 
     final Map<String, Object> combinedPrefs = new HashMap<>();
     if (initPrefs != null) {

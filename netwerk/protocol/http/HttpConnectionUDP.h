@@ -5,6 +5,8 @@
 #ifndef HttpConnectionUDP_h_
 #define HttpConnectionUDP_h_
 
+#include <functional>
+
 #include "ARefBase.h"
 #include "Http3Session.h"
 #include "HttpConnectionBase.h"
@@ -32,6 +34,7 @@ namespace net {
 
 class nsHttpHandler;
 class ASpdySession;
+class TunnelSetupTransaction;
 
 // 1dcc863e-db90-4652-a1fe-13fea0b54e46
 #define HTTPCONNECTIONUDP_IID \
@@ -78,6 +81,9 @@ class HttpConnectionUDP final : public HttpConnectionBase,
 
   void OnQuicTimeoutExpired();
 
+  // Returns the seconds until the next tick is needed.
+  uint32_t ReadTimeoutTick();
+
   int64_t BytesWritten() override;
 
   nsresult GetSelfAddr(NetAddr* addr) override;
@@ -90,19 +96,40 @@ class HttpConnectionUDP final : public HttpConnectionBase,
   void NotifyDataRead();
   void NotifyDataWrite();
 
+  // ForceSend() without its kForceDelay backup timer, for data that should
+  // go out on the next event loop turn, e.g. datagrams.
+  [[nodiscard]] nsresult ForceSendNow();
+
   Http3Stats GetStats();
 
   void ResetTransaction(nsHttpTransaction* aHttpTransaction);
 
-  void HandleTunnelResponse(nsHttpTransaction* aHttpTransaction,
+  void HandleTunnelResponse(nsAHttpTransaction* aHttpTransaction,
                             const nsHttpResponseHead& responseHead,
                             bool* reset);
 
   nsresult CreateTunnelStream(nsAHttpTransaction* httpTransaction,
                               HttpConnectionBase** aHttpConnection,
                               bool aIsExtendedCONNECT = false) override;
+  nsresult CreateInnerConnection(
+      TunnelSetupTransaction* aDriver,
+      HttpConnectionBase** aInnerConnection) override;
+  // Starts the CONNECT-UDP setup of an inner connection made by
+  // CreateInnerConnection. The outer CONNECT-UDP stream carries the driver, so
+  // unlike Activate this gives the inner session no stream for it.
+  void BeginTunnelSetup();
 
   void OnConnected();
+  // Fires once the QUIC handshake completes. The inner-connection establisher
+  // has no transaction of its own on this connection to learn that from: the
+  // setup driver is a NullHttpTransaction, so Http3Session's
+  // NS_NET_STATUS_CONNECTED_TO never reaches it (mFirstHttpTransaction is
+  // null).
+  void SetHandshakeDoneCallback(std::function<void()>&& aCallback) {
+    mHandshakeDoneCallback = std::move(aCallback);
+  }
+
+  void RekeyAfterHttp3OnlyHandOff(nsHttpConnectionInfo* aConnInfo);
 
   void SetDontExclude() override;
 
@@ -132,6 +159,7 @@ class HttpConnectionUDP final : public HttpConnectionBase,
   bool mIsReused = false;
   bool mLastTransactionExpectedNoContent = false;
   bool mConnected = false;
+  std::function<void()> mHandshakeDoneCallback;
 
   int32_t mPriority = nsISupportsPriority::PRIORITY_NORMAL;
 
@@ -142,7 +170,6 @@ class HttpConnectionUDP final : public HttpConnectionBase,
   bool mForceSendPending = false;
   nsCOMPtr<nsITimer> mForceSendTimer;
 
-  PRIntervalTime mLastRequestBytesSentTime = 0;
   nsCOMPtr<nsIUDPSocket> mSocket;
 
   nsCOMPtr<nsINetAddr> mSelfAddr;

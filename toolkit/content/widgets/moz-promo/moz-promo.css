@@ -28,8 +28,10 @@
 :host([type="vibrant"]) {
   --promo-message-text-color: var(--promo-message-text-color-vibrant);
   --promo-heading-text-color: var(--promo-heading-text-color-vibrant);
-  --promo-background-color: var(--promo-background-color-vibrant);
-  --promo-border-color: var(--promo-border-color-vibrant);
+  @media not (prefers-contrast) {
+    --promo-background-color: var(--promo-background-color-vibrant);
+    --promo-border-color: var(--promo-border-color-vibrant);
+  }
 }
 
 .container {
@@ -116,7 +118,8 @@
 /* A padded image is inset rather than bleeding to the edge, make room for
  * the close button instead of letting it sit on the illustration. */
 :host([dismissable][imagedisplay="padded"][imagealignment="end"]) {
-  .image-container {
+  .image-container,
+  ::slotted([slot="image"]) {
     margin-inline-end: calc(var(--space-small) + var(--button-size-icon) - var(--promo-padding));
   }
 }
@@ -158,7 +161,9 @@
 @media not (forced-colors) {
   :host([dismissable][imagealignment="end"][imagedisplay="cover"]) .close {
     --button-background-color-ghost: var(--background-color-box);
-    --button-text-color-ghost: var(--text-color);
+    @media not (prefers-contrast) {
+      --button-text-color-ghost: var(--text-color);
+    }
   }
 }
 

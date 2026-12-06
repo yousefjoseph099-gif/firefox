@@ -27,8 +27,6 @@ INCLUDE_VERSION_REGEXES = {
     "nonbeta": r"'^\d+\.\d+(\.\d+)?$'",
     # Same as nonbeta, except for the esr suffix
     "esr": r"'^\d+\.\d+(\.\d+)?esr$'",
-    # Previous esr versions, for update testing before we update users to esr153
-    "esr153-next": r"'^(52|60|68|78|91|102|115|128|140)+\.\d+(\.\d+)?esr$'",
 }
 
 MAR_CHANNEL_ID_OVERRIDE_REGEXES = {
@@ -80,7 +78,7 @@ def add_command(config, tasks):
 
         command = [
             "python",
-            "testing/mozharness/scripts/release/update-verify-config-creator.py",
+            "python/mozrelease/mozrelease/update_verify_config_creator.py",
             "--product",
             task["extra"]["product"],
             "--stage-product",

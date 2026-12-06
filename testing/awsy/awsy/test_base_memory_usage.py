@@ -32,8 +32,8 @@ PERF_SUITES = [
 
 class TestMemoryUsage(AwsyTestCase):
     """
-    Provides a base case test that just loads about:memory and reports the
-    memory usage of a single content process.
+    Provides a base case test that loads one about:blank page per content
+    process and reports the median memory usage of the content processes.
     """
 
     def urls(self):
@@ -124,6 +124,5 @@ class TestMemoryUsage(AwsyTestCase):
         # (If we wanted to do something after the preallocated process has been
         # recreated, we should call self.settle() again to wait for it.)
 
-        # TODO(ER): Temporary hack until bug 1121139 lands
         self.logger.info("setting results")
         self.testvars["results"] = results

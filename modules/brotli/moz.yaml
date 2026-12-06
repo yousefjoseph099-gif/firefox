@@ -1,7 +1,7 @@
 schema: 1
 
 bugzilla:
-  product: Toolkit
+  product: Core
   component: "General"
 
 origin:
@@ -10,10 +10,26 @@ origin:
 
   url: https://github.com/google/brotli
 
-  release: 4792c8e4c4235f6b501f13dbd07a8b4b253eee21 (2026-04-08T19:24:31Z).
-  revision: 4792c8e4c4235f6b501f13dbd07a8b4b253eee21
+  release: 717514a67b3f8abf53365d4471a102a60fff8ef5 (2026-11-25T13:15:51Z).
+  revision: 717514a67b3f8abf53365d4471a102a60fff8ef5
 
   license: MIT
+
+updatebot:
+  maintainer-phab: jesup
+  maintainer-bz: rjesup@jesup.org
+  fuzzy-query: "'xpcshell | 'web-platform-tests | 'reftest !webrtc !webcodecs !eme !webgpu !canvas !nofis !swr !msix !-dc !nogpu !isolated !java-media !verify !-pb !-s- !csp-next"
+  fuzzy-paths:
+    - layout/reftests/font-face
+    - netwerk/test/unit
+    - testing/web-platform/tests/compression
+    - testing/web-platform/tests/css/WOFF2
+    - testing/web-platform/tests/fetch/compression-dictionary
+    - testing/web-platform/tests/fetch/content-encoding
+  tasks:
+    - type: vendoring
+      enabled: true
+      frequency: 1 week
 
 vendoring:
   url: https://github.com/google/brotli
@@ -40,25 +56,21 @@ vendoring:
   keep:
     - LICENSE
 
-  update-actions:
-    - action: move-dir
-      from: '{vendor_dir}/c/include'
-      to: '{vendor_dir}/include'
-    - action: move-dir
-      from: '{vendor_dir}/c/common'
-      to: '{vendor_dir}/common'
-    - action: move-dir
-      from: '{vendor_dir}/c/dec'
-      to: '{vendor_dir}/dec'
-    - action: move-dir
-      from: '{vendor_dir}/c/enc'
-      to: '{vendor_dir}/enc'
-    # To prevent the build error:
-    # enc/static_init.c from UNIFIED_SOURCES would have the same object name as
-    # dec/static_init.c from UNIFIED_SOURCES in non-unified builds.
-    # See bug 1733308.
-    - action: move-file
-      from: '{vendor_dir}/enc/static_init.c'
-      to: '{vendor_dir}/enc/static_init_enc.c'
-    - action: delete-path
-      path: '{vendor_dir}/c'
+  stages:
+    - name: fetch
+      actions:
+        - action: fetch
+        - action: move-dir
+          from: '{vendor_dir}/c/include'
+          to: '{vendor_dir}/include'
+        - action: move-dir
+          from: '{vendor_dir}/c/common'
+          to: '{vendor_dir}/common'
+        - action: move-dir
+          from: '{vendor_dir}/c/dec'
+          to: '{vendor_dir}/dec'
+        - action: move-dir
+          from: '{vendor_dir}/c/enc'
+          to: '{vendor_dir}/enc'
+        - action: delete-path
+          path: '{vendor_dir}/c'

@@ -7,7 +7,6 @@
 #include "AccIterator.h"
 #include "ApplicationAccessible.h"
 #include "CachedTableAccessible.h"
-#include "CssAltContent.h"
 #include "DocAccessible-inl.h"
 #include "EmbeddedObjCollector.h"
 #include "EventTree.h"
@@ -60,6 +59,7 @@
 #include "nsAtom.h"
 #include "nsComputedDOMStyle.h"
 #include "nsContainerFrame.h"
+#include "nsCoreUtils.h"
 #include "nsDisplayList.h"
 #include "nsEventShell.h"
 #include "nsFocusManager.h"
@@ -147,12 +147,12 @@ ENameValueFlag LocalAccessible::Name(nsString& aName) const {
     return eNameFromTooltip;
   }
 
-  if (auto cssAlt = CssAltContent(mContent)) {
+  if (Maybe<nsString> cssAlt = nsCoreUtils::GetCssAltContent(mContent)) {
     // This covers two cases:
     // 1. The CSS content property replaces the content of an element with an
     // image plus alt text.
     // 2. Alt text is provided for a pseudo-element image.
-    cssAlt.AppendToString(aName);
+    aName.Append(*cssAlt);
     return eNameOK;
   }
 
@@ -593,9 +593,10 @@ LocalAccessible* LocalAccessible::LocalChildAtPoint(
   return accessible;
 }
 
-nsIFrame* LocalAccessible::FindNearestAccessibleAncestorFrame() {
+nsIFrame* LocalAccessible::FindNearestAccessibleAncestorFrame() const {
   nsIFrame* frame = GetFrame();
-  if (frame->StyleDisplay()->mPosition == StylePositionProperty::Fixed &&
+  if (frame &&
+      frame->StyleDisplay()->mPosition == StylePositionProperty::Fixed &&
       nsLayoutUtils::IsReallyFixedPos(frame)) {
     return mDoc->PresShellPtr()->GetRootFrame();
   }
@@ -617,8 +618,8 @@ nsIFrame* LocalAccessible::FindNearestAccessibleAncestorFrame() {
     ancestor = ancestor->LocalParent();
   }
 
-  MOZ_ASSERT_UNREACHABLE("No ancestor with frame?");
-  return nsLayoutUtils::GetContainingBlockForClientRect(frame);
+  return frame ? nsLayoutUtils::GetContainingBlockForClientRect(frame)
+               : nullptr;
 }
 
 nsRect LocalAccessible::ParentRelativeBounds() {
@@ -1153,6 +1154,15 @@ already_AddRefed<AccAttributes> LocalAccessible::Attributes() {
       // aria-placeholder.
       continue;
     }
+
+    if ((attribIter.AttrName() == nsGkAtoms::aria_roledescription ||
+         attribIter.AttrName() == nsGkAtoms::aria_brailleroledescription) &&
+        IsGeneric()) {
+      // We only expose these attributes in accessibles with non generic roles.
+      // https://www.w3.org/TR/wai-aria-1.2/#aria-roledescription
+      continue;
+    }
+
     attribIter.ExposeAttr(attributes);
   }
 
@@ -1197,16 +1207,6 @@ already_AddRefed<AccAttributes> LocalAccessible::Attributes() {
 
 already_AddRefed<AccAttributes> LocalAccessible::NativeAttributes() {
   auto attributes = MakeRefPtr<AccAttributes>();
-
-  // We support values, so expose the string value as well, via the valuetext
-  // object attribute. We test for the value interface because we don't want
-  // to expose traditional Value() information such as URL's on links and
-  // documents, or text in an input.
-  if (HasNumericValue()) {
-    nsString valuetext;
-    Value(valuetext);
-    attributes->SetAttribute(nsGkAtoms::aria_valuetext, std::move(valuetext));
-  }
 
   // Expose checkable object attribute if the accessible has checkable state
   if (State() & states::CHECKABLE) {
@@ -1366,8 +1366,6 @@ void LocalAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
   // Fire accessible event after short timer, because we need to wait for
   // DOM attribute & resulting layout to actually change. Otherwise,
   // assistive technology will retrieve the wrong state/value/selection info.
-
-  CssAltContent::HandleAttributeChange(mContent, aNameSpaceID, aAttribute);
 
   // XXX todo
   // We still need to handle special HTML cases here
@@ -1590,6 +1588,32 @@ void LocalAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
   // ARIA or XUL selection
   if ((mContent->IsXULElement() && aAttribute == nsGkAtoms::selected) ||
       aAttribute == nsGkAtoms::aria_selected) {
+    if (aAttribute == nsGkAtoms::aria_selected) {
+      const nsRoleMapEntry* roleMapEntry = ARIARoleMap();
+      if (!roleMapEntry && IsHTMLTableCell() && Role() == roles::GRID_CELL) {
+        // This is a <td> inside a role="grid"; see the similar case in
+        // ApplyARIAState.
+        roleMapEntry = aria::GetRoleMap(nsGkAtoms::gridcell);
+      }
+      if (roleMapEntry && roleMapEntry->IsSelectableIfDefined()) {
+        // For these roles, whether aria-selected is "defined" (present and
+        // neither empty nor "undefined") determines the selectable state.
+        // For other selectable roles (option, tab, treeitem, etc.), the
+        // selectable state doesn't depend on aria-selected's definedness, so
+        // don't fire this there.
+        const bool wasDefined =
+            aOldValue && !aOldValue->IsEmptyString() &&
+            !aOldValue->Equals(nsGkAtoms::_undefined, eCaseMatters);
+        const bool isDefined =
+            nsAccUtils::HasDefinedARIAToken(elm, nsGkAtoms::aria_selected);
+        if (wasDefined != isDefined) {
+          auto stateChangeEvent = MakeRefPtr<AccStateChangeEvent>(
+              this, states::SELECTABLE, isDefined);
+          mDoc->FireDelayedEvent(stateChangeEvent);
+        }
+      }
+    }
+
     LocalAccessible* widget = nsAccUtils::GetSelectableContainer(this, State());
     if (widget) {
       AccSelChangeEvent::SelChangeType selChangeType;
@@ -1876,7 +1900,7 @@ double LocalAccessible::CurValue() const {
   return checkValue;
 }
 
-bool LocalAccessible::SetCurValue(double aValue) { return false; }
+bool LocalAccessible::SetCurValue(double /*aValue*/) { return false; }
 
 role LocalAccessible::NativeRole() const { return roles::NOTHING; }
 
@@ -2582,6 +2606,9 @@ Relation LocalAccessible::RelationByType(RelationType aType) const {
     }
 
     case RelationType::ERRORMSG:
+      if (!(ExplicitState() & states::INVALID)) {
+        return Relation();
+      }
       return Relation(new AssociatedElementsIterator(
           mDoc, mContent, nsGkAtoms::aria_errormessage));
 
@@ -2612,7 +2639,7 @@ void LocalAccessible::DoCommand(uint32_t aActionIndex) const {
       }));
 }
 
-void LocalAccessible::DispatchClickEvent(uint32_t aActionIndex) const {
+void LocalAccessible::DispatchClickEvent(uint32_t /*aActionIndex*/) const {
   if (IsDefunct()) return;
   MOZ_ASSERT(mContent);
 
@@ -2908,6 +2935,12 @@ void LocalAccessible::BindToParent(LocalAccessible* aParent,
   } else {
     mContextFlags &= ~eHasDescriptionDependent;
   }
+  if (mParent->HasValueDependent() ||
+      nsAccUtils::ShouldFireValueChangeForDescendantChanges(mParent)) {
+    mContextFlags |= eHasValueDependent;
+  } else {
+    mContextFlags &= ~eHasValueDependent;
+  }
 
   // Add name/description dependent flags for dependent content once
   // a name/description provider is added to doc.
@@ -2972,7 +3005,7 @@ void LocalAccessible::UnbindFromParent() {
 
   delete mGroupInfo;
   mGroupInfo = nullptr;
-  mContextFlags &= ~eHasNameDependent & ~eInsideAlert;
+  mContextFlags &= ~eHasNameDependent & ~eHasValueDependent & ~eInsideAlert;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2997,7 +3030,8 @@ RootAccessible* LocalAccessible::RootAccessible() const {
 }
 
 nsIFrame* LocalAccessible::GetFrame() const {
-  return mContent ? mContent->GetPrimaryFrame() : nullptr;
+  return mContent ? nsLayoutUtils::GetPrimaryOrAreaImageFrame(mContent)
+                  : nullptr;
 }
 
 nsINode* LocalAccessible::GetNode() const { return mContent; }
@@ -3364,11 +3398,16 @@ bool LocalAccessible::IsActiveDescendant(LocalAccessible** aWidget) const {
 
 void LocalAccessible::Announce(const nsAString& aAnnouncement,
                                uint16_t aPriority) {
-  // Don't fire announcement events if the document is in the background (not
-  // active).
   if (!mDoc) {
     return;
   }
+  if (!mDoc->HasLoadState(DocAccessible::eTreeConstructed)) {
+    // We must not fire events for a document if its initial tree hasn't been
+    // constructed yet.
+    return;
+  }
+  // Don't fire announcement events if the document is in the background (not
+  // active).
   dom::Document* docNode = mDoc->DocumentNode();
   if (!docNode) {
     return;
@@ -3606,10 +3645,8 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
       fields->SetAttribute(CacheKey::Tooltip, DeleteEntry());
     }
 
-    nsString cssAltContent;
-    if (auto cssAlt = CssAltContent(mContent)) {
-      cssAlt.AppendToString(cssAltContent);
-      fields->SetAttribute(CacheKey::CssAltContent, std::move(cssAltContent));
+    if (Maybe<nsString> cssAlt = nsCoreUtils::GetCssAltContent(mContent)) {
+      fields->SetAttribute(CacheKey::CssAltContent, std::move(*cssAlt));
     } else if (IsUpdatePush(CacheDomain::NameAndDescription)) {
       fields->SetAttribute(CacheKey::CssAltContent, DeleteEntry());
     }
@@ -3650,6 +3687,8 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
       cacheValueText = true;
     } else if (auto* input = dom::HTMLInputElement::FromNodeOrNull(mContent)) {
       cacheValueText = input->IsInputColor();
+    } else if (IsHTMLCombobox()) {
+      cacheValueText = true;
     }
 
     if (cacheValueText) {
@@ -3870,7 +3909,7 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
     if (boundsChanged) {
       mBounds = Some(newBoundsRect);
 
-      UniquePtr<nsRect> ptr = MakeUnique<nsRect>(newBoundsRect);
+      auto ptr = std::make_unique<nsRect>(newBoundsRect);
       fields->SetAttribute(CacheKey::ParentRelativeBounds, std::move(ptr));
     }
 
@@ -4056,7 +4095,7 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
       // point caching it.
       transformed = !mtx.IsIdentity();
       if (transformed) {
-        UniquePtr<gfx::Matrix4x4> ptr = MakeUnique<gfx::Matrix4x4>(mtx);
+        auto ptr = std::make_unique<gfx::Matrix4x4>(mtx);
         fields->SetAttribute(CacheKey::TransformMatrix, std::move(ptr));
       }
     }
@@ -4771,14 +4810,14 @@ void LocalAccessible::StaticAsserts() const {
 }
 
 TableAccessible* LocalAccessible::AsTable() {
-  if (IsTable() && !mContent->IsXULElement()) {
+  if (IsTable() && !IsCustomTable()) {
     return CachedTableAccessible::GetFrom(this);
   }
   return nullptr;
 }
 
 TableCellAccessible* LocalAccessible::AsTableCell() {
-  if (IsTableCell() && !mContent->IsXULElement()) {
+  if (IsTableCell()) {
     return CachedTableCellAccessible::GetFrom(this);
   }
   return nullptr;

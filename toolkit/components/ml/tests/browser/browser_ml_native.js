@@ -16,7 +16,6 @@ const LLAMA_SMOKE_OPTIONS = {
   modelId: "Mozilla/test-llama",
   modelFile: "TinyStories-656K.Q8_0.gguf",
   modelRevision: "main",
-  numContext: 256,
 };
 
 const LLAMA_SMOKE_GREEDY = [{ type: "top-k", topK: 1 }, { type: "dist" }];
@@ -110,90 +109,6 @@ add_task(async function test_ml_smoke_test_onnx() {
   await EngineProcess.destroyMLEngine();
   await cleanup();
 });
-
-async function llama_crash() {
-  const { cleanup } = await setup();
-
-  SimpleTest.expectChildProcessCrash();
-
-  try {
-    const crashMan = Services.crashmanager;
-    // A content process can emit ipc:content-shutdown for a normal teardown,
-    // which carries no crash information. Wait for the abnormal one so that
-    // the dumpID set by ContentParent is present on the subject.
-    const contentShutdown = TestUtils.topicObserved(
-      "ipc:content-shutdown",
-      (subject, data) => {
-        info(`ipc:content-shutdown: data=${data} subject=${subject}`);
-        return subject instanceof Ci.nsIPropertyBag2 && subject.get("abnormal");
-      }
-    );
-
-    const engine = await createEngine({
-      modelId: "Mozilla/test-llama",
-      taskName: "text-classification",
-      modelFile: "crash-me.gguf",
-      modelRevision: "main",
-      backend: "llama.cpp",
-      logLevel: "Debug",
-    });
-    const prompt = [
-      { role: "system", content: "blah" },
-      {
-        role: "user",
-        content: "This is a test that crashes",
-      },
-    ];
-    info("Calling runWithGenerator");
-    let sawCrash = false;
-    try {
-      for await (const val of engine.runWithGenerator({
-        prompt,
-      })) {
-        info(val.text);
-      }
-    } catch (err) {
-      sawCrash = true;
-      info(`failed with error ${err.message}`);
-
-      let [subject, data] = await contentShutdown;
-
-      info(`ipc:content-shutdown: data=${data} subject=${subject}`);
-
-      const dumpID = subject.get("dumpID");
-      if (AppConstants.MOZ_CRASHREPORTER && dumpID === null) {
-        // This test does not appear to generate minidumps, it is unclear why.
-        // We should turn this into an `ok()` call once we fix the underlying
-        // issue in bug 2003271.
-        dump("There should be a dumpID");
-      }
-
-      if (AppConstants.MOZ_CRASHREPORTER && dumpID !== null) {
-        await crashMan.ensureCrashIsPresent(dumpID);
-        let minidumpDirectory = Services.dirsvc.get("ProfD", Ci.nsIFile);
-        minidumpDirectory.append("minidumps");
-
-        let dumpfile = minidumpDirectory.clone();
-        dumpfile.append(dumpID + ".dmp");
-        if (dumpfile.exists()) {
-          info(`Removal of ${dumpfile.path}`);
-          dumpfile.remove(false);
-        }
-        let extrafile = minidumpDirectory.clone();
-        extrafile.append(dumpID + ".extra");
-        info(`Removal of ${extrafile.path}`);
-        if (extrafile.exists()) {
-          extrafile.remove(false);
-        }
-        info(`cleaning up ${subject} ${data}`);
-      }
-    }
-    Assert.ok(sawCrash, "the crash model must crash the serving process");
-  } finally {
-    await EngineProcess.destroyMLEngine();
-    await cleanup();
-  }
-}
 
 async function llama_works({
   prompt = [
@@ -356,10 +271,7 @@ async function llama_fails_with_wrong_samplers() {
 
     await Assert.rejects(
       runEngine(),
-      err =>
-        String(err?.message ?? err).includes(
-          "LlamaRunner.createGenerationStream: 'dist-invalid'"
-        ),
+      err => String(err?.message ?? err).includes("'dist-invalid'"),
       "The call should be rejected because it used an invalid sampler"
     );
   } finally {
@@ -386,7 +298,6 @@ add_task(async function test_ml_smoke_test_llama_sequential_runs() {
       modelFile: "TinyStories-656K.Q8_0.gguf",
       modelRevision: "main",
       backend: "llama.cpp",
-      numContext: 128,
     });
 
     const request = {
@@ -415,15 +326,17 @@ add_task(async function test_ml_smoke_test_llama_overlap_guard() {
       modelFile: "TinyStories-656K.Q8_0.gguf",
       modelRevision: "main",
       backend: "llama.cpp",
-      numContext: 128,
     });
 
+    // The guard only rejects while the first generation still runs, and the
+    // model ends its story within a few ms unless it ignores end of text.
     const request = {
       prompt: [
         { role: "system", content: "blah" },
         { role: "user", content: "Once upon a time there was" },
       ],
-      nPredict: 128,
+      nPredict: 512,
+      stopOnEndOfGenerationTokens: false,
     };
 
     const results = await Promise.allSettled([
@@ -437,7 +350,7 @@ add_task(async function test_ml_smoke_test_llama_overlap_guard() {
 
     Assert.ok(
       rejections.some(m => m.includes("A generation is already in progress")),
-      `Expected a rejection from the LlamaRunner guard, got: ${JSON.stringify(rejections)}`
+      `Expected a rejection from the concurrency guard, got: ${JSON.stringify(rejections)}`
     );
   } finally {
     await EngineProcess.destroyMLEngine();
@@ -445,17 +358,97 @@ add_task(async function test_ml_smoke_test_llama_overlap_guard() {
   }
 });
 
-/**
- * Runs a full end-to-end test on the llama.cpp backend with a model that loads in llama but crashes during inference.
- */
-add_task(async function test_ml_smoke_test_llama_crash() {
-  info("Doing a crash call");
-  await llama_crash();
-  info(
-    "Doing a normal call after the crash to verify it's up and running again"
-  );
-  await llama_works();
-});
+// Abandoning a generator has to end the underlying run, otherwise the
+// concurrency guard rejects the next request.
+add_task(
+  async function test_ml_smoke_test_llama_abandoned_generator_allows_next() {
+    const { cleanup } = await setup();
+    try {
+      const engine = await createEngine({
+        taskName: "text-generation",
+        modelId: "Mozilla/test-llama",
+        modelFile: "TinyStories-656K.Q8_0.gguf",
+        modelRevision: "main",
+        backend: "llama.cpp",
+      });
+
+      const request = {
+        prompt: [
+          { role: "system", content: "blah" },
+          { role: "user", content: "Once upon a time there was" },
+        ],
+        nPredict: 200,
+      };
+
+      let chunks = 0;
+      for await (const chunk of engine.runWithGenerator(request)) {
+        Assert.ok(chunk, "Received a chunk before abandoning the generator");
+        chunks++;
+        break;
+      }
+      Assert.equal(chunks, 1, "Abandoned the generator after one chunk");
+
+      // Both forms hit the same concurrency guard.
+      const result = await engine.run(request);
+      Assert.ok(
+        result.finalOutput.length,
+        "The request after an abandoned generator generated text"
+      );
+    } finally {
+      await EngineProcess.destroyMLEngine();
+      await cleanup();
+    }
+  }
+);
+
+// An abandoned run is recorded once the engine settles it.
+add_task(
+  async function test_ml_smoke_test_llama_abandoned_records_engine_run() {
+    const { cleanup } = await setup();
+    try {
+      const engine = await createEngine({
+        taskName: "text-generation",
+        modelId: "Mozilla/test-llama",
+        modelFile: "TinyStories-656K.Q8_0.gguf",
+        modelRevision: "main",
+        backend: "llama.cpp",
+      });
+
+      const request = {
+        prompt: [
+          { role: "system", content: "blah" },
+          { role: "user", content: "Once upon a time there was" },
+        ],
+        nPredict: 200,
+      };
+
+      for await (const chunk of engine.runWithGenerator(request)) {
+        Assert.ok(chunk, "Received a chunk before abandoning the generator");
+        break;
+      }
+
+      await waitForCondition(
+        () => Glean.firefoxAiRuntime.engineRun.testGetValue()?.length,
+        "Waiting for engine_run to be recorded for the abandoned run."
+      );
+
+      const [engineRun] = Glean.firefoxAiRuntime.engineRun.testGetValue();
+      Assert.equal(
+        engineRun.extra.backend,
+        "llama.cpp",
+        "The recorded run reports the backend that generated it"
+      );
+      Assert.equal(
+        engineRun.extra.outcome,
+        "aborted",
+        "A run its consumer abandoned is recorded as aborted"
+      );
+    } finally {
+      await EngineProcess.destroyMLEngine();
+      await cleanup();
+    }
+  }
+);
 
 /**
  * Verifies metrics are correct when the prompt exceeds the runner's

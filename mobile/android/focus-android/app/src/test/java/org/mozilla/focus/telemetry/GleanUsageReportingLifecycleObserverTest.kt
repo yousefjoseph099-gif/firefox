@@ -1,3 +1,7 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 package org.mozilla.focus.telemetry
 
 import androidx.lifecycle.Lifecycle
@@ -65,7 +69,7 @@ class GleanUsageReportingLifecycleObserverTest {
         val lifecycleObserver = createGleanUsageReportingLifecycleObserver()
         lifecycleObserver.onStateChanged(FakeLifecycleOwner(), Lifecycle.Event.ON_START)
         assertEquals(1, fakeCurrentTime)
-        fakeCurrentTimeProvider()
+        fakeCurrentTime++
         lifecycleObserver.onStateChanged(FakeLifecycleOwner(), Lifecycle.Event.ON_STOP)
         assertEquals(3, fakeCurrentTime)
         assertEquals(2L, fakeGleanUsageReportingApi.lastDurationMillis)
@@ -76,7 +80,7 @@ class GleanUsageReportingLifecycleObserverTest {
         val lifecycleObserver = createGleanUsageReportingLifecycleObserver()
         lifecycleObserver.onStateChanged(FakeLifecycleOwner(), Lifecycle.Event.ON_START)
         assertEquals(1, fakeCurrentTime)
-        fakeCurrentTimeProvider()
+        fakeCurrentTime++
         lifecycleObserver.onStateChanged(FakeLifecycleOwner(), Lifecycle.Event.ON_PAUSE)
         assertEquals(2, fakeCurrentTime)
         assertNull(fakeGleanUsageReportingApi.lastDurationMillis)
@@ -87,7 +91,7 @@ class GleanUsageReportingLifecycleObserverTest {
         val lifecycleObserver = createGleanUsageReportingLifecycleObserver()
         lifecycleObserver.onStateChanged(FakeLifecycleOwner(), Lifecycle.Event.ON_START)
         assertEquals(1, fakeCurrentTime)
-        fakeCurrentTimeProvider()
+        fakeCurrentTime++
         lifecycleObserver.onStateChanged(FakeLifecycleOwner(), Lifecycle.Event.ON_DESTROY)
         assertEquals(2, fakeCurrentTime)
         assertNull(fakeGleanUsageReportingApi.lastDurationMillis)

@@ -6,10 +6,10 @@
 #define mozilla_EncoderConfig_h_
 
 #include "H264.h"
+#include "ImagePixelFormat.h"
 #include "MediaResult.h"
 #include "mozilla/Result.h"
 #include "mozilla/Variant.h"
-#include "mozilla/dom/ImageBitmapBinding.h"
 #include "mozilla/ipc/IPCCore.h"
 
 namespace mozilla {
@@ -43,11 +43,6 @@ enum class BitrateMode { Constant, Variable };
 enum class ScalabilityMode { None, L1T2, L1T3 };
 
 enum class HardwarePreference { None, RequireHardware, RequireSoftware };
-
-const char* YUVColorSpaceToString(const gfx::YUVColorSpace& aYUVColorSpace);
-const char* ColorSpace2ToString(const gfx::ColorSpace2& aColorSpace2);
-const char* TransferFunctionToString(
-    const gfx::TransferFunction& aTransferFunction);
 
 enum class H264BitStreamFormat { AVC, ANNEXB };
 
@@ -151,13 +146,13 @@ class EncoderConfig final {
   };
 
   struct SampleFormat {
-    dom::ImageBitmapFormat mPixelFormat;
+    ImagePixelFormat mPixelFormat;
     VideoColorSpace mColorSpace;
 
-    SampleFormat(const dom::ImageBitmapFormat& aPixelFormat,
+    SampleFormat(ImagePixelFormat aPixelFormat,
                  const VideoColorSpace& aColorSpace)
         : mPixelFormat(aPixelFormat), mColorSpace(aColorSpace) {}
-    explicit SampleFormat(const dom::ImageBitmapFormat& aPixelFormat)
+    explicit SampleFormat(ImagePixelFormat aPixelFormat)
         : mPixelFormat(aPixelFormat) {}
 
     bool operator==(const SampleFormat& aOther) const {
@@ -170,17 +165,7 @@ class EncoderConfig final {
 
     nsCString ToString() const;
 
-    bool IsRGB32() const {
-      return mPixelFormat == dom::ImageBitmapFormat::BGRA32 ||
-             mPixelFormat == dom::ImageBitmapFormat::RGBA32;
-    }
-    bool IsYUV() const {
-      return mPixelFormat == dom::ImageBitmapFormat::YUV444P ||
-             mPixelFormat == dom::ImageBitmapFormat::YUV422P ||
-             mPixelFormat == dom::ImageBitmapFormat::YUV420P ||
-             mPixelFormat == dom::ImageBitmapFormat::YUV420SP_NV12 ||
-             mPixelFormat == dom::ImageBitmapFormat::YUV420SP_NV21;
-    }
+    bool IsYUV() const { return !IsRGB(mPixelFormat); }
 
     static Result<SampleFormat, MediaResult> FromImage(layers::Image* aImage);
   };
@@ -241,7 +226,7 @@ class EncoderConfig final {
   Usage mUsage{Usage::Record};
   // Video-only
   HardwarePreference mHardwarePreference{HardwarePreference::None};
-  SampleFormat mFormat{dom::ImageBitmapFormat::YUV420P};
+  SampleFormat mFormat{ImagePixelFormat::I420};
   ScalabilityMode mScalabilityMode{};
   uint32_t mFramerate{};
   size_t mKeyframeInterval{};

@@ -4,29 +4,10 @@
 
 @import "chrome://global/skin/global.css";
 
-.disconnected,
-.generic-error,
-.paused,
-.connecting {
-  background-color: var(--background-color-box-info);
-}
-
 .connected {
-  background-color: var(--background-color-success);
-
   ::slotted([slot="image"]) {
     -moz-context-properties: fill;
     fill: var(--icon-color-success);
-  }
-}
-
-.excluded {
-  background-color: var(--background-color-success);
-
-  ::slotted([slot="image"]) {
-    -moz-context-properties: fill, stroke;
-    fill: transparent;
-    stroke: var(--icon-color-success);
   }
 }
 
@@ -45,49 +26,83 @@
 }
 
 .network-error {
-  background-color: var(--background-color-information);
-
   ::slotted([slot="image"]) {
     -moz-context-properties: fill;
     fill: var(--icon-color-information);
   }
 }
 
-.catastrophic-error {
-  background-color: var(--background-color-critical);
-
+.generic-error {
   ::slotted([slot="image"]) {
     -moz-context-properties: fill;
     fill: var(--icon-color-critical);
   }
 }
 
+#content-container,
+#site-rule-status-container {
+  border-radius: var(--border-radius-medium);
+}
+
+#content-container:not(.has-site-rule),
+#site-rule-status-container {
+  background-color: var(--promo-background-color-vibrant);
+
+  @media (prefers-contrast) {
+    background-color: var(--background-color-box);
+  }
+}
+
 #content-container {
+  border: var(--border-width) solid var(--border-color-deemphasized);
+}
+
+#status-content {
   display: flex;
   flex-direction: column;
-  border: var(--border-width) solid var(--card-border-color);
-  border-radius: var(--border-radius-medium);
-  padding: var(--space-medium);
+  padding: 0 var(--space-medium) var(--space-medium);
+}
 
-  @media -moz-pref("browser.nova.enabled") {
-    /* Use one neutral panel background for every state with Nova enabled. */
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/no-base-design-tokens, stylelint-plugin-mozilla/use-design-tokens */
-    background-color: light-dark(var(--color-gray-0), var(--color-black-alpha-50));
-    border: var(--border-width) solid var(--border-color-deemphasized);
+#site-rule-status-container {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--space-medium);
+  padding: var(--space-medium);
+  margin: var(--space-xsmall);
+  margin-block-end: 0;
+  border: var(--border-width) solid var(--border-color-transparent);
+
+  > .icon {
+    height: var(--icon-size-xlarge);
+    width: var(--icon-size-xlarge);
+    -moz-context-properties: fill;
+    fill: var(--icon-color-success);
   }
+}
+
+#site-rule-status-text-container {
+  display: flex;
+  flex-direction: column;
+}
+
+#site-rule-description {
+  font-weight: var(--font-weight-semibold);
 }
 
 #header {
   display: flex;
   justify-content: space-between;
   gap: var(--space-medium);
-  min-block-size: var(--size-image-xsmall);
+  min-block-size: var(--icon-size-xlarge);
+  padding: var(--space-medium) var(--space-medium) 0;
 }
 
 #title {
+  font-size: inherit;
   font-weight: var(--font-weight-semibold);
   padding-bottom: var(--space-xsmall);
-  margin-block: 0;
+  margin: 0 var(--space-xsmall);
 }
 
 #description {
@@ -101,45 +116,19 @@
   flex-direction: column;
 }
 
-#bandwidth {
-  display: flex;
-  align-items: center;
-  gap: var(--space-xsmall);
-  margin-top: var(--space-xsmall);
-}
-
 ::slotted([slot="content"]) {
   border-top: var(--border-width) solid var(--border-color-deemphasized);
   margin-top: var(--space-large);
 }
 
-::slotted([slot="content"].location-message) {
-  border: none;
-  margin-top: var(--space-small);
-  color: var(--text-color-deemphasized);
-  text-align: center;
-}
-
 ::slotted([slot="image"]) {
   display: block;
-  height: var(--size-image-xsmall);
-  width: var(--size-image-xsmall);
-}
-
-::slotted([slot="bandwidth"]) {
-  color: var(--text-color-deemphasized);
-  /* Increased font size used for bandwidth usage messaging to make usage state prominent when bandwidth is limited*/
-  font-size: var(--font-size-large);
+  height: var(--icon-size-xlarge);
+  width: var(--icon-size-xlarge);
 }
 
 ::slotted([slot="action"]) {
-  margin-block-start: var(--space-xxlarge);
-  --button-padding: var(--space-medium);
-  width: 100%;
-}
-
-::slotted([slot="location-action"]) {
   margin-block-start: var(--space-small);
-  width: 100%;
   --button-padding: var(--space-medium);
+  width: 100%;
 }

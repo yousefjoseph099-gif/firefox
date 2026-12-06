@@ -35,6 +35,7 @@ import org.mozilla.fenix.helpers.TestHelper
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.click
 import org.mozilla.fenix.helpers.isChecked
+import org.mozilla.fenix.wallpapers.Wallpaper
 
 /** Implementation of Robot Pattern for the settings Homepage sub menu. */
 class SettingsSubMenuHomepageRobot {
@@ -42,7 +43,7 @@ class SettingsSubMenuHomepageRobot {
     fun verifyHomePageView(
         shortcutsSwitchEnabled: Boolean = true,
         sponsoredShortcutsCheckBox: Boolean = true,
-        jumpBackInSwitchEnabled: Boolean = true,
+        continueSwitchEnabled: Boolean = true,
         recentBookmarksSwitchEnabled: Boolean = true,
         recentlyVisitedSwitchEnabled: Boolean = true,
         pocketSwitchEnabled: Boolean = true,
@@ -116,12 +117,12 @@ class SettingsSubMenuHomepageRobot {
                 )
             Log.i(TAG, "verifyHomePageView: Verified that the \"Sponsored shortcuts\" check box is not checked")
         }
-        Log.i(TAG, "verifyHomePageView: Trying to verify that the \"Jump back in\" option is visible")
-        jumpBackInButton().check(matches(withEffectiveVisibility(Visibility.VISIBLE)))
-        Log.i(TAG, "verifyHomePageView: Verified that the \"Jump back in\" option is visible")
-        if (jumpBackInSwitchEnabled) {
-            Log.i(TAG, "verifyHomePageView: Trying to verify that the \"Jump back in\" toggle is checked")
-            jumpBackInButton()
+        Log.i(TAG, "verifyHomePageView: Trying to verify that the \"Continue\" option is visible")
+        continueButton().check(matches(withEffectiveVisibility(Visibility.VISIBLE)))
+        Log.i(TAG, "verifyHomePageView: Verified that the \"Continue\" option is visible")
+        if (continueSwitchEnabled) {
+            Log.i(TAG, "verifyHomePageView: Trying to verify that the \"Continue\" toggle is checked")
+            continueButton()
                 .check(
                     matches(
                         TestHelper.hasCousin(
@@ -132,10 +133,10 @@ class SettingsSubMenuHomepageRobot {
                         )
                     )
                 )
-            Log.i(TAG, "verifyHomePageView: Verified that the \"Jump back in\" toggle is checked")
+            Log.i(TAG, "verifyHomePageView: Verified that the \"Continue\" toggle is checked")
         } else {
-            Log.i(TAG, "verifyHomePageView: Trying to verify that the \"Jump back in\" toggle is not checked")
-            jumpBackInButton()
+            Log.i(TAG, "verifyHomePageView: Trying to verify that the \"Continue\" toggle is not checked")
+            continueButton()
                 .check(
                     matches(
                         TestHelper.hasCousin(
@@ -146,7 +147,7 @@ class SettingsSubMenuHomepageRobot {
                         )
                     )
                 )
-            Log.i(TAG, "verifyHomePageView: Verified that the \"Jump back in\" toggle is not checked")
+            Log.i(TAG, "verifyHomePageView: Verified that the \"Continue\" toggle is not checked")
         }
         Log.i(TAG, "verifyHomePageView: Trying to verify that the \"Recent bookmarks\" option is visible")
         recentBookmarksButton().check(matches(withEffectiveVisibility(Visibility.VISIBLE)))
@@ -330,10 +331,10 @@ class SettingsSubMenuHomepageRobot {
         Log.i(TAG, "clickSponsoredShortcuts: Clicked the \"Sponsored shortcuts\" option")
     }
 
-    fun clickJumpBackInButton() {
-        Log.i(TAG, "clickJumpBackInButton: Trying to click the \"Jump back in\" option")
-        jumpBackInButton().click()
-        Log.i(TAG, "clickJumpBackInButton: Clicked the \"Jump back in\" option")
+    fun clickContinueButton() {
+        Log.i(TAG, "clickContinueButton: Trying to click the \"Continue\" option")
+        continueButton().click()
+        Log.i(TAG, "clickContinueButton: Clicked the \"Continue\" option")
     }
 
     fun clickRecentlyVisited() {
@@ -352,12 +353,6 @@ class SettingsSubMenuHomepageRobot {
         Log.i(TAG, "clickRecentSearchesButton: Trying to click the \"Recently visited\" option")
         recentlyVisitedButton().click()
         Log.i(TAG, "clickRecentSearchesButton: Clicked the \"Recently visited\" option")
-    }
-
-    fun clickPocketButton() {
-        Log.i(TAG, "clickPocketButton: Trying to click the \"Stories\" option")
-        pocketButton().click()
-        Log.i(TAG, "clickPocketButton: Clicked the \"Stories\" option")
     }
 
     fun clickOpeningScreenOption(openingScreenOption: String) {
@@ -418,10 +413,10 @@ class SettingsSubMenuHomepageRobot {
         }
     }
 
-    fun clickTheDefaultWallpaper(composeTestRule: ComposeTestRule) {
-        Log.i(TAG, "clickTheDefaultWallpaper: Trying to click default wallpaper")
-        composeTestRule.defaultWallpaper().performClick()
-        Log.i(TAG, "clickTheDefaultWallpaper: Clicked default wallpaper")
+    fun clickTheSolidWallpaper(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "clickTheSolidWallpaper: Trying to click solid wallpaper")
+        composeTestRule.solidWallpaper().performClick()
+        Log.i(TAG, "clickTheSolidWallpaper: Clicked solid wallpaper")
         // Wait for the wallpaper state to propagate and background to be applied
         composeTestRule.waitForIdle()
         mDevice.waitForIdle()
@@ -445,43 +440,43 @@ class SettingsSubMenuHomepageRobot {
         Log.i(TAG, "verifyClassicFirefoxSection: Verified that the \"Classic Firefox\" wallpaper collection is visible")
     }
 
-    fun verifyEdgeToEdgeWallpaperIsDisplayed(composeTestRule: ComposeTestRule) {
-        Log.i(TAG, "verifyEdgeToEdgeWallpaperIsDisplayed: Trying to verify that edge-to-edge wallpaper is visible")
-        composeTestRule.edgeToEdgeWallpaper().assertIsDisplayed()
-        Log.i(TAG, "verifyEdgeToEdgeWallpaperIsDisplayed: Verified that edge-to-edge wallpaper is visible")
+    fun verifyGradientWallpaperIsDisplayed(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifyGradientWallpaperIsDisplayed: Trying to verify that gradient wallpaper is visible")
+        composeTestRule.gradientWallpaper().assertIsDisplayed()
+        Log.i(TAG, "verifyGradientWallpaperIsDisplayed: Verified that gradient wallpaper is visible")
     }
 
-    fun verifyDefaultWallpaperIsDisplayed(composeTestRule: ComposeTestRule) {
-        Log.i(TAG, "verifyDefaultWallpaperIsDisplayed: Trying to verify that default wallpaper is visible")
-        composeTestRule.defaultWallpaper().assertIsDisplayed()
-        Log.i(TAG, "verifyDefaultWallpaperIsDisplayed: Verified that default wallpaper is visible")
+    fun verifySolidWallpaperIsDisplayed(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifySolidWallpaperIsDisplayed: Trying to verify that solid wallpaper is visible")
+        composeTestRule.solidWallpaper().assertIsDisplayed()
+        Log.i(TAG, "verifySolidWallpaperIsDisplayed: Verified that solid wallpaper is visible")
     }
 
-    fun verifyEdgeToEdgeWallpaperIsSelected(composeTestRule: ComposeTestRule) {
-        Log.i(TAG, "verifyEdgeToEdgeWallpaperIsSelected: Trying to verify that edge-to-edge wallpaper is selected")
-        composeTestRule.edgeToEdgeWallpaperSelected().assertExists()
-        Log.i(TAG, "verifyEdgeToEdgeWallpaperIsSelected: Verified that edge-to-edge wallpaper is selected")
+    fun verifyGradientWallpaperIsSelected(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifyGradientWallpaperIsSelected: Trying to verify that gradient wallpaper is selected")
+        composeTestRule.gradientWallpaperSelected().assertExists()
+        Log.i(TAG, "verifyGradientWallpaperIsSelected: Verified that gradient wallpaper is selected")
     }
 
-    fun verifyDefaultWallpaperIsSelected(composeTestRule: ComposeTestRule) {
-        Log.i(TAG, "verifyDefaultWallpaperIsSelected: Trying to verify that default wallpaper is selected")
-        composeTestRule.defaultWallpaperSelected().assertExists()
-        Log.i(TAG, "verifyDefaultWallpaperIsSelected: Verified that default wallpaper is selected")
+    fun verifySolidWallpaperIsSelected(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifySolidWallpaperIsSelected: Trying to verify that solid wallpaper is selected")
+        composeTestRule.solidWallpaperSelected().assertExists()
+        Log.i(TAG, "verifySolidWallpaperIsSelected: Verified that solid wallpaper is selected")
     }
 
-    fun verifyEdgeToEdgeWallpaperIsNotSelected(composeTestRule: ComposeTestRule) {
+    fun verifyGradientWallpaperIsNotSelected(composeTestRule: ComposeTestRule) {
         Log.i(
             TAG,
-            "verifyEdgeToEdgeWallpaperIsNotSelected: Trying to verify that edge-to-edge wallpaper is not selected",
+            "verifyGradientWallpaperIsNotSelected: Trying to verify that gradient wallpaper is not selected",
         )
-        composeTestRule.edgeToEdgeWallpaperSelected().assertDoesNotExist()
-        Log.i(TAG, "verifyEdgeToEdgeWallpaperIsNotSelected: Verified that edge-to-edge wallpaper is not selected")
+        composeTestRule.gradientWallpaperSelected().assertDoesNotExist()
+        Log.i(TAG, "verifyGradientWallpaperIsNotSelected: Verified that gradient wallpaper is not selected")
     }
 
-    fun verifyDefaultWallpaperIsNotSelected(composeTestRule: ComposeTestRule) {
-        Log.i(TAG, "verifyDefaultWallpaperIsNotSelected: Trying to verify that default wallpaper is not selected")
-        composeTestRule.defaultWallpaperSelected().assertDoesNotExist()
-        Log.i(TAG, "verifyDefaultWallpaperIsNotSelected: Verified that default wallpaper is not selected")
+    fun verifySolidWallpaperIsNotSelected(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifySolidWallpaperIsNotSelected: Trying to verify that solid wallpaper is not selected")
+        composeTestRule.solidWallpaperSelected().assertDoesNotExist()
+        Log.i(TAG, "verifySolidWallpaperIsNotSelected: Verified that solid wallpaper is not selected")
     }
 
     class Transition {
@@ -545,7 +540,7 @@ private fun shortcutsButton() = onView(allOf(withText(R.string.top_sites_toggle_
 
 private fun sponsoredShortcutsButton() = onView(allOf(withText(R.string.customize_toggle_contile)))
 
-private fun jumpBackInButton() = onView(allOf(withText(R.string.customize_toggle_jump_back_in)))
+private fun continueButton() = onView(allOf(withText(R.string.customize_toggle_continue)))
 
 private fun recentBookmarksButton() = onView(allOf(withText(R.string.customize_toggle_bookmarks)))
 
@@ -592,27 +587,27 @@ private fun wallpapersPageHeader() = onView(withText(R.string.customize_wallpape
 
 private fun wallpapersPageBackButton() = onView(withContentDescription(R.string.action_bar_up_description))
 
-private fun ComposeTestRule.edgeToEdgeWallpaper() =
+private fun ComposeTestRule.gradientWallpaper() =
     onNodeWithContentDescription(
-        getStringResource(R.string.wallpapers_item_name_content_description, "edge-to-edge"),
+        getStringResource(R.string.wallpapers_item_name_content_description, Wallpaper.GRADIENT),
         useUnmergedTree = true,
     )
 
-private fun ComposeTestRule.defaultWallpaper() =
+private fun ComposeTestRule.solidWallpaper() =
     onNodeWithContentDescription(
-        getStringResource(R.string.wallpapers_item_name_content_description, "default"),
+        getStringResource(R.string.wallpapers_item_name_content_description, Wallpaper.SOLID),
         useUnmergedTree = true,
     )
 
-private fun ComposeTestRule.edgeToEdgeWallpaperSelected() =
+private fun ComposeTestRule.gradientWallpaperSelected() =
     onNodeWithTag(
-        "wallpaper.thumbnail.selected.edge-to-edge",
+        "wallpaper.thumbnail.selected.${Wallpaper.GRADIENT}",
         useUnmergedTree = true,
     )
 
-private fun ComposeTestRule.defaultWallpaperSelected() =
+private fun ComposeTestRule.solidWallpaperSelected() =
     onNodeWithTag(
-        "wallpaper.thumbnail.selected.default",
+        "wallpaper.thumbnail.selected.${Wallpaper.SOLID}",
         useUnmergedTree = true,
     )
 

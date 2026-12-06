@@ -32,6 +32,8 @@ module.exports = {
     "stylelint-use-logical",
   ],
   ignoreFiles,
+  reportNeedlessDisables: true,
+  reportUnscopedDisables: true,
   rules: {
     /* Disabled because of `-moz-element(#foo)` which gets misparsed. */
     "color-no-invalid-hex": null,
@@ -281,7 +283,10 @@ module.exports = {
     "stylelint-plugin-mozilla/media-query-no-invalid": true,
     "stylelint-plugin-mozilla/no-base-design-tokens": true,
     "stylelint-plugin-mozilla/no-has-selector": true,
+    "stylelint-plugin-mozilla/no-unguarded-high-contrast-token-overrides": true,
+    "stylelint-plugin-mozilla/use-boolean-forced-colors-query": true,
     "stylelint-plugin-mozilla/use-design-tokens": true,
+    "stylelint-plugin-mozilla/use-paired-color-tokens": true,
   },
 
   overrides: [
@@ -420,10 +425,9 @@ module.exports = {
         // Stylelint does not support negating the file glob within an overrides section,
         // so these rules get re-enabled for some devtools files in the section below
         "devtools/**",
-        // FXR is no longer maintained and is not expected to use design tokens
-        "browser/fxr/**",
         // Android does not use design tokens
         "mobile/android/**",
+        "toolkit/themes/mobile/global/aboutLicense.css",
         // Docs do not use design tokens
         "docs/**",
         // DOM does not use design tokens
@@ -432,6 +436,11 @@ module.exports = {
         "layout/**",
         // Testing does not use design tokens
         "testing/**",
+        "**/test/**",
+        "**/tests/**",
+        // Shared with the DevTools highlighters, which do not use design tokens
+        "toolkit/themes/shared/eyedropper-common.css",
+        "toolkit/themes/shared/eyedropper.css",
         // UA Widgets should not use design tokens
         "toolkit/themes/shared/colorpicker-common.css",
         "toolkit/themes/shared/colorpicker.css",
@@ -451,7 +460,39 @@ module.exports = {
         "browser/components/search/content/contentSearchHandoffUI.css",
       ],
       rules: {
+        "stylelint-plugin-mozilla/no-unguarded-high-contrast-token-overrides":
+          null,
         "stylelint-plugin-mozilla/use-design-tokens": null,
+      },
+    },
+    {
+      // Chrome on macOS and Linux never reaches forced colors.
+      name: "high-contrast-token-overrides-prefers-contrast-only",
+      files: [
+        "browser/themes/linux/**",
+        "browser/themes/osx/**",
+        "toolkit/themes/linux/**",
+        "toolkit/themes/osx/**",
+      ],
+      rules: {
+        "stylelint-plugin-mozilla/no-unguarded-high-contrast-token-overrides": [
+          true,
+          { ignoreForcedColors: true },
+        ],
+      },
+    },
+    {
+      // Content documents such as about:addons and preferences subdialogs load
+      // these, and forced colors apply there.
+      name: "high-contrast-token-overrides-in-content",
+      files: [
+        "toolkit/themes/linux/global/global.css",
+        "toolkit/themes/linux/global/in-content/**",
+        "toolkit/themes/osx/global/global.css",
+        "toolkit/themes/osx/global/in-content/**",
+      ],
+      rules: {
+        "stylelint-plugin-mozilla/no-unguarded-high-contrast-token-overrides": true,
       },
     },
     {
@@ -461,6 +502,7 @@ module.exports = {
         "devtools/client/aboutdebugging/src/**",
       ],
       rules: {
+        "stylelint-plugin-mozilla/no-unguarded-high-contrast-token-overrides": true,
         "stylelint-plugin-mozilla/use-design-tokens": true,
       },
     },
@@ -484,9 +526,14 @@ module.exports = {
       },
     },
     {
-      // non-logical properties make sense in devtools/ where physical positioning always makes sense
       name: "logical-properties-rule-off",
-      files: ["devtools/**"],
+      files: [
+        // non-logical properties make sense in devtools/ where physical positioning always makes sense
+        "devtools/**",
+        // the Windows WebBrowser engine does not support all logical properties
+        "browser/installer/windows/nsis/content/**",
+        "browser/branding/**/stubinstaller/**",
+      ],
       rules: {
         "csstools/use-logical": null,
       },

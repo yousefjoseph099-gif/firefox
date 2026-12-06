@@ -4,24 +4,13 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-#![expect(clippy::unwrap_used, reason = "OK for tests.")]
-
 use std::{mem, time::Instant};
 
 use log::info;
-use nss_rs::{
-    AntiReplay, AuthenticationStatus, Client, HandshakeState, RecordList, Res, ResumptionToken,
-    SecretAgent, Server, ZeroRttCheckResult, ZeroRttChecker,
-};
-use test_fixture::{anti_replay, fixture_init, now};
+use nss_rs::{AuthenticationStatus, HandshakeState, RecordList, Res, SecretAgent};
+use test_fixture::now;
 
 /// Consume records until the handshake state changes.
-#[allow(
-    clippy::allow_attributes,
-    clippy::missing_panics_doc,
-    clippy::missing_errors_doc,
-    reason = "OK for tests."
-)]
 pub fn forward_records(
     now: Instant,
     agent: &mut SecretAgent,
@@ -45,7 +34,7 @@ pub fn forward_records(
 fn handshake(now: Instant, client: &mut SecretAgent, server: &mut SecretAgent) {
     let mut a = client;
     let mut b = server;
-    let mut records = a.handshake_raw(now, None).unwrap();
+    let mut records = a.handshake_raw(now, None).expect("initial handshake");
     let is_done = |agent: &mut SecretAgent| agent.state().is_final();
     while !is_done(b) {
         let Ok(r) = forward_records(now, b, records) else {
@@ -70,15 +59,15 @@ fn handshake(now: Instant, client: &mut SecretAgent, server: &mut SecretAgent) {
                 "ECH fallback not supported"
             );
         }
+        #[allow(
+            clippy::allow_attributes, // TODO: Drop this when MSRV>=1.99.
+            clippy::mut_mut,
+            reason = "This is on purpose"
+        )]
         mem::swap(&mut a, &mut b);
     }
 }
 
-#[allow(
-    clippy::allow_attributes,
-    clippy::missing_panics_doc,
-    reason = "OK for tests."
-)]
 pub fn connect_at(now: Instant, client: &mut SecretAgent, server: &mut SecretAgent) {
     handshake(now, client, server);
     info!("client: {:?}", client.state());
@@ -91,102 +80,9 @@ pub fn connect(client: &mut SecretAgent, server: &mut SecretAgent) {
     connect_at(now(), client, server);
 }
 
-#[allow(
-    clippy::allow_attributes,
-    clippy::missing_panics_doc,
-    dead_code,
-    reason = "OK for tests."
-)]
+#[allow(clippy::allow_attributes, dead_code, reason = "OK for tests.")]
 pub fn connect_fail(client: &mut SecretAgent, server: &mut SecretAgent) {
     handshake(now(), client, server);
     assert!(!client.state().is_connected());
     assert!(!server.state().is_connected());
-}
-
-#[allow(
-    clippy::allow_attributes,
-    dead_code,
-    reason = "Yes, we currently don't construct WithoutZeroRtt and WithZeroRtt."
-)]
-#[derive(Clone, Copy, Debug)]
-pub enum Resumption {
-    WithoutZeroRtt,
-    WithZeroRtt,
-}
-
-pub const ZERO_RTT_TOKEN_DATA: &[u8] = b"zero-rtt-token";
-
-#[derive(Debug)]
-pub struct PermissiveZeroRttChecker {
-    resuming: bool,
-}
-
-impl Default for PermissiveZeroRttChecker {
-    fn default() -> Self {
-        Self { resuming: true }
-    }
-}
-
-impl ZeroRttChecker for PermissiveZeroRttChecker {
-    fn check(&self, token: &[u8]) -> ZeroRttCheckResult {
-        if self.resuming {
-            assert_eq!(ZERO_RTT_TOKEN_DATA, token);
-        } else {
-            assert!(token.is_empty());
-        }
-        ZeroRttCheckResult::Accept
-    }
-}
-
-#[allow(clippy::allow_attributes, dead_code, reason = "False positive.")]
-fn zero_rtt_setup(mode: Resumption, client: &Client, server: &mut Server) -> Option<AntiReplay> {
-    matches!(mode, Resumption::WithZeroRtt).then(|| {
-        client.enable_0rtt().expect("should enable 0-RTT on client");
-
-        let anti_replay = anti_replay();
-        server
-            .enable_0rtt(
-                &anti_replay,
-                0xffff_ffff,
-                Box::new(PermissiveZeroRttChecker { resuming: false }),
-            )
-            .expect("should enable 0-RTT on server");
-        anti_replay
-    })
-}
-
-#[allow(
-    clippy::allow_attributes,
-    clippy::missing_panics_doc,
-    dead_code,
-    reason = "OK for tests."
-)]
-#[must_use]
-pub fn resumption_setup(mode: Resumption) -> (Option<AntiReplay>, ResumptionToken) {
-    fixture_init();
-
-    let mut client = Client::new("server.example", true).expect("should create client");
-    let mut server = Server::new(&["key"]).expect("should create server");
-    let anti_replay = zero_rtt_setup(mode, &client, &mut server);
-
-    connect(&mut client, &mut server);
-
-    assert!(!client.info().unwrap().resumed());
-    assert!(!server.info().unwrap().resumed());
-    assert!(!client.info().unwrap().early_data_accepted());
-    assert!(!server.info().unwrap().early_data_accepted());
-
-    let server_records = server
-        .send_ticket(now(), ZERO_RTT_TOKEN_DATA)
-        .expect("ticket sent");
-    assert_eq!(server_records.len(), 1);
-    let client_records = client
-        .handshake_raw(now(), server_records.into_iter().next())
-        .expect("records ingested");
-    assert_eq!(client_records.len(), 0);
-
-    // `client` is about to go out of scope,
-    // but we only need to keep the resumption token, so clone it.
-    let token = client.resumption_token().expect("token is present");
-    (anti_replay, token)
 }

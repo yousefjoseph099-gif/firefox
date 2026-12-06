@@ -2,9 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+/** @import {Store} from "resource://newtab/lib/Store.sys.mjs" */
+
 import {
   actionCreators as ac,
   actionTypes as at,
+  actionUtils as au,
 } from "resource://newtab/common/Actions.mjs";
 
 const lazy = {};
@@ -12,7 +15,6 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
   NewTabUtils: "resource://gre/modules/NewTabUtils.sys.mjs",
-  PartnerLinkAttribution: "resource:///modules/PartnerLinkAttribution.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
 });
@@ -24,9 +26,6 @@ const PLACES_LINKS_CHANGED_DELAY_TIME = 1000; // time in ms to delay timer for p
 // The value of this pref is an array (JSON serialized) of hostnames of the
 // blocked sponsors.
 const TOP_SITES_BLOCKED_SPONSORS_PREF = "browser.topsites.blockedSponsors";
-
-const PREF_UNIFIED_ADS_TILES_ENABLED =
-  "browser.newtabpage.activity-stream.unifiedAds.tiles.enabled";
 
 const PREF_UNIFIED_ADS_BLOCKED_LIST =
   "browser.newtabpage.activity-stream.unifiedAds.blockedAds";
@@ -128,6 +127,9 @@ class PlacesObserver {
 }
 
 export class PlacesFeed {
+  /** @type {Store} */
+  store = null;
+
   constructor() {
     this.placesChangedTimer = null;
     this.customDispatch = this.customDispatch.bind(this);
@@ -146,8 +148,8 @@ export class PlacesFeed {
   /**
    * setTimeout - A custom function that creates an nsITimer that can be cancelled
    *
-   * @param {func} callback       A function to be executed after the timer expires
-   * @param {int}  delay          The time (in ms) the timer should wait before the function is executed
+   * @param {() => void} callback    A function to be executed after the timer expires
+   * @param {number}  delay          The time (in ms) the timer should wait before the function is executed
    */
   setTimeout(callback, delay) {
     let timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
@@ -196,8 +198,8 @@ export class PlacesFeed {
    *           on such a generic level.
    *
    * @param  {null} subject
-   * @param  {str} topic   The name of the event
-   * @param  {str} value   The data associated with the event
+   * @param  {string} topic   The name of the event
+   * @param  {string} value   The data associated with the event
    */
   observe(subject, topic, value) {
     if (topic === LINK_BLOCKED_EVENT) {
@@ -225,6 +227,29 @@ export class PlacesFeed {
         triggeringSource: "newtab",
       },
     };
+
+    // Pass the browser that receives the load to the rest of the feeds, so
+    // TelemetryFeed can measure active time on the page this opens. Only links
+    // that opted in by setting dwell_label qualify, except in a private
+    // window.
+    if (action.data.dwell_label && !isPrivate) {
+      params.resolveOnContentBrowserCreated = browser =>
+        // Dispatched without meta on purpose. The data carries a <browser>,
+        // which must not leave the parent process, and only actions tagged for
+        // content are sent there. Do not wrap this in an ac.* creator.
+        this.store.dispatch({
+          type: at.DWELL_LINK_OPENED,
+          data: {
+            browser,
+            dwell_label: action.data.dwell_label,
+            // Carried through so TelemetryFeed can match this up with the
+            // click event that knows which story was opened. Scoped by the
+            // sending newtab, since the id only counts up within one document.
+            dwell_id: action.data.dwell_id,
+            port_id: au.getPortIdOfSender(action),
+          },
+        });
+    }
 
     // Always include the referrer (even for http links) if we have one
     const { event, referrer, typedBonus } = action.data;
@@ -279,24 +304,6 @@ export class PlacesFeed {
     }
   }
 
-  /**
-   * Sends an attribution request for Top Sites interactions.
-   *
-   * @param {object} data
-   *   Attribution paramters from a Top Site.
-   */
-  makeAttributionRequest(data) {
-    let args = Object.assign(
-      {
-        campaignID: Services.prefs.getStringPref(
-          "browser.partnerlink.campaign.topsites"
-        ),
-      },
-      data
-    );
-    lazy.PartnerLinkAttribution.makeRequest(args);
-  }
-
   async fillSearchTopSiteTerm({ _target, data }) {
     const searchEngine = await lazy.SearchService.getEngineByAlias(data.label);
     _target.window.gURLBar.search(data.label, {
@@ -342,7 +349,7 @@ export class PlacesFeed {
    * to send back to the ads service when requesting new topsite ads
    * from the unified ads service
    *
-   * @param {Array} block_key
+   * @param {Array} keysArray
    *   An array of the (string) keys
    */
   addToUnifiedAdsBlockedAdsList(keysArray) {
@@ -374,11 +381,6 @@ export class PlacesFeed {
   }
 
   onAction(action) {
-    const unifiedAdsTilesEnabled = Services.prefs.getBoolPref(
-      PREF_UNIFIED_ADS_TILES_ENABLED,
-      false
-    );
-
     switch (action.type) {
       case at.INIT:
         // Briefly avoid loading services for observing for better startup timing
@@ -405,11 +407,7 @@ export class PlacesFeed {
 
             if (isSponsoredTopSite) {
               sponsoredTopSites.push({ url });
-
-              // Add block keys if available
-              if (unifiedAdsTilesEnabled) {
-                sponsoredBlockKeys.push(block_key);
-              }
+              sponsoredBlockKeys.push(block_key);
             }
           });
           if (sponsoredTopSites.length) {
@@ -456,8 +454,8 @@ export class PlacesFeed {
         this.openLink(action, action.data.where);
         break;
       }
-      case at.PARTNER_LINK_ATTRIBUTION:
-        this.makeAttributionRequest(action.data);
+      case at.OPEN_WIDGET_STUDIO:
+        action._target.window.SidebarController.show("viewWidgetsSidebar");
         break;
     }
   }

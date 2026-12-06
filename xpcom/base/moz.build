@@ -84,6 +84,7 @@ EXPORTS += [
     "nsDebugImpl.h",
     "nsDumpUtils.h",
     "nsError.h",
+    "nsFunctionInterfaceUtils.h",
     "nsGZFileWriter.h",
     "nsIClassInfoImpl.h",
     "nsID.h",
@@ -108,10 +109,6 @@ if CONFIG["OS_ARCH"] == "WINNT":
     EXPORTS += [
         "nsWindowsHelpers.h",
     ]
-    if CONFIG["CC_TYPE"] not in ("gcc", "clang"):
-        OS_LIBS += [
-            "wscapi",
-        ]
 
 EXPORTS.mozilla += [
     "AppShutdown.h",
@@ -119,6 +116,8 @@ EXPORTS.mozilla += [
     "AvailableMemoryTracker.h",
     "AvailableMemoryWatcher.h",
     "ClearOnShutdown.h",
+    "CollectorLogAnalyzer.h",
+    "CollectorLogAnalyzerBackground.h",
     "CountingAllocatorBase.h",
     "CycleCollectedJSContext.h",
     "CycleCollectedJSRuntime.h",
@@ -167,6 +166,7 @@ UNIFIED_SOURCES += [
     "AvailableMemoryTracker.cpp",
     "AvailableMemoryWatcher.cpp",
     "ClearOnShutdown.cpp",
+    "CollectorLogAnalyzer.cpp",
     "CycleCollectedJSContext.cpp",
     "CycleCollectedJSRuntime.cpp",
     "CycleCollectorStats.cpp",
@@ -208,6 +208,17 @@ UNIFIED_SOURCES += [
     "nsVersionComparatorImpl.cpp",
     "nsWeakReference.cpp",
     "RLBoxSandboxPool.cpp",
+]
+
+SOURCE_HEADERS += [
+    "KeyedUUIDMapper.h",
+    "LogCommandLineHandler.h",
+    "LogModulePrefWatcher.h",
+    "nsConsoleMessage.h",
+    "nsConsoleService.h",
+    "nsSecurityConsoleMessage.h",
+    "nsUUIDGenerator.h",
+    "nsVersionComparatorImpl.h",
 ]
 
 if CONFIG["OS_TARGET"] in ("Linux", "Android"):
@@ -264,12 +275,6 @@ GeneratedFile(
     inputs=extra_errors,
 )
 GeneratedFile(
-    "error_list.json",
-    script="ErrorList.py",
-    entry_point="error_list_json",
-    inputs=extra_errors,
-)
-GeneratedFile(
     "extra_xpc_msg.h",
     script="ErrorList.py",
     entry_point="extra_xpc_msg",
@@ -283,6 +288,10 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
 elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
     SOURCES += [
         "nsCrashOnException.cpp",
+    ]
+
+    SOURCE_HEADERS += [
+        "nsCrashOnException.h",
     ]
 
 if CONFIG["COMPILE_ENVIRONMENT"]:
@@ -326,3 +335,8 @@ with Files("PHCManager.*"):
 
 with Files("*KeyedUUIDMapper*"):
     BUG_COMPONENT = ("WebExtensions", "General")
+
+LICENSED_UNDER += ["apple"]
+LICENSED_UNDER["apple"].paths = [
+    "DarwinObjectPtr.h",
+]

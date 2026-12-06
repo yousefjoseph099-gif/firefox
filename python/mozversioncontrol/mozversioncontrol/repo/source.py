@@ -2,6 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this,
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 import contextlib
 import os
 from pathlib import Path
@@ -30,6 +32,10 @@ class SrcRepository(Repository):
     @property
     def head_rev(self):
         pass
+
+    @property
+    def is_shallow(self):
+        return False
 
     def is_cinnabar_repo(self) -> bool:
         return False
@@ -114,13 +120,15 @@ class SrcRepository(Repository):
                 res.append(os.path.join(base, name))
         return res
 
-    def get_tracked_files_finder(self, path):
+    def get_tracked_files_finder(self, path=None):
         """Get files, similar to 'hg files -0' or 'git ls-files -z', thats why
         we read the .gitignore file for patterns to ignore.
         Speed could probably be improved.
         """
         import fnmatch
 
+        if path is None:
+            path = self.path
         files = list(
             p.replace("\\", "/").replace("./", "") for p in self.get_files(path) if p
         )
@@ -187,5 +195,10 @@ class SrcRepository(Repository):
         """Return last modified in VCS time for the specified file."""
         raise MissingVCSTool
 
-    def configure(self, state_dir: Path, update_only: bool = False):
+    def configure(
+        self,
+        state_dir: Path,
+        update_only: bool = False,
+        no_system_changes: bool = False,
+    ):
         pass

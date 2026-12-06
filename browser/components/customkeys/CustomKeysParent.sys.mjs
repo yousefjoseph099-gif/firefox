@@ -15,9 +15,78 @@ const KEY_NAMES_TO_CODES = {
 };
 
 /**
+ * Get the letter or digit for an alphanumeric key code.
+ *
+ * @param {number} keyCode A KeyboardEvent.keyCode value.
+ * @param {boolean} isShiftHeld Whether Shift is part of the shortcut.
+ * @returns {string} An upper case letter, a digit, or "" for any other key.
+ */
+function getAlphanumericKey(keyCode, isShiftHeld) {
+  const isLetter = keyCode >= KeyEvent.DOM_VK_A && keyCode <= KeyEvent.DOM_VK_Z;
+  // With Shift held, only the shifted character on the key can match a
+  // shortcut, and on a digit key that is punctuation rather than the digit;
+  // e.g. "@" for the "2" key on a U.S. layout.
+  const isDigit =
+    !isShiftHeld &&
+    keyCode >= KeyEvent.DOM_VK_0 &&
+    keyCode <= KeyEvent.DOM_VK_9;
+  return isLetter || isDigit ? String.fromCharCode(keyCode) : "";
+}
+
+const graphemeSegmenter = new Intl.Segmenter(undefined, {
+  granularity: "grapheme",
+});
+
+/**
+ * Whether a KeyboardEvent.key value is a single character, as the user sees
+ * it. A character may take more than one UTF-16 code unit, e.g. a Hebrew
+ * letter with a dagesh or an emoji, while a named key such as "Enter" is
+ * several characters.
+ *
+ * @param {string} key A KeyboardEvent.key value.
+ * @returns {boolean}
+ */
+function isSingleCharacter(key) {
+  const segments = graphemeSegmenter.segment(key)[Symbol.iterator]();
+  return !segments.next().done && segments.next().done;
+}
+
+/**
  * Actor implementation for about:keyboard.
  */
 export class CustomKeysParent extends JSWindowActorParent {
+  #window = null;
+  #browser = null;
+
+  actorCreated() {
+    this.#listenForShortcutChanges();
+  }
+
+  didDestroy() {
+    this.#window?.removeEventListener("shortcutchange", this);
+    this.#browser?.removeEventListener("EndSwapDocShells", this);
+    this.#window = this.#browser = null;
+  }
+
+  // Shortcuts can change while the page is open, e.g. when the user assigns
+  // one in macOS System Settings or in about:keyboard in another tab. Moving
+  // the tab to another window keeps this actor but changes its browser element
+  // and window, so the listeners follow them.
+  #listenForShortcutChanges() {
+    const window = this.browsingContext.topChromeWindow;
+    if (window != this.#window) {
+      this.#window?.removeEventListener("shortcutchange", this);
+      window?.addEventListener("shortcutchange", this);
+      this.#window = window;
+    }
+    const browser = this.browsingContext.embedderElement;
+    if (browser != this.#browser) {
+      this.#browser?.removeEventListener("EndSwapDocShells", this);
+      browser?.addEventListener("EndSwapDocShells", this);
+      this.#browser = browser;
+    }
+  }
+
   getKeyData(id) {
     const keyEl =
       this.browsingContext.topChromeWindow.document.getElementById(id);
@@ -25,13 +94,12 @@ export class CustomKeysParent extends JSWindowActorParent {
       return null;
     }
     return {
-      // Do not prettify a shortcut that is cleared
-      shortcut:
-        keyEl.hasAttribute("key") || keyEl.hasAttribute("keycode")
-          ? ShortcutUtils.prettifyShortcut(keyEl)
-          : "",
+      shortcut: ShortcutUtils.hasShortcut(keyEl)
+        ? ShortcutUtils.prettifyShortcut(keyEl)
+        : "",
       isCustomized: !!CustomKeys.getDefaultKey(id),
       internal: keyEl.getAttribute("internal") == "true",
+      systemAssigned: CustomKeys.isSystemAssigned(keyEl),
     };
   }
 
@@ -53,25 +121,34 @@ export class CustomKeysParent extends JSWindowActorParent {
     };
 
     const keys = {};
+    const toolsCat = topWin.document.getElementById("tools-menu").label;
     // Gather as many keys as we can from the menu bar menus.
     const mainMenuBar = topWin.document.getElementById("main-menubar");
     for (const item of mainMenuBar.querySelectorAll("menuitem[key]")) {
       const menu = item.closest("menu");
-      if (menu.id == "historyUndoMenu" || menu.id == "historyUndoWindowMenu") {
+      if (
+        menu?.id == "historyUndoMenu" ||
+        menu?.id == "historyUndoWindowMenu"
+      ) {
         // The reopen last tab/window commands have the label of the actual
         // tab/window they will reopen. We handle those specially later.
         continue;
       }
-      if (!keys[menu.label]) {
-        keys[menu.label] = {};
+      // Items which aren't inside a menu (like the ones used to build the
+      // macOS application menu) are listed under the "tools" category for now,
+      // to match their location in other platforms.
+      const category = menu ? menu.label : toolsCat;
+      if (!keys[category]) {
+        keys[category] = {};
       }
-      add(keys[menu.label], item.getAttribute("key"), item.label);
+      add(keys[category], item.getAttribute("key"), item.label);
     }
 
     // Add some shortcuts that aren't available in menus.
     const fileCat = topWin.document.getElementById("file-menu").label;
     let cat = keys[fileCat];
     add(cat, "key_duplicateTab", "customkeys-file-duplicate-tab");
+    add(cat, "key_copyTabURL", "customkeys-file-copy-tab-url");
     const isMac = AppConstants.platform === "macosx";
     if (!isMac) {
       add(
@@ -90,6 +167,11 @@ export class CustomKeysParent extends JSWindowActorParent {
       "customkeys-history-reopen-tab"
     );
     add(cat, "key_undoCloseWindow", "customkeys-history-reopen-window");
+    add(
+      cat,
+      "key_undoCloseTab",
+      "customkeys-history-reopen-tab-current-window"
+    );
     const sidebarCat = topWin.document.getElementById(
       "viewSidebarMenuMenu"
     ).label;
@@ -103,8 +185,6 @@ export class CustomKeysParent extends JSWindowActorParent {
       "key_togglePictureInPicture",
       "customkeys-view-picture-in-picture"
     );
-    add(cat, "key_addTabSplitView", "customkeys-view-add-split-view");
-    add(cat, "key_separateTabSplitView", "customkeys-view-separate-split-view");
     const editCat = topWin.document.getElementById("edit-menu").label;
     cat = keys[editCat];
     add(
@@ -114,14 +194,25 @@ export class CustomKeysParent extends JSWindowActorParent {
     );
     add(cat, "key_findPrevious", "customkeys-edit-find-previous");
     add(cat, "key_findPrevious2", "customkeys-edit-find-previous");
-    const toolsCat = topWin.document.getElementById("tools-menu").label;
+    if (isMac) {
+      add(cat, "key_findSelection", "customkeys-edit-find-selection");
+    }
     cat = keys[toolsCat];
     add(cat, "key_screenshot", "customkeys-tools-screenshot");
+    // The shortcut is disabled unless locking windows is enabled in settings.
+    if (
+      !topWin.document
+        .getElementById("key_lockWindows")
+        ?.hasAttribute("disabled")
+    ) {
+      add(cat, "key_lockWindows", "customkeys-tools-lock-windows");
+    }
     const browserToolsCat =
       topWin.document.getElementById("browserToolsMenu").label;
     cat = keys[browserToolsCat];
     add(cat, "key_toggleToolboxF12", "customkeys-dev-tools");
     add(cat, "key_inspector", "customkeys-dev-inspector");
+    add(cat, "key_inspectorMac", "customkeys-dev-inspector");
     add(cat, "key_webconsole", "customkeys-dev-webconsole");
     add(cat, "key_jsdebugger", "customkeys-dev-debugger");
     add(cat, "key_netmonitor", "customkeys-dev-network");
@@ -138,6 +229,24 @@ export class CustomKeysParent extends JSWindowActorParent {
     );
     add(cat, "key_profilerCapture", "customkeys-dev-profiler-capture");
     add(cat, "key_profilerCaptureAlternate", "customkeys-dev-profiler-capture");
+    // Extra custom categories.
+    cat = keys["customkeys-category-split-view"] = {};
+    add(cat, "key_addTabSplitView", "customkeys-split-view-add-split-view");
+    add(
+      cat,
+      "key_separateTabSplitView",
+      "customkeys-split-view-separate-split-view"
+    );
+    add(
+      cat,
+      "key_reverseTabsSplitView",
+      "customkeys-split-view-reverse-tabs-split-view"
+    );
+    add(
+      cat,
+      "key_closeTabsSplitView",
+      "customkeys-split-view-close-tabs-split-view"
+    );
     cat = keys["customkeys-category-navigation-2"] = {};
     add(cat, "goBackKb", "customkeys-nav-back");
     add(cat, "goForwardKb", "customkeys-nav-forward");
@@ -249,6 +358,20 @@ export class CustomKeysParent extends JSWindowActorParent {
   }
 
   handleEvent(event) {
+    if (event.type == "EndSwapDocShells") {
+      this.#listenForShortcutChanges();
+      return;
+    }
+    if (event.type == "shortcutchange") {
+      const data = this.getKeyData(event.target.id);
+      if (data) {
+        this.sendAsyncMessage("CustomKeys:KeyChanged", {
+          ...data,
+          id: event.target.id,
+        });
+      }
+      return;
+    }
     if (event.type == "keydown") {
       event.preventDefault();
       event.stopPropagation();
@@ -285,8 +408,24 @@ export class CustomKeysParent extends JSWindowActorParent {
         return;
       }
       data.isValid = true;
-      if (event.key.length == 1) {
-        data.key = event.key.toUpperCase();
+      // data.key must be a character that GlobalKeyListener looks for when the
+      // shortcut is pressed later. Those characters come from the keyboard
+      // layout with AltGraph excluded. AltGraph is the Option key on macOS and
+      // AltGr elsewhere. With it held, event.key is the character it produced
+      // instead, so the letter or digit from event.keyCode is used. Otherwise
+      // event.key is the character on the key, and a key which produces no
+      // character is stored as a keycode.
+      //
+      // On Windows, AltGraph is only set on a keyboard layout that has an
+      // AltGr key, and it replaces Control and Alt, since pressing those two
+      // together is how AltGr is emulated. So on Windows and Linux this path
+      // records a key only when another modifier is held along with AltGraph.
+      // AltGraph alone leaves modifiers empty and the check below rejects it.
+      const alphanumericKey = event.getModifierState("AltGraph")
+        ? getAlphanumericKey(event.keyCode, event.shiftKey)
+        : "";
+      if (alphanumericKey || isSingleCharacter(event.key)) {
+        data.key = alphanumericKey || event.key.toUpperCase();
         if (!modifiers.length || (event.shiftKey && modifiers.length == 1)) {
           // This is a printable character; e.g. a letter, number or punctuation
           // mark. That's not a valid shortcut key.

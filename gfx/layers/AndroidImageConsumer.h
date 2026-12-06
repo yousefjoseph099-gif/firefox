@@ -10,6 +10,7 @@
 #include "GLTypes.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/StaticPtr.h"
+#include "mozilla/UniquePtrExtensions.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/Types.h"
 #include "mozilla/layers/LayersTypes.h"
@@ -40,22 +41,21 @@ class AndroidImageConsumer final {
   AndroidImageConsumer(AndroidImageReader* aImageReader, gl::GLContext* aGL,
                        const GLuint aTextureHandle);
 
-  void UpdateTexImage(const AndroidMediaCodecFrameId aFrameId);
+  bool PrepareTexture(AndroidMediaCodecFrameId aFrameId);
 
-  bool HasImage() { return !!mCurrentImage; }
+  void SetReadFenceFd(UniqueFileHandle&& aFenceFd);
 
   GLuint GetGlTextureHandle() { return mTextureHandle; }
   gfx::SurfaceFormat GetFormat();
   gfx::IntSize GetSize();
 
-  const GpuProcessAndroidImageReaderId mImageReaderId;
   const RefPtr<gl::GLContext> mGL;
   const GLuint mTextureHandle;
 
  protected:
   virtual ~AndroidImageConsumer();
 
-  RefPtr<AndroidImageReader> mImageReader;
+  const RefPtr<AndroidImageReader> mImageReader;
   AndroidMediaCodecFrameId mCurrentFrameId;
   RefPtr<AndroidImageWrapper> mCurrentImage;
 };

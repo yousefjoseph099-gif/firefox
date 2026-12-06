@@ -11,6 +11,10 @@ support-files = [
   "distribution.ini",
 ]
 
+["test_HistoryDateContainer.js"]
+
+["test_HistorySiteContainer.js"]
+
 ["test_PUIU_batchUpdatesForNode.js"]
 
 ["test_PUIU_setCharsetForPage.js"]
@@ -39,5 +43,7 @@ prefs = ["security.storage.encryption.sqlite.enabled=false"]
 ["test_clearHistory_shutdown_v2.js"]
 
 ["test_interactions_blocklist.js"]
+
+["test_interactions_store.js"]
 
 ["test_invalid_defaultLocation.js"]

@@ -3,7 +3,7 @@
 requestLongerTimeout(2);
 
 Services.scriptloader.loadSubScript(
-  "chrome://mochitests/content/browser/browser/base/content/test/general/head.js",
+  "chrome://mochitests/content/browser/browser/base/content/test/browser-general/head.js",
   this
 );
 
@@ -258,7 +258,6 @@ async function executeTests() {
         set: [
           ["network.http.referer.defaultPolicy.trackers", test.nonPBPref],
           ["network.http.referer.defaultPolicy.trackers.pbmode", test.pbPref],
-          ["dom.security.https_first_pbm", false],
           ["network.http.referer.disallowCrossSiteRelaxingDefault", false],
           ["network.http.referer.sendFromRefresh", true], // Enable sending a Referer header when navigating from a Refresh.
         ],

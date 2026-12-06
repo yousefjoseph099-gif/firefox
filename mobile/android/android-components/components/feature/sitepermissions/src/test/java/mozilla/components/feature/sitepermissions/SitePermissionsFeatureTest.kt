@@ -15,6 +15,7 @@ import java.net.URL
 import java.security.InvalidParameterException
 import java.util.UUID
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import mozilla.components.ExperimentalAndroidComponentsApi
 import mozilla.components.browser.state.action.BrowserAction
@@ -108,6 +109,7 @@ class SitePermissionsFeatureTest {
     private val captureActionsMiddleware = CaptureActionsMiddleware<BrowserState, BrowserAction>()
 
     private val testDispatcher = StandardTestDispatcher()
+    private val testScope = TestScope(testDispatcher)
 
     companion object {
         const val SESSION_ID = "testSessionId"
@@ -127,7 +129,7 @@ class SitePermissionsFeatureTest {
         mockSitePermissionRules = mock()
 
         selectedTab =
-            mozilla.components.browser.state.state.createTab(
+            createTab(
                 url = "https://www.mozilla.org",
                 id = SESSION_ID,
             )
@@ -154,8 +156,8 @@ class SitePermissionsFeatureTest {
                     onShouldShowRequestPermissionRationale = { false },
                     store = browserStore,
                     sessionId = SESSION_ID,
+                    coroutineScope = testScope,
                     mainDispatcher = testDispatcher,
-                    ioDispatcher = testDispatcher,
                 )
             )
     }
@@ -360,7 +362,7 @@ class SitePermissionsFeatureTest {
         // then
         verify(mockAppPermissionRequest).reject()
         verify(sitePermissionFeature, times(2))
-            .storeSitePermissions(selectedTab.content, mockAppPermissionRequest, BLOCKED)
+            .storeSitePermissions(eq(selectedTab.content), eq(mockAppPermissionRequest), eq(BLOCKED), any())
         verify(sitePermissionFeature).consumeAppPermissionRequest(mockAppPermissionRequest)
     }
 
@@ -374,7 +376,8 @@ class SitePermissionsFeatureTest {
         sitePermissionFeature.onContentPermissionGranted(mockPermissionRequest, true)
 
         // then
-        verify(sitePermissionFeature).storeSitePermissions(selectedTab.content, mockPermissionRequest, ALLOWED)
+        verify(sitePermissionFeature)
+            .storeSitePermissions(eq(selectedTab.content), eq(mockPermissionRequest), eq(ALLOWED), any())
     }
 
     @Test
@@ -386,7 +389,8 @@ class SitePermissionsFeatureTest {
         sitePermissionFeature.onContentPermissionGranted(mockPermissionRequest, false)
 
         // then
-        verify(sitePermissionFeature, never()).storeSitePermissions(selectedTab.content, mockPermissionRequest, ALLOWED)
+        verify(sitePermissionFeature, never())
+            .storeSitePermissions(eq(selectedTab.content), eq(mockPermissionRequest), eq(ALLOWED), any())
     }
 
     @Test
@@ -414,7 +418,9 @@ class SitePermissionsFeatureTest {
     fun `GIVEN a permission prompt WHEN one permission is allowed THEN emit a fact`() {
         CollectionProcessor.withFactCollection { facts ->
             doNothing().`when`(sitePermissionFeature).consumePermissionRequest(any(), any())
-            doNothing().`when`(sitePermissionFeature).onContentPermissionGranted(mockPermissionRequest, true)
+            doNothing()
+                .`when`(sitePermissionFeature)
+                .onContentPermissionGranted(eq(mockPermissionRequest), eq(true), any())
             doReturn(listOf(ContentCrossOriginStorageAccess())).`when`(mockPermissionRequest).permissions
             doReturn(mockPermissionRequest).`when`(sitePermissionFeature).findRequestedPermission(anyString())
 
@@ -587,9 +593,7 @@ class SitePermissionsFeatureTest {
     fun `GIVEN a new permissionRequest WHEN storeSitePermissions() THEN save(permissionRequest) is called`() = runTest {
         // given
         val sitePermissions = SitePermissions(origin = "origin", savedAt = 0)
-        doReturn(null)
-            .`when`(mockStorage)
-            .findSitePermissionsBy(ArgumentMatchers.anyString(), anyBoolean(), anyBoolean())
+        doReturn(null).`when`(mockStorage).findSitePermissionsBy(anyString(), anyBoolean(), anyBoolean())
         doNothing()
             .`when`(sitePermissionFeature)
             .updatePermissionToolbarIndicator(
@@ -598,7 +602,7 @@ class SitePermissionsFeatureTest {
                 anyBoolean(),
             )
         val mockPermissionRequest: PermissionRequest = mock {
-            whenever(permissions).thenReturn(listOf(Permission.AppAudio(id = "permission")))
+            whenever(permissions).thenReturn(listOf(AppAudio(id = "permission")))
             whenever(uri).thenReturn(URL)
         }
         doReturn(sitePermissions).`when`(sitePermissionFeature).updateSitePermissionsStatus(any(), any(), any())
@@ -627,9 +631,7 @@ class SitePermissionsFeatureTest {
         runTest {
             // given
             val sitePermissions = SitePermissions(origin = "origin", savedAt = 0)
-            doReturn(sitePermissions)
-                .`when`(mockStorage)
-                .findSitePermissionsBy(ArgumentMatchers.anyString(), anyBoolean(), anyBoolean())
+            doReturn(sitePermissions).`when`(mockStorage).findSitePermissionsBy(anyString(), anyBoolean(), anyBoolean())
             val mockPermissionRequest: PermissionRequest = mock {
                 whenever(uri).thenReturn(URL)
                 whenever(permissions).thenReturn(listOf(AppAudio(id = "permission")))
@@ -678,9 +680,10 @@ class SitePermissionsFeatureTest {
         verify(mockPermissionRequest).reject()
         verify(sitePermissionFeature)
             .storeSitePermissions(
-                selectedTab.content,
-                mockPermissionRequest,
-                BLOCKED,
+                eq(selectedTab.content),
+                eq(mockPermissionRequest),
+                eq(BLOCKED),
+                any(),
             )
     }
 
@@ -696,9 +699,10 @@ class SitePermissionsFeatureTest {
 
         verify(sitePermissionFeature, never())
             .storeSitePermissions(
-                selectedTab.content,
-                mockPermissionRequest,
-                BLOCKED,
+                eq(selectedTab.content),
+                eq(mockPermissionRequest),
+                eq(BLOCKED),
+                any(),
             )
     }
 
@@ -714,9 +718,10 @@ class SitePermissionsFeatureTest {
 
         verify(sitePermissionFeature, never())
             .storeSitePermissions(
-                selectedTab.content,
-                mockPermissionRequest,
-                ALLOWED,
+                eq(selectedTab.content),
+                eq(mockPermissionRequest),
+                eq(ALLOWED),
+                any(),
             )
     }
 
@@ -775,7 +780,6 @@ class SitePermissionsFeatureTest {
             sitePermissionFeature.onContentPermissionRequested(
                 mockPermissionRequest,
                 URL,
-                this,
             )
 
             // then
@@ -805,7 +809,6 @@ class SitePermissionsFeatureTest {
             sitePermissionFeature.onContentPermissionRequested(
                 mockPermissionRequest,
                 URL,
-                this,
             )
 
             // then
@@ -828,10 +831,59 @@ class SitePermissionsFeatureTest {
         sitePermissionFeature.onContentPermissionRequested(
             mockPermissionRequest,
             URL,
-            this,
         )
 
         // then
+        verify(mockPermissionRequest, never()).notifyShown()
+    }
+
+    @OptIn(ExperimentalAndroidComponentsApi::class)
+    @Test
+    fun `GIVEN fragmentManager isDestroyed WHEN onContentPermissionRequested() THEN prompt is not shown`() = runTest {
+        val mockPermissionRequest: PermissionRequest = mock {
+            whenever(permissions).thenReturn(listOf(ContentGeoLocation(id = "permission")))
+        }
+        val sitePermissions = SitePermissions(origin = "origin", savedAt = 0)
+        val mockedSitePermissionsDialogFragment = SitePermissionsDialogFragment()
+        doReturn(sitePermissions).`when`(mockStorage).findSitePermissionsBy(URL, private = selectedTab.content.private)
+        doReturn(true).`when`(sitePermissionFeature).shouldApplyRules(any())
+        doReturn(mockedSitePermissionsDialogFragment)
+            .`when`(sitePermissionFeature)
+            .handleRuledFlow(mockPermissionRequest, URL)
+        doReturn(true).`when`(mockFragmentManager).isDestroyed
+
+        val result =
+            sitePermissionFeature.onContentPermissionRequested(
+                mockPermissionRequest,
+                URL,
+            )
+
+        assertNull(result)
+        verify(mockPermissionRequest, never()).notifyShown()
+    }
+
+    @OptIn(ExperimentalAndroidComponentsApi::class)
+    @Test
+    fun `GIVEN fragmentManager isStateSaved WHEN onContentPermissionRequested() THEN prompt is not shown`() = runTest {
+        val mockPermissionRequest: PermissionRequest = mock {
+            whenever(permissions).thenReturn(listOf(ContentGeoLocation(id = "permission")))
+        }
+        val sitePermissions = SitePermissions(origin = "origin", savedAt = 0)
+        val mockedSitePermissionsDialogFragment = SitePermissionsDialogFragment()
+        doReturn(sitePermissions).`when`(mockStorage).findSitePermissionsBy(URL, private = selectedTab.content.private)
+        doReturn(true).`when`(sitePermissionFeature).shouldApplyRules(any())
+        doReturn(mockedSitePermissionsDialogFragment)
+            .`when`(sitePermissionFeature)
+            .handleRuledFlow(mockPermissionRequest, URL)
+        doReturn(true).`when`(mockFragmentManager).isStateSaved
+
+        val result =
+            sitePermissionFeature.onContentPermissionRequested(
+                mockPermissionRequest,
+                URL,
+            )
+
+        assertNull(result)
         verify(mockPermissionRequest, never()).notifyShown()
     }
 
@@ -856,7 +908,6 @@ class SitePermissionsFeatureTest {
             sitePermissionFeature.onContentPermissionRequested(
                 mockPermissionRequest,
                 URL,
-                this,
             )
 
             // then
@@ -886,7 +937,6 @@ class SitePermissionsFeatureTest {
             sitePermissionFeature.onContentPermissionRequested(
                 mockPermissionRequest,
                 URL,
-                this,
             )
 
             // then
@@ -898,7 +948,7 @@ class SitePermissionsFeatureTest {
     fun `GIVEN shouldShowPrompt with isForAutoplay false AND null permissionFromStorage THEN return true`() = runTest {
         // given
         val mockPermissionRequest: PermissionRequest = mock {
-            whenever(permissions).thenReturn(listOf(Permission.ContentGeoLocation(id = "permission")))
+            whenever(permissions).thenReturn(listOf(ContentGeoLocation(id = "permission")))
         }
 
         // when
@@ -912,7 +962,7 @@ class SitePermissionsFeatureTest {
     fun `GIVEN shouldShowPrompt with isForAutoplay true THEN return false`() {
         // given
         val mockPermissionRequest: PermissionRequest = mock {
-            whenever(permissions).thenReturn(listOf(Permission.ContentAutoPlayInaudible(id = "permission")))
+            whenever(permissions).thenReturn(listOf(ContentAutoPlayInaudible(id = "permission")))
         }
 
         // when
@@ -1483,14 +1533,14 @@ class SitePermissionsFeatureTest {
             .`when`(sitePermissionFeature)
             .createSinglePermissionPrompt(
                 context = any(),
-                origin = ArgumentMatchers.anyString(),
+                origin = anyString(),
                 permissionRequest = any(),
                 titleId = ArgumentMatchers.anyInt(),
                 iconId = ArgumentMatchers.anyInt(),
-                showDoNotAskAgainCheckBox = ArgumentMatchers.anyBoolean(),
+                showDoNotAskAgainCheckBox = anyBoolean(),
                 doNotAskAgainCheckBoxLabel = ArgumentMatchers.anyInt(),
-                shouldSelectRememberChoice = ArgumentMatchers.anyBoolean(),
-                isNotificationRequest = ArgumentMatchers.anyBoolean(),
+                shouldSelectRememberChoice = anyBoolean(),
+                isNotificationRequest = anyBoolean(),
                 negativeButtonResId = ArgumentMatchers.anyInt(),
                 learnMoreLink = anyString(),
             )
@@ -1502,14 +1552,14 @@ class SitePermissionsFeatureTest {
         verify(sitePermissionFeature)
             .createSinglePermissionPrompt(
                 context = any(),
-                origin = ArgumentMatchers.anyString(),
+                origin = anyString(),
                 permissionRequest = any(),
                 titleId = ArgumentMatchers.anyInt(),
                 iconId = ArgumentMatchers.anyInt(),
-                showDoNotAskAgainCheckBox = ArgumentMatchers.anyBoolean(),
+                showDoNotAskAgainCheckBox = anyBoolean(),
                 doNotAskAgainCheckBoxLabel = ArgumentMatchers.isNull(),
-                shouldSelectRememberChoice = ArgumentMatchers.anyBoolean(),
-                isNotificationRequest = ArgumentMatchers.anyBoolean(),
+                shouldSelectRememberChoice = anyBoolean(),
+                isNotificationRequest = anyBoolean(),
                 negativeButtonResId = ArgumentMatchers.isNull(),
                 learnMoreLink = ArgumentMatchers.isNull(),
             )
@@ -1560,16 +1610,16 @@ class SitePermissionsFeatureTest {
                 .`when`(sitePermissionFeature)
                 .createSinglePermissionPrompt(
                     context = any(),
-                    origin = ArgumentMatchers.anyString(),
+                    origin = anyString(),
                     permissionRequest = any(),
                     titleId = ArgumentMatchers.anyInt(),
                     iconId = ArgumentMatchers.anyInt(),
-                    showDoNotAskAgainCheckBox = ArgumentMatchers.anyBoolean(),
+                    showDoNotAskAgainCheckBox = anyBoolean(),
                     doNotAskAgainCheckBoxLabel = ArgumentMatchers.anyInt(),
-                    shouldSelectRememberChoice = ArgumentMatchers.anyBoolean(),
-                    isNotificationRequest = ArgumentMatchers.anyBoolean(),
+                    shouldSelectRememberChoice = anyBoolean(),
+                    isNotificationRequest = anyBoolean(),
                     negativeButtonResId = ArgumentMatchers.anyInt(),
-                    learnMoreLink = ArgumentMatchers.anyString(),
+                    learnMoreLink = anyString(),
                 )
 
             sitePermissionFeature.createPrompt(permissionRequest, URL)
@@ -1811,10 +1861,12 @@ class SitePermissionsFeatureTest {
             spy(
                 SitePermissionsFeature(
                     context = testContext,
+                    storage = mockStorage,
                     onNeedToRequestPermissions = mock(),
                     onShouldShowRequestPermissionRationale = { false },
                     store = browserStore,
                     fragmentManager = mockFragmentManager,
+                    coroutineScope = testScope,
                     shouldHide = { true },
                 )
             )
@@ -1839,10 +1891,12 @@ class SitePermissionsFeatureTest {
             spy(
                 SitePermissionsFeature(
                     context = testContext,
+                    storage = mockStorage,
                     onNeedToRequestPermissions = mock(),
                     onShouldShowRequestPermissionRationale = { false },
                     store = browserStore,
                     fragmentManager = mockFragmentManager,
+                    coroutineScope = testScope,
                     shouldHide = { false },
                 )
             )

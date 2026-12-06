@@ -2,8 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-@file:Suppress("TooManyFunctions")
-
 package org.mozilla.fenix.compose.list
 
 import android.content.res.Configuration
@@ -27,7 +25,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalContentColor
@@ -66,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import mozilla.components.compose.base.Switch
 import mozilla.components.compose.base.badge.BADGE_SIZE_SMALL
 import mozilla.components.compose.base.badge.BadgedIcon
+import mozilla.components.compose.base.button.IconButton
 import mozilla.components.compose.base.button.RadioButton
 import mozilla.components.compose.base.modifier.thenConditional
 import mozilla.components.compose.base.theme.information
@@ -112,7 +110,7 @@ fun TextListItem(
     onLongClick: (() -> Unit)? = null,
     iconPainter: Painter? = null,
     iconDescription: String? = null,
-    iconTint: Color = ListItemDefaults.colors().leadingIconColor,
+    iconTint: Color = ListItemDefaults.colors().leadingContentColor,
     onIconClick: (() -> Unit)? = null,
 ) {
     ListItem(
@@ -139,11 +137,12 @@ fun TextListItem(
         } else {
             IconButton(
                 onClick = onIconClick,
+                contentDescription = null,
                 modifier = Modifier.size(ICON_SIZE).clearAndSetSemantics {},
             ) {
                 Icon(
                     painter = iconPainter,
-                    contentDescription = iconDescription,
+                    contentDescription = null,
                     tint = iconTint,
                 )
             }
@@ -223,11 +222,12 @@ fun FaviconListItem(
 
             IconButton(
                 onClick = onIconClick,
+                contentDescription = iconDescription,
                 modifier = iconButtonModifier.then(Modifier.size(ICON_SIZE)),
             ) {
                 Icon(
                     painter = iconPainter,
-                    contentDescription = iconDescription,
+                    contentDescription = null,
                 )
             }
         },
@@ -279,12 +279,12 @@ fun IconListItem(
     minHeight: Dp = LIST_ITEM_HEIGHT,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
-    beforeIconTint: Color = ListItemDefaults.colors().leadingIconColor,
+    beforeIconTint: Color = ListItemDefaults.colors().leadingContentColor,
     beforeIconPainter: Painter,
     beforeIconDescription: String? = null,
     isBeforeIconHighlighted: Boolean = false,
     showDivider: Boolean = false,
-    afterIconTint: Color = ListItemDefaults.colors().leadingIconColor,
+    afterIconTint: Color = ListItemDefaults.colors().leadingContentColor,
     contentPaddingListItem: PaddingValues =
         PaddingValues(
             horizontal = FirefoxTheme.layout.space.dynamic200,
@@ -313,7 +313,7 @@ fun IconListItem(
                 isHighlighted = enabled && isBeforeIconHighlighted,
                 painter = beforeIconPainter,
                 description = beforeIconDescription,
-                tint = if (enabled) beforeIconTint else colors.disabledLeadingIconColor,
+                tint = if (enabled) beforeIconTint else colors.disabledLeadingContentColor,
             )
         },
         afterListItemAction = {
@@ -321,7 +321,7 @@ fun IconListItem(
                 enabled = enabled,
                 painter = afterIconPainter,
                 description = afterIconDescription,
-                tint = if (enabled) afterIconTint else colors.disabledTrailingIconColor,
+                tint = if (enabled) afterIconTint else colors.disabledTrailingContentColor,
                 onClick = onAfterIconClick,
                 listAction = afterListAction,
                 showDivider = showDivider,
@@ -380,15 +380,13 @@ private fun IconListItemAfterIcon(
     } else {
         IconButton(
             onClick = onClick,
-            modifier =
-                Modifier.size(ICON_SIZE).semantics {
-                    this.role = Role.Button
-                },
+            contentDescription = description,
+            modifier = Modifier.size(ICON_SIZE),
             enabled = enabled,
         ) {
             Icon(
                 painter = painter,
-                contentDescription = description,
+                contentDescription = null,
                 tint = tint,
             )
         }
@@ -575,12 +573,13 @@ fun SelectableFaviconListItem(
                 iconPainter != null && onIconClick != null -> {
                     IconButton(
                         onClick = onIconClick,
+                        contentDescription = iconDescription,
                         modifier = Modifier.size(ICON_SIZE),
                     ) {
                         Icon(
                             painter = iconPainter,
-                            contentDescription = iconDescription,
-                            tint = ListItemDefaults.colors().trailingIconColor,
+                            contentDescription = null,
+                            tint = ListItemDefaults.colors().trailingContentColor,
                         )
                     }
                 }
@@ -634,11 +633,11 @@ fun SelectableIconListItem(
     minHeight: Dp = LIST_ITEM_HEIGHT,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
-    beforeIconTint: Color = ListItemDefaults.colors().leadingIconColor,
+    beforeIconTint: Color = ListItemDefaults.colors().leadingContentColor,
     beforeIconPainter: Painter,
     beforeIconDescription: String? = null,
     showDivider: Boolean = false,
-    afterIconTint: Color = ListItemDefaults.colors().trailingIconColor,
+    afterIconTint: Color = ListItemDefaults.colors().trailingContentColor,
     afterIconPainter: Painter? = null,
     afterIconDescription: String? = null,
     onAfterIconClick: (() -> Unit)? = null,
@@ -662,7 +661,7 @@ fun SelectableIconListItem(
                     Icon(
                         painter = beforeIconPainter,
                         contentDescription = beforeIconDescription,
-                        tint = if (enabled) beforeIconTint else colors.disabledLeadingIconColor,
+                        tint = if (enabled) beforeIconTint else colors.disabledLeadingContentColor,
                     )
                 },
             )
@@ -672,7 +671,7 @@ fun SelectableIconListItem(
                 return@ListItem
             }
 
-            val tint = if (enabled) afterIconTint else colors.disabledTrailingIconColor
+            val tint = if (enabled) afterIconTint else colors.disabledTrailingContentColor
 
             if (showDivider) {
                 VerticalDivider()
@@ -689,12 +688,13 @@ fun SelectableIconListItem(
                     } else {
                         IconButton(
                             onClick = onAfterIconClick,
+                            contentDescription = afterIconDescription,
                             modifier = Modifier.size(ICON_SIZE),
                             enabled = enabled,
                         ) {
                             Icon(
                                 painter = afterIconPainter,
-                                contentDescription = afterIconDescription,
+                                contentDescription = null,
                                 tint = tint,
                             )
                         }
@@ -728,8 +728,8 @@ fun SelectableListItem(
     @DrawableRes icon: Int,
     isSelected: Boolean,
     modifier: Modifier = Modifier,
-    descriptionTextColor: Color = ListItemDefaults.colors().supportingTextColor,
-    iconTint: Color = ListItemDefaults.colors().leadingIconColor,
+    descriptionTextColor: Color = ListItemDefaults.colors().supportingContentColor,
+    iconTint: Color = ListItemDefaults.colors().leadingContentColor,
     labelOverflow: TextOverflow = TextOverflow.Ellipsis,
     afterListItemAction: @Composable RowScope.() -> Unit,
     belowListItemContent: @Composable ColumnScope.() -> Unit = {},
@@ -839,7 +839,7 @@ private fun ListItem(
         if (enabled) {
             ListItemDefaults.contentColor
         } else {
-            ListItemDefaults.colors().disabledLeadingIconColor
+            ListItemDefaults.colors().disabledLeadingContentColor
         }
 
     CompositionLocalProvider(LocalContentColor provides contentColor) {
@@ -902,7 +902,7 @@ private fun ListItemContent(
         Text(
             text = label,
             modifier = labelModifier,
-            color = if (enabled) colors.headlineColor else colors.disabledHeadlineColor,
+            color = if (enabled) colors.contentColor else colors.disabledContentColor,
             overflow = labelOverflow,
             style = FirefoxTheme.typography.subtitle1.copy(hyphens = Hyphens.Auto),
             maxLines = maxLabelLines,
@@ -911,7 +911,7 @@ private fun ListItemContent(
         description?.let {
             Text(
                 text = description,
-                color = if (enabled) colors.supportingTextColor else colors.disabledHeadlineColor,
+                color = if (enabled) colors.supportingContentColor else colors.disabledContentColor,
                 overflow = TextOverflow.Ellipsis,
                 maxLines = maxDescriptionLines,
                 style = FirefoxTheme.typography.body2,
@@ -1117,7 +1117,7 @@ private fun IconListItemWithAfterListActionPreview() {
                 label = "IconListItem + right icon + clicks",
                 beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = null,
-                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
+                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_more_vertical_round_24),
                 afterIconDescription = "click me",
                 onAfterIconClick = { Toast.makeText(context, "icon click", TOAST_LENGTH).show() },
             )
@@ -1139,7 +1139,7 @@ private fun FaviconListItemPreview() {
                 url = "",
                 description = "Description text",
                 onClick = { Toast.makeText(context, "list item click", TOAST_LENGTH).show() },
-                iconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_more_vertical_round_24),
                 onIconClick = { Toast.makeText(context, "icon click", TOAST_LENGTH).show() },
                 showDivider = true,
             )
@@ -1236,18 +1236,18 @@ private class SelectableFaviconListItemParameterProvider :
                 SelectableFaviconListItemPreviewState(
                     label = "Favicon + right icon",
                     faviconRes = iconsR.drawable.mozac_ic_collection_24,
-                    iconRes = iconsR.drawable.mozac_ic_ellipsis_vertical_24,
+                    iconRes = iconsR.drawable.mozac_ic_more_vertical_round_24,
                 ),
                 SelectableFaviconListItemPreviewState(
                     label = "Favicon + right icon + overline",
                     faviconRes = iconsR.drawable.mozac_ic_collection_24,
-                    iconRes = iconsR.drawable.mozac_ic_ellipsis_vertical_24,
+                    iconRes = iconsR.drawable.mozac_ic_more_vertical_round_24,
                 ),
                 SelectableFaviconListItemPreviewState(
                     label = "Selected favicon + right icon",
                     isSelected = true,
                     faviconRes = iconsR.drawable.mozac_ic_collection_24,
-                    iconRes = iconsR.drawable.mozac_ic_ellipsis_vertical_24,
+                    iconRes = iconsR.drawable.mozac_ic_more_vertical_round_24,
                 ),
                 SelectableFaviconListItemPreviewState(
                     label = "Favicon + painter",
@@ -1412,10 +1412,11 @@ private fun SelectableListItemPreview() {
                 afterListItemAction = {
                     IconButton(
                         onClick = {},
+                        contentDescription = null,
                         modifier = Modifier.size(ICON_SIZE),
                     ) {
                         Icon(
-                            painter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
+                            painter = painterResource(iconsR.drawable.mozac_ic_more_vertical_round_24),
                             contentDescription = null,
                         )
                     }
@@ -1430,10 +1431,11 @@ private fun SelectableListItemPreview() {
                 afterListItemAction = {
                     IconButton(
                         onClick = {},
+                        contentDescription = null,
                         modifier = Modifier.size(ICON_SIZE),
                     ) {
                         Icon(
-                            painter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
+                            painter = painterResource(iconsR.drawable.mozac_ic_more_vertical_round_24),
                             contentDescription = null,
                         )
                     }

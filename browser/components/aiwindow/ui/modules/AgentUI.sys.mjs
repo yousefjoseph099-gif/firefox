@@ -20,15 +20,24 @@
  * @property {string} [contextPageUrl] - Current page URL to seed the agent with
  * @property {object} conversation - The active ChatConversation
  * @property {ChromeWindow} [window] - The browser window
+ * @property {boolean} [isFullPage] - True when the smart window is in full page mode
  */
 
-const lazy = {};
+/** @typedef {import("moz-src:///browser/components/aiwindow/ui/modules/MonitorUIUtils.sys.mjs").WatchTask} WatchTask */
 
-ChromeUtils.defineESModuleGetters(lazy, {
+import {
+  AGENT_COMMANDS,
+  parseAgentCommand,
+} from "chrome://browser/content/aiwindow/modules/AgentCommands.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+
+const lazy = XPCOMUtils.declareLazy({
   MonitorAgent:
     "moz-src:///browser/components/aiwindow/models/agents/MonitorAgent.sys.mjs",
   MonitorUIUtils:
     "moz-src:///browser/components/aiwindow/ui/modules/MonitorUIUtils.sys.mjs",
+  SmartWindowAvailability:
+    "moz-src:///browser/components/aiwindow/ui/modules/SmartWindowAvailability.sys.mjs",
   IntervalSchedule:
     "moz-src:///browser/components/aiwindow/models/agents/Schedule.sys.mjs",
   DailySchedule:
@@ -41,20 +50,13 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///browser/components/aiwindow/models/agents/Monitor.sys.mjs",
   isAllowedWatchUrl:
     "moz-src:///browser/components/aiwindow/models/agents/Monitor.sys.mjs",
+  console: () =>
+    console.createInstance({
+      logModule: "AgentUI",
+      maxLogLevelPref: "browser.smartwindow.agentUI.logLevel",
+    }),
+  l10n: () => new Localization(["preview/aiWindow.ftl"], true),
 });
-
-ChromeUtils.defineLazyGetter(lazy, "console", () =>
-  console.createInstance({
-    prefix: "AgentUI",
-    maxLogLevelPref: "browser.smartwindow.agentUI.logLevel",
-  })
-);
-
-ChromeUtils.defineLazyGetter(
-  lazy,
-  "l10n",
-  () => new Localization(["preview/aiWindow.ftl"], true)
-);
 
 /**
  * uiType values rendered as agent cards in chat
@@ -78,15 +80,42 @@ export const AGENT_UPDATE_TYPES = Object.freeze({
   SAVE_WATCH_DRAFT: "save-watch-draft",
 });
 
-export const AGENT_COMMANDS = Object.freeze({
-  WATCH: "watch",
-});
-
 // Default cadence for a newly created monitor
 const DEFAULT_MONITOR_CHECK_MINUTES = 60;
-const PREF_AGENT_ENABLED = "browser.smartwindow.agent.enabled";
 // Address of the tasks page, passed to chat messages as the $url variable.
 const TASKS_PAGE_URL = "about:smartwindowtasks";
+// Schedule frequencies the card offers, each with its own chat confirmation.
+const CARD_FREQUENCIES = Object.freeze(["daily", "weekly"]);
+
+/**
+ * Actions of the outcomes the model is told about when the user acts on a
+ * monitor card
+ */
+const MONITOR_OUTCOMES = Object.freeze({
+  CREATE_WATCH: "create_watch",
+  CANCEL_WATCH: "cancel_watch",
+  PAGE_NOT_WATCHABLE: "page_not_watchable",
+  LIMIT_REACHED: "limit_reached",
+});
+
+/**
+ * Descriptions sent to the model for each of MONITOR_OUTCOMES. Kept in
+ * English, like the monitor log below, so the model's history doesn't depend
+ * on the UI locale.
+ */
+const MONITOR_OUTCOME_DESCRIPTIONS = Object.freeze({
+  [MONITOR_OUTCOMES.CREATE_WATCH]:
+    "User created a watch task. watchTask contains the task that was created.",
+  [MONITOR_OUTCOMES.CANCEL_WATCH]:
+    "User cancelled setting up a watch task. No watch task was created.",
+  [MONITOR_OUTCOMES.PAGE_NOT_WATCHABLE]:
+    "User tried to create a watch task, but the current page can't be watched. Only regular web pages can be watched. No watch task was created.",
+  [MONITOR_OUTCOMES.LIMIT_REACHED]:
+    "User tried to create a watch task, but they already have the maximum number of active watch tasks. No watch task was created.",
+});
+
+// Most entries kept in a monitor's log. The "created" entry is always kept.
+const MAX_MONITOR_LOG_ENTRIES = 10;
 
 /**
  * Handles interactive updates from agent cards embedded in chat
@@ -128,7 +157,10 @@ export class AgentUI {
    * @private
    */
   static #UPDATE_TYPE_HANDLERS = {
-    /* TODO: Bug 2060609 - match naming monitor -> watch */
+    /*
+     * "watch" is the user-facing name for the task command, and the code
+     * calls it Monitor, so searching for one misses the other.
+     */
     [AGENT_UPDATE_TYPES.CREATE_WATCH]: this.handleCreateMonitor.bind(this),
     [AGENT_UPDATE_TYPES.CANCEL_WATCH]: this.#handleCancelMonitor.bind(this),
     [AGENT_UPDATE_TYPES.UPDATE_WATCH]: this.#handleUpdateMonitor.bind(this),
@@ -140,7 +172,8 @@ export class AgentUI {
   };
 
   /**
-   *  New agents register their smartbar commands here
+   *  New agents register their smartbar commands here, keyed by the ids
+   *  declared in AgentCommands.mjs
    *
    * @private
    */
@@ -152,34 +185,56 @@ export class AgentUI {
    * Handles the monitor create card for the current page
    *
    * @param {AgentCommandContext} context
-   * @param {string} context.text - The command argument text, with the `/monitor` prefix stripped
+   * @param {string} context.text - The command argument text, with the `/watch` prefix stripped
    * @param {string} [context.contextPageUrl] - Url of the page the command was issued from
    * @param {Conversation} context.conversation - The conversation the command was submitted in
    */
-  static async #handleMonitorCommand({ text, contextPageUrl, conversation }) {
+  static async #handleMonitorCommand({
+    text,
+    contextPageUrl,
+    conversation,
+    isFullPage,
+  }) {
     if (!conversation) {
       return;
     }
     const { prompt: condition, raw } = text;
-    const url = contextPageUrl || "";
+    let url = contextPageUrl || "";
     if (raw) {
       const userMessage = conversation.addUserMessage(raw);
       conversation.emit("chat-conversation:message-update", userMessage);
     }
 
     if (!lazy.isAllowedWatchUrl(url)) {
-      conversation.addAssistantWithL10nMessage(
-        "smartwindow-agent-monitor-page-not-watchable"
-      );
-      return;
+      // Full page mode isn't tied to a page, so it will fail as a
+      // "watchable" page, however we still want an empty card to
+      // display in full page mode.
+      if (!isFullPage) {
+        const message = conversation.addAssistantWithL10nMessage(
+          "smartwindow-agent-monitor-page-not-watchable"
+        );
+        this.#reportMonitorOutcome(
+          message,
+          conversation,
+          this.#buildMonitorOutcome(MONITOR_OUTCOMES.PAGE_NOT_WATCHABLE)
+        );
+        return;
+      }
+      url = "";
     }
 
     const monitors = await lazy.MonitorAgent.listMonitors();
-    if (monitors.length >= lazy.TOTAL_NUM_MONITORS) {
-      conversation.addAssistantWithL10nMessage(
+    const activeCount = monitors.filter(monitor => monitor.enabled).length;
+    if (activeCount >= lazy.TOTAL_NUM_MONITORS) {
+      const message = conversation.addAssistantWithL10nMessage(
         "smartwindow-agent-monitor-limit-reached",
         { count: lazy.TOTAL_NUM_MONITORS },
         { l10nName: "tasks", href: TASKS_PAGE_URL }
+      );
+      this.#reportMonitorOutcome(
+        message,
+        conversation,
+        this.#buildMonitorOutcome(MONITOR_OUTCOMES.LIMIT_REACHED)
       );
       return;
     }
@@ -208,6 +263,13 @@ export class AgentUI {
    * @returns {Promise<boolean>}
    */
   static async handleCreateMonitor({ message, updateData, conversation }) {
+    if (!CARD_FREQUENCIES.includes(updateData?.schedule?.frequency)) {
+      lazy.console.warn(
+        "AgentUI: cannot create a monitor without a daily or weekly schedule"
+      );
+      return false;
+    }
+
     const agent = message?.toolUIData?.properties?.agent ?? {};
     const args = this.#buildMonitorArgs(updateData, agent);
 
@@ -229,13 +291,19 @@ export class AgentUI {
     const monitorName =
       args.pageTitle ||
       lazy.l10n.formatValueSync("smartwindow-agent-monitor-default-name");
-    message.content.body = "";
-    message.content.l10nId = "smartwindow-agent-monitor-watching";
-    message.content.l10nArgs = {
-      monitorName,
-      schedule: this.#formatScheduleSummary(updateData?.schedule),
-    };
-    message.content.link = { l10nName: "tasks", href: TASKS_PAGE_URL };
+    const watchUrlTitles = await lazy.MonitorUIUtils.resolveWatchUrlTitles(
+      args.watchUrls
+    );
+    const { l10nId, args: scheduleArgs } = this.#scheduleConfirmationL10n(
+      updateData?.schedule
+    );
+    this.#setMessageL10n(
+      message,
+      l10nId,
+      { monitorName, ...scheduleArgs },
+      { l10nName: "tasks", href: TASKS_PAGE_URL }
+    );
+    await this.#reportMonitorCreated(message, conversation, monitorId);
     message.toolUIDraft = null;
     message.toolUIData = {
       ...message.toolUIData,
@@ -246,8 +314,10 @@ export class AgentUI {
           monitorName,
           url: args.watchUrls[0] ?? "",
           watchUrls: args.watchUrls,
+          watchUrlTitles,
           condition: args.prompt,
           status: this.#statusForKind("watching"),
+          checkLimit: lazy.MonitorAgent.checkLimit(),
           schedule: updateData?.schedule,
           expanded: updateData?.autoExpandAndCheck === true, // Auto-expand if requested
         },
@@ -258,7 +328,8 @@ export class AgentUI {
     conversation.emit("chat-conversation:message-complete", message);
 
     // If auto-expand and check was requested, trigger a check-now after a short delay
-    if (updateData?.autoExpandAndCheck) {
+    // A new card checks itself straight away, which the service would only refuse
+    if (updateData?.autoExpandAndCheck && !lazy.MonitorAgent.checkLimit()) {
       // Wait for the UI to update
       Services.tm.dispatchToMainThread(async () => {
         try {
@@ -278,13 +349,20 @@ export class AgentUI {
   }
 
   /**
-   * Dismisses the "create" card without persisting anything
+   * Dismisses the "create" card without persisting anything, replacing the
+   * setup prompt with a cancellation acknowledgement
    *
    * @param {AgentHandlerContext} context
    * @returns {Promise<boolean>}
    */
   static async #handleCancelMonitor({ message, conversation }) {
     message.toolUIDraft = null;
+    this.#setMessageL10n(message, "smartwindow-agent-monitor-canceled");
+    this.#reportMonitorOutcome(
+      message,
+      conversation,
+      this.#buildMonitorOutcome(MONITOR_OUTCOMES.CANCEL_WATCH)
+    );
     await conversation.updateToolUI(message, null, null);
     return true;
   }
@@ -327,6 +405,9 @@ export class AgentUI {
     }
 
     const agent = message?.toolUIData?.properties?.agent ?? {};
+    const watchUrlTitles = await lazy.MonitorUIUtils.resolveWatchUrlTitles(
+      updateData.watchUrls
+    );
     message.toolUIDraft = null;
     message.toolUIData = {
       ...message.toolUIData,
@@ -338,11 +419,13 @@ export class AgentUI {
           condition: updateData.condition,
           url: updateData.watchUrls?.[0] ?? agent.url,
           watchUrls: updateData.watchUrls,
+          watchUrlTitles,
           schedule: updateData.schedule,
         },
       },
     };
     conversation.emit("chat-conversation:message-update", message);
+    await this.#syncConversationNow(conversation);
     return true;
   }
 
@@ -392,10 +475,13 @@ export class AgentUI {
     const monitorName =
       agent.monitorName ||
       lazy.l10n.formatValueSync("smartwindow-agent-monitor-default-name");
-    message.content.body = "";
-    message.content.l10nId = "smartwindow-agent-monitor-deleted";
-    message.content.l10nArgs = { monitorName };
-    message.content.link = null;
+    this.#setMessageL10n(message, "smartwindow-agent-monitor-deleted", {
+      monitorName,
+    });
+    this.#recordWatchTask(message, {
+      ...(message.content.watchTask ?? { name: monitorName }),
+      status: "deleted",
+    });
 
     // User confirmed and deletion succeeded, remove the card
     await conversation.updateToolUI(message, null, null);
@@ -435,6 +521,7 @@ export class AgentUI {
       },
     };
     conversation.emit("chat-conversation:message-update", message);
+    await this.#syncConversationNow(conversation);
     return true;
   }
 
@@ -455,14 +542,17 @@ export class AgentUI {
     try {
       await lazy.MonitorAgent.runNow(id);
     } catch (error) {
-      lazy.console.error("AgentUI: failed to run monitor", error);
-      return false;
+      // A refusal is not a failure to report. The limit landed after the card
+      // rendered, so syncing below is what disables the button.
+      if (error.name !== "MonitorAgentLimitedError") {
+        lazy.console.error("AgentUI: failed to run monitor", error);
+        return false;
+      }
     }
 
     // The manual run fires MONITOR_AGENTS_CHANGED_TOPIC but sync this
     // conversation directly so the card updates even when it is not observed
-    const byId = await this.#loadMonitorsById();
-    this.#syncConversationHistory(conversation, byId);
+    await this.#syncConversationNow(conversation);
     return true;
   }
 
@@ -526,6 +616,26 @@ export class AgentUI {
     return new Map(monitors.map(monitor => [monitor.id, monitor]));
   }
 
+  /**
+   * Syncs a conversation's monitor cards right away instead of waiting on the
+   * MONITOR_AGENTS_CHANGED_TOPIC observer, so a card action's change is
+   * logged before the user's next message. A failed sync is logged rather
+   * than failing the card action, which has already succeeded.
+   *
+   * @param {object} conversation - The ChatConversation to reconcile
+   * @private
+   */
+  static async #syncConversationNow(conversation) {
+    try {
+      this.#syncConversationHistory(
+        conversation,
+        await this.#loadMonitorsById()
+      );
+    } catch (error) {
+      lazy.console.error("AgentUI: failed to sync monitor cards", error);
+    }
+  }
+
   static async #syncAllMonitorHistories() {
     if (!this.#observedConversations.size) {
       return;
@@ -538,7 +648,8 @@ export class AgentUI {
 
   /**
    * Rebuilds each monitor card's history from its monitor's notification
-   * entries and re-renders when it changed
+   * entries, logs changes to the monitor for the model, and re-renders when
+   * either changed
    *
    * @param {object} conversation - The ChatConversation to reconcile
    * @param {Map<string, object>} byId - Serialized monitors keyed by id
@@ -550,45 +661,287 @@ export class AgentUI {
         continue;
       }
       const agent = message.toolUIData.properties?.agent;
-      const monitor = byId.get(agent?.id);
-      if (!monitor) {
+      // Cards still in create mode have no monitor yet
+      if (!agent?.id) {
         continue;
       }
-
-      // Pass raw history data - let the component handle formatting
-      const history = (monitor.history ?? [])
-        .filter(entry => entry.status === "success" || entry.status === "error")
-        .reverse();
-
-      if (JSON.stringify(history) === JSON.stringify(agent.history ?? [])) {
-        continue;
+      // A missing monitor still goes to the log step, which records a task
+      // deleted outside the chat.
+      const monitor = byId.get(agent.id);
+      const logChanged = this.#syncMonitorLog(message, monitor);
+      const historyChanged =
+        !!monitor && this.#syncCardHistory(message, agent, monitor);
+      // Re-render once, and only when something changed
+      if (logChanged || historyChanged) {
+        conversation.emit("chat-conversation:message-update", message);
       }
-
-      message.toolUIData = {
-        ...message.toolUIData,
-        properties: {
-          ...message.toolUIData.properties,
-          agent: { ...agent, history },
-        },
-      };
-      conversation.emit("chat-conversation:message-update", message);
     }
+  }
+
+  /**
+   * Copies a monitor's check results onto its card
+   *
+   * @param {object} message - The chat message the card is attached to
+   * @param {object} agent - The card's agent data, from
+   *   message.toolUIData.properties
+   * @param {object} monitor - The serialized monitor
+   * @returns {boolean} True when the card's history changed
+   * @private
+   */
+  static #syncCardHistory(message, agent, monitor) {
+    // Pass raw history data - let the component handle formatting
+    const history = (monitor.history ?? [])
+      .filter(entry => entry.status === "success" || entry.status === "error")
+      .reverse();
+    const checkLimit = monitor.checkLimit ?? null;
+
+    if (
+      JSON.stringify(history) === JSON.stringify(agent.history ?? []) &&
+      checkLimit?.until === agent.checkLimit?.until &&
+      checkLimit?.errorCode === agent.checkLimit?.errorCode
+    ) {
+      return false;
+    }
+
+    message.toolUIData = {
+      ...message.toolUIData,
+      properties: {
+        ...message.toolUIData.properties,
+        agent: { ...agent, history, checkLimit },
+      },
+    };
+    return true;
+  }
+
+  /**
+   * Logs any change between a card's last known watch task and the
+   * monitor store, wherever the change was made
+   *
+   * @param {object} message - The chat message the card is attached to
+   * @param {?object} monitor - The serialized monitor, or null if deleted
+   * @returns {boolean} True when the message changed
+   * @private
+   */
+  static #syncMonitorLog(message, monitor) {
+    if (monitor) {
+      return this.#recordWatchTask(
+        message,
+        lazy.MonitorUIUtils.formatMonitorForModel(monitor)
+      );
+    }
+    // The monitor is gone, so log it as deleted unless that's already logged
+    const previous = message.content?.watchTask;
+    if (!previous || previous.status === "deleted") {
+      return false;
+    }
+    return this.#recordWatchTask(message, {
+      ...previous,
+      status: "deleted",
+    });
+  }
+
+  /**
+   * Replaces a message's rendered text with a localized agent message
+   *
+   * @param {object} message - The message whose text is being replaced
+   * @param {string} l10nId - Fluent id of the replacement text
+   * @param {?object} [l10nArgs] - Fluent args for the replacement text
+   * @param {?{l10nName: string, href: string}} [link] - Link embedded in the text
+   * @private
+   */
+  static #setMessageL10n(message, l10nId, l10nArgs = null, link = null) {
+    message.content.body = "";
+    message.content.l10nId = l10nId;
+    message.content.l10nArgs = l10nArgs;
+    message.content.link = link;
+  }
+
+  /**
+   * Builds what the model is told about a monitor card outcome, shaped like
+   * the result ToolUI sends after a tab action confirmation.
+   *
+   * @param {string} action - One of MONITOR_OUTCOMES
+   * @param {WatchTask} [watchTask] - The task the outcome applies to,
+   *   sent to the model as `watchTask`
+   * @returns {{description: string, action: string, watchTask?: WatchTask}}
+   * @private
+   */
+  static #buildMonitorOutcome(action, watchTask = null) {
+    const outcome = {
+      description: MONITOR_OUTCOME_DESCRIPTIONS[action],
+      action,
+    };
+    if (watchTask) {
+      outcome.watchTask = watchTask;
+    }
+    return outcome;
+  }
+
+  /**
+   * Tells the model about a card outcome that has no monitor to log. A card
+   * created by a tool call resolves its pending tool result. Otherwise the
+   * outcome goes in the message body, which the model reads but the user
+   * doesn't see because the message renders from its l10n id.
+   *
+   * @param {object} message - The chat message the outcome is shown on
+   * @param {object} conversation - The active ChatConversation
+   * @param {object} outcome - Result of #buildMonitorOutcome
+   * @private
+   */
+  static #reportMonitorOutcome(message, conversation, outcome) {
+    if (!message) {
+      return;
+    }
+    const resolved = conversation.resolvePendingToolConfirmation(
+      outcome,
+      message.toolUIData?.toolCallId
+    );
+    if (!resolved) {
+      message.content.body = outcome.description;
+    }
+  }
+
+  /**
+   * Tells the model about a newly created monitor and starts the card's
+   * change log. Failing to read the monitor back is logged rather than
+   * thrown, so the create flow still finishes and the card leaves create
+   * mode.
+   *
+   * @param {object} message - The chat message the card is attached to
+   * @param {object} conversation - The active ChatConversation
+   * @param {string} monitorId - Id of the monitor that was created
+   * @private
+   */
+  static async #reportMonitorCreated(message, conversation, monitorId) {
+    let watchTask = null;
+    try {
+      const created = (await this.#loadMonitorsById()).get(monitorId);
+      if (created) {
+        watchTask = lazy.MonitorUIUtils.formatMonitorForModel(created);
+        message.content.monitorLog = [{ action: "created", at: Date.now() }];
+        this.#recordWatchTask(message, watchTask);
+      }
+    } catch (error) {
+      lazy.console.error("AgentUI: failed to read the created monitor", error);
+    }
+    // Last, because resolving a pending tool result saves the conversation.
+    // Always resolved, so a pending tool result never stays pending.
+    conversation.resolvePendingToolConfirmation(
+      this.#buildMonitorOutcome(MONITOR_OUTCOMES.CREATE_WATCH, watchTask),
+      message.toolUIData?.toolCallId
+    );
+  }
+
+  /**
+   * Saves a card's watch task, logs how it differs from the previous one,
+   * and rebuilds the message body the model reads. The first watch task
+   * recorded on a card is saved without a log entry.
+   *
+   * @param {object} message - The chat message the card is attached to
+   * @param {WatchTask} next - The watch task as it is now
+   * @returns {boolean} True when the watch task changed
+   * @private
+   */
+  static #recordWatchTask(message, next) {
+    const { content } = message;
+    const previous = content.watchTask;
+    const log = content.monitorLog ?? [];
+    if (previous) {
+      const entries = this.#diffWatchTasks(previous, next);
+      if (!entries.length) {
+        return false;
+      }
+      const at = Date.now();
+      log.push(...entries.map(entry => ({ ...entry, at })));
+      if (log.length > MAX_MONITOR_LOG_ENTRIES) {
+        const start = log[0].action === "created" ? 1 : 0;
+        log.splice(start, log.length - MAX_MONITOR_LOG_ENTRIES);
+      }
+    }
+    content.monitorLog = log;
+    content.watchTask = next;
+    content.body = this.#renderMonitorLog(log, next);
+    return true;
+  }
+
+  /**
+   * Compares a watch task before and after a change and describes what
+   * changed as log entries, e.g. pausing it and editing its condition gives
+   * [{ action: "paused" }, { action: "edited", changes: ["condition"] }].
+   * Returns an empty array when nothing changed.
+   *
+   * @param {WatchTask} previous - The watch task as last logged
+   * @param {WatchTask} next - The watch task as it is now
+   * @returns {Array<{action: string, changes?: string[]}>}
+   * @private
+   */
+  static #diffWatchTasks(previous, next) {
+    const entries = [];
+    if (next.status !== previous.status) {
+      entries.push({
+        action: next.status === "watching" ? "resumed" : next.status,
+      });
+    }
+    if (next.status === "deleted") {
+      return entries;
+    }
+    const changes = Object.keys(next).filter(
+      field =>
+        field !== "status" &&
+        JSON.stringify(previous[field]) !== JSON.stringify(next[field])
+    );
+    if (changes.length) {
+      entries.push({ action: "edited", changes });
+    }
+    return entries;
+  }
+
+  /**
+   * Formats a card's monitor log and current watch task as text for the model
+   *
+   * @param {Array<{action: string, at: number, changes?: string[]}>} log
+   * @param {WatchTask} watchTask - The watch task as it is now
+   * @returns {string}
+   * @private
+   */
+  static #renderMonitorLog(log, watchTask) {
+    const lines = ["User created a watch task in this chat."];
+    if (log.length) {
+      lines.push("Log of the task, oldest first:");
+      for (const { action, at, changes } of log) {
+        const details = changes?.length ? ` (${changes.join(", ")})` : "";
+        lines.push(`- ${this.#formatLogTime(at)} ${action}${details}`);
+      }
+    }
+    lines.push(`current: ${JSON.stringify(watchTask)}`);
+    return lines.join("\n");
+  }
+
+  /**
+   * Formats a timestamp as local "YYYY-MM-DD HH:MM" for the model
+   *
+   * @param {number} at - Milliseconds since the epoch
+   * @returns {string}
+   * @private
+   */
+  static #formatLogTime(at) {
+    const date = new Date(at);
+    const pad = n => String(n).padStart(2, "0");
+    return (
+      `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+      `${pad(date.getHours())}:${pad(date.getMinutes())}`
+    );
   }
 
   /**
    * Builds a card status chip for a monitor state
    *
    * @param {"watching"|"paused"} kind
-   * @returns {{ label: string, kind: string }}
+   * @returns {{ kind: string }}
    * @private
    */
   static #statusForKind(kind) {
-    return {
-      label: lazy.l10n.formatValueSync(
-        `smartwindow-agent-monitor-status-${kind}`
-      ),
-      kind,
-    };
+    return { kind };
   }
 
   /**
@@ -638,60 +991,34 @@ export class AgentUI {
   }
 
   /**
-   * Formats a localized, readable cadence for a schedule (e.g.
-   * "daily at 9:00 AM" or "weekly on Monday at 9:00 AM")
+   * Picks the chat confirmation message for a schedule and its schedule args.
+   * The time is saved as "HH:MM" rather than a timestamp, so ai-chat-content
+   * can put it on the local clock the schedule runs on when it renders.
+   * handleCreateMonitor only accepts CARD_FREQUENCIES, and
+   * #buildSchedule has already validated the time and weekday.
    *
    * @param {object} [schedule] - '{ frequency: "daily"|"weekly", time: "HH:MM",
    *   weekday: string }' from the card submit event
-   * @returns {string} The localized cadence
+   * @returns {{l10nId: string, args: object}}
    * @private
    */
-  static #formatScheduleSummary(schedule) {
-    const [hour, minute] = String(schedule?.time ?? "")
-      .split(":")
-      .map(Number);
-    if (!Number.isInteger(hour) || !Number.isInteger(minute)) {
-      return "";
+  static #scheduleConfirmationL10n(schedule) {
+    switch (schedule?.frequency) {
+      case "weekly":
+        return {
+          l10nId: "smartwindow-agent-monitor-watching-weekly",
+          args: {
+            scheduleTime: schedule.time,
+            weekday: Number(schedule.weekday),
+          },
+        };
+      case "daily":
+      default:
+        return {
+          l10nId: "smartwindow-agent-monitor-watching-daily",
+          args: { scheduleTime: schedule?.time },
+        };
     }
-    const when = new Date();
-    when.setHours(hour, minute, 0, 0);
-    if (schedule.frequency === "weekly") {
-      const offset = (Number(schedule.weekday) - when.getDay() + 7) % 7;
-      when.setDate(when.getDate() + offset);
-      return lazy.l10n.formatValueSync(
-        "smartwindow-agent-monitor-schedule-weekly",
-        // DATETIME needs a numeric timestamp
-        { time: when.getTime() }
-      );
-    }
-    return lazy.l10n.formatValueSync(
-      "smartwindow-agent-monitor-schedule-daily",
-      // DATETIME needs a numeric timestamp
-      { time: when.getTime() }
-    );
-  }
-
-  /**
-   * Parses a leading command keyword from chat classified smartbar input as an
-   * interim stand in for the "/" command palette
-   *
-   * @param {string} value - Raw chat input
-   * @returns {?{command: string, prompt: string, raw: string}} The lowercased
-   *  command keyword, the text following the command, and the raw chat input,
-   *  or null when there is no leading command
-   * @private
-   */
-  static #parseCommand(value) {
-    const raw = String(value ?? "").trim();
-    const match = /^\/(\w+)\b\s*(.*)$/s.exec(raw);
-    if (!match) {
-      return null;
-    }
-    return {
-      command: match[1].toLowerCase(),
-      prompt: match[2].trim(),
-      raw,
-    };
   }
 
   /**
@@ -703,6 +1030,7 @@ export class AgentUI {
    * @param {string} [context.contextPageUrl] - Current page URL to seed the agent
    * @param {object} context.conversation - The active ChatConversation
    * @param {ChromeWindow} [context.window] - The browser window
+   * @param {boolean} [context.isFullPage] - True when the smart window is in full page mode
    * @returns {boolean} True when the input was recognized and handled as a command
    */
   static tryHandleCommand({
@@ -711,21 +1039,19 @@ export class AgentUI {
     contextPageUrl,
     conversation,
     window,
+    isFullPage = false,
   }) {
-    if (
-      !lazy.MonitorUIUtils.isMonitorRegionSupported() ||
-      !Services.prefs.getBoolPref(PREF_AGENT_ENABLED, false)
-    ) {
+    if (!lazy.SmartWindowAvailability.isAvailable("agent")) {
       return false;
     }
 
     // An explicit command from the palette takes priority
-    const parsed = this.#parseCommand(value);
+    const parsed = parseAgentCommand(value);
     const parsedCommand = command
       ? {
           command,
           prompt: parsed?.prompt ?? "",
-          raw: String(value ?? "").trim(),
+          raw: value.trim(),
         }
       : parsed;
 
@@ -744,6 +1070,7 @@ export class AgentUI {
       contextPageUrl,
       conversation,
       window,
+      isFullPage,
     });
 
     return true;

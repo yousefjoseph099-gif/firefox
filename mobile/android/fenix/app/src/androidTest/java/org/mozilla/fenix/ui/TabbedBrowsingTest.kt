@@ -8,6 +8,7 @@ import androidx.compose.ui.test.junit4.v2.AndroidComposeTestRule as AndroidCompo
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.customannotations.Converted
+import org.mozilla.fenix.customannotations.Critical
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.helpers.FenixTestRule
@@ -18,16 +19,13 @@ import org.mozilla.fenix.helpers.TestAssetHelper.getGenericAsset
 import org.mozilla.fenix.helpers.TestHelper.appContext
 import org.mozilla.fenix.helpers.TestHelper.clickSnackbarButton
 import org.mozilla.fenix.helpers.TestHelper.closeApp
-import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.restartApp
 import org.mozilla.fenix.helpers.TestHelper.verifySnackBarText
 import org.mozilla.fenix.helpers.TestHelper.waitForAppWindowToBeUpdated
-import org.mozilla.fenix.helpers.TestHelper.waitUntilSnackbarGone
 import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.browserScreen
 import org.mozilla.fenix.ui.robots.homeScreen
 import org.mozilla.fenix.ui.robots.navigationToolbar
-import org.mozilla.fenix.ui.robots.notificationShade
 
 /**
  * Tests for verifying basic functionality of tabbed browsing
@@ -60,40 +58,6 @@ class TabbedBrowsingTest {
     // @Rule(order = 2)
     // @JvmField
     // val retryTestRule = RetryTestRule(3)
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903599
-    @Test
-    fun closeAllTabsTest() {
-        val defaultWebPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(defaultWebPage.url) {}
-            .openTabDrawer(composeTestRule) {
-                verifyNormalTabsList()
-            }
-            .openThreeDotMenu {
-                verifyCloseAllTabsButton()
-                verifySelectTabsButton()
-            }
-            .closeAllTabs {
-                verifyTabCounter("0")
-            }
-
-        // Repeat for Private Tabs
-        homeScreen(composeTestRule) {}.togglePrivateBrowsingMode()
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(defaultWebPage.url) {}
-            .openTabDrawer(composeTestRule) {
-                verifyPrivateTabsList()
-            }
-            .openThreeDotMenu {
-                verifyCloseAllTabsButton()
-            }
-            .closeAllTabs {
-                verifyTabCounter("0", isPrivateBrowsingEnabled = true)
-            }
-    }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2349580
     @Test
@@ -153,54 +117,6 @@ class TabbedBrowsingTest {
         homeScreen(composeTestRule) {
             verifyTabCounter("0")
         }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903591
-    @Test
-    fun closingPrivateTabsTest() {
-        val genericURL = mockWebServer.getGenericAsset(1)
-
-        homeScreen(composeTestRule) {}.togglePrivateBrowsingMode(switchPBModeOn = true)
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(genericURL.url) {}
-            .openTabDrawer(composeTestRule) {
-                verifyExistingOpenTabs("Test_Page_1")
-                closeTab()
-                verifySnackBarText(composeTestRule, "Private tab closed")
-                clickSnackbarButton(composeTestRule, "UNDO")
-            }
-        browserScreen(composeTestRule) {
-            verifyTabCounter("1", isPrivateBrowsingEnabled = true)
-        }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903592
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.TabbedBrowsingTest#verifyCloseAllPrivateTabsNotificationTest"],
-        bug = 2063303,
-        since = "2026-08",
-        notes =
-            "Port asserts the erase-notification title only (not the body text); tightened the final check to the private homepage (PRIVATE_BROWSING_INFO_CARD_TITLE).",
-    )
-    @SmokeTest
-    @Test
-    fun verifyCloseAllPrivateTabsNotificationTest() {
-        val defaultWebPage = mockWebServer.getGenericAsset(1)
-
-        homeScreen(composeTestRule) {}.togglePrivateBrowsingMode()
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(defaultWebPage.url) {
-                mDevice.openNotification()
-            }
-
-        notificationShade {
-                verifyPrivateTabsNotification()
-            }
-            .clickClosePrivateTabsNotification(composeTestRule) {
-                verifyHomeScreen()
-            }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903600
@@ -264,36 +180,6 @@ class TabbedBrowsingTest {
             .openTab(defaultWebPage.title) {
                 verifyUrl(defaultWebPage.url.toString())
                 verifyTabCounter("1")
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903587
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.TabbedBrowsingTest#verifyPrivateTabsTrayWithOpenTabTest"],
-        bug = 2043491,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun verifyPrivateTabsTrayWithOpenTabTest() {
-        val website = mockWebServer.getGenericAsset(1)
-
-        homeScreen(composeTestRule) {}
-            .openTabDrawer {}
-            .toggleToPrivateTabs {}
-            .openNewTab {}
-            .submitQuery(website.url.toString()) {}
-            .openTabDrawer(composeTestRule) {
-                verifyNormalBrowsingButtonIsSelected(false)
-                verifyPrivateBrowsingButtonIsSelected(true)
-                verifyTabGroupsButtonIsSelected(false)
-                verifySyncedTabsButtonIsSelected(false)
-                verifyThreeDotButton()
-                verifyPrivateTabsList()
-                verifyExistingOpenTabs(website.title)
-                verifyTabCloseButton()
-                verifyTabThumbnail()
-                verifyFab()
             }
     }
 
@@ -430,28 +316,6 @@ class TabbedBrowsingTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1046683
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.TabbedBrowsingTest#verifySyncedTabsWhenUserIsNotSignedInTest"],
-        bug = 2039245,
-        since = "2026-05",
-    )
-    @Test
-    fun verifySyncedTabsWhenUserIsNotSignedInTest() {
-        homeScreen(composeTestRule) {}
-            .openTabDrawer {
-                verifySyncedTabsButtonIsSelected(isSelected = false)
-            }
-            .toggleToSyncedTabs {
-                verifySyncedTabsButtonIsSelected(isSelected = true)
-                verifySyncedTabsListWhenUserIsNotSignedIn()
-            }
-            .clickSignInToSyncButton {
-                verifyTurnOnSyncMenu()
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903598
     @Converted(
         replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.TabbedBrowsingTest#shareTabsFromTabsTrayTest"],
@@ -554,6 +418,12 @@ class TabbedBrowsingTest {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3024942
+    @Converted(
+        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.TabbedBrowsingTest#verifyTabsTrayListViewTest"],
+        bug = 2079277,
+        since = "2026-10",
+    )
+    @Critical
     @Test
     fun verifyTabsTrayListViewTest() {
         appContext.components.settings.gridTabView = false
@@ -569,23 +439,20 @@ class TabbedBrowsingTest {
         homeScreen(composeTestRule) {}
             .openTabDrawer {
                 verifyNormalTabsList()
-            }
-            .closeTabDrawer {}
-        homeScreen(composeTestRule) {}
-            .openTabDrawer {
                 verifyOpenTabsOrder(title = webPages[0].title, position = 1, isListViewEnabled = true)
                 verifyOpenTabsOrder(title = webPages[1].title, position = 2, isListViewEnabled = true)
                 verifyOpenTabsOrder(title = webPages[2].title, position = 3, isListViewEnabled = true)
                 verifyOpenTabsOrder(title = webPages[3].title, position = 4, isListViewEnabled = true)
-                swipeTabLeft(title = webPages[0].title, isListViewEnabled = true)
-                verifySnackBarText("Tab closed")
-                waitUntilSnackbarGone()
-                verifyNoExistingOpenTabs(webPages[0].title)
-                verifyOpenTabsOrder(title = webPages[1].title, position = 1, isListViewEnabled = true)
             }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1126911
+    @Converted(
+        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.TabbedBrowsingTest#verifyTabsTrayGridViewTest"],
+        bug = 2079277,
+        since = "2026-10",
+    )
+    @Critical
     @Test
     fun verifyTabsTrayGridViewTest() {
         appContext.components.settings.gridTabView = true
@@ -601,16 +468,10 @@ class TabbedBrowsingTest {
         homeScreen(composeTestRule) {}
             .openTabDrawer {
                 verifyNormalTabsList()
-            }
-            .closeTabDrawer {}
-        homeScreen(composeTestRule) {}
-            .openTabDrawer {
                 verifyOpenTabsOrder(title = webPages[0].title, position = 1)
                 verifyOpenTabsOrder(title = webPages[1].title, position = 2)
                 verifyOpenTabsOrder(title = webPages[2].title, position = 3)
                 verifyOpenTabsOrder(title = webPages[3].title, position = 4)
-                swipeTabLeft(title = webPages[0].title)
-                verifyOpenTabsOrder(title = webPages[1].title, position = 1)
             }
     }
 

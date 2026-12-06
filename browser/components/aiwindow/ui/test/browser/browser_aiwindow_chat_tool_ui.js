@@ -3,6 +3,10 @@
 
 "use strict";
 
+const { MockEngineManager } = ChromeUtils.importESModule(
+  "resource://testing-common/AIWindowTestUtils.sys.mjs"
+);
+
 /**
  * Helper function to safely get the aichat browser element
  * Waits for ai-window, then shadowRoot, then #aichat-browser
@@ -48,57 +52,11 @@ async function getAichatBrowser(browser) {
 }
 
 /**
- * Helper function to set up a conversation with tool UI data
- * This simulates the LLM response containing tool UI information
- * without directly manipulating implementation details
- *
- * @param {object} aichatBrowser - The aichat browser element
- * @param {object} toolUIData - The tool UI data configuration
- */
-async function setupConversationWithToolUI(aichatBrowser, toolUIData) {
-  await SpecialPowers.spawn(aichatBrowser, [toolUIData], async data => {
-    const chatContent = await ContentTaskUtils.waitForCondition(
-      () => content.document.querySelector("ai-chat-content"),
-      "Wait for ai-chat-content element"
-    );
-
-    const chatContentJS = chatContent.wrappedJSObject || chatContent;
-    await chatContent.updateComplete;
-
-    // Simulate receiving tool UI data from the LLM
-    // This represents the state after the LLM has responded with tool information
-    const messages = [
-      {
-        role: "user",
-        body: data.userMessage,
-        ordinal: 0,
-        convId: "test-conv",
-      },
-      {
-        role: "assistant",
-        body: data.assistantMessage,
-        ordinal: 1,
-        convId: "test-conv",
-        messageId: data.messageId,
-        appliedMemories: [],
-        isLastChunk: true,
-        toolUIData: data.toolUIData,
-      },
-    ];
-
-    chatContentJS.conversationState = Cu.cloneInto(messages, content);
-    await chatContent.updateComplete;
-  });
-}
-
-/**
  * Test that ai-website-confirmation component renders correctly
  */
 add_task(async function test_website_confirmation_renders() {
   const restoreSignIn = skipSignIn();
-  const { restore } = await stubEngineNetworkBoundaries({
-    serverOptions: { streamChunks: ["Please confirm which tabs to close."] },
-  });
+  const mockEngineManager = new MockEngineManager();
   const win = await openAIWindow();
 
   try {
@@ -161,7 +119,7 @@ add_task(async function test_website_confirmation_renders() {
   } finally {
     await BrowserTestUtils.closeWindow(win);
     restoreSignIn();
-    await restore();
+    await mockEngineManager.cleanupMocks();
   }
 });
 
@@ -170,9 +128,7 @@ add_task(async function test_website_confirmation_renders() {
  */
 add_task(async function test_action_result_renders_for_closed_tabs() {
   const restoreSignIn = skipSignIn();
-  const { restore } = await stubEngineNetworkBoundaries({
-    serverOptions: { streamChunks: ["I've closed those tabs for you."] },
-  });
+  const mockEngineManager = new MockEngineManager();
   const win = await openAIWindow();
 
   try {
@@ -237,7 +193,7 @@ add_task(async function test_action_result_renders_for_closed_tabs() {
   } finally {
     await BrowserTestUtils.closeWindow(win);
     restoreSignIn();
-    await restore();
+    await mockEngineManager.cleanupMocks();
   }
 });
 
@@ -246,9 +202,7 @@ add_task(async function test_action_result_renders_for_closed_tabs() {
  */
 add_task(async function test_action_result_renders_for_restored_tabs() {
   const restoreSignIn = skipSignIn();
-  const { restore } = await stubEngineNetworkBoundaries({
-    serverOptions: { streamChunks: ["I've restored the tabs."] },
-  });
+  const mockEngineManager = new MockEngineManager();
   const win = await openAIWindow();
 
   try {
@@ -312,7 +266,7 @@ add_task(async function test_action_result_renders_for_restored_tabs() {
   } finally {
     await BrowserTestUtils.closeWindow(win);
     restoreSignIn();
-    await restore();
+    await mockEngineManager.cleanupMocks();
   }
 });
 
@@ -321,9 +275,7 @@ add_task(async function test_action_result_renders_for_restored_tabs() {
  */
 add_task(async function test_tab_group_confirmation_renders() {
   const restoreSignIn = skipSignIn();
-  const { restore } = await stubEngineNetworkBoundaries({
-    serverOptions: { streamChunks: ["Please confirm which tabs to group."] },
-  });
+  const mockEngineManager = new MockEngineManager();
   const win = await openAIWindow();
 
   try {
@@ -384,11 +336,78 @@ add_task(async function test_tab_group_confirmation_renders() {
         parent?.classList.contains("chat-bubble-assistant"),
         "Confirmation should be inside assistant message bubble"
       );
+
+      const footer = chatContent.shadowRoot.querySelector(
+        "assistant-message-footer"
+      );
+      await footer.updateComplete;
+      Assert.ok(
+        footer.shadowRoot.querySelector("moz-button.retry-button"),
+        "Retry button should still show for a non-resume-activity tab group confirmation"
+      );
     });
   } finally {
     await BrowserTestUtils.closeWindow(win);
     restoreSignIn();
-    await restore();
+    await mockEngineManager.cleanupMocks();
+  }
+});
+
+/**
+ * Test that the footer retry button is hidden for a resume-activity
+ * conversation's generated response, since retrying it would lose its
+ * bespoke system prompt/context.
+ */
+add_task(async function test_retry_hidden_for_resume_activity_response() {
+  const restoreSignIn = skipSignIn();
+  const mockEngineManager = new MockEngineManager();
+  const win = await openAIWindow();
+
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+    const aichatBrowser = await getAichatBrowser(browser);
+
+    await setupConversationWithToolUI(aichatBrowser, {
+      userMessage: "Pick up your research",
+      assistantMessage: "Here's where you left off.",
+      messageId: "msg-resume",
+      toolUIData: {
+        toolCallId: "resume-activity-memory-1",
+        uiType: "tab-group-confirmation",
+        isResumeActivity: true,
+        properties: {
+          actionType: "open_tabs",
+          tabGroupLabel: "Your research",
+          tabs: [
+            {
+              url: "https://example.com",
+              title: "Example Site",
+              iconSrc: "page-icon:https://example.com",
+              checked: false,
+            },
+          ],
+        },
+      },
+    });
+
+    await SpecialPowers.spawn(aichatBrowser, [], async () => {
+      const chatContent = content.document.querySelector("ai-chat-content");
+
+      const footer = await ContentTaskUtils.waitForCondition(
+        () => chatContent.shadowRoot.querySelector("assistant-message-footer"),
+        "Wait for assistant-message-footer to render"
+      );
+      await footer.updateComplete;
+
+      Assert.ok(
+        !footer.shadowRoot.querySelector("moz-button.retry-button"),
+        "Retry button should be hidden for a resume-activity response"
+      );
+    });
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
+    restoreSignIn();
+    await mockEngineManager.cleanupMocks();
   }
 });
 
@@ -397,9 +416,7 @@ add_task(async function test_tab_group_confirmation_renders() {
  */
 add_task(async function test_action_result_renders_for_grouped_tabs() {
   const restoreSignIn = skipSignIn();
-  const { restore } = await stubEngineNetworkBoundaries({
-    serverOptions: { streamChunks: ["I've grouped those tabs for you."] },
-  });
+  const mockEngineManager = new MockEngineManager();
   const win = await openAIWindow();
 
   try {
@@ -459,7 +476,7 @@ add_task(async function test_action_result_renders_for_grouped_tabs() {
   } finally {
     await BrowserTestUtils.closeWindow(win);
     restoreSignIn();
-    await restore();
+    await mockEngineManager.cleanupMocks();
   }
 });
 
@@ -468,9 +485,7 @@ add_task(async function test_action_result_renders_for_grouped_tabs() {
  */
 add_task(async function test_action_result_renders_for_ungrouped_tabs() {
   const restoreSignIn = skipSignIn();
-  const { restore } = await stubEngineNetworkBoundaries({
-    serverOptions: { streamChunks: ["I've ungrouped those tabs."] },
-  });
+  const mockEngineManager = new MockEngineManager();
   const win = await openAIWindow();
 
   try {
@@ -524,7 +539,7 @@ add_task(async function test_action_result_renders_for_ungrouped_tabs() {
   } finally {
     await BrowserTestUtils.closeWindow(win);
     restoreSignIn();
-    await restore();
+    await mockEngineManager.cleanupMocks();
   }
 });
 
@@ -533,9 +548,7 @@ add_task(async function test_action_result_renders_for_ungrouped_tabs() {
  */
 add_task(async function test_confirmation_events_bubble_correctly() {
   const restoreSignIn = skipSignIn();
-  const { restore } = await stubEngineNetworkBoundaries({
-    serverOptions: { streamChunks: ["Please confirm the tabs to close."] },
-  });
+  const mockEngineManager = new MockEngineManager();
   const win = await openAIWindow();
 
   try {
@@ -670,7 +683,7 @@ add_task(async function test_confirmation_events_bubble_correctly() {
   } finally {
     await BrowserTestUtils.closeWindow(win);
     restoreSignIn();
-    await restore();
+    await mockEngineManager.cleanupMocks();
   }
 });
 
@@ -679,9 +692,7 @@ add_task(async function test_confirmation_events_bubble_correctly() {
  */
 add_task(async function test_tab_group_confirmation_event_detail() {
   const restoreSignIn = skipSignIn();
-  const { restore } = await stubEngineNetworkBoundaries({
-    serverOptions: { streamChunks: ["Please confirm tabs to group."] },
-  });
+  const mockEngineManager = new MockEngineManager();
   const win = await openAIWindow();
 
   try {
@@ -781,6 +792,102 @@ add_task(async function test_tab_group_confirmation_event_detail() {
   } finally {
     await BrowserTestUtils.closeWindow(win);
     restoreSignIn();
-    await restore();
+    await mockEngineManager.cleanupMocks();
+  }
+});
+
+/**
+ * Test that "Select all" / "Deselect all" on either confirmation card is
+ * forwarded as a tool UI update, so the parent can record it
+ */
+add_task(async function test_confirmation_toggle_all_dispatches_update() {
+  const restoreSignIn = skipSignIn();
+  const mockEngineManager = new MockEngineManager();
+  const win = await openAIWindow();
+
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+    const aichatBrowser = await getAichatBrowser(browser);
+
+    for (const [uiType, properties] of [
+      ["website-confirmation", {}],
+      ["tab-group-confirmation", { actionType: "open_tabs" }],
+    ]) {
+      const toolCallId = `tool-toggle-${uiType}`;
+      await setupConversationWithToolUI(aichatBrowser, {
+        userMessage: "Act on tabs",
+        assistantMessage: "Please confirm the tabs.",
+        messageId: `msg-toggle-${uiType}`,
+        toolUIData: {
+          toolCallId,
+          uiType,
+          properties: {
+            ...properties,
+            tabs: [
+              {
+                linkedPanel: "panel-1",
+                url: "https://example.com",
+                title: "Example",
+                checked: false,
+              },
+            ],
+          },
+        },
+      });
+
+      await SpecialPowers.spawn(
+        aichatBrowser,
+        [uiType, toolCallId],
+        async (type, expectedToolCallId) => {
+          const chatContent = content.document.querySelector("ai-chat-content");
+          const confirmation = await ContentTaskUtils.waitForCondition(
+            () =>
+              chatContent.shadowRoot.querySelector("ai-website-confirmation"),
+            "Wait for confirmation component"
+          );
+          await confirmation.updateComplete;
+
+          const updates = [];
+          const listener = event => updates.push(event.detail);
+          chatContent.addEventListener("AIChatContent:ToolUIUpdate", listener);
+
+          const toggleButton =
+            confirmation.shadowRoot.querySelectorAll("moz-button")[1];
+          toggleButton.click();
+          await confirmation.updateComplete;
+          toggleButton.click();
+
+          chatContent.removeEventListener(
+            "AIChatContent:ToolUIUpdate",
+            listener
+          );
+
+          Assert.deepEqual(
+            updates.map(update => ({
+              toolCallId: update.toolCallId,
+              updateType: update.updateType,
+              allSelected: update.updateData.allSelected,
+            })),
+            [
+              {
+                toolCallId: expectedToolCallId,
+                updateType: "toggle-all-tab-selection",
+                allSelected: true,
+              },
+              {
+                toolCallId: expectedToolCallId,
+                updateType: "toggle-all-tab-selection",
+                allSelected: false,
+              },
+            ],
+            `${type}: select all then deselect all are forwarded`
+          );
+        }
+      );
+    }
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
+    restoreSignIn();
+    await mockEngineManager.cleanupMocks();
   }
 });

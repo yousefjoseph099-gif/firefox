@@ -20,9 +20,6 @@ class gfxAndroidPlatform final : public gfxPlatform {
     return (gfxAndroidPlatform*)gfxPlatform::GetPlatform();
   }
 
-  already_AddRefed<gfxASurface> CreateOffscreenSurface(
-      const IntSize& aSize, gfxImageFormat aFormat) override;
-
   gfxImageFormat GetOffscreenFormat() override { return mOffscreenFormat; }
 
   // platform implementations of font functions
@@ -42,6 +39,9 @@ class gfxAndroidPlatform final : public gfxPlatform {
 
   static bool CheckVariationFontSupport() { return true; }
 
+  // Android always uses the in-tree FreeType, which applies avar v2.
+  static bool CheckAvar2Support() { return true; }
+
   // From Android 12, Font API doesn't read XML files only. To handle updated
   // font, initializing font API causes that it analyzes all font files. So we
   // have to call this API at start up on another thread to initialize it.
@@ -55,6 +55,7 @@ class gfxAndroidPlatform final : public gfxPlatform {
 
  protected:
   void InitAcceleration() override;
+  void InitPlatformHardwareVideoConfig() override;
 
   bool AccelerateLayersByDefault() override { return true; }
 

@@ -1,5 +1,4 @@
 [DEFAULT]
-tags = "condprof"
 support-files = [
   "chrome_cleanup_script.js",
   "file_204_no_content.sjs",
@@ -103,7 +102,6 @@ skip-if = [
   "http2",
   "http3",
   "os == 'android'", # Bug 1845604: test case uses tabHide permission which is not available on Android
-  "tsan", #  Times out on TSan, bug 1612707
   "xorigin", #  Inconsistent pass/fail in opt and debug
 ]
 
@@ -111,7 +109,6 @@ skip-if = [
 skip-if = [
   "os == 'android'", # Bug 1845607
   "os == 'linux' && os_version == '22.04' && arch == 'x86_64' && display == 'wayland'", #  Bug 1857067
-  "tsan", # Bug 1612707: times out on TSan
 ]
 
 ["test_ext_background_canvas.html"]
@@ -141,9 +138,6 @@ skip-if = [
 ]
 
 ["test_ext_browserAction_openPopup_windowId.html"]
-skip-if = [
-  "os == 'linux' && os_version == '22.04' && arch == 'x86_64' && display == 'wayland'", # Bug 1855364, https://bugzilla.mozilla.org/show_bug.cgi?id=1855364#c42
-]
 
 ["test_ext_browserAction_openPopup_without_pref.html"]
 
@@ -168,7 +162,6 @@ skip-if = [
 
 ["test_ext_browsingData_serviceWorkers.html"]
 skip-if = [
-  "condprof", #   "Wait for 2 service workers to be registered - timed out after 50 tries."
   "http2",
   "http3",
 ]
@@ -247,9 +240,6 @@ skip-if = [
 ]
 
 ["test_ext_contentscript_permission.html"]
-skip-if = [
-  "tsan", # Times out on TSan, bug 1612707
-]
 
 ["test_ext_contentscript_securecontext.html"]
 skip-if = [
@@ -259,11 +249,9 @@ skip-if = [
 
 ["test_ext_cookies.html"]
 skip-if = [
-  "condprof", # : "one tabId returned for store - Expected: 1, Actual: 3"
   "http2",
   "http3",
   "os == 'android'", # Bug 1845615
-  "tsan", # Times out on TSan intermittently, bug 1615184;
 ]
 
 ["test_ext_cookies_containers.html"]
@@ -307,6 +295,8 @@ skip-if = [
 
 ["test_ext_executeScript_mozextension.html"]
 
+["test_ext_experiments_child.html"]
+
 ["test_ext_extension_getViews.html"]
 
 ["test_ext_extension_iframe_messaging.html"]
@@ -327,8 +317,6 @@ skip-if = [
 ["test_ext_identity.html"]
 skip-if = [
   "os == 'android'", # Bug 1475887 (API not supported on android yet)
-  "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11' && opt", # Bug 1777016
-  "tsan", # Bug 1612707
 ]
 
 ["test_ext_idle.html"]
@@ -342,7 +330,6 @@ skip-if = [
 
 ["test_ext_new_tab_processType.html"]
 skip-if = [
-  "condprof", # : Page URL should match - got "https://example.com/tests/toolkit/components/extensions/test/mochitest/file_serviceWorker.html", expected "https://example.com/"
   "http2",
   "http3",
 ]
@@ -362,10 +349,6 @@ skip-if = [
 ]
 
 ["test_ext_redirect_jar.html"]
-skip-if = [
-  "os == 'win' && asan", # Bug 1563440
-  "os == 'win' && debug", # Bug 1563440
-]
 
 ["test_ext_request_urlClassification.html"]
 skip-if = [
@@ -397,6 +380,8 @@ skip-if = [
 ]
 
 ["test_ext_runtime_getContexts.html"]
+
+["test_ext_runtime_sendMessage_response_warning.html"]
 
 ["test_ext_script_filenames.html"]
 
@@ -612,7 +597,6 @@ skip-if = [
   "http2",
   "http3",
   "os == 'android' && debug", #  bug 1397615
-  "tsan", #  bug 1612707
   "xorigin", #  JavaScript Error: "SecurityError: Permission denied to access property "wrappedJSObject" on cross-origin object" {file: "http://mochi.false-test:8888/tests/SimpleTest/TestRunner.js" line: 157}]
 ]
 
@@ -620,13 +604,11 @@ skip-if = [
 skip-if = [
   "http2",
   "http3",
-  "tsan",
 ]
 
 ["test_ext_webrequest_filter.html"]
 skip-if = [
   "os == 'android' && debug", # bug 1452348
-  "tsan", # tsan: bug 1612707
 ]
 
 ["test_ext_webrequest_frameId.html"]

@@ -133,6 +133,78 @@ class TabManagerUiStateStorageMiddlewareTest {
         }
 
     @Test
+    fun `GIVEN the confirmation is not skipped WHEN an ungroup is requested THEN a confirmation is requested`() =
+        runTest {
+            repository =
+                FakeTabManagerUiStateRepository(
+                    initialPersistedUIState = PersistedUIState(skipUngroupConfirmation = false)
+                )
+            val group = createTabGroup()
+            val store = createStore()
+
+            store.dispatch(TabGroupAction.UngroupRequested(group = group))
+
+            runCurrent()
+            advanceUntilIdle()
+
+            captureActionsMiddleware.assertLastAction(TabGroupAction.UngroupConfirmationRequested::class) {
+                assertEquals(group, it.group)
+            }
+        }
+
+    @Test
+    fun `GIVEN the confirmation is skipped WHEN an ungroup is requested THEN ungroup is confirmed without the dialog`() =
+        runTest {
+            repository =
+                FakeTabManagerUiStateRepository(
+                    initialPersistedUIState = PersistedUIState(skipUngroupConfirmation = true)
+                )
+            val group = createTabGroup()
+            val store = createStore()
+
+            store.dispatch(TabGroupAction.UngroupRequested(group = group))
+
+            runCurrent()
+            advanceUntilIdle()
+
+            captureActionsMiddleware.assertLastAction(TabGroupAction.UngroupConfirmed::class) {
+                assertEquals(group, it.group)
+                assertTrue(it.dontAskAgain)
+            }
+        }
+
+    @Test
+    fun `GIVEN the user checked don't ask again WHEN ungroup is confirmed THEN the repo is updated`() = runTest {
+        repository =
+            FakeTabManagerUiStateRepository(initialPersistedUIState = PersistedUIState(skipUngroupConfirmation = false))
+        val store = createStore()
+
+        store.dispatch(TabGroupAction.UngroupConfirmed(group = createTabGroup(), dontAskAgain = true))
+
+        runCurrent()
+        advanceUntilIdle()
+
+        assertTrue(repository.uiState.value!!.skipUngroupConfirmation)
+    }
+
+    @Test
+    fun `GIVEN the user did not check don't ask again WHEN ungroup is confirmed THEN the repo is not updated`() =
+        runTest {
+            repository =
+                FakeTabManagerUiStateRepository(
+                    initialPersistedUIState = PersistedUIState(skipUngroupConfirmation = false)
+                )
+            val store = createStore()
+
+            store.dispatch(TabGroupAction.UngroupConfirmed(group = createTabGroup(), dontAskAgain = false))
+
+            runCurrent()
+            advanceUntilIdle()
+
+            assertFalse(repository.uiState.value!!.skipUngroupConfirmation)
+        }
+
+    @Test
     fun `GIVEN the user has tab groups WHEN the tab groups page is selected THEN the repository records the page as viewed`() =
         runTest {
             val store =
@@ -208,6 +280,7 @@ class TabManagerUiStateStorageMiddlewareTest {
             privateTabs = emptyList(),
             selectedPrivateItemIndex = 0,
             tabGroups = listOf(createTabGroup()),
+            tabGroupsEnabled = true,
         )
 
     private fun createTabDataUpdateWithZeroGroups() =
@@ -220,5 +293,6 @@ class TabManagerUiStateStorageMiddlewareTest {
             privateTabs = emptyList(),
             selectedPrivateItemIndex = 0,
             tabGroups = emptyList(),
+            tabGroupsEnabled = true,
         )
 }

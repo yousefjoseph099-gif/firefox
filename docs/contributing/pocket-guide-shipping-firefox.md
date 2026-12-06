@@ -21,6 +21,21 @@ a defined cadence and built into one of our Firefox products which are released
 through what is commonly referred to as {ref}`Channels <channel>`:
 Firefox Nightly, Firefox Beta, and Firefox Release.
 
+```{mermaid}
+flowchart LR
+    patch["Patch<br/>(Bugzilla + Phabricator)"] -->|Lando| autoland[(autoland)]
+    autoland -->|merged by sheriffs| main[(firefox-main)]
+    main -->|every 12 hours| nightly([Firefox Nightly])
+    main ==>|"Merge Day<br/>every 2 weeks"| beta[(firefox-beta)]
+    beta -->|3 builds a week| betach([Firefox Beta])
+    beta -->|3 builds a week| devedition([Developer Edition])
+    beta ==>|end of the Beta cycle| release[(firefox-release)]
+    release -->|"Release Candidate<br/>go-live Tuesday at 25%,<br/>Thursday at 100%"| releasech([Firefox Release])
+    release -.->|"planned one week later,<br/>chemspills as needed"| dotrelease([Firefox Release<br/>dot releases])
+    main -.->|"uplift<br/>(Relman approval)"| beta
+    main -.->|"uplift<br/>(Relman approval)"| release
+```
+
 [Firefox Nightly](https://whattrainisitnow.com/release/?version=nightly) offers access
 to the latest feature work still under active development. Released every 12 hours with all
 the changes that have {ref}`landed <landing>` on firefox-main for Desktop and Android.
@@ -86,7 +101,33 @@ it’s landed in firefox-main to ship in Nightly builds while it waits for the n
 begin. After merging to Beta, the code stabilizes over a 2 week period (along with everything else
 that merged from firefox-main from that development cycle). At the end of the Beta cycle, a
 release candidate ({ref}`RC <rc>`) build is generated, tested thoroughly, and eventually is released
-as the next major version of Firefox.
+as the next major version of Firefox. A patch landed on firefox-main therefore reaches Firefox
+Release roughly 3 to 5 weeks later, depending on when in the Nightly cycle it lands.
+
+```{mermaid}
+flowchart LR
+    subgraph c1 ["Weeks 1-2"]
+        n1["Nightly N"]
+        b1["Beta N-1"]
+        r1["Release N-2 live"]
+    end
+    subgraph c2 ["Weeks 3-4"]
+        n2["Nightly N+1"]
+        b2["Beta N"]
+        r2["Release N-1 live"]
+    end
+    subgraph c3 ["Weeks 5-6"]
+        n3["Nightly N+2"]
+        b3["Beta N+1"]
+        r3["Release N live"]
+    end
+    n1 ~~~ n2 ~~~ n3
+    b1 ~~~ b2 ~~~ b3
+    r1 ~~~ r2 ~~~ r3
+    n1 -->|Merge Day| b2 -->|go-live| r3
+    n2 -->|Merge Day| b3
+    b1 -->|go-live| r2
+```
 
 Further Reading/Useful links:
 
@@ -153,10 +194,10 @@ QA Test Plan approval due                             Nightly W1       Friday   
 Nightly features Go/No-Go decisions                   Nightly W2       Wednesday
 String freeze                                         Nightly W2       Wednesday         Modification or deletion of strings exposed to the end-users is not allowed
 Beta release notes draft                              Nightly W2       Thursday
-Nightly QA sign-off.                                  Nightly W2       Thursday
+Nightly QA sign-off.                                  Nightly W2       Wednesday
 Merge Day                                             Nightly W2       Thursday          Day 1 of the new Beta cycle
 User affecting changes identified & provided to SUMO  Beta W1          Thursday
-Deadline for security-approval requests               Beta W2          Wednesday
+Deadline for security bug uplifts                     Beta W2          Tuesday
 Release note submission deadline                      Beta W2          Wednesday
 What’s new page & release notes ready                 Beta W2          Thursday
 Firefox Release Candidate build creation              Beta W2          Thursday          End of the current Beta cycle in preparation for the upcoming Firefox Release
@@ -196,10 +237,10 @@ Within Firefox we allow the ability to enable/disable bits of code or entire fea
   release process
 - Control features which are experimental or not ready to be shown to a specific channel
   population (e.g. enabled for Beta but disabled for Release)
-- A/B testing via {ref}`telemetry <telemetry>` experiments
+- A/B testing via {doc}`telemetry </toolkit/components/telemetry/index>` experiments
 
 :::{note}
-{ref}`Nimbus <nimbus>` Pref Rollout is a feature that allows Mozilla to change the state of a
+{doc}`Nimbus </toolkit/components/nimbus/docs/index>` Pref Rollout is a feature that allows Mozilla to change the state of a
 preference for a targeted set of users, without deploying an update to Firefox. This is
 especially useful when conducting experiments or a gradual rollout of high risk features
 to our Release population.
@@ -209,7 +250,7 @@ A Pref Rollout can also be used to mitigate an incident, see [Incident Response 
 
 Further Reading/Useful links:
 
-- [Mozilla preferences documentation](https://firefox-source-docs.mozilla.org/modules/libpref/index.html)
+- {doc}`Mozilla preferences documentation </modules/libpref/index>`
 - [Nimbus documentation](https://experimenter.info/)
 
 ### Release & Feature QA
@@ -276,19 +317,36 @@ The extensions that currently support train-hops are New Tab and Web Compatibili
 Further Reading/Useful links:
 
 - [Web Compatibility Release Process](https://wiki.mozilla.org/Compatibility/System_Addon/Release_Process#Shipping_interventions_with_an_out-of-band_System_Addon_Update)
-- [Train-hopping for New Tab](https://firefox-source-docs.mozilla.org/browser/extensions/newtab/docs/v2-system-addon/train_hopping.html)
+- {doc}`Train-hopping for New Tab </browser/extensions/newtab/docs/v2-system-addon/train_hopping>`
 
 ## Definitions
+
+(amo)=
+
+**amo** - code name for Addons.Mozilla.Org.
 
 (approval-flag)=
 
 **Approval Flag** - A flag that represents a security approval or uplift
 request on a patch.
 
+(backfill)=
+
+**Backfill** - Running a task on earlier pushes where it was skipped, typically
+from Treeherder, to find which push introduced a failure or a performance
+regression.
+
+(backstop)=
+
+**Backstop** - A push on an integration branch (such as autoland) where all
+builds and tests run, regardless of optimizations. One happens every 20 pushes
+or every 4 hours, so that regressions missed by the reduced scheduling of other
+pushes are caught.
+
 (bugzilla)=
 
 **Bugzilla** - Web-based general purpose bug tracking system and testing
-tool.
+tool. Also known as BMO for Bugzilla.Mozilla.Org.
 
 (channel)=
 
@@ -472,4 +530,5 @@ automatically. Unthrottle is removing the release rollout restriction.
 
 **Uplift** - the action of taking parts from a newer version of a
 software system (firefox-main or firefox-beta) and porting them to an
-older version of the same software (firefox-beta, firefox-release or ESR)
+older version of the same software (firefox-beta, firefox-release or ESR).
+Can be called cherry-pick in other projects.

@@ -12,9 +12,6 @@ import org.mozilla.fenix.ui.efficiency.helpers.BaseTest
 
 class SettingsPasswordsTest : BaseTest() {
 
-    private val mockWebServer
-        get() = fenixTestRule.mockWebServer
-
     @Ignore("Covered by verifyNavigationReachability[1: SettingsPasswordsPage (TBD) — Navigation Reachability]")
     @Test
     fun verifySettingsPasswordsLoadsTest() {
@@ -22,7 +19,6 @@ class SettingsPasswordsTest : BaseTest() {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/517818
-    // Converted from legacy LoginsTest.verifyNeverSaveLoginOptionTest
     @SmokeTest
     @Test
     fun verifyNeverSaveLoginOptionTest() {

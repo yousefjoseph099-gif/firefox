@@ -9,8 +9,13 @@
  * its own copy of the module).
  */
 
-import * as UrlbarContentUtils from "chrome://browser/content/urlbar/UrlbarContentUtils.mjs";
+import { UrlbarContentUtils } from "chrome://browser/content/urlbar/UrlbarContentUtils.mjs";
 import UrlbarPrefs from "chrome://browser/content/urlbar/UrlbarContentPrefs.mjs";
+
+/**
+ * @import { URILoadingHelper } from "resource:///modules/URILoadingHelper.sys.mjs"
+ * @import { SearchMode } from "moz-src:///browser/components/urlbar/content/UrlbarInputBase.mjs"
+ */
 
 /**
  * @typedef {object} LocalSearchMode
@@ -29,7 +34,8 @@ import UrlbarPrefs from "chrome://browser/content/urlbar/UrlbarContentPrefs.mjs"
  *   The telemetry label for recording searches in this mode.
  * @property {string} uiLabel
  *   The L10n ID to use for the UI label.
- *   Has a value and an accesskey attribute.
+ * @property {string} [keyId]
+ *   The ID of the browser window's <key> element that enters the search mode.
  */
 
 /**
@@ -54,6 +60,11 @@ import UrlbarPrefs from "chrome://browser/content/urlbar/UrlbarContentPrefs.mjs"
  * @typedef {{urlLoad: UrlLoad, engineSearch?: never} |
  *           {engineSearch: EngineSearchLoad, urlLoad?: never}} UrlbarLoadRequest
  *  Either a URL or an engine search.
+ */
+
+/**
+ * @typedef {Parameters<URILoadingHelper["openLinkIn"]>[3]} LoadURLParams
+ *   The parameters related to how and where the result will be opened.
  */
 
 /**
@@ -97,22 +108,27 @@ export const UrlbarShared = {
    * chrome-only, and unlike `instanceof` it holds for a value from another
    * global; a content realm compares against its own interface object.
    *
+   * @template T
    * @param {any} value
    *   The value to check.
-   * @param {object} iface
+   * @param {{ new (...args: any[]): T; isInstance?: (obj: any) => boolean }} iface
    *   The interface, e.g. `KeyboardEvent`.
-   * @returns {boolean}
+   * @returns {value is T}
    */
-  isInstance:
-    typeof ChromeUtils != "undefined"
-      ? (value, iface) => iface.isInstance(value)
-      : (value, iface) => value instanceof iface,
+  isInstance(value, iface) {
+    if (typeof ChromeUtils != "undefined") {
+      return iface.isInstance(value);
+    }
+    return value instanceof iface;
+  },
 
   // REGEXP_ constants are duplicated from UrlUtils.sys.mjs
   // Regex matching on whitespaces.
   REGEXP_SPACES: /\s+/,
   // Regex matching scheme and colon, plus, if present, two slashes.
   REGEXP_PREFIX: /^[a-z-]+:(?:\/){0,2}/i,
+  // Regex matching a string that looks like an email address.
+  REGEXP_COMMON_EMAIL: /^[\w!#$%&'*+/=?^`{|}~.-]+@[\[\]A-Z0-9.-]+$/i,
 
   // The notifications the controller dispatches to its listeners. Defined here
   // so both the parent controller and the content-side child controller name
@@ -140,6 +156,26 @@ export const UrlbarShared = {
     PROVIDER_ENGAGEMENT: "onProviderEngagement",
   }),
 
+  /**
+   * The UrlbarChildController/UrlbarInput/UrlbarView methods the parent may
+   * invoke over the `UrlbarChild` actor as an `InvokeContentAction` message.
+   *
+   * The parameters of these functions MUST be structured-clonable.
+   */
+  INVOKABLE_CONTENT_ACTIONS: Object.freeze({
+    controller: /** @type {const} */ (["notifyFromWire", "updateEngineStore"]),
+    input: /** @type {const} */ (["search", "setValue", "startQuery"]),
+    view: /** @type {const} */ ([
+      "acknowledgeFeedback",
+      "clearL10nCache",
+      "clearTopSitesCache",
+      "close",
+      "invalidateResults",
+      "startTail150",
+      "updateResultMenuCommands",
+    ]),
+  }),
+
   TOKEN_TYPE: Object.freeze({
     TEXT: 1,
     // `looksLikeOrigin()` returned a value for this token that was neither
@@ -152,12 +188,10 @@ export const UrlbarShared = {
     RESTRICT_TAG: 6,
     RESTRICT_OPENPAGE: 7,
     RESTRICT_SEARCH: 8,
-    RESTRICT_TITLE: 9,
-    RESTRICT_URL: 10,
-    RESTRICT_ACTION: 11,
+    RESTRICT_ACTION: 9,
     // `looksLikeOrigin()` returned `LOOKS_LIKE_ORIGIN.OTHER` for this token.
     // It may or may not be an origin.
-    POSSIBLE_ORIGIN_BUT_SEARCH_ALLOWED: 12,
+    POSSIBLE_ORIGIN_BUT_SEARCH_ALLOWED: 10,
   }),
 
   /**
@@ -175,8 +209,6 @@ export const UrlbarShared = {
     TAG: "+",
     OPENPAGE: "%",
     SEARCH: "?",
-    TITLE: "#",
-    URL: "$",
     ACTION: ">",
   }),
 
@@ -258,6 +290,7 @@ export const UrlbarShared = {
     SEMANTIC_HISTORY: "semanticHistory",
     SUGGESTED_INDEX: "suggestedIndex",
     TAIL_SUGGESTION: "tailSuggestion",
+    TEMPORAL_SUGGESTION: "temporalSuggestion",
   }),
 
   // Defines provider types.
@@ -334,6 +367,18 @@ export const UrlbarShared = {
     TIP: "chrome://global/skin/icons/lightbulb.svg",
     GLOBE: "chrome://global/skin/icons/defaultFavicon.svg",
     DEFAULT: "chrome://global/skin/icons/defaultFavicon.svg",
+  },
+
+  // Size in `px` of icons in top-pick rows in the view. Should be kept in sync
+  // with the `--urlbarview-top-pick-icon-size` CSS variable.
+  TOP_PICK_ICON_SIZE: 58,
+
+  // Possible best-match types for results. These types map to the
+  // `top-pick-type` attribute that `UrlbarView` sets on rows.
+  BEST_MATCH_TYPE: {
+    NONE: "",
+    SMALL: "small",
+    LARGE: "large",
   },
 
   // The number of results by which Page Up/Down move the selection.
@@ -417,7 +462,7 @@ export const UrlbarShared = {
         icon: "chrome://browser/skin/bookmark.svg",
         pref: "shortcuts.bookmarks",
         telemetryLabel: "bookmarks",
-        uiLabel: "urlbar-searchmode-bookmarks3",
+        uiLabel: "urlbar-searchmode-bookmarks4",
       },
       {
         source: this.RESULT_SOURCE.TABS,
@@ -425,7 +470,8 @@ export const UrlbarShared = {
         icon: "chrome://browser/skin/open-tabs.svg",
         pref: "shortcuts.tabs",
         telemetryLabel: "tabs",
-        uiLabel: "urlbar-searchmode-tabs3",
+        uiLabel: "urlbar-searchmode-tabs4",
+        keyId: "key_searchTabs",
       },
       {
         source: this.RESULT_SOURCE.HISTORY,
@@ -433,7 +479,7 @@ export const UrlbarShared = {
         icon: "chrome://browser/skin/history.svg",
         pref: "shortcuts.history",
         telemetryLabel: "history",
-        uiLabel: "urlbar-searchmode-history3",
+        uiLabel: "urlbar-searchmode-history4",
       },
       {
         source: this.RESULT_SOURCE.ACTIONS,
@@ -441,7 +487,7 @@ export const UrlbarShared = {
         icon: "chrome://browser/skin/lightning-bolt.svg",
         pref: "shortcuts.actions",
         telemetryLabel: "actions",
-        uiLabel: "urlbar-searchmode-actions3",
+        uiLabel: "urlbar-searchmode-actions4",
       },
     ]);
   },
@@ -537,11 +583,10 @@ export const UrlbarShared = {
       return logger;
     }
 
-    let fullPrefix = `URLBar${prefix ? " - " + prefix : ""}`;
     if (console.createInstance) {
-      logger = createLoggerChrome(fullPrefix, maxLogLevelPref);
+      logger = createLoggerChrome(prefix, maxLogLevelPref);
     } else {
-      logger = createLoggerContent(fullPrefix, maxLogLevelPref);
+      logger = createLoggerContent(prefix, maxLogLevelPref);
     }
     loggers.set(prefix, logger);
     return logger;
@@ -647,6 +692,99 @@ export const UrlbarShared = {
     return (
       !!parsed && parsed.pathname === "/" && !parsed.search && !parsed.hash
     );
+  },
+
+  /**
+   * The SAPs that are inputs dedicated to querying a search engine -- the
+   * toolbar search bar and New Tab's -- as opposed to the address bar and its
+   * variants, whose search also covers history and bookmarks.
+   */
+  SEARCHBAR_SAPS: ["searchbar", "newtab_searchbar", "private_newtab_searchbar"],
+
+  /**
+   * Whether a SAP is one of SEARCHBAR_SAPS.
+   *
+   * @param {UrlbarSapName} sapName
+   *   The SAP name to check.
+   * @returns {boolean}
+   *   Whether the SAP is dedicated to search-engine queries.
+   */
+  isSearchbarSAP(sapName) {
+    return this.SEARCHBAR_SAPS.includes(sapName);
+  },
+
+  /**
+   * Whether a string that isn't a URL may be searched for. `keyword.enabled`
+   * disambiguates input in a bar that also takes an address, so a search bar
+   * searches whatever the pref says.
+   *
+   * @param {UrlbarSapName} sapName
+   *   The SAP name to check.
+   * @returns {boolean}
+   *   Whether a keyword search is enabled.
+   */
+  keywordEnabled(sapName) {
+    return this.isSearchbarSAP(sapName) || UrlbarPrefs.get("keyword.enabled");
+  },
+
+  /**
+   * Whether a string should be searched for rather than visited because it is
+   * an email address typed or pasted without a protocol. The host must have a
+   * known public suffix, so local hosts like `admin@192.168.1.1` or
+   * `user@intranet` are still visited.
+   *
+   * @param {string} str
+   */
+  shouldSearchEmailAddress(str) {
+    str = str.trim();
+    if (
+      !UrlbarPrefs.get("searchEmailAddresses") ||
+      !this.REGEXP_COMMON_EMAIL.test(str)
+    ) {
+      return false;
+    }
+    let host = str.slice(str.lastIndexOf("@") + 1).toLowerCase();
+    return host.includes(".") && UrlbarContentUtils.hasKnownPublicSuffix(host);
+  },
+
+  /**
+   * Whether a string that is a URL may be navigated to. The toolbar search bar
+   * only searches; the address bar and New Tab's bar both navigate.
+   *
+   * @param {UrlbarSapName} sapName
+   *   The SAP name to check.
+   * @returns {boolean}
+   *   Whether navigation is enabled.
+   */
+  navigationEnabled(sapName) {
+    return sapName != "searchbar";
+  },
+
+  /**
+   * Whether a string that is a URL may be navigated to in a search mode, as it
+   * would be outside of search mode, rather than searched for or ignored. In
+   * an engine search mode this holds where the unified search button is always
+   * available. In a local search mode it holds except in actions search mode,
+   * and the default engine is used to search for other strings.
+   *
+   * @param {UrlbarSapName} sapName
+   *   The SAP name to check.
+   * @param {SearchMode} searchMode
+   *   The search mode to check.
+   * @returns {boolean}
+   *   Whether navigation is enabled in the search mode.
+   */
+  navigationInSearchModeEnabled(sapName, searchMode) {
+    if (!this.navigationEnabled(sapName)) {
+      return false;
+    }
+    if (searchMode.engineName) {
+      return (
+        this.isSearchbarSAP(sapName) ||
+        UrlbarPrefs.get("unifiedSearchButton.always")
+      );
+    }
+    return searchMode.source != this.RESULT_SOURCE.ACTIONS;
   },
 
   /**
@@ -1126,9 +1264,12 @@ export const UrlbarShared = {
       case UrlbarShared.RESULT_GROUP.SEMANTIC_HISTORY: {
         return "general";
       }
-      // Group of UrlbarProviderQuickSuggest is GENERAL_PARENT.
+      // GENERAL_PARENT is the group for typical Suggest results.
       case UrlbarShared.RESULT_GROUP.GENERAL_PARENT: {
         return "suggest";
+      }
+      case UrlbarShared.RESULT_GROUP.TEMPORAL_SUGGESTION: {
+        return "temporal";
       }
       case UrlbarShared.RESULT_GROUP.ABOUT_PAGES: {
         return "about_page";
@@ -1218,8 +1359,8 @@ export const UrlbarShared = {
             return "tab_to_search";
           case "UrlbarProviderUnitConversion":
             return "unit";
-          case "UrlbarProviderQuickSuggestContextualOptIn":
-            return "fxsuggest_data_sharing_opt_in";
+          case "UrlbarProviderAddonsShortcutMoved":
+            return "addons_shortcut_moved";
           case "UrlbarProviderGlobalActions":
           case "UrlbarProviderActionsSearchMode":
             return "action";
@@ -1578,25 +1719,25 @@ export const UrlbarShared = {
       if (Math.abs(daysAgo) <= 1) {
         // "yesterday", "today", or "tomorrow"
         dateFormatType = this.DATE_FORMAT_TYPE.YESTERDAY_TODAY_TOMORROW;
-        formattedDate = new Intl.RelativeTimeFormat(undefined, {
+        formattedDate = new Intl.RelativeTimeFormat(this.locale(), {
           numeric: "auto",
         }).format(-daysAgo, "day");
       } else if (0 < daysAgo && daysAgo <= 6) {
         // <= 6 days ago: "{n} days ago"
         dateFormatType = this.DATE_FORMAT_TYPE.DAYS_WEEKS_MONTHS_AGO;
-        formattedDate = new Intl.RelativeTimeFormat(undefined, {
+        formattedDate = new Intl.RelativeTimeFormat(this.locale(), {
           numeric: "always",
         }).format(-daysAgo, "day");
       } else if (0 < weeksAgo && (weeksAgo <= 4 || monthsAgo == 0)) {
         // <= 4 weeks ago or same month: "{n} weeks ago"
         dateFormatType = this.DATE_FORMAT_TYPE.DAYS_WEEKS_MONTHS_AGO;
-        formattedDate = new Intl.RelativeTimeFormat(undefined, {
+        formattedDate = new Intl.RelativeTimeFormat(this.locale(), {
           numeric: "always",
         }).format(-weeksAgo, "week");
       } else if (0 < monthsAgo && monthsAgo <= 11) {
         // <= 11 months ago: "{n} months ago"
         dateFormatType = this.DATE_FORMAT_TYPE.DAYS_WEEKS_MONTHS_AGO;
-        formattedDate = new Intl.RelativeTimeFormat(undefined, {
+        formattedDate = new Intl.RelativeTimeFormat(this.locale(), {
           numeric: "always",
         }).format(-monthsAgo, "month");
       }
@@ -1624,7 +1765,7 @@ export const UrlbarShared = {
           opts.year = "numeric";
         }
       }
-      formattedDate = new Intl.DateTimeFormat(undefined, opts).format(date);
+      formattedDate = new Intl.DateTimeFormat(this.locale(), opts).format(date);
       dateFormatType = this.DATE_FORMAT_TYPE.ABSOLUTE;
       isRelative = false;
     }
@@ -1632,7 +1773,7 @@ export const UrlbarShared = {
     // Now format the time.
     let formattedTime;
     if (isFuture) {
-      formattedTime = new Intl.DateTimeFormat(undefined, {
+      formattedTime = new Intl.DateTimeFormat(this.locale(), {
         hour: "numeric",
         minute: "numeric",
         timeZoneName: includeTimeZone ? "short" : undefined,
@@ -1691,7 +1832,7 @@ export const UrlbarShared = {
    *   in the previous calendar month, this value will be 1, and so on.
    */
   parseDate(date) {
-    let zonedNow = this._zonedDateTimeISO();
+    let zonedNow = this.zonedDateTimeISO();
     let zonedDate = date.toTemporalInstant().toZonedDateTimeISO(zonedNow);
     let isFuture = Temporal.ZonedDateTime.compare(zonedNow, zonedDate) < 0;
 
@@ -1730,8 +1871,15 @@ export const UrlbarShared = {
 
   // Thin wrapper around `zonedDateTimeISO` so that tests can easily set a mock
   // "now" date and time. See `UrlbarTestUtils.stubNowZonedDateTime()`.
-  _zonedDateTimeISO() {
+  zonedDateTimeISO() {
     return Temporal.Now.zonedDateTimeISO();
+  },
+
+  // Thin wrapper around the locale passed to `Intl` formatters so that tests can
+  // force a locale that doesn't depend on the OS regional settings. `undefined`
+  // means the default locale. See `UrlbarTestUtils.stubLocale()`.
+  locale() {
+    return undefined;
   },
 
   // Thin wrapper around `getWeekInfo` so that tests can easily set a mock first
@@ -1751,17 +1899,37 @@ export const UrlbarShared = {
     }
     return this.__firstDayOfWeek;
   },
+
+  /**
+   * Escapes a string for safe interpolation into an HTML document.
+   *
+   * @param {string} s
+   * @returns {string}
+   */
+  escapeHtmlEntities(s) {
+    return (s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  },
 };
 
 /**
- * Create a logger that uses `console.createInstance`.
+ * Create a logger that uses `console.createInstance`
+ * and logs to the "URLBar" MOZ_LOG module.
  *
- * @param {string} prefix
+ * @param {string} prefix Can be empty, for no prefix.
  * @param {string} maxLogLevelPref
  * @returns {Console}
  */
 function createLoggerChrome(prefix, maxLogLevelPref) {
-  let logger = console.createInstance({ prefix, maxLogLevelPref });
+  let logger = console.createInstance({
+    logModule: "URLBar",
+    prefix,
+    maxLogLevelPref,
+  });
   // Casting from ConsoleInstance to Console. Note that it is technically not a
   // `Console` because it is missing the chrome-only property `createInstance`.
   return /** @type {Console} */ (/** @type {unknown} */ (logger));
@@ -1770,12 +1938,17 @@ function createLoggerChrome(prefix, maxLogLevelPref) {
 /**
  * Create a logger that uses the global `console`.
  *
- * @param {string} prefix
+ * Its tag matches the MOZ_LOG output of the "URLBar" module, but it logs to
+ * the "console" module, and the "URLBar" module doesn't control it: the
+ * `console.createInstance` that names a module is chrome-only, so a content
+ * realm can't create a console that logs to it.
+ *
+ * @param {string} prefix Can be empty, for no prefix.
  * @param {string} maxLogLevelPref
  * @returns {Console}
  */
 function createLoggerContent(prefix, maxLogLevelPref) {
-  let tag = `[${prefix}]`;
+  let tag = prefix ? `URLBar: ${prefix}:` : "URLBar:";
   const LEVEL_NUMBERS = {
     all: 0,
     trace: 1,

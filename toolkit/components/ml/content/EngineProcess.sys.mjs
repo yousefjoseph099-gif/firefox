@@ -9,6 +9,18 @@
  * @typedef {import("../content/Utils.sys.mjs").ProgressAndStatusCallbackParams} ProgressAndStatusCallbackParams
  */
 
+const lazy = {};
+
+ChromeUtils.defineESModuleGetters(
+  lazy,
+  {
+    MLTelemetry: "chrome://global/content/ml/MLTelemetry.sys.mjs",
+    TextGenerationEngine:
+      "moz-src:///toolkit/components/ml/textgeneration/TextGenerationEngine.sys.mjs",
+  },
+  { global: "contextual" }
+);
+
 /**
  * @constant
  * @type {string}
@@ -38,7 +50,7 @@ export const WASM_BACKENDS = [BACKENDS.onnx];
 
 /**
  * @constant
- * @type {string}
+ * @type {RegExp}
  * @description Matches filenames with subdirectories, starting with alphanumeric or underscore,
                 and optionally ending with a dot followed by a 2-9 letter extension.
 
@@ -136,7 +148,7 @@ export const DEFAULT_MODELS = Object.freeze({
  * The only exception is web extension, as the engine id is dynamically created with the extension id.
  */
 export const FEATURES = {
-  // see toolkit/components/pdfjs/content/PdfjsParent.sys.mjs
+  // see toolkit/components/pdfjs/content/PdfJsParent.sys.mjs
   "pdfjs-alt-text": {
     engineId: "pdfjs",
     fluentId: "mlmodel-pdfjs",
@@ -232,6 +244,10 @@ export const FEATURES = {
   "memories-message-classification-system": {
     engineId: "smart-openai-memories-usage",
   },
+  // see browser/components/aiwindow/models/memories/digests/DigestManager.sys.mjs
+  "digest-suggestion-generation": {
+    engineId: "smart-openai",
+  },
   "llm-telemetry": {
     engineId: "llm-telemetry-engine",
   },
@@ -239,12 +255,32 @@ export const FEATURES = {
   "agent-monitor": {
     engineId: "agent-monitor-engine",
   },
+  // Its own engine id, so a suggestion never replaces a running check's.
+  // see browser/components/aiwindow/models/agents/MonitorSetup.sys.mjs
+  "agent-monitor-setup": {
+    engineId: "agent-monitor-setup-engine",
+  },
   // see browser/components/aiwindow/models/search/SearchAgent.sys.mjs
   "search-answer-generation": {
     engineId: "smart-openai",
   },
+  // Exa /answers service.
+  // see browser/components/aiwindow/models/search/SearchWorkflow.sys.mjs
+  "search-answers": {
+    engineId: "smart-openai",
+  },
   aitab: {
     engineId: "aitab-engine",
+  },
+  "widget-generation": {
+    engineId: "smart-openai",
+  },
+  // see dom/media/webspeech/recognition/SpeechRecognition.cpp
+  "speech-recognition": {
+    engineId: "parakeet-gguf",
+    fluentId: "mlmodel-speech-recognition",
+    fileDisplayInfoModule:
+      "resource://gre/modules/SpeechRecognitionModelDisplayInfo.sys.mjs",
   },
 };
 
@@ -373,18 +409,6 @@ export const KVCacheQuantizationLevel = {
   F16: "f16",
   // Full precision  (32-bit floating point) (`'_f32'`)
   F32: "f32",
-};
-
-/**
- * Enum for the device used for inference.
- *
- * @readonly
- * @enum {string}
- */
-export const InferenceDevice = {
-  GPU: "gpu",
-  WASM: "wasm",
-  CPU: "cpu",
 };
 
 /**
@@ -553,9 +577,9 @@ export class PipelineOptions {
   runtimeFilename = null;
 
   /**
-   * Device used for inference
+   * Where a llama.cpp model loads, by device id or kind, @see HWInferencePlacement.
    *
-   * @type {InferenceDevice | null}
+   * @type {?HWInferencePlacement}
    */
   device = null;
 
@@ -590,25 +614,11 @@ export class PipelineOptions {
   kvCacheDtype = null;
 
   /**
-   * Maximum context size
+   * Tokens per decode call; sets llama.cpp n_batch and n_ubatch.
    *
    * @type {?number}
    */
-  numContext = 1024;
-
-  /**
-   * Number of tokens processed in a single forward pass.
-   *
-   * @type {?number}
-   */
-  numBatch = 1024;
-
-  /**
-   * Token batch size
-   *
-   * @type {?number}
-   */
-  numUbatch = 1024;
+  numBatch = 512;
 
   /**
    * Whether to use flash attention
@@ -616,20 +626,6 @@ export class PipelineOptions {
    * @type {?boolean}
    */
   flashAttn = false;
-
-  /**
-   * Whether to use memory mapped for the model
-   *
-   * @type {?boolean}
-   */
-  useMmap = false;
-
-  /**
-   * Whether to lock in memory the full model.
-   *
-   * @type {?boolean}
-   */
-  useMlock = true;
 
   /**
    * Number of threads used during decoding.
@@ -696,6 +692,15 @@ export class PipelineOptions {
   extraHeaders = null;
 
   /**
+   * How many times an OpenAI-API-compatable backend retries a failed request
+   * before giving up. Null leaves the library default in place; set 0 when the
+   * caller does its own retrying.
+   *
+   * @type {?number}
+   */
+  maxRetries = null;
+
+  /**
    * Create a PipelineOptions instance.
    *
    * @param {object} options - The options for the pipeline. Must include mandatory fields.
@@ -722,7 +727,7 @@ export class PipelineOptions {
   /**
    * Private method to validate enum fields.
    *
-   * @param {string} field - The field being validated (e.g., 'dtype', 'device', 'executionPriority').
+   * @param {string} field - The field being validated (e.g., 'dtype', 'executionPriority').
    * @param {*} value - The value being checked against the enum.
    * @throws {Error} Throws an error if the value is not valid.
    * @private
@@ -730,14 +735,11 @@ export class PipelineOptions {
   #validateEnum(field, value) {
     const enums = {
       dtype: QuantizationLevel,
-      device: InferenceDevice,
       executionPriority: ExecutionPriority,
       logLevel: LogLevel,
       modelHub: ModelHub,
       kvCacheDtype: KVCacheQuantizationLevel,
       flashAttn: AllowedBoolean,
-      useMmap: AllowedBoolean,
-      useMlock: AllowedBoolean,
     };
     // Check if the value is part of the enum or null
     if (!Object.values(enums[field]).includes(value)) {
@@ -890,12 +892,8 @@ export class PipelineOptions {
       "executionPriority",
       "useExternalDataFormat",
       "kvCacheDtype",
-      "numContext",
       "numBatch",
-      "numUbatch",
       "flashAttn",
-      "useMmap",
-      "useMlock",
       "numThreadsDecoding",
       "modelFile",
       "backend",
@@ -905,6 +903,7 @@ export class PipelineOptions {
       "serviceType",
       "purpose",
       "extraHeaders",
+      "maxRetries",
     ];
 
     if (options instanceof PipelineOptions) {
@@ -964,7 +963,6 @@ export class PipelineOptions {
         [
           "modelHub",
           "dtype",
-          "device",
           "executionPriority",
           "logLevel",
           "kvCacheDtype",
@@ -989,7 +987,7 @@ export class PipelineOptions {
         this.#validateModelFile(key, options[key]);
       }
 
-      if (["numContext", "numBatch", "numUbatch"].includes(key)) {
+      if (key === "numBatch") {
         this.#validateIntegerRange(key, options[key], 1, 10000000);
       }
 
@@ -1039,12 +1037,8 @@ export class PipelineOptions {
       executionPriority: this.executionPriority,
       useExternalDataFormat: this.useExternalDataFormat,
       kvCacheDtype: this.kvCacheDtype,
-      numContext: this.numContext,
       numBatch: this.numBatch,
-      numUbatch: this.numUbatch,
       flashAttn: this.flashAttn,
-      useMmap: this.useMmap,
-      useMlock: this.useMlock,
       numThreadsDecoding: this.numThreadsDecoding,
       modelFile: this.modelFile,
       backend: this.backend,
@@ -1054,6 +1048,7 @@ export class PipelineOptions {
       serviceType: this.serviceType,
       purpose: this.purpose,
       extraHeaders: this.extraHeaders,
+      maxRetries: this.maxRetries,
     };
   }
 
@@ -1368,6 +1363,13 @@ export async function createEngine(
 ) {
   try {
     const pipelineOptions = new PipelineOptions(options);
+    if (lazy.TextGenerationEngine.shouldRoute(pipelineOptions)) {
+      return lazy.TextGenerationEngine.create(
+        pipelineOptions,
+        notificationsCallback,
+        abortSignal
+      );
+    }
     const engineParent = await EngineProcess.getMLEngineParent();
     return engineParent.getEngine({
       pipelineOptions,
@@ -1375,13 +1377,12 @@ export async function createEngine(
       abortSignal,
     });
   } catch (e) {
-    Glean.firefoxAiRuntime.engineCreationFailure.record({
-      engineId: options.engineId || "",
-      modelId: options.modelId || "",
-      featureId: options.featureId || "",
-      flow_id: options.flowId || "",
-      taskName: options.taskName || "",
-      error: e.constructor.name || "",
+    new lazy.MLTelemetry({ flowId: options.flowId }).recordEngineCreation({
+      engineId: options.engineId ?? null,
+      modelId: options.modelId ?? null,
+      backend: options.backend ?? null,
+      purpose: lazy.MLTelemetry.enginePurpose(options),
+      error: e,
     });
     throw e;
   }

@@ -53,6 +53,8 @@ class nsHangDetails : public nsIHangDetails {
 Result<Ok, nsresult> WriteHangDetailsToFile(HangDetails& aDetails,
                                             nsIFile* aFile);
 
+Result<HangDetails, nsresult> ReadHangDetailsFromFile(nsIFile* aFile);
+
 /**
  * This runnable is run on the StreamTransportService threadpool in order to
  * process the stack off main thread before submitting it to the main thread as
@@ -63,17 +65,21 @@ Result<Ok, nsresult> WriteHangDetailsToFile(HangDetails& aDetails,
  */
 class ProcessHangStackRunnable final : public Runnable {
  public:
+  /**
+   * If aPermahangFile is non-null, the hang details are written to it before
+   * being submitted.
+   */
   explicit ProcessHangStackRunnable(HangDetails&& aHangDetails,
-                                    PersistedToDisk aPersistedToDisk)
+                                    nsCOMPtr<nsIFile>&& aPermahangFile)
       : Runnable("ProcessHangStackRunnable"),
         mHangDetails(std::move(aHangDetails)),
-        mPersistedToDisk(aPersistedToDisk) {}
+        mPermahangFile(std::move(aPermahangFile)) {}
 
   NS_IMETHOD Run() override;
 
  private:
   HangDetails mHangDetails;
-  PersistedToDisk mPersistedToDisk;
+  nsCOMPtr<nsIFile> mPermahangFile;
 };
 
 /**

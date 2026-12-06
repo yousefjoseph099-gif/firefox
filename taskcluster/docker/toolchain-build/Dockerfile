@@ -28,8 +28,11 @@ RUN apt-get update && \
       gcc-multilib \
       git \
       gnupg \
+      gpgv \
       jq \
+      libbsd-dev \
       libbz2-dev \
+      libcap2-bin \
       libexpat1-dev \
       libffi-dev \
       libncursesw5-dev \

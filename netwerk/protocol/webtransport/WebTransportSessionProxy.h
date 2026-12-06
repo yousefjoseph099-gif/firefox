@@ -8,6 +8,7 @@
 #include <functional>
 
 #include "mozilla/Mutex.h"
+#include "mozilla/dom/PWebTransport.h"
 #include "nsIChannelEventSink.h"
 #include "nsIInterfaceRequestor.h"
 #include "nsIRedirectResultListener.h"
@@ -89,9 +90,10 @@
  * Http3WebTransportSession if the closing of the session is initiated on the
  * main thread. OnStartRequest and OnStopRequest will be called on the main
  * thread. The session negotiation can have 2 outcomes:
- * - If both calls, i.e. OnStartRequest an OnStopRequest, indicate that the
- * request has succeeded and mState is NEGOTIATING_SUCCEEDED, the
- * mListener->OnSessionReady will be called during OnStopRequest.
+ * - If both calls, i.e. OnStartRequest and OnStopRequest, indicate that the
+ * request has succeeded and mState is NEGOTIATING_SUCCEEDED, the state becomes
+ * ACTIVE and mListener->OnSessionReady will be called on mTarget, followed by
+ * any events queued before it.
  * - Otherwise, mListener->OnSessionClosed will be called, the state transferred
  * into SESSION_CLOSE_PENDING, and CloseSessionInternal will be dispatched to
  * the socket thread.
@@ -145,6 +147,18 @@ class WebTransportSessionProxy final
 
   WebTransportSessionProxy();
 
+  bool CloseSessionAndGetStats(uint32_t aStatus, const nsACString& aReason,
+                               mozilla::dom::WebTransportStatsData& aStats);
+
+  bool GetDatagramQueueCapacity(size_t* aRemainingBytes,
+                                size_t* aQueuedDatagrams,
+                                size_t* aMaxQueuedBytes);
+
+  bool GetDatagramSessionStats(uint64_t* aSent, uint64_t* aExpired,
+                               uint64_t* aDropped);
+
+  void RequestOutgoingDatagramProgress();
+
  private:
   ~WebTransportSessionProxy();
 
@@ -152,6 +166,9 @@ class WebTransportSessionProxy final
   void CloseSessionInternalLocked();
   void CallOnSessionClosed();
   void CallOnSessionClosedLocked();
+  void NotifySessionReady();
+  static void DispatchPendingCreateStreamEvents(
+      nsTArray<std::function<void(nsresult)>>&& aEvents, nsresult aStatus);
 
   enum WebTransportSessionProxyState {
     INIT,
@@ -171,16 +188,29 @@ class WebTransportSessionProxy final
   void DoCreateStream(WebTransportStreamCallbackWrapper* aCallback,
                       WebTransportSessionBase* aSession, bool aBidi);
   void SendDatagramInternal(const RefPtr<WebTransportSessionBase>& aSession,
-                            nsTArray<uint8_t>&& aData, uint64_t aTrackingId,
-                            uint64_t aSendGroupId, int64_t aSendOrder);
+                            nsTArray<uint8_t>&& aData, uint64_t aSendGroupId,
+                            int64_t aSendOrder, TimeStamp aTimestamp);
   void NotifyDatagramReceived(nsTArray<uint8_t>&& aData);
+  void NotifyDatagramsFlush();
+  void NotifyOutgoingDatagramSpaceAvailable();
   void GetMaxDatagramSizeInternal(
       const RefPtr<WebTransportSessionBase>& aSession);
   void OnMaxDatagramSizeInternal(uint64_t aSize);
-  void OnOutgoingDatagramOutComeInternal(
-      uint64_t aId, WebTransportSessionEventListener::DatagramOutcome aOutCome);
-  void OnStopSendingInternal(uint64_t aStreamId, nsresult aError);
-  void OnResetReceivedInternal(uint64_t aStreamId, nsresult aError);
+  void OnDrainingInternal();
+  void GetStatsInternal(const RefPtr<WebTransportSessionBase>& aSession);
+  void OnStatsAvailableInternal(
+      const Maybe<mozilla::dom::WebTransportStatsData>& aStats);
+  void OnStopSendingInternal(uint64_t aStreamId, uint64_t aErrorCode);
+  void OnResetReceivedInternal(uint64_t aStreamId, uint64_t aErrorCode);
+  void SetDatagramMaxBufferedDatagramsInternal(
+      const RefPtr<WebTransportSessionBase>& aSession,
+      uint32_t aMaxBufferedDatagrams);
+  void SetDatagramMaxAgeInternal(
+      const RefPtr<WebTransportSessionBase>& aSession, double aMaxAge);
+  void SetAnticipatedConcurrentIncomingUnidirectionalStreamsInternal(
+      const RefPtr<WebTransportSessionBase>& aSession, uint16_t aValue);
+  void SetAnticipatedConcurrentIncomingBidirectionalStreamsInternal(
+      const RefPtr<WebTransportSessionBase>& aSession, uint16_t aValue);
 
   nsCOMPtr<nsIChannel> mChannel;
   uint64_t mHttpChannelID = 0;
@@ -192,11 +222,15 @@ class WebTransportSessionProxy final
   uint32_t mCloseStatus MOZ_GUARDED_BY(mMutex) = 0;
   nsCString mReason MOZ_GUARDED_BY(mMutex);
   nsCString mProtocol MOZ_GUARDED_BY(mMutex);
+  nsTArray<nsCString> mResponseHeaderNames MOZ_GUARDED_BY(mMutex);
+  nsTArray<nsCString> mResponseHeaderValues MOZ_GUARDED_BY(mMutex);
   nsTArray<nsString> mOfferedProtocols MOZ_GUARDED_BY(mMutex);
   bool mCleanly MOZ_GUARDED_BY(mMutex) = false;
+  // Set by OnStopRequest on failure, or by NotifySessionReady on mTarget once
+  // the listener has been told the session is ready.
   bool mStopRequestCalled MOZ_GUARDED_BY(mMutex) = false;
   // This is used to store events happened before OnSessionReady.
-  // Note that these events will be dispatched to the socket thread.
+  // Note that these events will be run on the socket thread.
   nsTArray<std::function<void()>> mPendingEvents MOZ_GUARDED_BY(mMutex);
   nsTArray<std::function<void(nsresult)>> mPendingCreateStreamEvents
       MOZ_GUARDED_BY(mMutex);
@@ -205,6 +239,19 @@ class WebTransportSessionProxy final
       MOZ_GUARDED_BY(mMutex);
   bool mDedicatedConnection = false;  // for WebTranport
   nsIWebTransport::HTTPVersion mHTTPVersion = nsIWebTransport::HTTPVersion::h3;
+  // 0 means "not requested". Indistinguishable from an explicit 0, which is
+  // harmless: neqo's limit is raise-only, so a 0 could never lower anything.
+  uint16_t mAnticipatedConcurrentIncomingUnidirectionalStreams
+      MOZ_GUARDED_BY(mMutex) = 0;
+  uint16_t mAnticipatedConcurrentIncomingBidirectionalStreams
+      MOZ_GUARDED_BY(mMutex) = 0;
+  // Send groups content created before the session existed, registered once
+  // it does.
+  nsTArray<uint64_t> mPendingSendGroups MOZ_GUARDED_BY(mMutex);
+
+  // Cached stats for when connection is closed (spec requirement)
+  bool mHasCachedStats MOZ_GUARDED_BY(mMutex) = false;
+  mozilla::dom::WebTransportStatsData mCachedStats MOZ_GUARDED_BY(mMutex);
 };
 
 }  // namespace mozilla::net

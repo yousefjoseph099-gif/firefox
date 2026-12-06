@@ -7,6 +7,8 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AIWindow:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
+  AIWindowMenu:
+    "moz-src:///browser/components/aiwindow/ui/modules/AIWindowMenu.sys.mjs",
   BrowserSearchTelemetry:
     "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
@@ -15,19 +17,24 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
   DevToolsShim: "chrome://devtools-startup/content/DevToolsShim.sys.mjs",
   E10SUtils: "resource://gre/modules/E10SUtils.sys.mjs",
-  GenAI: "resource:///modules/GenAI.sys.mjs",
+  GenAI: "moz-src:///browser/components/genai/GenAI.sys.mjs",
   LinkPreview: "moz-src:///browser/components/genai/LinkPreview.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
   LoginManagerContextMenu:
     "resource://gre/modules/LoginManagerContextMenu.sys.mjs",
+  MiniWindowManager:
+    "moz-src:///browser/components/miniwindow/MiniWindowManager.sys.mjs",
   NetUtil: "resource://gre/modules/NetUtil.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   ScreenshotsUtils:
     "moz-src:///browser/components/screenshots/ScreenshotsUtils.sys.mjs",
+  SELECTION_MODES:
+    "moz-src:///browser/components/screenshots/ScreenshotsSelectionModes.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
   SearchUIUtils: "moz-src:///browser/components/search/SearchUIUtils.sys.mjs",
   SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
+  SelectionUtils: "resource://gre/modules/SelectionUtils.sys.mjs",
   ShortcutUtils: "resource://gre/modules/ShortcutUtils.sys.mjs",
   TranslationsParent: "resource://gre/actors/TranslationsParent.sys.mjs",
   TranslationsUtils:
@@ -37,7 +44,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
-import { PdfjsContextMenu } from "resource://pdf.js/PdfjsContextMenu.sys.mjs";
+import { PdfJsContextMenu } from "resource://pdf.js/PdfJsContextMenu.sys.mjs";
 
 ChromeUtils.defineLazyGetter(lazy, "ReferrerInfo", () =>
   Components.Constructor(
@@ -46,6 +53,17 @@ ChromeUtils.defineLazyGetter(lazy, "ReferrerInfo", () =>
     "init"
   )
 );
+
+// Badge variants for menu items. #setFeatureBadge maps each to its label's
+// l10n id; NEW additionally uses the filled `badge-new` style, BETA the
+// default outlined one.
+const BADGE_TYPE = {
+  NEW: "new",
+  BETA: "beta",
+};
+
+// Formatted badge labels, keyed by l10n id.
+const badgeL10nCache = new Map();
 
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
@@ -84,18 +102,21 @@ XPCOMUtils.defineLazyServiceGetter(
 
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
-  "TEXT_FRAGMENTS_ENABLED",
-  "dom.text_fragments.enabled",
+  "VIEW_PASSWORDS_DISABLED",
+  "pref.privacy.disable_button.view_passwords",
   false
 );
 
 const PASSWORD_FIELDNAME_HINTS = ["current-password", "new-password"];
 const USERNAME_FIELDNAME_HINT = "username";
 
-const ALLOWED_CHROME_IMAGE_URLS = new Set([
-  "chrome://global/skin/illustrations/security-error.svg",
-  "chrome://global/skin/illustrations/no-connection.svg",
-]);
+function isContentAccessibleResource(spec) {
+  if (!spec.startsWith("resource:")) {
+    return false;
+  }
+  const url = URL.parse(spec);
+  return url?.protocol == "resource:" && url.host == "content-accessible";
+}
 
 const IMAGE_ONLY_PROTOCOLS = [
   "cached-favicon:",
@@ -117,12 +138,29 @@ export class nsContextMenu {
   #translationsLangPairPromise;
 
   /**
-   * The value of the `main-context-menu-new-feature-badge` l10n string. Fetched
-   * lazily.
+   * The language pair to translate the page with when the translate-page
+   * menuitem is activated, or null if no target language was resolved.
    *
-   * @type {string}
+   * @type {{sourceLanguage: string, targetLanguage: string} | null}
    */
-  #newFeatureBadgeL10nString;
+  #translatePageLangPair = null;
+
+  /**
+   * Cancels the login lookup for this menu once the menu is gone, so that a
+   * result arriving late is discarded instead of being applied to a menu it was
+   * not looked up for.
+   *
+   * @type {?AbortController}
+   */
+  #passwordItemsAbortController = null;
+
+  /**
+   * Settles once the asynchronous part of the password manager items has been
+   * applied or discarded.
+   *
+   * @type {Promise<void>}
+   */
+  #passwordItemsReady = Promise.resolve();
 
   constructor(aXulMenu, aIsShift) {
     this.window = aXulMenu.documentGlobal;
@@ -233,6 +271,8 @@ export class nsContextMenu {
     this.linkURL = context.linkURL;
     this.linkURI = this.getLinkURI(); // can't send; regenerate
 
+    this.userSelectionIncludesLink = context.userSelectionIncludesLink;
+
     this.onAudio = context.onAudio;
     this.onCanvas = context.onCanvas;
     this.onCompletedImage = context.onCompletedImage;
@@ -300,6 +340,9 @@ export class nsContextMenu {
 
     this.remoteType = this.actor.manager.domProcess.remoteType;
 
+    this.screenXDevPx = context.screenXDevPx;
+    this.screenYDevPx = context.screenYDevPx;
+
     this.selectedText = this.selectionInfo.text;
     this.isTextSelected = !!this.selectedText.length;
     this.webExtBrowserType = this.browser.getAttribute(
@@ -335,7 +378,7 @@ export class nsContextMenu {
     this.hasTextFragments = context.hasTextFragments;
     this.textFragmentURL = null;
 
-    this.pdfjsContextMenu = new PdfjsContextMenu(this, context);
+    this.pdfjsContextMenu = new PdfJsContextMenu(this, context);
   } // setContext
 
   hiding(aXulMenu) {
@@ -346,6 +389,7 @@ export class nsContextMenu {
     aXulMenu.showHideSeparators = null;
 
     this.contentData = null;
+    this.#passwordItemsAbortController?.abort();
     this.window.InlineSpellCheckerUI.clearSuggestionsFromMenu();
     this.window.InlineSpellCheckerUI.clearDictionaryListFromMenu();
     this.window.InlineSpellCheckerUI.uninit();
@@ -395,14 +439,14 @@ export class nsContextMenu {
 
   initTextFragmentItems() {
     const shouldShow =
-      lazy.TEXT_FRAGMENTS_ENABLED &&
       !(
         this.inPDFViewer ||
         this.inFrame ||
         this.onEditable ||
         this.browser.currentURI.schemeIs("view-source")
       ) &&
-      (this.hasTextFragments || this.isContentSelected);
+      (this.hasTextFragments || this.isContentSelected) &&
+      !this.onLink;
     this.showItem("context-copy-link-to-highlight", shouldShow);
     this.showItem(
       "context-copy-clean-link-to-highlight",
@@ -419,9 +463,6 @@ export class nsContextMenu {
   }
 
   async getTextDirective() {
-    if (!lazy.TEXT_FRAGMENTS_ENABLED) {
-      return;
-    }
     this.textFragmentURL = await this.actor.getTextDirective();
 
     // enable menu items when a text fragment can be built
@@ -494,7 +535,7 @@ export class nsContextMenu {
 
       document.l10n.setAttributes(
         item,
-        "main-context-menu-open-link-in-container-tab",
+        "main-context-menu-open-link-in-container-tab-2",
         {
           containerName: label,
         }
@@ -510,9 +551,25 @@ export class nsContextMenu {
     let showSplitViews = Services.prefs.getBoolPref(
       "browser.tabs.splitView.enabled"
     );
+
+    // TODO: Bug 2094287 - Support opening links in a mini window from popups and Document
+    // Picture-in-Picture windows.
+    let showMiniWindow =
+      Services.prefs.getBoolPref("browser.mini-window.enabled", false) &&
+      this.window.toolbar.visible &&
+      !this.window.browsingContext.isDocumentPiP;
     let currentTabInSplitView = !!window.gBrowser?.selectedTab?.splitview;
     let showSmartWindow = lazy.AIWindow.isAIWindowEnabled();
     this.showItem("context-openlink", shouldShow && !isWindowPrivate);
+    let miniWindowItem = this.document.getElementById(
+      "context-openlinkminiwindow"
+    );
+    this.showItem(miniWindowItem, shouldShow && showMiniWindow);
+    this.#setFeatureBadge(
+      miniWindowItem,
+      shouldShow && showMiniWindow,
+      BADGE_TYPE.BETA
+    );
     this.showItem(
       "context-openlinkprivate",
       shouldShow && lazy.PrivateBrowsingUtils.enabled
@@ -583,35 +640,41 @@ export class nsContextMenu {
     this.showItem("context-stop", stopReloadItem == "stop");
 
     let { document } = this;
-    let initBackForwardMenuItemTooltip = (menuItemId, l10nId, shortcutId) => {
+    let initBackForwardMenuItemTooltip = (
+      menuItemId,
+      l10nId,
+      shortcutId,
+      l10nIdWithoutShortcut
+    ) => {
       // On macOS regular menuitems are used and the shortcut isn't added
       if (AppConstants.platform == "macosx") {
         return;
       }
 
-      let shortcut = document.getElementById(shortcutId);
-      if (shortcut) {
-        shortcut = lazy.ShortcutUtils.prettifyShortcut(shortcut);
-      } else {
-        // Sidebar doesn't have navigation buttons or shortcuts, but we still
-        // want to format the menu item tooltip to remove "$shortcut" string.
-        shortcut = "";
-      }
-
+      // The sidebar has no navigation shortcuts.
+      let key = document.getElementById(shortcutId);
       let menuItem = document.getElementById(menuItemId);
-      document.l10n.setAttributes(menuItem, l10nId, { shortcut });
+      if (key && lazy.ShortcutUtils.hasShortcut(key)) {
+        document.l10n.setAttributes(menuItem, l10nId, {
+          shortcut: lazy.ShortcutUtils.prettifyShortcut(key),
+        });
+      } else {
+        document.l10n.setAttributes(menuItem, l10nIdWithoutShortcut);
+      }
     };
 
     initBackForwardMenuItemTooltip(
       "context-back",
-      "main-context-menu-back-2",
-      "goBackKb"
+      "main-context-menu-back-3",
+      "goBackKb",
+      "main-context-menu-back-without-shortcut"
     );
 
     initBackForwardMenuItemTooltip(
       "context-forward",
-      "main-context-menu-forward-2",
-      "goForwardKb"
+      "main-context-menu-forward-3",
+      "goForwardKb",
+      "main-context-menu-forward-without-shortcut"
     );
   }
 
@@ -810,10 +873,13 @@ export class nsContextMenu {
   }
 
   initViewItems() {
-    // View source is always OK, unless in directory listing.
+    var inMiniWindow =
+      this.document.documentElement.hasAttribute("mini-window");
+
     this.showItem(
       "context-viewpartialsource-selection",
       !this.inAboutDevtoolsToolbox &&
+        !inMiniWindow &&
         this.isContentSelected &&
         this.selectionInfo.isDocumentLevelSelection
     );
@@ -823,7 +889,8 @@ export class nsContextMenu {
       !this.inAboutDevtoolsToolbox &&
         this.isContentSelected &&
         this.selectionInfo.isDocumentLevelSelection &&
-        lazy.gPrintEnabled
+        lazy.gPrintEnabled &&
+        !this.onLink
     );
 
     var showViewSource = !(
@@ -834,14 +901,21 @@ export class nsContextMenu {
       this.onAudio ||
       this.onLink ||
       this.onTextInput ||
-      this.window.browsingContext.isDocumentPiP
+      this.window.browsingContext.isDocumentPiP ||
+      inMiniWindow
     );
 
     var showInspect =
       this.inTabBrowser &&
       !this.inAboutDevtoolsToolbox &&
+      !inMiniWindow &&
       Services.prefs.getBoolPref("devtools.inspector.enabled", true) &&
-      !Services.prefs.getBoolPref("devtools.policy.disabled", false);
+      !Services.prefs.getBoolPref("devtools.policy.disabled", false) &&
+      !(
+        this.browser.contentPrincipal?.isSystemPrincipal &&
+        Services.prefs.prefIsLocked("devtools.chrome.enabled") &&
+        !Services.prefs.getBoolPref("devtools.chrome.enabled", false)
+      );
 
     var showInspectA11Y =
       showInspect &&
@@ -904,14 +978,31 @@ export class nsContextMenu {
       this.setItemAttr("context-frameOsPid", "label", "PID: " + frameOsPid);
     }
 
+    this.showLookUpItem();
     this.showAndFormatSearchContextItem();
     this.showTranslateSelectionItem();
-    lazy.GenAI.buildAskChatMenu(document.getElementById("context-ask-chat"), {
-      browser: this.browser,
-      selectionInfo: this.selectionInfo,
-      showItem: this.showItem.bind(this),
-      source: "page",
-    });
+    this.showTranslatePageItem();
+    this.showItem(
+      "context-turn-on-highlight-menu",
+      !(this.onLink || this.onPlainTextLink) &&
+        this.isTextSelected &&
+        !this.onTextInput &&
+        lazy.GenAI.canTurnOnSelectionMenu(this.window)
+    );
+    if (this.onLink || this.onPlainTextLink) {
+      this.showItem("context-ask-chat", false);
+    } else {
+      lazy.GenAI.buildAskChatMenu(document.getElementById("context-ask-chat"), {
+        browser: this.browser,
+        selectionInfo: this.selectionInfo,
+        showItem: this.showItem.bind(this),
+        source: "page",
+      });
+    }
+    this.showItem(
+      "context-create-aitab",
+      lazy.AIWindowMenu.canShowAITabMenu(this.window, [this.browser.currentURI])
+    );
 
     // srcdoc cannot be opened separately due to concerns about web
     // content with about:srcdoc in location bar masquerading as trusted
@@ -1004,7 +1095,36 @@ export class nsContextMenu {
     this.showItem("context-undo", this.onTextInput);
     this.showItem("context-redo", this.onTextInput);
     this.showItem("context-cut", this.onTextInput);
-    this.showItem("context-copy", this.isContentSelected || this.onTextInput);
+
+    // On a link, only show Copy if the user made a selection,
+    // and the selection includes the link.
+    const canShowCopy =
+      this.onTextInput ||
+      (this.isContentSelected &&
+        (!this.onLink || this.userSelectionIncludesLink));
+    if (canShowCopy) {
+      let copyItem = this.document.getElementById("context-copy");
+      // For selected links and plain text links outside of inputs, move Copy
+      // below "Copy Link" and "Copy Clean Link", labelled "Copy Selection".
+      // Otherwise, keep it with other items.
+      const isLinkSelection =
+        this.isContentSelected &&
+        (this.onLink || this.onPlainTextLink) &&
+        !this.onTextInput;
+      if (isLinkSelection) {
+        this.document.getElementById("context-sep-copylink").before(copyItem);
+      } else {
+        this.document.getElementById("context-paste").before(copyItem);
+      }
+      this.document.l10n.setAttributes(
+        copyItem,
+        isLinkSelection
+          ? "main-context-menu-copy-selection"
+          : "text-action-copy"
+      );
+    }
+    this.showItem("context-copy", canShowCopy);
+
     this.showItem("context-paste", this.onTextInput);
     this.showItem("context-paste-no-formatting", this.isDesignMode);
     this.showItem("context-delete", this.onTextInput);
@@ -1050,11 +1170,6 @@ export class nsContextMenu {
 
     let disabledAttr = this.#canStripParams() ? null : true;
     this.setItemAttr("context-stripOnShareLink", "disabled", disabledAttr);
-
-    let sendLinkSeparator = this.document.getElementById(
-      "context-sep-sendlinktodevice"
-    );
-    sendLinkSeparator.toggleAttribute("ensureHidden", !this.syncItemsShown);
 
     this.showItem("context-copyvideourl", this.onVideo);
     this.showItem("context-copyaudiourl", this.onAudio);
@@ -1184,7 +1299,7 @@ export class nsContextMenu {
       if (!this.isLoginForm()) {
         return;
       }
-      showManage = true;
+      showManage = !lazy.VIEW_PASSWORDS_DISABLED;
 
       // Disable the fill option if the user hasn't unlocked with their primary password
       // or if the password field or target field are disabled.
@@ -1225,7 +1340,12 @@ export class nsContextMenu {
       }
 
       // Update sub-menu items.
-      this.updatePasswordManagerSubMenuItems(document, formOrigin);
+      this.#passwordItemsAbortController = new AbortController();
+      this.#passwordItemsReady = this.updatePasswordManagerSubMenuItems(
+        document,
+        formOrigin,
+        this.#passwordItemsAbortController.signal
+      );
     } finally {
       const documentURI = this.contentData?.documentURIObject;
       const showRelay =
@@ -1251,14 +1371,35 @@ export class nsContextMenu {
     }
   }
 
-  async updatePasswordManagerSubMenuItems(document, formOrigin) {
+  /**
+   * Settles once the password manager items are done being filled in, which
+   * happens after the menu is already shown. Tests await this instead of
+   * assuming the lookup won the race against `popupshown`.
+   *
+   * @type {Promise<void>}
+   */
+  get passwordItemsReady() {
+    return this.#passwordItemsReady;
+  }
+
+  /**
+   * @param {Document} document
+   *        The context menu owner document.
+   * @param {string} formOrigin
+   *        Origin of the document the menu was opened on.
+   * @param {AbortSignal} signal
+   *        Signalled when the menu these items were looked up for is gone.
+   */
+  async updatePasswordManagerSubMenuItems(document, formOrigin, signal) {
     const fragment = await lazy.LoginManagerContextMenu.addLoginsToMenu(
       this.targetIdentifier,
       this.browser,
       formOrigin
     );
 
-    if (!fragment) {
+    // The menu was dismissed while the logins were being looked up. Appending
+    // now would leave the items behind for whatever the menu shows next.
+    if (!fragment || signal.aborted) {
       return;
     }
 
@@ -1271,31 +1412,17 @@ export class nsContextMenu {
   }
 
   initSyncItems() {
-    this.syncItemsShown = this.window.gSync.updateContentContextMenu(this);
+    this.window.gSync.updateContentContextMenu(this);
   }
 
   initViewSourceItems() {
-    const getString = aName => {
-      const { bundle } = this.window.gViewSourceUtils.getPageActor(
-        this.browser
-      );
-      return bundle.GetStringFromName(aName);
-    };
-    const showViewSourceItem = (id, check, accesskey) => {
+    const showViewSourceItem = (id, check) => {
       const fullId = `context-viewsource-${id}`;
       this.showItem(fullId, onViewSource);
       if (!onViewSource) {
         return;
       }
       this.setItemAttr(fullId, "checked", check());
-      this.setItemAttr(fullId, "label", getString(`context_${id}_label`));
-      if (accesskey) {
-        this.setItemAttr(
-          fullId,
-          "accesskey",
-          getString(`context_${id}_accesskey`)
-        );
-      }
     };
 
     const onViewSource =
@@ -1303,7 +1430,7 @@ export class nsContextMenu {
         "view-source"
       );
 
-    showViewSourceItem("goToLine", () => false, true);
+    showViewSourceItem("goToLine", () => false);
     showViewSourceItem("wrapLongLines", () =>
       Services.prefs.getBoolPref("view_source.wrap_long_lines", false)
     );
@@ -1374,10 +1501,21 @@ export class nsContextMenu {
 
     this.showItem("context-sep-screenshots", shouldShow);
     this.showItem("context-take-screenshot", shouldShow);
+
+    let miniWindowItem = this.document.getElementById(
+      "context-use-mini-window"
+    );
+    let showMiniWindow =
+      shouldShow &&
+      Services.prefs.getBoolPref("browser.mini-window.enabled", false) &&
+      !this.document.documentElement.hasAttribute("mini-window");
+    this.showItem(miniWindowItem, showMiniWindow);
+    this.#setFeatureBadge(miniWindowItem, showMiniWindow, BADGE_TYPE.BETA);
   }
 
   initPasswordControlItems() {
-    let shouldShow = this.onPassword;
+    let shouldShow =
+      this.onPassword && Services.policies.isAllowed("passwordReveal");
     if (shouldShow) {
       let revealPassword = this.document.getElementById(
         "context-reveal-password"
@@ -1564,6 +1702,19 @@ export class nsContextMenu {
     win.openLinkIn(this.linkURL, "tab", this._openLinkInParameters(params));
   }
 
+  // Open linked-to URL in a new mini window.
+  openLinkInMiniWindow() {
+    lazy.MiniWindowManager.openURL(
+      this.window,
+      this.linkURL,
+      "link_context_menu",
+      this._openLinkInParameters({
+        userContextId: this.contentData.userContextId,
+        ...this._getGlobalHistoryOptions(),
+      })
+    );
+  }
+
   // open URL in current tab
   openLinkInCurrent() {
     this.window.openLinkIn(
@@ -1618,6 +1769,12 @@ export class nsContextMenu {
       "menuitem-screenshot",
       "ContextMenu"
     );
+  }
+
+  useMiniWindow() {
+    lazy.ScreenshotsUtils.toggle(this.browser, "MiniWindowContextMenu", {
+      mode: lazy.SELECTION_MODES.MINI_WINDOW,
+    });
   }
 
   // View Partial Source
@@ -1757,8 +1914,9 @@ export class nsContextMenu {
         });
       }, console.error);
     } else {
-      const isAllowedChromeImage = ALLOWED_CHROME_IMAGE_URLS.has(this.mediaURL);
-      const principal = isAllowedChromeImage ? systemPrincipal : this.principal;
+      const principal = isContentAccessibleResource(this.mediaURL)
+        ? systemPrincipal
+        : this.principal;
 
       this.window.urlSecurityCheck(
         this.mediaURL,
@@ -1849,7 +2007,7 @@ export class nsContextMenu {
 
     this.actor
       .setAsDesktopBackground(this.targetIdentifier)
-      .then(({ failed, dataURL, imageName }) => {
+      .then(({ failed, dataURL }) => {
         if (failed) {
           return;
         }
@@ -1871,15 +2029,14 @@ export class nsContextMenu {
             "Shell:SetDesktopBackground"
           );
           if (dbWin) {
-            dbWin.gSetBackground.init(image, imageName);
+            dbWin.gSetBackground.init(image);
             dbWin.focus();
           } else {
             this.window.openDialog(
               kDesktopBackgroundURL,
               "",
               "centerscreen,chrome,dialog=no,dependent,resizable=no",
-              image,
-              imageName
+              image
             );
           }
         } else {
@@ -1888,8 +2045,7 @@ export class nsContextMenu {
             kDesktopBackgroundURL,
             "",
             "centerscreen,chrome,dialog,modal,dependent",
-            image,
-            imageName
+            image
           );
         }
       });
@@ -2158,8 +2314,7 @@ export class nsContextMenu {
         );
       }, console.error);
     } else if (this.onImage) {
-      const isAllowedChromeImage = ALLOWED_CHROME_IMAGE_URLS.has(this.mediaURL);
-      const principal = isAllowedChromeImage
+      const principal = isContentAccessibleResource(this.mediaURL)
         ? Services.scriptSecurityManager.getSystemPrincipal()
         : this.principal;
 
@@ -2286,15 +2441,16 @@ export class nsContextMenu {
    * that are known to us will be removed from the URI.
    */
   copyStrippedLink(uri = this.linkURI) {
-    let strippedLinkURI = this.getStrippedLink(uri);
-    let strippedLinkURL =
-      Services.io.createExposableURI(strippedLinkURI)?.displaySpec;
-    if (strippedLinkURL) {
-      lazy.clipboard.copyString(
-        strippedLinkURL,
-        this.actor.manager.browsingContext.currentWindowGlobal
-      );
+    if (!uri) {
+      return;
     }
+    let strippedLinkURL = lazy.BrowserUtils.getExposableURI(uri, {
+      stripTracking: true,
+    }).displaySpec;
+    lazy.clipboard.copyString(
+      strippedLinkURL,
+      this.actor.manager.browsingContext.currentWindowGlobal
+    );
   }
 
   async addSearchFieldAsEngine() {
@@ -2404,29 +2560,6 @@ export class nsContextMenu {
     }
 
     return null;
-  }
-
-  /**
-   * Strips any known query params from the link URI.
-   *
-   * @returns {nsIURI|null} - the stripped version of the URI,
-   * or the original URI if we could not strip any query parameter.
-   */
-  getStrippedLink(uri = this.linkURI) {
-    if (!uri) {
-      return null;
-    }
-    let strippedLinkURI = null;
-    try {
-      strippedLinkURI = lazy.QueryStringStripper.stripForCopyOrShare(uri);
-    } catch (e) {
-      console.warn(`getStrippedLink: ${e.message}`);
-      return uri;
-    }
-
-    // If nothing can be stripped, we return the original URI
-    // so the feature can still be used.
-    return strippedLinkURI ?? uri;
   }
 
   /**
@@ -2609,6 +2742,14 @@ export class nsContextMenu {
     this.window.openTrustedLinkIn(drmInfoURL, dest);
   }
 
+  createAITab() {
+    lazy.AIWindow.createAITab(
+      this.window,
+      [this.browser.currentURI.spec],
+      "tab_list"
+    );
+  }
+
   /**
    * Opens the SelectTranslationsPanel singleton instance.
    *
@@ -2641,30 +2782,10 @@ export class nsContextMenu {
     const { sourceLanguage, targetLanguage } =
       await this.#translationsLangPairPromise;
 
-    if (targetLanguage) {
-      if (
-        lazy.TranslationsUtils.langTagsMatch(sourceLanguage, targetLanguage)
-      ) {
-        translateSelectionItem.removeAttribute("target-language");
-        this.document.l10n.setAttributes(
-          translateSelectionItem,
-          this.isTextSelected
-            ? "main-context-menu-translate-selection"
-            : "main-context-menu-translate-link-text"
-        );
-        return;
-      }
+    let displayName;
 
-      let displayName;
-
-      try {
-        const languageDisplayNames =
-          lazy.TranslationsParent.createLanguageDisplayNames();
-        displayName = languageDisplayNames.of(targetLanguage);
-      } catch {
-        // languageDisplayNames.of threw, do nothing.
-      }
-
+    using onExit = new DisposableStack();
+    onExit.defer(() => {
       if (displayName) {
         translateSelectionItem.setAttribute("target-language", targetLanguage);
         this.document.l10n.setAttributes(
@@ -2674,19 +2795,33 @@ export class nsContextMenu {
             : "main-context-menu-translate-link-text-to-language",
           { language: displayName }
         );
-        return;
+      } else {
+        // Localize the menu item without target language if it matches
+        // the source language or does not exist (or an error occurred).
+        translateSelectionItem.removeAttribute("target-language");
+        this.document.l10n.setAttributes(
+          translateSelectionItem,
+          this.isTextSelected
+            ? "main-context-menu-translate-selection"
+            : "main-context-menu-translate-link-text"
+        );
       }
+    });
+
+    if (
+      !targetLanguage ||
+      lazy.TranslationsUtils.langTagsMatch(sourceLanguage, targetLanguage)
+    ) {
+      return;
     }
 
-    // Either no to-language exists, or an error occurred,
-    // so localize the menuitem without a target language.
-    translateSelectionItem.removeAttribute("target-language");
-    this.document.l10n.setAttributes(
-      translateSelectionItem,
-      this.isTextSelected
-        ? "main-context-menu-translate-selection"
-        : "main-context-menu-translate-link-text"
-    );
+    try {
+      const languageDisplayNames =
+        lazy.TranslationsParent.createLanguageDisplayNames();
+      displayName = languageDisplayNames.of(targetLanguage);
+    } catch {
+      // languageDisplayNames.of threw, do nothing.
+    }
   }
 
   /**
@@ -2713,6 +2848,13 @@ export class nsContextMenu {
 
     // Since the underlying link text is not a URL, we should offer to translate it.
     return linkText;
+  }
+
+  turnOnHighlightMenu() {
+    lazy.GenAI.turnOnSelectionMenu(this.actor.manager, {
+      screenXDevPx: this.screenXDevPx,
+      screenYDevPx: this.screenYDevPx,
+    });
   }
 
   /**
@@ -2747,6 +2889,202 @@ export class nsContextMenu {
     this.localizeTranslateSelectionItem(translateSelectionItem);
   }
 
+  /**
+   * Sets the l10n attributes of the translate-page menuitem.
+   *
+   * The item will either be localized with a target language's display name
+   * or localized in a generic way without a target language.
+   *
+   * @param {Element} translatePageItem
+   * @param {string} docLangTag - The BCP-47 language tag of the document.
+   * @param {string} targetLanguage - The BCP-47 language tag to translate to.
+   * @returns {{sourceLanguage: string, targetLanguage: string} | null}
+   *   The language pair to translate the page with, or null if the target
+   *   language matches the document's language or could not be resolved.
+   */
+  #localizeTranslatePageItem(translatePageItem, docLangTag, targetLanguage) {
+    let displayName;
+
+    using onExit = new DisposableStack();
+    onExit.defer(() => {
+      if (displayName) {
+        translatePageItem.setAttribute("target-language", targetLanguage);
+        this.document.l10n.setAttributes(
+          translatePageItem,
+          "main-context-menu-translate-page-to-language",
+          { language: displayName }
+        );
+      } else {
+        translatePageItem.removeAttribute("target-language");
+        this.document.l10n.setAttributes(
+          translatePageItem,
+          "main-context-menu-translate-page"
+        );
+      }
+    });
+
+    if (lazy.TranslationsUtils.langTagsMatch(docLangTag, targetLanguage)) {
+      return null;
+    }
+
+    try {
+      const languageDisplayNames =
+        lazy.TranslationsParent.createLanguageDisplayNames();
+      displayName = languageDisplayNames.of(targetLanguage);
+    } catch {
+      // languageDisplayNames.of threw, do nothing.
+    }
+
+    return displayName ? { sourceLanguage: docLangTag, targetLanguage } : null;
+  }
+
+  /**
+   * Resolves the language pair to translate the page with, from the language
+   * that the page's Translations actor has already identified.
+   *
+   * @returns {{sourceLanguage: string, targetLanguage: string} | null}
+   *   The language pair, or null if full-page translation is already active,
+   *   or if the page's language is unsupported or not identified yet.
+   */
+  #getTranslatePageLangPair() {
+    const actor =
+      this.browser.browsingContext.currentWindowGlobal?.getExistingActor(
+        "Translations"
+      );
+
+    if (!actor || actor.languageState.requestedLanguagePair !== null) {
+      return null;
+    }
+
+    if (
+      lazy.TranslationsParent.isInAutomation() &&
+      !lazy.TranslationsParent.isTranslationsEngineMocked()
+    ) {
+      // Unrelated automation tests do not provide translation model records.
+      return { sourceLanguage: "en", targetLanguage: "en" };
+    }
+
+    const langTags = actor.languageState.detectedLanguages;
+
+    if (!langTags?.isDocLangTagSupported) {
+      return null;
+    }
+
+    const targetLanguage =
+      lazy.TranslationsParent.maybeGetTopPreferredSupportedToLang();
+
+    if (!targetLanguage) {
+      return null;
+    }
+
+    return { sourceLanguage: langTags.docLangTag, targetLanguage };
+  }
+
+  /**
+   * Translates the page to the target language shown in the translate-page
+   * menuitem, or opens the FullPageTranslationsPanel to choose one if no
+   * target language was resolved.
+   *
+   * @param {Event} event - The triggering event.
+   * @returns {Promise<void>}
+   */
+  async translatePage(event) {
+    if (!this.#translatePageLangPair) {
+      this.window.FullPageTranslationsPanel.open(event);
+      return;
+    }
+
+    await lazy.TranslationsParent.getTranslationsActor(this.browser).translate(
+      this.#translatePageLangPair,
+      false // reportAsAutoTranslate
+    );
+  }
+
+  /**
+   * Shows the translate-page menuitem if the page's language has already been
+   * identified as supported. The decision is made synchronously.
+   */
+  showTranslatePageItem() {
+    const translatePageItem = this.document.getElementById(
+      "context-translate-page"
+    );
+
+    translatePageItem.hidden = true;
+    translatePageItem.removeAttribute("target-language");
+
+    const isTargetingSpecificContent =
+      this.onTextInput ||
+      this.onLink ||
+      this.isContentSelected ||
+      this.onImage ||
+      this.onCanvas ||
+      this.onVideo ||
+      this.onAudio;
+
+    if (
+      !this.inTabBrowser ||
+      isTargetingSpecificContent ||
+      !lazy.TranslationsParent.AIFeature.isEnabled ||
+      !lazy.TranslationsParent.getIsTranslationsEngineSupported() ||
+      lazy.TranslationsParent.isFullPageTranslationsRestrictedForPage(
+        this.browser
+      )
+    ) {
+      this.document.dispatchEvent(
+        new this.window.CustomEvent("Translations:ContextMenuDecisionComplete")
+      );
+      return;
+    }
+
+    const resolvedLangPair = this.#getTranslatePageLangPair();
+
+    if (resolvedLangPair) {
+      this.#translatePageLangPair = this.#localizeTranslatePageItem(
+        translatePageItem,
+        resolvedLangPair.sourceLanguage,
+        resolvedLangPair.targetLanguage
+      );
+      translatePageItem.hidden = false;
+    }
+
+    this.document.dispatchEvent(
+      new this.window.CustomEvent("Translations:ContextMenuDecisionComplete")
+    );
+  }
+
+  /**
+   * Displays or hides the macOS 'Look Up "<selection>"' item.
+   */
+  showLookUpItem() {
+    if (AppConstants.platform != "macosx") {
+      return;
+    }
+    let text = this.selectedText.trim();
+    let show =
+      Services.prefs.getBoolPref("browser.menu.lookUp.enabled", false) &&
+      this.isTextSelected &&
+      text &&
+      !this.onPassword &&
+      !this.onLink &&
+      !this.onPlainTextLink &&
+      !this.onImage &&
+      !this.onCanvas &&
+      !this.onVideo &&
+      !this.onAudio;
+    this.showItem("context-look-up", show);
+    if (show) {
+      this.document.l10n.setAttributes(
+        this.document.getElementById("context-look-up"),
+        "main-context-menu-look-up",
+        { text: lazy.SelectionUtils.truncateForDisplay(text, 15) }
+      );
+    }
+  }
+
+  lookUpDictionary() {
+    this.actor.lookUpDictionary();
+  }
+
   // Formats the 'Search <engine> for "<selection or link text>"' context menu.
   showAndFormatSearchContextItem() {
     let selectedText = this.isTextSelected
@@ -2774,11 +3112,11 @@ export class nsContextMenu {
       isPrivateSearchMenuitem: true,
     });
 
-    let frameSeparator = document.getElementById("frame-sep");
+    let searchSeparator = document.getElementById("context-sep-search");
 
     // Add a divider between "Search X for Y" and "This Frame", and between
     // "Search X for Y" and "Check Spelling", but no divider in other cases.
-    frameSeparator.toggleAttribute(
+    searchSeparator.toggleAttribute(
       "ensureHidden",
       menuItem.hidden && this.inFrame
     );
@@ -2788,18 +3126,7 @@ export class nsContextMenu {
       return;
     }
 
-    // Copied to alert.js' prefillAlertInfo().
-    // If the JS character after our truncation point is a trail surrogate,
-    // include it in the truncated string to avoid splitting a surrogate pair.
-    if (selectedText.length > 15) {
-      let truncLength = 15;
-      let truncChar = selectedText[15].charCodeAt(0);
-      if (truncChar >= 0xdc00 && truncChar <= 0xdfff) {
-        truncLength++;
-      }
-      selectedText =
-        selectedText.substr(0, truncLength) + Services.locale.ellipsis;
-    }
+    selectedText = lazy.SelectionUtils.truncateForDisplay(selectedText, 15);
 
     const { gNavigatorBundle } = this.window;
     // format "Search <engine> for <selection>" string to show in menu
@@ -2822,13 +3149,13 @@ export class nsContextMenu {
 
     if (!menuItemPrivate.hidden) {
       let otherEngine = engineName != privateEngineName;
-      let accessKey = "contextMenuPrivateSearch.accesskey";
+      let accessKey = "contextMenuPrivateSearch2.accesskey";
       if (otherEngine) {
         menuItemPrivate.label = gNavigatorBundle.getFormattedString(
           "contextMenuPrivateSearchOtherEngine",
           [privateEngineName]
         );
-        accessKey = "contextMenuPrivateSearchOtherEngine.accesskey";
+        accessKey = "contextMenuPrivateSearchOtherEngine2.accesskey";
       } else {
         menuItemPrivate.label = gNavigatorBundle.getString(
           "contextMenuPrivateSearch"
@@ -2875,7 +3202,7 @@ export class nsContextMenu {
       (isPrivateSearchMenuitem &&
         (isBrowserPrivate ||
           !Services.prefs.getBoolPref(
-            "browser.search.separatePrivateDefault.ui.enabled"
+            "browser.search.separatePrivateDefault.featureGate"
           )));
 
     if (!menuitem.hidden) {
@@ -2942,7 +3269,7 @@ export class nsContextMenu {
           engine: visualSearchUrl.displayName || menuitem.engine.name,
         }
       );
-      this.#setNewFeatureBadge(menuitem, visualSearchUrl.isNew());
+      this.#setFeatureBadge(menuitem, visualSearchUrl.isNew(), BADGE_TYPE.NEW);
       lazy.BrowserSearchTelemetry.recordSapImpression(
         this.browser,
         menuitem.engine,
@@ -2990,36 +3317,54 @@ export class nsContextMenu {
 
   /**
    * Sets or removes the `badge` attribute on a menuitem. If it should be set,
-   * it will be set to the value of the `main-context-menu-new-feature-badge`
-   * l10n string. If the string has already been cached, the badge is set
-   * synchronously, so there won't be any visual pop-in. Otherwise the string is
-   * first fetched and cached, and then the badge is set asynchronously.
+   * it is set to the label for `type`. If that label has already been
+   * cached, the badge is set synchronously, so there won't be any visual
+   * pop-in. Otherwise the string is first fetched and cached, and then the
+   * badge is set asynchronously.
    *
    * This method is async but only for ease of implementation. It doesn't need
    * to be awaited unless you need to block until the badge is set.
    *
-   * @param {Element}
+   * @param {Element} menuitem
    *   The menuitem that should be badged.
+   * @param {boolean} shouldShow
+   *   Whether the badge should be shown.
+   * @param {"new" | "beta"} type
+   *   Which badge to show; picks both the label and the style.
    */
-  async #setNewFeatureBadge(menuitem, shouldShow) {
-    menuitem.classList.toggle("badge-new", shouldShow);
+  async #setFeatureBadge(menuitem, shouldShow, type) {
+    menuitem.classList.toggle(
+      "badge-new",
+      shouldShow && type === BADGE_TYPE.NEW
+    );
 
     if (!shouldShow) {
       menuitem.removeAttribute("badge");
       return;
     }
 
-    if (this.#newFeatureBadgeL10nString) {
-      menuitem.setAttribute("badge", this.#newFeatureBadgeL10nString);
+    let l10nId;
+    switch (type) {
+      case BADGE_TYPE.NEW:
+        l10nId = "main-context-menu-new-feature-badge";
+        break;
+      case BADGE_TYPE.BETA:
+        l10nId = "main-context-menu-beta-feature-badge";
+        break;
+      default:
+        throw new Error(`Unknown badge type: ${type}`);
+    }
+
+    let cached = badgeL10nCache.get(l10nId);
+    if (cached) {
+      menuitem.setAttribute("badge", cached);
       return;
     }
 
-    let value = await this.window.document.l10n.formatValue(
-      "main-context-menu-new-feature-badge"
-    );
+    let value = await this.window.document.l10n.formatValue(l10nId);
     if (value) {
-      this.#newFeatureBadgeL10nString = value;
-      this.#setNewFeatureBadge(menuitem, shouldShow);
+      badgeL10nCache.set(l10nId, value);
+      this.#setFeatureBadge(menuitem, shouldShow, type);
     }
   }
 }

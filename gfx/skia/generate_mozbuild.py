@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import locale
+import re
 import subprocess
 from collections import defaultdict
 locale.setlocale(locale.LC_ALL, 'en_US.UTF-8')
@@ -44,6 +45,9 @@ LOCAL_INCLUDES += [
 if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'windows':
     DEFINES['UNICODE'] = True
     DEFINES['_UNICODE'] = True
+    SOURCES += [
+        'gdi/SkGDIDocument.cpp',
+    ]
 
 # We should autogenerate these SSE related flags.
 
@@ -99,10 +103,7 @@ LOCAL_INCLUDES += [
 ]
 
 if CONFIG['MOZ_WIDGET_TOOLKIT'] in ('gtk', 'android'):
-    LOCAL_INCLUDES += [
-        "/gfx/cairo/cairo/src",
-    ]
-    CXXFLAGS += CONFIG['CAIRO_FT_CFLAGS']
+    CXXFLAGS += CONFIG['FT2_CFLAGS']
 
 if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'gtk':
     CXXFLAGS += CONFIG['MOZ_PANGO_CFLAGS']
@@ -119,7 +120,7 @@ if CONFIG['TARGET_CPU'] in ('mips32', 'mips64', 'ppc64'):
 if CONFIG['TARGET_CPU'] == 'loongarch64':
     # In ABI1.0, the compilers disable 128bit SIMD defautly; in ABI2.0, it
     # enable defaultly. The below flags can maintain compatibility.
-    CXXFLAGS += ['-mlsx']
+    CXXFLAGS += CONFIG['LSX_FLAGS']
     if (
         CONFIG['CC_TYPE'] == 'clang'
         and int(CONFIG["CC_VERSION"].split(".")[0]) >= 18
@@ -131,11 +132,35 @@ if CONFIG['TARGET_CPU'] == 'loongarch64':
 
     SOURCES += ['skia/src/opts/SkOpts_lasx.cpp']
     SOURCES['skia/src/opts/SkOpts_lasx.cpp'].flags += skia_opt_flags
-    SOURCES['skia/src/core/SkBitmapProcState_opts_lasx.cpp'].flags += ['-mlasx']
-    SOURCES['skia/src/core/SkBlitRow_opts_lasx.cpp'].flags += ['-mlasx']
-    SOURCES['skia/src/core/SkSwizzler_opts_lasx.cpp'].flags += ['-mlasx']
-    SOURCES['skia/src/opts/SkOpts_lasx.cpp'].flags += ['-mlasx']
+    SOURCES['skia/src/core/SkBitmapProcState_opts_lasx.cpp'].flags += CONFIG['LASX_FLAGS']
+    SOURCES['skia/src/core/SkBlitRow_opts_lasx.cpp'].flags += CONFIG['LASX_FLAGS']
+    SOURCES['skia/src/core/SkSwizzler_opts_lasx.cpp'].flags += CONFIG['LASX_FLAGS']
+    SOURCES['skia/src/opts/SkOpts_lasx.cpp'].flags += CONFIG['LASX_FLAGS']
 """
+
+licenses = '''
+LICENSES += ["android"]
+LICENSES["android"].title = "Android Open Source License"
+LICENSES["android"].text = "LICENSE-NOTICE-android.txt"
+LICENSES["android"].spdx = "BSD-2-Clause"
+LICENSES["android"].notice = """
+<p>This license applies to various files in the Mozilla codebase, including those in the directory <code>gfx/skia/</code>.</p>
+            <!-- This is the wrong directory, what was intended? -->
+"""
+
+LICENSES += ["skia"]
+LICENSES["skia"].title = "Skia License"
+LICENSES["skia"].text = "LICENSE-NOTICE-skia.txt"
+LICENSES["skia"].spdx = "BSD-3-Clause"
+LICENSES["skia"].notice = """
+<p>This license applies to certain files in the directory <code>gfx/skia/</code>.</p>
+"""
+
+LICENSED_UNDER += [
+    "android",
+    "skia",
+]
+'''
 
 import json
 
@@ -188,11 +213,11 @@ def generate_platform_sources():
     if output:
       sources[key].update(parse_sources(output))
 
-  deps = {':pdf' : 'pdf'}
+  deps = {':pdf' : 'common'}
   for dep, key in deps.items():
     output = subprocess.check_output('cd skia && bin/gn desc out/linux {} sources'.format(dep), shell=True)
     if output:
-      sources[key] = parse_sources(output)
+      sources[key].update(parse_sources(output))
 
   sources.update(generate_opt_sources())
   return sources
@@ -280,7 +305,6 @@ def generate_separated_sources(platform_sources):
     'arm': set(),
     'arm64': set(),
     'none': set(),
-    'pdf': set()
   })
 
   for plat in platform_sources.keys():
@@ -420,9 +444,6 @@ def write_mozbuild(sources):
   write_sources(f, sources['common'], 0)
   write_cflags(f, sources['common'], opt_allowlist, 'skia_opt_flags', 0)
 
-  f.write("if CONFIG['MOZ_ENABLE_SKIA_PDF']:\n")
-  write_sources(f, sources['pdf'], 4)
-
   f.write("if CONFIG['MOZ_WIDGET_TOOLKIT'] == 'android':\n")
   write_sources(f, sources['android'], 4)
 
@@ -454,15 +475,25 @@ def write_mozbuild(sources):
     write_sources(f, sources['none'], 4)
 
   f.write(footer)
+  f.write(licenses)
 
   f.close()
 
   print('Wrote ' + filename)
 
+def write_moz_yaml():
+  with open('skia/include/core/SkMilestone.h') as f:
+    milestone = re.search(r'^#define SK_MILESTONE (\d+)', f.read(), re.M).group(1)
+  with open('moz.yaml') as f:
+    manifest = f.read()
+  with open('moz.yaml', 'w') as f:
+    f.write(re.sub(r'^  release: .*$', '  release: "m%s"' % milestone, manifest, flags=re.M))
+
 def main():
   platform_sources = generate_platform_sources()
   separated_sources = generate_separated_sources(platform_sources)
   write_mozbuild(separated_sources)
+  write_moz_yaml()
 
 
 if __name__ == '__main__':

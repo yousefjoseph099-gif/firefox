@@ -1517,7 +1517,8 @@ void nsFlexContainerFrame::GenerateFlexItemForChild(
       IsSingleLine(aParentReflowInput.mFrame,
                    aParentReflowInput.mStylePosition) &&
       (aAxisTracker.IsColumnOriented() ||
-       aTentativeContentBoxCrossSize != NS_UNCONSTRAINEDSIZE) &&
+       (aTentativeContentBoxCrossSize != NS_UNCONSTRAINEDSIZE &&
+        !aParentReflowInput.mFlags.mTreatBSizeAsIndefinite)) &&
       ShouldStretchCrossSize(this, aChildFrame, flexWM,
                              aAxisTracker.CrossAxis());
   if (stretchCrossSize) {
@@ -2621,7 +2622,46 @@ nscoord FlexItem::ClampMainSizeViaCrossAxisConstraints(
 }
 
 /**
- * Returns true if aFrame or any of its children have the
+ * Returns true if aChild (a child of a frame whose block-size may change
+ * definiteness) has a block-size that is a fixed length and that is used as
+ * is, so that descendants of aChild with percentage block-sizes resolve them
+ * against that length regardless of its parent's block-size.
+ *
+ * Note that if aChild itself depended on its parent's block-size (e.g. via a
+ * percentage min/max-block-size, inset or flex-basis), then its parent would
+ * have NS_FRAME_CONTAINS_RELATIVE_BSIZE set directly, so we don't need to
+ * check those here. Fixed-length min/max-block-size only clamp the used
+ * block-size, which then is still independent of the parent.
+ */
+static bool ChildHasFixedBSizeBasis(nsIFrame* aChild) {
+  // 'block-size' doesn't apply to non-replaced inlines (including ruby), and
+  // table parts size their content in special ways.
+  if (aChild->IsNonReplacedInline() || aChild->IsTablePart()) {
+    return false;
+  }
+  // A flex item whose block axis is its container's main axis can be flexed
+  // to a different size than its 'block-size'.
+  if (aChild->IsFlexItem() &&
+      !nsFlexContainerFrame::IsItemInlineAxisMainAxis(aChild)) {
+    return false;
+  }
+  const WritingMode wm = aChild->GetWritingMode();
+  // In quirks mode, percentage heights look through auto-height blocks up to
+  // the nearest one with a non-auto *physical* height (see
+  // IsQuirkContainingBlockHeight in ReflowInput.cpp).
+  if (wm.IsVertical() &&
+      aChild->PresContext()->CompatibilityMode() == eCompatibility_NavQuirks) {
+    return false;
+  }
+  const auto bSize = aChild->StylePosition()->BSize(
+      wm, AnchorPosResolutionParams::From(aChild));
+  return bSize->IsLengthPercentage() &&
+         !bSize->AsLengthPercentage().HasPercent();
+}
+
+/**
+ * Returns true if aFrame or any of its children (that don't have a fixed
+ * block-size basis, see ChildHasFixedBSizeBasis) have the
  * NS_FRAME_CONTAINS_RELATIVE_BSIZE flag set -- i.e. if any of these frames (or
  * their descendants) might have a relative-BSize dependency on aFrame (or its
  * ancestors).
@@ -2632,7 +2672,8 @@ static bool FrameHasRelativeBSizeDependency(nsIFrame* aFrame) {
   }
   for (const auto& childList : aFrame->ChildLists()) {
     for (nsIFrame* childFrame : childList.mList) {
-      if (childFrame->HasAnyStateBits(NS_FRAME_CONTAINS_RELATIVE_BSIZE)) {
+      if (childFrame->HasAnyStateBits(NS_FRAME_CONTAINS_RELATIVE_BSIZE) &&
+          !ChildHasFixedBSizeBasis(childFrame)) {
         return true;
       }
     }
@@ -2963,8 +3004,7 @@ NS_IMPL_FRAMEARENA_HELPERS(nsFlexContainerFrame)
 
 nsContainerFrame* NS_NewFlexContainerFrame(PresShell* aPresShell,
                                            ComputedStyle* aStyle) {
-  return new (aPresShell)
-      nsFlexContainerFrame(aStyle, aPresShell->GetPresContext());
+  return new nsFlexContainerFrame(aStyle, aPresShell->GetPresContext());
 }
 
 //----------------------------------------------------------------------
@@ -4418,6 +4458,10 @@ nsFlexContainerFrame::GenerateFlexLayoutResult() {
     }
   }
 
+  NS_ASSERTION(iter.AtEnd(),
+               "Our first-in-flow's SharedFlexData should have a flex item "
+               "for each of our children!");
+
   flr.mContentBoxMainSize = data->mContentBoxMainSize;
   flr.mContentBoxCrossSize = data->mContentBoxCrossSize;
 
@@ -4674,7 +4718,8 @@ void nsFlexContainerFrame::Reflow(nsPresContext* aPresContext,
                                   nsReflowStatus& aStatus) {
   NormalizeChildLists();
 
-  if (IsHiddenByContentVisibilityOfInFlowParentForLayout()) {
+  if (IsHiddenByContentVisibilityOfInFlowParentForLayout() &&
+      !GetNextContinuation()) {
     return;
   }
 
@@ -4747,14 +4792,20 @@ void nsFlexContainerFrame::Reflow(nsPresContext* aPresContext,
     // Calculate gap sizes for main and cross axis. We only need them in
     // DoFlexLayout in the first-in-flow, so no need to worry about consumed
     // block-size.
+    //
+    // NOTE: tentativeContentBoxSize might be definite but gapPercentageBasis
+    // indefinite, due to e.g. mTreatBSizeAsIndefinite.
+    LogicalSize gapPercentageBasis = tentativeContentBoxSize;
+    gapPercentageBasis.BSize(wm) =
+        aReflowInput.ComputedBSizeAsPercentageBasis();
     const auto& mainGapStyle =
         axisTracker.IsRowOriented() ? stylePos->mColumnGap : stylePos->mRowGap;
     const auto& crossGapStyle =
         axisTracker.IsRowOriented() ? stylePos->mRowGap : stylePos->mColumnGap;
     const nscoord mainGapSize = nsLayoutUtils::ResolveGapToLength(
-        mainGapStyle, tentativeContentBoxMainSize);
+        mainGapStyle, axisTracker.MainComponent(gapPercentageBasis));
     const nscoord crossGapSize = nsLayoutUtils::ResolveGapToLength(
-        crossGapStyle, tentativeContentBoxCrossSize);
+        crossGapStyle, axisTracker.CrossComponent(gapPercentageBasis));
 
     // When fragmenting a flex container, we run the flex algorithm without
     // regards to pagination in order to compute the flex container's desired
@@ -4851,9 +4902,9 @@ void nsFlexContainerFrame::Reflow(nsPresContext* aPresContext,
 
     // mCumulativeBEndEdgeShift was updated in ReflowChildren(), and our
     // children's block-size may grow in fragmented context. If our block-size
-    // and max-block-size are unconstrained, then we allow the flex container to
-    // grow to accommodate any children whose sizes grew as a result of
-    // fragmentation.
+    // is unconstrained, then we allow the flex container to grow to accommodate
+    // any children whose sizes grew as a result of fragmentation, subject to
+    // our min/max constraints.
     if (aReflowInput.ComputedBSize() == NS_UNCONSTRAINEDSIZE) {
       contentBoxSize.BSize(wm) = aReflowInput.ApplyMinMaxBSize(
           contentBoxSize.BSize(wm) + fragmentData.mCumulativeBEndEdgeShift);
@@ -4880,10 +4931,9 @@ void nsFlexContainerFrame::Reflow(nsPresContext* aPresContext,
         if (aReflowInput.ComputedMaxBSize() == NS_UNCONSTRAINEDSIZE) {
           mayNeedNextInFlow = true;
         } else {
-          // The definite max-block-size can be the upper bound of our
-          // content-box block-size. We should check whether we need a
-          // next-in-flow.
-          mayNeedNextInFlow = contentBoxSize.BSize(wm) - consumedBSize >
+          // Our content-box block-size may grow further in later fragments.
+          // Only consider our own box complete once we reach max-block-size.
+          mayNeedNextInFlow = aReflowInput.ComputedMaxBSize() - consumedBSize >
                               availableSizeForItems.BSize(wm);
         }
       }
@@ -5618,7 +5668,7 @@ std::tuple<nscoord, nsReflowStatus> nsFlexContainerFrame::ReflowChildren(
     const LogicalSize& aAvailableSizeForItems,
     const LogicalMargin& aBorderPadding, const FlexboxAxisTracker& aAxisTracker,
     FlexLayoutResult& aFlr, PerFragmentFlexData& aFragmentData) {
-  if (HidesContentForLayout()) {
+  if (HidesContentForLayout() && !GetNextContinuation()) {
     return {0, nsReflowStatus()};
   }
 
@@ -5647,6 +5697,10 @@ std::tuple<nscoord, nsReflowStatus> nsFlexContainerFrame::ReflowChildren(
   const FlexItem* endmostItem =
       endmostLine.IsEmpty() ? nullptr : &endmostLine.EndmostItem(aAxisTracker);
 
+  // Forced breaks are honored only if the available block-size is constrained,
+  // since an unconstrained reflow must not push items to a next-in-flow.
+  const bool shouldHonorForcedBreaks =
+      aAvailableSizeForItems.BSize(flexWM) != NS_UNCONSTRAINEDSIZE;
   bool endmostItemOrLineHasBreakAfter = false;
   // If true, push all remaining flex items to the container's next-in-flow.
   bool shouldPushRemainingItems = false;
@@ -5687,7 +5741,8 @@ std::tuple<nscoord, nsReflowStatus> nsFlexContainerFrame::ReflowChildren(
       // the outer loop.
       Maybe<nscoord> frameBPosBeforePerItemShift;
 
-      if (item.Frame()->GetPrevInFlow()) {
+      const bool itemIsFirstInFlow = !item.Frame()->GetPrevInFlow();
+      if (!itemIsFirstInFlow) {
         // The item is a continuation. Lay it out at the beginning of the
         // available space.
         framePos.B(flexWM) = 0;
@@ -5769,7 +5824,7 @@ std::tuple<nscoord, nsReflowStatus> nsFlexContainerFrame::ReflowChildren(
       // our next-in-flow -- i.e. if there was a forced break before it, or its
       // position is beyond the available space's block-end.
       bool itemInPushedItems = false;
-      if (shouldPushRemainingItems) {
+      if (shouldPushRemainingItems && itemIsFirstInFlow) {
         FLEX_ITEM_LOG(
             item.Frame(),
             "[frag] Item needed to be pushed to container's next-in-flow due "
@@ -5809,7 +5864,7 @@ std::tuple<nscoord, nsReflowStatus> nsFlexContainerFrame::ReflowChildren(
             ReflowFlexItem(aAxisTracker, aReflowInput, item, framePos,
                            isAdjacentWithBStart, availableSize, aContainerSize);
 
-        if (aReflowInput.IsInFragmentedContext()) {
+        if (shouldHonorForcedBreaks) {
           const bool itemHasBreakBefore =
               item.Frame()->ShouldBreakBefore(aReflowInput.mBreakType) ||
               childStatus.IsInlineBreakBefore();
@@ -5838,7 +5893,7 @@ std::tuple<nscoord, nsReflowStatus> nsFlexContainerFrame::ReflowChildren(
         }
 
         const bool shouldPushItem = [&]() {
-          if (shouldPushRemainingItems) {
+          if (shouldPushRemainingItems && itemIsFirstInFlow) {
             return true;
           }
           if (availableBSizeForItem == NS_UNCONSTRAINEDSIZE) {
@@ -5875,9 +5930,10 @@ std::tuple<nscoord, nsReflowStatus> nsFlexContainerFrame::ReflowChildren(
           overflowIncompleteItems.Insert(item.Frame());
         }
 
-        if (aReflowInput.IsInFragmentedContext()) {
+        if (shouldHonorForcedBreaks) {
           const bool itemHasBreakAfter =
-              item.Frame()->ShouldBreakAfter(aReflowInput.mBreakType) ||
+              (!childStatus.IsIncomplete() &&
+               item.Frame()->ShouldBreakAfter(aReflowInput.mBreakType)) ||
               childStatus.IsInlineBreakAfter();
           if (itemHasBreakAfter) {
             if (aAxisTracker.IsRowOriented()) {
@@ -5984,7 +6040,7 @@ std::tuple<nscoord, nsReflowStatus> nsFlexContainerFrame::ReflowChildren(
       }
     }
 
-    if (aReflowInput.IsInFragmentedContext() && aAxisTracker.IsRowOriented()) {
+    if (shouldHonorForcedBreaks && aAxisTracker.IsRowOriented()) {
       // Propagate forced break values from the flex items to its flex line.
       if (lineHasBreakBefore) {
         if (&line == &startmostLine) {
@@ -5998,8 +6054,11 @@ std::tuple<nscoord, nsReflowStatus> nsFlexContainerFrame::ReflowChildren(
           }
         } else {
           // Current non-startmost line has forced break-before, so push all the
-          // items in this line.
+          // non-continuation items in this line.
           for (const FlexItem& item : line.Items()) {
+            if (item.Frame()->GetPrevInFlow()) {
+              continue;
+            }
             pushedItems.Insert(item.Frame());
             incompleteItems.Remove(item.Frame());
             overflowIncompleteItems.Remove(item.Frame());
@@ -6167,7 +6226,9 @@ void nsFlexContainerFrame::PopulateReflowOutput(
   // to add it in.
   desiredSizeInFlexWM.BSize(flexWM) += blockEndContainerBP;
 
-  if (aStatus.IsComplete() && !aChildrenStatus.IsFullyComplete()) {
+  if ((aStatus.IsComplete() && !aChildrenStatus.IsFullyComplete()) ||
+      (aStatus.IsIncomplete() &&
+       HasAnyStateBits(NS_FRAME_IS_OVERFLOW_CONTAINER))) {
     aStatus.SetOverflowIncomplete();
     aStatus.SetNextInFlowNeedsReflow();
   }
@@ -6562,8 +6623,6 @@ nscoord nsFlexContainerFrame::ComputeIntrinsicISize(
 
     const auto childWM = childFrame->GetWritingMode();
     const IntrinsicSizeInput childInput(aInput, childWM, flexWM);
-    const auto* styleFrame = nsLayoutUtils::GetStyleFrame(childFrame);
-    const auto* childStylePos = styleFrame->StylePosition();
 
     // A flex item with a definite block size can transfer its block size to the
     // inline-axis via its own aspect-ratio or serve as a percentage basis for
@@ -6584,22 +6643,11 @@ nscoord nsFlexContainerFrame::ComputeIntrinsicISize(
             NS_UNCONSTRAINEDSIZE &&
         ShouldStretchCrossSize(this, childFrame, flexWM,
                                axisTracker.CrossAxis())) {
-      // FIXME(emilio): Shouldn't this pass
-      // aInput.mPercentageBasisForChildren->ISize() to IntrinsicBSizeOffsets()?
-      const auto offsets = childFrame->IntrinsicBSizeOffsets();
-      // FIXME(bug 1933566): We resolve this here manually because 'stretch'
-      // isn't yet properly handled in intrinsic sizing, but we should
-      // eventually simplify this to look more like GenerateFlexItemForChild(),
-      // once that works.
-      const auto stretchedStyleCrossSize =
-          StyleSize::FromAppUnits(nsLayoutUtils::ComputeStretchBSize(
-              aInput.mPercentageBasisForChildren->BSize(flexWM), offsets.margin,
-              offsets.BorderPadding(), childStylePos->mBoxSizing));
       // The size override is in the child's own writing mode.
       if (flexWM.IsOrthogonalTo(childWM)) {
-        sizeOverrides.mStyleISize.emplace(stretchedStyleCrossSize);
+        sizeOverrides.mStyleISize.emplace(StyleSize::Stretch());
       } else {
-        sizeOverrides.mStyleBSize.emplace(stretchedStyleCrossSize);
+        sizeOverrides.mStyleBSize.emplace(StyleSize::Stretch());
       }
     }
     nscoord childISize = nsLayoutUtils::IntrinsicForContainer(

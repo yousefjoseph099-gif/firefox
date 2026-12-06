@@ -44,8 +44,12 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "resource://devtools/client/shared/inplace-editor-utils/autocomplete-anchor-function.mjs",
   getAutocompleteDataForAnchorSizeFunction:
     "resource://devtools/client/shared/inplace-editor-utils/autocomplete-anchor-size-function.mjs",
+  getAutocompleteDataForConicGradientFunction:
+    "resource://devtools/client/shared/inplace-editor-utils/autocomplete-conic-gradient-function.mjs",
   getAutocompleteDataForLinearGradientFunction:
     "resource://devtools/client/shared/inplace-editor-utils/autocomplete-linear-gradient-function.mjs",
+  getAutocompleteDataForRandomFunction:
+    "resource://devtools/client/shared/inplace-editor-utils/autocomplete-random-function.mjs",
 });
 
 const HTML_NS = "http://www.w3.org/1999/xhtml";
@@ -1921,6 +1925,12 @@ class InplaceEditor extends EventEmitter {
       });
     }
 
+    if (functionName === "random") {
+      return lazy.getAutocompleteDataForRandomFunction({
+        functionTokens: functionStackEntry.tokens,
+      });
+    }
+
     // For unhandled functions, return an empty list
     return { list: [] };
   }
@@ -1969,6 +1979,18 @@ class InplaceEditor extends EventEmitter {
       functionName === "repeating-linear-gradient"
     ) {
       return lazy.getAutocompleteDataForLinearGradientFunction({
+        functionTokens: tokens,
+        getCSSValuesForPropertyName:
+          this.#getCSSValuesForPropertyName.bind(this),
+      });
+    }
+
+    if (
+      functionName === "conic-gradient" ||
+      // repeating-conic-gradient() takes the same values as conic-gradient
+      functionName === "repeating-conic-gradient"
+    ) {
+      return lazy.getAutocompleteDataForConicGradientFunction({
         functionTokens: tokens,
         getCSSValuesForPropertyName:
           this.#getCSSValuesForPropertyName.bind(this),

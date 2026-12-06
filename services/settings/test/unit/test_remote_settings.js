@@ -62,6 +62,10 @@ add_task(() => {
     "/v1/buckets/main/collections/with-local-fields/changeset",
     handleResponse
   );
+  server.registerPathHandler(
+    "/v1/buckets/main/collections/example/changeset",
+    handleResponse
+  );
   server.registerPathHandler("/fake-x5u", handleResponse);
 
   registerCleanupFunction(() => {
@@ -218,6 +222,44 @@ add_task(async function test_records_can_have_local_fields() {
     accepted: true,
   });
   await c.maybeSync(3000); // Does not fail.
+
+  const records = await c.db.list();
+  const local = records.find(
+    r => r.id == "c74279ce-fb0a-42a6-ae11-386b567a6119"
+  );
+  ok(local.accepted, "Local field set locally is preserved");
+  const remote = records.find(
+    r => r.id == "1f5c98b9-6d93-4c13-aa26-978b38695096"
+  );
+  ok(!("accepted" in remote), "Local field served by the server is ignored");
+});
+add_task(clear_state);
+
+add_task(async function test_records_with_non_string_id_are_rejected() {
+  await client.db.importChanges({}, 42, [{ id: "abc", value: "signed" }]);
+
+  for (const id of [["abc"], 1, null, undefined, { toString: () => "abc" }]) {
+    await Assert.rejects(
+      client.db.importChanges({}, 43, [{ id, value: "injected" }]),
+      /record id must be a string/,
+      `id ${JSON.stringify(id)} is rejected`
+    );
+    await Assert.rejects(
+      client.db.importChanges({}, 43, [{ id, deleted: true }], {
+        clear: true,
+      }),
+      /record id must be a string/,
+      `tombstone with id ${JSON.stringify(id)} is rejected`
+    );
+  }
+
+  const records = await client.db.list();
+  Assert.deepEqual(
+    records,
+    [{ id: "abc", value: "signed" }],
+    "Nothing was imported"
+  );
+  equal(await client.db.getLastModified(), 42, "Timestamp is unchanged");
 });
 add_task(clear_state);
 
@@ -439,6 +481,28 @@ add_task(async function test_get_does_not_sync_if_empty_dump_is_provided() {
 
   equal(data.length, 0);
   Assert.ok(await Utils.hasLocalData(clientWithEmptyDump));
+});
+add_task(clear_state);
+
+add_task(async function test_sync_event_is_sent_if_empty_dump_is_provided() {
+  if (IS_ANDROID) {
+    // Skip test: we don't ship remote settings dumps on Android (see package-manifest).
+    return;
+  }
+
+  const clientWithEmptyDump = RemoteSettings("example");
+  clientWithEmptyDump.verifySignature = false;
+  await clientWithEmptyDump.db.clear();
+  let received;
+  clientWithEmptyDump.on("sync", ({ data }) => (received = data));
+
+  await clientWithEmptyDump.maybeSync(2000);
+
+  equal(received.current.length, 1);
+  equal(received.created.length, 1);
+  equal(received.created[0].id, "example-record");
+
+  await clientWithEmptyDump.db.clear();
 });
 add_task(clear_state);
 
@@ -988,6 +1052,63 @@ add_task(
 );
 add_task(clear_state);
 
+add_task(async function test_age_of_pulled_data_is_reported_in_uptake_status() {
+  const serverDate = "Mon, 02 Nov 2026 10:00:00 GMT";
+  const timestamp = Date.parse(serverDate) - 3600 * 1000;
+  server.registerPathHandler(
+    "/v1/buckets/main/collections/age-reported/changeset",
+    (request, response) => {
+      response.setStatusLine(null, 200, "OK");
+      response.setHeader("Content-Type", "application/json; charset=UTF-8");
+      response.setHeader("Date", serverDate);
+      response.setHeader("Age", "60");
+      response.write(
+        JSON.stringify({
+          timestamp,
+          metadata: {},
+          changes: [{ id: "a", last_modified: timestamp }],
+        })
+      );
+    }
+  );
+  const c = RemoteSettings("age-reported");
+  c.verifySignature = false;
+
+  await c.maybeSync(timestamp);
+
+  assertTelemetryEvents([
+    {
+      value: UptakeTelemetry.STATUS.SYNC_START,
+      source: c.identifier,
+      age: a => a === undefined,
+    },
+    {
+      value: UptakeTelemetry.STATUS.SUCCESS,
+      source: c.identifier,
+      age: "3660",
+    },
+  ]);
+
+  Services.fog.testResetFOG();
+  enableUptakeMetric();
+
+  await c.maybeSync(timestamp);
+
+  assertTelemetryEvents([
+    {
+      value: UptakeTelemetry.STATUS.SYNC_START,
+    },
+    {
+      value: UptakeTelemetry.STATUS.UP_TO_DATE,
+      source: c.identifier,
+      age: a => a === undefined,
+    },
+  ]);
+
+  await c.db.clear();
+});
+add_task(clear_state);
+
 add_task(async function test_telemetry_reports_if_application_fails() {
   client.on("sync", () => {
     throw new Error("boom");
@@ -1039,6 +1160,31 @@ add_task(async function test_telemetry_reports_if_parsing_fails() {
     },
     {
       value: UptakeTelemetry.STATUS.PARSE_ERROR,
+    },
+  ]);
+});
+add_task(clear_state);
+
+add_task(async function test_telemetry_reports_client_errors_as_sync_error() {
+  await client.db.importChanges({}, 12000);
+
+  let error;
+  try {
+    await client.maybeSync(12001);
+  } catch (e) {
+    error = e;
+  }
+
+  Assert.ok(error, "sync should throw");
+  Assert.ok(!(error instanceof RemoteSettingsClient.BackendError));
+  Assert.ok(error.message.includes("HTTP 422"));
+
+  assertTelemetryEvents([
+    {
+      value: UptakeTelemetry.STATUS.SYNC_START,
+    },
+    {
+      value: UptakeTelemetry.STATUS.SYNC_ERROR,
     },
   ]);
 });
@@ -1414,7 +1560,7 @@ function getSampleResponse(req, port) {
       },
     },
     "GET:/fake-x5u": {
-      sampleHeaders: ["Content-Type: application/octet-stream"],
+      sampleHeaders: ["Content-Type: text/plain; charset=UTF-8"],
       status: { status: 200, statusText: "OK" },
       responseBody: `-----BEGIN CERTIFICATE-----
 MIIGYTCCBEmgAwIBAgIBATANBgkqhkiG9w0BAQwFADB9MQswCQYDVQQGEwJVU
@@ -1536,6 +1682,23 @@ wNuvFqc=
         status: { status: 200, statusText: "OK" },
         responseBody: "<invalid json",
       },
+    "GET:/v1/buckets/main/collections/password-fields/changeset?_expected=12001&_since=12000":
+      {
+        sampleHeaders: [
+          "Access-Control-Allow-Origin: *",
+          "Access-Control-Expose-Headers: Retry-After, Content-Length, Alert, Backoff",
+          "Content-Type: application/json; charset=UTF-8",
+          "Server: waitress",
+        ],
+        status: { status: 422, statusText: "Unprocessable Entity" },
+        responseBody: {
+          code: 422,
+          errno: 107,
+          error: "Invalid parameters",
+          message:
+            "_since in query: Value must be a timestamp in milliseconds since epoch",
+        },
+      },
     "GET:/v1/buckets/main/collections/password-fields/changeset?_expected=11001&_since=11000":
       {
         sampleHeaders: [
@@ -1653,6 +1816,20 @@ wNuvFqc=
           ],
         },
       },
+    "GET:/v1/buckets/main/collections/example/changeset?_expected=2000&_since=1337":
+      {
+        sampleHeaders: [
+          "Access-Control-Allow-Origin: *",
+          "Content-Type: application/json; charset=UTF-8",
+          'Etag: "2000"',
+        ],
+        status: { status: 200, statusText: "OK" },
+        responseBody: {
+          timestamp: 2000,
+          metadata: {},
+          changes: [{ id: "example-record", last_modified: 2000 }],
+        },
+      },
     "GET:/v1/buckets/main/collections/language-dictionaries/changeset": {
       sampleHeaders: [
         "Access-Control-Allow-Origin: *",
@@ -1742,6 +1919,7 @@ wNuvFqc=
             {
               id: "1f5c98b9-6d93-4c13-aa26-978b38695096",
               last_modified: 3000,
+              accepted: true,
             },
           ],
         },

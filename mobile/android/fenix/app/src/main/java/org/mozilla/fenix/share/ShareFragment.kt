@@ -35,8 +35,8 @@ import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.ext.requireComponents
 import org.mozilla.fenix.share.DefaultShareController.Companion.ACTION_COPY_LINK_TO_CLIPBOARD
 import org.mozilla.fenix.share.listadapters.AppShareOption
-import org.mozilla.fenix.theme.DefaultThemeProvider
 import org.mozilla.fenix.theme.FirefoxTheme
+import org.mozilla.fenix.theme.getThemeProvider
 
 class ShareFragment : AppCompatDialogFragment() {
 
@@ -96,16 +96,6 @@ class ShareFragment : AppCompatDialogFragment() {
 
         val accountManager = requireComponents.backgroundServices.accountManager
 
-        // Determine if tabs being shared are from private browsing mode.
-        // When sessionId is provided, check that specific tab's private state.
-        // When sessionId is null it must be from tabs tray, and since selection mode
-        // is not currently supported for private tabs, we assume it's not a private tab.
-        val isPrivate =
-            args.sessionId
-                ?.let { sessionId -> requireComponents.core.store.state.findTabOrCustomTab(sessionId) }
-                ?.content
-                ?.private ?: false
-
         shareInteractor =
             ShareInteractor(
                 DefaultShareController(
@@ -113,24 +103,25 @@ class ShareFragment : AppCompatDialogFragment() {
                     appStore = requireComponents.appStore,
                     shareSubject = args.shareSubject,
                     shareData = shareData,
-                    isPrivate = isPrivate,
                     navController = findNavController(),
                     sendTabUseCases = SendTabUseCases(accountManager),
                     saveToPdfUseCase = requireComponents.useCases.sessionUseCases.saveToPdf,
                     printUseCase = requireComponents.useCases.sessionUseCases.printContent,
                     sentFromFirefoxManager = requireComponents.core.sentFromFirefoxManager,
                     recentAppsStorage = RecentAppsStorage(requireContext()),
-                    viewLifecycleScope = viewLifecycleOwner.lifecycleScope,
-                ) { result ->
-                    consumePrompt {
-                        when (result) {
-                            ShareController.Result.DISMISSED -> onDismiss()
-                            ShareController.Result.SHARE_ERROR -> onFailure()
-                            ShareController.Result.SUCCESS -> onSuccess()
+                    scope = viewLifecycleOwner.lifecycleScope,
+                    applicationScope = requireComponents.applicationScope,
+                    dismiss = { result ->
+                        consumePrompt {
+                            when (result) {
+                                ShareController.Result.DISMISSED -> onDismiss()
+                                ShareController.Result.SHARE_ERROR -> onFailure()
+                                ShareController.Result.SUCCESS -> onSuccess()
+                            }
                         }
-                    }
-                    super.dismiss()
-                }
+                        super.dismiss()
+                    },
+                )
             )
 
         binding.shareWrapper.setOnClickListener { shareInteractor.onShareClosed() }
@@ -152,7 +143,7 @@ class ShareFragment : AppCompatDialogFragment() {
 
         binding.savePdf.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
         binding.savePdf.setContent {
-            FirefoxTheme(theme = DefaultThemeProvider.provideTheme()) {
+            FirefoxTheme(theme = getThemeProvider().provideNonPrivateTheme()) {
                 SaveToPDFItem {
                     shareInteractor.onSaveToPDF(tabId = args.sessionId)
                 }
@@ -161,7 +152,7 @@ class ShareFragment : AppCompatDialogFragment() {
 
         binding.print.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
         binding.print.setContent {
-            FirefoxTheme(theme = DefaultThemeProvider.provideTheme()) {
+            FirefoxTheme(theme = getThemeProvider().provideNonPrivateTheme()) {
                 PrintItem {
                     shareInteractor.onPrint(tabId = args.sessionId)
                 }

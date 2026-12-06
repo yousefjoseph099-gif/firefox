@@ -1,8 +1,12 @@
 /**
- * Test for LoginHelper.isInferredUsernameField and LoginHelper.isInferredEmailField.
+ * Test for LoginHelperDOM.isInferredUsernameField and LoginHelperDOM.isInferredEmailField.
  */
 
 "use strict";
+
+const { LoginHelperDOM } = ChromeUtils.importESModule(
+  "moz-src:///toolkit/components/passwordmgr/shared/LoginHelperDOM.sys.mjs"
+);
 
 const attributeTestData = [
   {
@@ -124,7 +128,7 @@ const TESTCASES = [
         expectation: "email",
       },
       {
-        testValues: ["username"],
+        testValues: ["username", "webauthn"],
         expectation: "username",
       },
     ],
@@ -154,6 +158,13 @@ const TESTCASES = [
     description: "Test placeholder attribute",
     update: (doc, v) => {
       doc.querySelector("input").setAttribute("placeholder", v);
+    },
+    subtests: attributeTestData,
+  },
+  {
+    description: "Test aria-label attribute",
+    update: (doc, v) => {
+      doc.querySelector("input").setAttribute("aria-label", v);
     },
     subtests: attributeTestData,
   },
@@ -198,7 +209,7 @@ for (let testcase of TESTCASES) {
           testcase.update(document, value);
           let ele = document.querySelector("input");
 
-          let ret = LoginHelper.isInferredUsernameField(ele);
+          let ret = LoginHelperDOM.isInferredUsernameField(ele);
           Assert.strictEqual(
             ret,
             testcase.supported !== false
@@ -207,7 +218,7 @@ for (let testcase of TESTCASES) {
             `${testcase.description}, isInferredUsernameField doesn't return correct result while setting the value to ${value}`
           );
 
-          ret = LoginHelper.isInferredEmailField(ele);
+          ret = LoginHelperDOM.isInferredEmailField(ele);
           Assert.strictEqual(
             ret,
             testcase.supported !== false

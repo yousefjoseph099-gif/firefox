@@ -9,6 +9,7 @@
 #include "gfxRect.h"
 #include "gfxTextRun.h"
 #include "mozilla/Attributes.h"
+#include "mozilla/DisplaySVGItem.h"
 #include "mozilla/EnumeratedArray.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/PresShellForwards.h"
@@ -222,6 +223,27 @@ class SVGTextFrame final : public SVGDisplayContainerFrame {
   void NotifySVGChanged(ChangeFlags aFlags) override;
   void PaintSVG(gfxContext& aContext, const gfxMatrix& aTransform,
                 imgDrawingParams& aImgParams) override;
+
+  /**
+   * Emits WebRender text primitives for the rendered runs of this frame, one
+   * reference frame per run. Returns an error when some run cannot be drawn
+   * with WebRender, in which case nothing has been emitted. With aDryRun the
+   * commands are built and then discarded; this is how the blob grouping code
+   * decides whether the item can be active.
+   */
+  WebRenderCommandsResult CreateWebRenderCommands(
+      wr::DisplayListBuilder& aBuilder, wr::IpcResourceUpdateQueue& aResources,
+      const layers::StackingContextHelper& aSc,
+      layers::RenderRootStateManager* aManager,
+      nsDisplayListBuilder* aDisplayListBuilder, DisplaySVGText* aItem,
+      bool aDryRun);
+  /**
+   * The CreateWebRenderCommands checks that do not paint the text. When they
+   * pass and aUsesColorFonts is false, CreateWebRenderCommands succeeds. Glyphs
+   * from color fonts can still make it fail.
+   */
+  WebRenderCommandsResult CheckWebRenderSupport(
+      const layers::StackingContextHelper& aSc, bool* aUsesColorFonts);
   nsIFrame* GetFrameForPoint(const gfxPoint& aPoint) override;
   void ReflowSVG() override;
   SVGBBox GetBBoxContribution(const Matrix& aToBBoxUserspace,
@@ -265,6 +287,9 @@ class SVGTextFrame final : public SVGDisplayContainerFrame {
                           uint32_t aCharNum, ErrorResult& aRv);
 
   // SVGTextFrame methods:
+
+  SVGBBox GetSubtreeBBox(const nsIFrame* aSubtree,
+                         const Matrix& aToBBoxUserspace, SVGBBoxFlags aFlags);
 
   /**
    * Handles a base or animated attribute value change to a descendant
@@ -404,9 +429,10 @@ class SVGTextFrame final : public SVGDisplayContainerFrame {
 
   /**
    * Recomputes mPositions by calling DoGlyphPositioning if this information
-   * is out of date.
+   * is out of date. Returns false if positions are not available (e.g. because
+   * computing them has to wait for the next reflow).
    */
-  void UpdateGlyphPositioning();
+  bool UpdateGlyphPositioning();
 
   /**
    * Populates mPositions with positioning information for each character
@@ -626,6 +652,46 @@ class SVGTextFrame final : public SVGDisplayContainerFrame {
   EnumeratedArray<WhichRange, CachedMeasuredRange> mCachedRanges;
 
   Maybe<nsTextFrame::PropertyProvider> mCachedProvider;
+};
+
+class DisplaySVGText final : public DisplaySVGItem {
+ public:
+  DisplaySVGText(nsDisplayListBuilder* aBuilder, SVGTextFrame* aFrame)
+      : DisplaySVGItem(aBuilder, aFrame) {
+    MOZ_COUNT_CTOR(DisplaySVGText);
+  }
+
+  MOZ_COUNTED_DTOR_FINAL(DisplaySVGText)
+
+  NS_DISPLAY_DECL_NAME("DisplaySVGText", TYPE_SVG_TEXT)
+
+  nsDisplayItemGeometry* AllocateGeometry(
+      nsDisplayListBuilder* aBuilder) override {
+    return new nsDisplayItemGenericGeometry(this, aBuilder);
+  }
+
+  nsRect GetComponentAlphaBounds(
+      nsDisplayListBuilder* aBuilder) const override {
+    bool snap;
+    return GetBounds(aBuilder, &snap);
+  }
+
+  // Whether the text can be drawn with WebRender primitives. Text that uses
+  // color fonts needs a dry run of CreateWebRenderCommands to answer exactly,
+  // which is skipped when aAllowFalsePositive is set.
+  bool ShouldBeActive(mozilla::wr::DisplayListBuilder& aBuilder,
+                      mozilla::wr::IpcResourceUpdateQueue& aResources,
+                      const mozilla::layers::StackingContextHelper& aSc,
+                      mozilla::layers::RenderRootStateManager* aManager,
+                      nsDisplayListBuilder* aDisplayListBuilder,
+                      bool aAllowFalsePositive);
+
+  WebRenderCommandsResult CreateWebRenderCommands(
+      mozilla::wr::DisplayListBuilder& aBuilder,
+      mozilla::wr::IpcResourceUpdateQueue& aResources,
+      const mozilla::layers::StackingContextHelper& aSc,
+      mozilla::layers::RenderRootStateManager* aManager,
+      nsDisplayListBuilder* aDisplayListBuilder) override;
 };
 
 }  // namespace mozilla

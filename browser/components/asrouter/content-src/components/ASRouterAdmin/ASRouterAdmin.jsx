@@ -123,7 +123,6 @@ export class ASRouterAdminInner extends React.PureComponent {
   }
 
   onMessageFromParent({ type, data }) {
-    // These only exists due to onPrefChange events in ASRouter
     switch (type) {
       case "UpdateAdminState": {
         this.setStateFromParent(data);
@@ -221,7 +220,7 @@ export class ASRouterAdminInner extends React.PureComponent {
   }
 
   messageRequiresAnchor(msg) {
-    const anchorTemplates = ["cfr_doorhanger", "bookmarks_bar_button"];
+    const anchorTemplates = ["bookmarks_bar_button"];
     return (
       anchorTemplates.includes(msg.template) ||
       !!msg.content?.anchors ||
@@ -512,7 +511,6 @@ export class ASRouterAdminInner extends React.PureComponent {
     const aboutMessagePreviewSupported = [
       "infobar",
       "spotlight",
-      "cfr_doorhanger",
       "feature_callout",
       "pb_newtab",
       "sidebar_chatbot_promo",

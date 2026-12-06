@@ -7,7 +7,6 @@ package mozilla.components.lib.crash.service
 import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
-import android.os.Build
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.net.toUri
@@ -22,7 +21,6 @@ import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.channels.Channels
-import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 import kotlin.random.Random
@@ -61,6 +59,20 @@ private const val MINI_DUMP_FILE_EXT = "dmp"
 private const val EXTRAS_FILE_EXT = "extra"
 private const val FILE_REGEX = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\."
 
+private const val MISSING_STACKTRACE_CLASS = "\$Missing"
+private const val MISSING_STACKTRACE_METHOD = "<stackTrace>"
+
+/**
+ * Fills in a placeholder frame when a throwable has no stack trace so that Socorro can process it.
+ *
+ * These report similar to: `[@ kotlinx.coroutines.JobCancellationException: at $Missing.<stackTrace>(Unknown Source) ]`
+ */
+private fun Throwable.withStacktraceIfMissing(): Throwable = also {
+    if (stackTrace.isEmpty()) {
+        stackTrace = arrayOf(StackTraceElement(MISSING_STACKTRACE_CLASS, MISSING_STACKTRACE_METHOD, null, -1))
+    }
+}
+
 /**
  * A [CrashReporterService] implementation uploading crash reports to crash-stats.mozilla.com.
  *
@@ -95,8 +107,14 @@ class MozillaSocorroService(
     private val distributionId: String = DEFAULT_DISTRIBUTION_ID,
     private val startTime: Long = System.currentTimeMillis(),
 ) : CrashReporterService {
+    companion object {
+        // Always remove URL annotations, as we don't ask the user whether we can send them.
+        private fun isAllowedAnnotation(a: Annotation) = a != Annotation.URL && a.allowedInReport()
+
+        private val allowedKeys = Annotation.entries.filter(::isAllowedAnnotation).map { it.toString() }.toHashSet()
+    }
+
     private val logger = Logger("mozac/MozillaSocorroCrashHelperService")
-    private val ignoreKeys = hashSetOf("URL", "ServerURL", "StackTraces")
 
     override val id: String = "socorro"
 
@@ -193,7 +211,6 @@ class MozillaSocorroService(
             sendCrashData(
                 conn.outputStream,
                 boundary,
-                crash.timestamp,
                 throwable,
                 miniDumpFilePath,
                 extrasFilePath,
@@ -201,7 +218,7 @@ class MozillaSocorroService(
                 isFatalCrash,
                 breadcrumbsJson.toString(),
                 crashVersionName,
-                crash.uuid,
+                crash,
             )
 
             BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
@@ -253,7 +270,6 @@ class MozillaSocorroService(
     private fun sendCrashData(
         os: OutputStream,
         boundary: String,
-        timestamp: Long,
         throwable: Throwable?,
         miniDumpFilePath: String?,
         extrasFilePath: String?,
@@ -261,7 +277,7 @@ class MozillaSocorroService(
         isFatalCrash: Boolean,
         breadcrumbs: String,
         versionName: String,
-        crashEventId: String,
+        crash: Crash,
     ) {
         val formDataWriter = createFormDataWriter(GZIPOutputStream(os), boundary, logger)
         formDataWriter.sendAnnotation(Annotation.ProductName, appName)
@@ -275,40 +291,46 @@ class MozillaSocorroService(
         formDataWriter.sendAnnotation(Annotation.BuildID, buildId)
         formDataWriter.sendAnnotation(Annotation.Vendor, vendor)
         formDataWriter.sendAnnotation(Annotation.Breadcrumbs, breadcrumbs)
-        formDataWriter.sendAnnotation(Annotation.useragent_locale, Locale.getDefault().toLanguageTag())
         formDataWriter.sendAnnotation(Annotation.DistributionID, distributionId)
 
         var additionalDumps: FormDataWriter.AdditionalMinidumps? = null
-        var hasCrashEventId = false
+        var extrasFileKeys = setOf<String>()
 
         extrasFilePath?.let {
             val regex = "$FILE_REGEX$EXTRAS_FILE_EXT".toRegex()
             if (regex.matchEntire(it.substringAfterLast("/")) != null) {
                 val extrasFile = File(it)
                 val extrasMap = readExtrasFromFile(extrasFile)
+                extrasFileKeys = extrasMap.keys
                 for (key in extrasMap.keys) {
                     formDataWriter.sendPart(key, extrasMap[key])
                 }
-                hasCrashEventId = extrasMap.containsKey(Annotation.CrashEventID.toString())
                 additionalDumps = formDataWriter.AdditionalMinidumps(extrasMap)
                 extrasFile.delete()
             }
         }
 
-        if (!hasCrashEventId) {
-            formDataWriter.sendAnnotation(Annotation.CrashEventID, crashEventId)
+        val sendIfMissing = { a: Annotation, value: () -> String ->
+            if (!extrasFileKeys.contains(a.toString())) {
+                formDataWriter.sendAnnotation(a, value())
+            }
         }
 
-        if (throwable?.stackTrace?.isEmpty() == false) {
+        crash.commonAnnotations(Crash.AppPackageInfo.from(applicationContext), useRuntimeTags = false).forEach {
+            (key, value) ->
+            sendIfMissing(key) { value }
+        }
+
+        throwable?.withStacktraceIfMissing()?.also {
             formDataWriter.sendAnnotation(
                 Annotation.JavaStackTrace,
                 getExceptionStackTrace(
-                    throwable,
+                    it,
                     !isNativeCodeCrash && !isFatalCrash,
                 ),
             )
 
-            formDataWriter.sendAnnotation(Annotation.JavaException, throwable.getStacktraceAsJsonString())
+            formDataWriter.sendAnnotation(Annotation.JavaException, it.getStacktraceAsJsonString())
         }
 
         miniDumpFilePath?.let {
@@ -328,37 +350,12 @@ class MozillaSocorroService(
             },
         )
 
-        formDataWriter.sendPackageInstallTime(applicationContext)
         formDataWriter.sendProcessName(applicationContext)
         formDataWriter.sendAnnotation(Annotation.ReleaseChannel, releaseChannel)
         formDataWriter.sendAnnotation(
             Annotation.StartupTime,
             TimeUnit.MILLISECONDS.toSeconds(startTime).toString(),
         )
-        formDataWriter.sendAnnotation(
-            Annotation.CrashTime,
-            TimeUnit.MILLISECONDS.toSeconds(timestamp).toString(),
-        )
-        formDataWriter.sendAnnotation(Annotation.Android_PackageName, applicationContext.packageName)
-        formDataWriter.sendAnnotation(Annotation.Android_Manufacturer, Build.MANUFACTURER)
-        formDataWriter.sendAnnotation(Annotation.Android_Model, Build.MODEL)
-        formDataWriter.sendAnnotation(Annotation.Android_Board, Build.BOARD)
-        formDataWriter.sendAnnotation(Annotation.Android_Brand, Build.BRAND)
-        formDataWriter.sendAnnotation(Annotation.Android_Device, Build.DEVICE)
-        formDataWriter.sendAnnotation(Annotation.Android_Display, Build.DISPLAY)
-        formDataWriter.sendAnnotation(Annotation.Android_Fingerprint, Build.FINGERPRINT)
-        formDataWriter.sendAnnotation(Annotation.Android_Hardware, Build.HARDWARE)
-        formDataWriter.sendAnnotation(
-            Annotation.Android_Version,
-            "${Build.VERSION.SDK_INT} (${Build.VERSION.CODENAME})",
-        )
-
-        if (Build.SUPPORTED_ABIS.isNotEmpty()) {
-            formDataWriter.sendAnnotation(Annotation.Android_CPU_ABI, Build.SUPPORTED_ABIS[0])
-            if (Build.SUPPORTED_ABIS.size >= 2) {
-                formDataWriter.sendAnnotation(Annotation.Android_CPU_ABI2, Build.SUPPORTED_ABIS[1])
-            }
-        }
 
         formDataWriter.finish()
     }
@@ -392,6 +389,12 @@ class MozillaSocorroService(
             annotation: Annotation,
             data: String?,
         ) {
+            if (!isAllowedAnnotation(annotation)) {
+                // Log an error as this is a logic error. `sendAnnotation` should never be called with an `Annotation`
+                // that isn't allowed in reports.
+                logger.error("Ignoring annotation $annotation which is not allowed in reports")
+                return
+            }
             sendPart(annotation.toString(), data)
         }
 
@@ -476,21 +479,10 @@ class MozillaSocorroService(
                 }
         }
 
-        fun sendPackageInstallTime(applicationContext: Context) {
-            val packageManager = applicationContext.packageManagerCompatHelper
-            try {
-                val packageInfo = packageManager.getPackageInfoCompat(applicationContext.packageName, 0)
-                sendAnnotation(
-                    Annotation.InstallTime,
-                    TimeUnit.MILLISECONDS.toSeconds(packageInfo.lastUpdateTime).toString(),
-                )
-            } catch (e: PackageManager.NameNotFoundException) {
-                logger.error("Error getting package info", e)
-            }
-        }
-
         fun finish() {
-            os.write(("\r\n--$boundary--\r\n").toByteArray())
+            // The close delimiter's leading CRLF is already supplied by the trailing CRLF
+            // every part writes; emitting another would land inside the last part's value.
+            os.write(("--$boundary--\r\n").toByteArray())
             os.flush()
             os.close()
         }
@@ -523,7 +515,7 @@ class MozillaSocorroService(
                 if ((equalsPos) != -1) {
                     val key = line.substring(0, equalsPos)
                     val value = unescape(line.substring(equalsPos + 1))
-                    if (!ignoreKeys.contains(key)) {
+                    if (allowedKeys.contains(key)) {
                         map[key] = value
                     }
                 }
@@ -555,7 +547,7 @@ class MozillaSocorroService(
 
                 val jsonObject = JSONObject(input)
                 for (key in jsonObject.keys()) {
-                    if (!key.isNullOrEmpty() && !ignoreKeys.contains(key)) {
+                    if (allowedKeys.contains(key)) {
                         resultMap[key] = jsonUnescape(jsonObject.getString(key))
                     }
                 }

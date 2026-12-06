@@ -10,6 +10,8 @@ import {
   classMap,
 } from "chrome://global/content/vendor/lit.all.mjs";
 
+/** @import { TemplateResult } from "chrome://global/content/vendor/lit.all.mjs" */
+
 /**
  * Helper for our replacement of @query. Used with `static queries` property.
  *
@@ -26,6 +28,18 @@ function query(el, selector) {
  */
 function queryAll(el, selector) {
   return () => el.renderRoot.querySelectorAll(selector);
+}
+
+/**
+ * Checks whether a modifier key is held during a keyboard event. Arrow key
+ * navigation ignores these, since modified arrows belong to browser, OS, and
+ * assistive technology shortcuts, e.g. Alt+Left or Cmd+Option+Left.
+ *
+ * @param {KeyboardEvent} event
+ * @returns {boolean}
+ */
+export function hasModifierKey(event) {
+  return event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
 }
 
 /**
@@ -219,6 +233,20 @@ export class MozLitElement extends LitElement {
     return this.#l10nObj;
   }
 
+  /**
+   * Whether the app locale is RTL. Falls back to the document direction where
+   * Services is unavailable.
+   *
+   * @internal
+   * @returns {boolean}
+   */
+  get isDocumentRTL() {
+    if (typeof Services !== "undefined") {
+      return Services.locale.isAppLocaleRTL;
+    }
+    return document.dir === "rtl";
+  }
+
   async dispatchOnUpdateComplete(event) {
     await this.updateComplete;
     this.dispatchEvent(event);
@@ -238,19 +266,6 @@ export class MozLitElement extends LitElement {
  *
  * Subclasses must implement the inputTemplate() method which returns the input
  * template for this specific input element with its id set to "input".
- *
- * @property {string} label - The text of the label element
- * @property {string} name - The name of the input control
- * @property {string} value - The value of the input control
- * @property {boolean} disabled - The disabled state of the input control
- * @property {string} iconSrc - The src for an optional icon
- * @property {string} description - The text for the description element that helps describe the input control
- * @property {string} supportPage - Name of the SUMO support page to link to.
- * @property {boolean} parentDisabled - When this element is nested under another input and that
- *     input is disabled or unchecked/unpressed the parent will set this property to true so this
- *     element can be disabled.
- * @property {string} ariaLabel - The aria-label text when there is no visible label.
- * @property {string} ariaDescription - The aria-description text when there is no visible description.
  */
 export class MozBaseInputElement extends MozLitElement {
   static formAssociated = true;
@@ -269,6 +284,7 @@ export class MozBaseInputElement extends MozLitElement {
     parentDisabled: { type: Boolean, state: true },
     ariaLabel: { type: String, mapped: true },
     ariaDescription: { type: String, mapped: true },
+    title: { type: String, mapped: true },
     inputLayout: { type: String, reflect: true, attribute: "inputlayout" },
   };
   /** @type {"inline" | "block" | "inline-end"} */
@@ -278,10 +294,102 @@ export class MozBaseInputElement extends MozLitElement {
 
   constructor() {
     super();
+
+    /**
+     * The text of the label element.
+     *
+     * @type {string | undefined}
+     */
+    this.label = undefined;
+
+    /**
+     * The name of the input control.
+     *
+     * @type {string | undefined}
+     */
+    this.name = undefined;
+
+    /**
+     * The value of the input control.
+     *
+     * @type {string | undefined}
+     */
+    this.value = undefined;
+
+    /**
+     * The src for an optional icon.
+     *
+     * @type {string | undefined}
+     */
+    this.iconSrc = undefined;
+
+    /**
+     * The disabled state of the input control.
+     *
+     * @type {boolean}
+     */
     this.disabled = false;
+
+    /**
+     * The text for the description element that helps describe the input
+     * control.
+     *
+     * @type {string | undefined}
+     */
+    this.description = undefined;
+
+    /**
+     * Name of the SUMO support page to link to.
+     *
+     * @type {string | undefined}
+     */
+    this.supportPage = undefined;
+
+    /**
+     * Access key for the inner focusable control.
+     *
+     * @type {string | undefined}
+     */
+    this.accessKey = undefined;
+
+    /**
+     * True when a parent input is disabled or unchecked, so this nested
+     * element can be disabled along with it.
+     *
+     * @type {boolean | undefined}
+     */
+    this.parentDisabled = undefined;
+
+    /**
+     * The aria-label text when there is no visible label.
+     *
+     * @type {string | undefined}
+     */
+    this.ariaLabel = undefined;
+
+    /**
+     * The aria-description text when there is no visible description.
+     *
+     * @type {string | undefined}
+     */
+    this.ariaDescription = undefined;
+
+    /**
+     * The title attribute, mapped onto the inner focusable control.
+     *
+     * @type {string | undefined}
+     */
+    this.title = undefined;
+
+    /**
+     * Placement of the input relative to its label.
+     *
+     * @type {"inline" | "block" | "inline-end"}
+     */
     this.inputLayout = /** @type {typeof MozBaseInputElement} */ (
       this.constructor
     ).inputLayout;
+
     this.#internals = this.attachInternals();
   }
 
@@ -361,38 +469,47 @@ export class MozBaseInputElement extends MozLitElement {
     }
   }
 
+  /** @internal */
   get inputEl() {
     return this.renderRoot.getElementById("input");
   }
 
+  /** @internal */
   get labelEl() {
     return this.renderRoot.querySelector("label");
   }
 
+  /** @internal */
   get icon() {
     return this.renderRoot.querySelector(".icon");
   }
 
+  /** @internal */
   get descriptionEl() {
     return this.renderRoot.getElementById("description");
   }
 
+  /** @internal */
   get nestedEls() {
     return this.renderRoot.querySelector(".nested")?.assignedElements() ?? [];
   }
 
+  /** @internal */
   get hasDescription() {
     return this.#internals.states.has("has-description");
   }
 
+  /** @internal */
   get hasSupportLink() {
     return this.#internals.states.has("has-support-link");
   }
 
+  /** @internal */
   get hasLabel() {
     return this.#internals.states.has("has-label");
   }
 
+  /** @internal */
   get isDisabled() {
     return !!(this.disabled || this.parentDisabled);
   }
@@ -440,6 +557,16 @@ export class MozBaseInputElement extends MozLitElement {
     return nothing;
   }
 
+  /**
+   * Template for optional required indicator, rendered next to label.
+   * Subclasses that support required state should override this.
+   *
+   * @returns {TemplateResult | string}
+   */
+  requiredIndicatorTemplate() {
+    return "";
+  }
+
   render() {
     return html`
       <link
@@ -485,7 +612,7 @@ export class MozBaseInputElement extends MozLitElement {
       labelEl = html`<span class="text" .textContent=${this.label}></span>`;
     }
     return html`<span class="text-container"
-      >${this.iconTemplate()}${labelEl}</span
+      >${this.iconTemplate()}${labelEl}${this.requiredIndicatorTemplate()}</span
     >`;
   }
 
@@ -555,10 +682,6 @@ export class MozBaseInputElement extends MozLitElement {
 
 /**
  * Base class for moz-box-* elements providing common properties and templates.
- *
- * @property {string} label - The text for the label element.
- * @property {string} description - The text for the description element.
- * @property {string} iconSrc - The src for an optional icon.
  */
 export class MozBoxBase extends MozLitElement {
   static properties = {
@@ -569,19 +692,40 @@ export class MozBoxBase extends MozLitElement {
 
   constructor() {
     super();
+
+    /**
+     * The text for the label element.
+     *
+     * @type {string}
+     */
     this.label = "";
+
+    /**
+     * The text for the description element.
+     *
+     * @type {string}
+     */
     this.description = "";
+
+    /**
+     * The src for an optional icon.
+     *
+     * @type {string}
+     */
     this.iconSrc = "";
   }
 
+  /** @internal */
   get labelEl() {
     return this.renderRoot.querySelector(".label");
   }
 
+  /** @internal */
   get descriptionEl() {
     return this.renderRoot.querySelector(".description");
   }
 
+  /** @internal */
   get iconEl() {
     return this.renderRoot.querySelector(".icon");
   }

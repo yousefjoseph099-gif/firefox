@@ -30,6 +30,7 @@ import mozilla.components.browser.state.state.content.DownloadState
 import mozilla.components.browser.state.state.content.FindResultState
 import mozilla.components.browser.state.state.content.PermissionHighlightsState
 import mozilla.components.browser.state.state.content.ShareResourceState
+import mozilla.components.browser.state.state.extension.PendingExtensionUpdate
 import mozilla.components.browser.state.state.extension.WebExtensionPromptRequest
 import mozilla.components.browser.state.state.recover.RecoverableTab
 import mozilla.components.browser.state.state.recover.TabState
@@ -40,6 +41,7 @@ import mozilla.components.concept.engine.HitResult
 import mozilla.components.concept.engine.content.blocking.Tracker
 import mozilla.components.concept.engine.history.HistoryItem
 import mozilla.components.concept.engine.manifest.WebAppManifest
+import mozilla.components.concept.engine.media.PictureInPictureVideoDetails
 import mozilla.components.concept.engine.media.RecordingDevice
 import mozilla.components.concept.engine.mediasession.MediaSession
 import mozilla.components.concept.engine.permission.PermissionRequest
@@ -181,23 +183,23 @@ sealed class TabListAction : BrowserAction() {
      *
      * @property tabId the ID of the tab to remove.
      * @property selectParentIfExists whether or not a parent tab should be selected if one exists, defaults to true.
-     * @property excludedTabIds a list of tab IDs that should be ignored when selecting a fallback tab.
+     * @property excludedFallbackTabIds a list of tab IDs that should be ignored when selecting a fallback tab.
      */
     data class RemoveTabAction(
         val tabId: String,
         val selectParentIfExists: Boolean = true,
-        val excludedTabIds: Set<String> = emptySet(),
+        val excludedFallbackTabIds: Set<String> = emptySet(),
     ) : TabListAction()
 
     /**
-     * Removes the [TabSessionState]s with the given [tabId]s from the list of sessions.
+     * Removes the [TabSessionState]s with the given [tabIds] from the list of sessions.
      *
      * @property tabIds the IDs of the tabs to remove.
-     * @property excludedTabIds a list of tab IDs that should be ignored when selecting a fallback tab.
+     * @property excludedFallbackTabIds a list of tab IDs that should be ignored when selecting a fallback tab.
      */
     data class RemoveTabsAction(
         val tabIds: List<String>,
-        val excludedTabIds: Set<String> = emptySet(),
+        val excludedFallbackTabIds: Set<String> = emptySet(),
     ) : TabListAction()
 
     /**
@@ -917,6 +919,24 @@ sealed class WebExtensionAction : BrowserAction() {
     object ConsumePromptRequestWebExtensionAction : WebExtensionAction()
 
     /**
+     * Adds [pendingUpdate], replacing any pending update of the same extension. The replaced update is not completed;
+     * the caller must complete it.
+     */
+    data class UpdatePendingExtensionUpdateAction(val pendingUpdate: PendingExtensionUpdate) : WebExtensionAction()
+
+    /** Removes the pending update of [extensionId] without completing it. */
+    data class RemovePendingExtensionUpdateAction(val extensionId: String) : WebExtensionAction()
+
+    /**
+     * Sets [BrowserState.pendingExtensionUpdateReviewRequest] to [extensionId]: the user asked to review the pending
+     * update of that extension.
+     */
+    data class UpdatePendingExtensionUpdateReviewRequestAction(val extensionId: String) : WebExtensionAction()
+
+    /** Removes the [BrowserState.pendingExtensionUpdateReviewRequest]. */
+    object ConsumePendingExtensionUpdateReviewRequestAction : WebExtensionAction()
+
+    /**
      * Removes all state of the uninstalled extension from [BrowserState.extensions] and
      * [TabSessionState.extensionState].
      */
@@ -1493,4 +1513,53 @@ sealed class SystemPermissionRequestAction : BrowserAction() {
 
     /** Indicates that there is no system permission request currently in progress. */
     object SystemPermissionStateRequestNotInProgress : SystemPermissionRequestAction()
+}
+
+/** [BrowserAction] implementations related to reading a page out loud. */
+sealed class ListenToPageAction : BrowserAction() {
+    abstract val tabId: String
+
+    /** Indicates that the tab with the given [tabId] is no longer being read out loud. */
+    data class ListenToPageDeactivated(override val tabId: String) : ListenToPageAction()
+
+    /** Indicates that the tab with the given [tabId] is being read out loud. */
+    data class ListenToPageActivated(override val tabId: String) : ListenToPageAction()
+}
+
+/** [BrowserAction] implementations related to showing the video of a tab in a picture-in-picture window. */
+sealed class PictureInPictureAction : BrowserAction() {
+    /**
+     * Asks the engine for the video the tab with the given [tabId] is playing, to be shown in the picture-in-picture
+     * window.
+     */
+    data class RequestAction(override val tabId: String) : PictureInPictureAction(), ActionWithTab
+
+    /**
+     * The engine is done with the [RequestAction] for the tab with the given [tabId], whether a video is showing
+     * because of it or not.
+     */
+    data class ConsumeRequestAction(override val tabId: String) : PictureInPictureAction(), ActionWithTab
+
+    /**
+     * The engine asks for a picture-in-picture window for a video of the tab with the given [tabId], and the window
+     * renders [engineSession] in place of the session it had.
+     *
+     * @property engineSession The session cloning the video.
+     * @property videoDetails Details of the video.
+     */
+    data class EnterAction(
+        override val tabId: String,
+        val engineSession: EngineSession,
+        val videoDetails: PictureInPictureVideoDetails,
+    ) : PictureInPictureAction(), ActionWithTab
+
+    /** The engine takes the video of the tab with the given [tabId] out of picture-in-picture. */
+    data class ExitAction(override val tabId: String) : PictureInPictureAction(), ActionWithTab
+
+    /** Updates whether the tab with the given [tabId] has a video that a [RequestAction] can show. */
+    data class UpdateAvailabilityAction(override val tabId: String, val available: Boolean) :
+        PictureInPictureAction(), ActionWithTab
+
+    /** The picture-in-picture window is going down, and its session is closed. */
+    data object CloseWindowAction : PictureInPictureAction()
 }

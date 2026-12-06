@@ -542,6 +542,7 @@ ProtectedAuthCancelObserver::Observe(nsISupports*, const char*,
 
 }  // namespace
 
+MOZ_CAN_RUN_SCRIPT
 static char* ShowProtectedAuthPrompt(PK11SlotInfo* slot) {
   MOZ_ASSERT(NS_IsMainThread());
   MOZ_ASSERT(slot);
@@ -654,8 +655,7 @@ NS_IMPL_ISUPPORTS(PK11PasswordPromptRunnable, nsIRunnable)
 
 bool PK11PasswordPromptRunnable::mRunning = false;
 
-NS_IMETHODIMP
-PK11PasswordPromptRunnable::Run() {
+MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP PK11PasswordPromptRunnable::Run() {
   MOZ_ASSERT(NS_IsMainThread());
   if (!NS_IsMainThread()) {
     return NS_ERROR_NOT_SAME_THREAD;
@@ -850,6 +850,12 @@ static void PreliminaryHandshakeDone(PRFileDesc* fd) {
         state == SSL_NEXT_PROTO_SELECTED) {
       socketControl->SetNegotiatedNPN(
           BitwiseCast<char*, unsigned char*>(npnbuf), npnlen);
+      // RFC 9113 Section 9.2.1: HTTP/2 endpoints MUST NOT use renegotiation.
+      if (npnlen == 2 && memcmp(npnbuf, "h2", 2) == 0 &&
+          SSL_OptionSet(fd, SSL_ENABLE_RENEGOTIATION, SSL_RENEGOTIATE_NEVER) !=
+              SECSuccess) {
+        socketControl->SetCanceled(SEC_ERROR_LIBRARY_FAILURE);
+      }
     } else {
       socketControl->SetNegotiatedNPN(nullptr, 0);
     }

@@ -7,7 +7,6 @@ package org.mozilla.geckoview;
 import android.annotation.SuppressLint;
 import android.app.ActivityManager;
 import android.app.PendingIntent;
-import android.app.Service;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -29,19 +28,21 @@ import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.annotation.StringDef;
 import androidx.annotation.UiThread;
-import androidx.lifecycle.Lifecycle;
-import androidx.lifecycle.LifecycleObserver;
-import androidx.lifecycle.OnLifecycleEvent;
+import androidx.core.os.ParcelCompat;
+import androidx.lifecycle.DefaultLifecycleObserver;
+import androidx.lifecycle.LifecycleOwner;
 import androidx.lifecycle.ProcessLifecycleOwner;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.mozilla.gecko.Clipboard;
 import org.mozilla.gecko.EventDispatcher;
 import org.mozilla.gecko.GeckoAppShell;
+import org.mozilla.gecko.GeckoJavaSampler;
 import org.mozilla.gecko.GeckoNetworkManager;
 import org.mozilla.gecko.GeckoScreenChangeListener;
 import org.mozilla.gecko.GeckoScreenOrientation;
@@ -157,23 +158,23 @@ public final class GeckoRuntime implements Parcelable {
       })
   public @interface CrashedProcessVisibility {}
 
-  private final class LifecycleListener implements LifecycleObserver {
+  private final class LifecycleListener implements DefaultLifecycleObserver {
     private boolean mPaused = false;
 
     public LifecycleListener() {}
 
-    @OnLifecycleEvent(Lifecycle.Event.ON_CREATE)
-    void onCreate() {
+    @Override
+    public void onCreate(@NonNull final LifecycleOwner owner) {
       Log.d(LOGTAG, "Lifecycle: onCreate");
     }
 
-    @OnLifecycleEvent(Lifecycle.Event.ON_START)
-    void onStart() {
+    @Override
+    public void onStart(@NonNull final LifecycleOwner owner) {
       Log.d(LOGTAG, "Lifecycle: onStart");
     }
 
-    @OnLifecycleEvent(Lifecycle.Event.ON_RESUME)
-    void onResume() {
+    @Override
+    public void onResume(@NonNull final LifecycleOwner owner) {
       Log.d(LOGTAG, "Lifecycle: onResume");
       if (mPaused) {
         // Do not trigger the first onResume event because it breaks nsAppShell::sPauseCount counter
@@ -194,8 +195,13 @@ public final class GeckoRuntime implements Parcelable {
       GeckoNetworkManager.getInstance().start(GeckoAppShell.getApplicationContext());
 
       // Set settings that may have changed between last app opening
-      GeckoAppShell.setIs24HourFormat(
-          DateFormat.is24HourFormat(GeckoAppShell.getApplicationContext()));
+      ThreadUtils.postToBackgroundThread(
+          () -> {
+            // DateFormat.is24HourFormat is expensive.
+            // If this is first call that ICU is used, it is 7-40ms on Pixel 6a. 3ms on next calls.
+            GeckoAppShell.setIs24HourFormat(
+                DateFormat.is24HourFormat(GeckoAppShell.getApplicationContext()));
+          });
 
       // OnPrimaryClipChangedListener() won’t be triggered for a background
       // application, so update the clipboard sequence number once the
@@ -208,8 +214,8 @@ public final class GeckoRuntime implements Parcelable {
       }
     }
 
-    @OnLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-    void onPause() {
+    @Override
+    public void onPause(@NonNull final LifecycleOwner owner) {
       Log.d(LOGTAG, "Lifecycle: onPause");
       mPaused = true;
       // Pause listening for locations when in background
@@ -258,21 +264,26 @@ public final class GeckoRuntime implements Parcelable {
   private WebNotificationDelegate mNotificationDelegate;
   private ActivityDelegate mActivityDelegate;
   private OrientationController mOrientationController;
-  private StorageController mStorageController;
   private final WebExtensionController mWebExtensionController;
   private WebPushController mPushController;
 
   @OptIn(markerClass = ExperimentalGeckoViewApi.class)
   private IPProtectionController mIPProtectionController;
 
-  private final ContentBlockingController mContentBlockingController;
+  // The constructors are deprecated for apps; 167 makes them package-private.
+  @SuppressWarnings("deprecation")
+  private final ContentBlockingController mContentBlockingController =
+      new ContentBlockingController();
+
+  @SuppressWarnings("deprecation")
+  private final StorageController mStorageController = new StorageController();
+
   private final Autocomplete.StorageProxy mAutocompleteStorageProxy;
   private final CrashPullController.CrashPullProxy mCrashPullProxy;
   private final GeckoScreenChangeListener mScreenChangeListener;
 
   private GeckoRuntime() {
     mWebExtensionController = new WebExtensionController(this);
-    mContentBlockingController = new ContentBlockingController();
     mAutocompleteStorageProxy = new Autocomplete.StorageProxy();
     mCrashPullProxy = new CrashPullController.CrashPullProxy();
     mScreenChangeListener = new GeckoScreenChangeListener();
@@ -442,9 +453,7 @@ public final class GeckoRuntime implements Parcelable {
     }
 
     try {
-      @SuppressWarnings("unchecked")
-      final Class<? extends Service> cls =
-          (Class<? extends Service>) Class.forName("org.mozilla.gecko.crashhelper.CrashHelper");
+      final Class<?> cls = Class.forName("org.mozilla.gecko.crashhelper.CrashHelper");
       final Intent i = new Intent(context, cls);
       final File minidumps = new File(context.getFilesDir(), "minidumps");
       context.bindService(
@@ -497,6 +506,7 @@ public final class GeckoRuntime implements Parcelable {
     GeckoAppShell.setDisplayDpiOverride(settings.getDisplayDpiOverride());
     GeckoAppShell.setScreenSizeOverride(settings.getScreenSizeOverride());
     GeckoAppShell.setCrashHandlerService(settings.getCrashHandler());
+    GeckoJavaSampler.setProguardUuid(settings.getProguardUuid());
     GeckoFontScaleListener.getInstance().attachToContext(context, settings);
 
     Bundle extras = settings.getExtras();
@@ -529,7 +539,16 @@ public final class GeckoRuntime implements Parcelable {
     }
 
     final GeckoProcessManager pm = GeckoProcessManager.getInstance();
-    pm.setIsolatedProcessEnabled(settings.getIsolatedProcessEnabled());
+    // Process-selection related environment variables must be applied before GeckoThread starts and
+    // XPCOMEventTarget.launcherThread() blocks are run.
+    final ArrayList<String> env = GeckoThread.getEnvFromExtras(extras);
+    if (env.contains("MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS=1")) {
+      Log.i(LOGTAG, "Enabling isolated process mode for content service processes at force");
+      pm.setIsolatedProcessEnabled(true);
+    } else {
+      pm.setIsolatedProcessEnabled(settings.getIsolatedProcessEnabled());
+    }
+    // TODO(m_kato): We have to check environment variables for Zygote process support.
     pm.setAppZygoteEnabled(settings.getAppZygoteProcessEnabled());
 
     final int[] fds = startCrashHelper();
@@ -1145,10 +1164,6 @@ public final class GeckoRuntime implements Parcelable {
   @UiThread
   public @NonNull StorageController getStorageController() {
     ThreadUtils.assertOnUiThread();
-
-    if (mStorageController == null) {
-      mStorageController = new StorageController();
-    }
     return mStorageController;
   }
 
@@ -1240,7 +1255,9 @@ public final class GeckoRuntime implements Parcelable {
    */
   @AnyThread
   public void readFromParcel(final @NonNull Parcel source) {
-    mSettings = source.readParcelable(getClass().getClassLoader());
+    mSettings =
+        ParcelCompat.readParcelable(
+            source, getClass().getClassLoader(), GeckoRuntimeSettings.class);
   }
 
   /** Parcelable creator for GeckoRuntime instances. */

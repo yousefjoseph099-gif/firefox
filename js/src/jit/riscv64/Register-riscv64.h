@@ -84,6 +84,7 @@ static constexpr FloatRegister InvalidFloatReg{};
 
 static constexpr Register StackPointer{Registers::sp};
 static constexpr Register FramePointer{Registers::fp};
+static constexpr Register LinkRegister{Registers::ra};
 static constexpr Register ReturnReg{Registers::a0};
 // Scratch register used for runtime call patching.
 // See MacroAssembler::patchNopToCall and MacroAssembler::PatchWrite_NearCall.
@@ -93,7 +94,8 @@ static constexpr Register64 ReturnReg64(ReturnReg);
 static constexpr FloatRegister ReturnFloat32Reg{FloatRegisters::fa0,
                                                 FloatRegisters::Single};
 static constexpr FloatRegister ReturnDoubleReg{FloatRegisters::fa0};
-#ifdef ENABLE_WASM_SIMD
+
+#ifdef ENABLE_JIT_SIMD
 static constexpr FloatRegister ReturnSimd128Reg = InvalidFloatReg;
 static constexpr FloatRegister ScratchSimd128Reg = InvalidFloatReg;
 #endif
@@ -108,14 +110,22 @@ static constexpr FloatRegister ScratchDoubleReg2{FloatRegisters::fs11};
 
 static constexpr Register OsrFrameReg{Registers::a3};
 static constexpr Register PreBarrierReg{Registers::a1};
-static constexpr Register InterpreterPCReg{Registers::t0};
-static constexpr Register CallTempReg0{Registers::t0};
+
+// A call through t0 pops the return-address stack, see
+// https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html#rashints
+// Ion and Wasm load call targets into CallTempReg0 and ABINonArgReg0, so t0
+// and t3 trade places here, in the ABINonArg registers below and in ICStubReg,
+// which keeps every alias between these registers the same. The calls that
+// still use t0, like LGeneratorResume's through CallTempReg3, are moved to
+// CallReg by MacroAssembler::call(Register).
+static constexpr Register InterpreterPCReg{Registers::t3};
+static constexpr Register CallTempReg0{Registers::t3};
 static constexpr Register CallTempReg1{Registers::t1};
 static constexpr Register CallTempReg2{Registers::t2};
-static constexpr Register CallTempReg3{Registers::t3};
+static constexpr Register CallTempReg3{Registers::t0};
 static constexpr Register CallTempReg4{Registers::a6};
 static constexpr Register CallTempReg5{Registers::a7};
-static constexpr Register CallTempNonArgRegs[] = {t0, t1, t2, t3};
+static constexpr Register CallTempNonArgRegs[] = {t3, t1, t2, t0};
 static const uint32_t NumCallTempNonArgRegs = std::size(CallTempNonArgRegs);
 
 static constexpr Register IntArgReg0{Registers::a0};
@@ -142,24 +152,28 @@ static constexpr Register RegExpSearcherRegExpReg = CallTempReg0;
 static constexpr Register RegExpSearcherStringReg = CallTempReg1;
 static constexpr Register RegExpSearcherLastIndexReg = CallTempReg2;
 
+// Register used by the bailout tail and bailout stubs during stack
+// reconstruction.
+static constexpr Register BailoutStubHandlerReg = CallTempReg0;
+
 static constexpr Register JSReturnReg_Type{Registers::a3};
 static constexpr Register JSReturnReg_Data{Registers::s2};
 static constexpr Register JSReturnReg{Registers::a2};
 static constexpr ValueOperand JSReturnOperand = ValueOperand(JSReturnReg);
 
 // See "ABI special registers" in Assembler-shared.h for more information.
-static constexpr Register ABINonArgReg0{Registers::t0};
+static constexpr Register ABINonArgReg0{Registers::t3};
 static constexpr Register ABINonArgReg1{Registers::t1};
 static constexpr Register ABINonArgReg2{Registers::t2};
-static constexpr Register ABINonArgReg3{Registers::t3};
+static constexpr Register ABINonArgReg3{Registers::t0};
 
 // See "ABI special registers" in Assembler-shared.h for more information.
-static constexpr Register ABINonArgReturnReg0{Registers::t0};
+static constexpr Register ABINonArgReturnReg0{Registers::t3};
 static constexpr Register ABINonArgReturnReg1{Registers::t1};
 static constexpr Register ABINonVolatileReg{Registers::s1};
 
 // See "ABI special registers" in Assembler-shared.h for more information.
-static constexpr Register ABINonArgReturnVolatileReg{Registers::t0};
+static constexpr Register ABINonArgReturnVolatileReg{Registers::t3};
 
 // See "ABI special registers" in Assembler-shared.h for more information.
 // Avoid ft11 which is the scratch register.

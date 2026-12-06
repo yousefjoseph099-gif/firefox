@@ -42,7 +42,6 @@ class Instance;
 class Instance;
 
 struct CallableOffsets;
-struct ImportOffsets;
 struct FuncOffsets;
 struct Offsets;
 class Frame;
@@ -69,6 +68,8 @@ class WasmFrameIter {
   bool isLeavingFrames_ = false;
   bool enableInlinedFrames_ = false;
 
+  Instance* exitInstance_ = nullptr;
+
   //
   // State that is updated for every frame
   //
@@ -86,12 +87,29 @@ class WasmFrameIter {
   bool failedUnwindSignatureMismatch_ = false;
   // Whether the current frame is on a different stack from the previous stack.
   bool currentFrameStackSwitched_ = false;
+  // Whether the current frame is paused at a ReturnCallFallback call site.
+  bool currentFrameIsReturnCallFallback_ = false;
 #ifdef ENABLE_WASM_JSPI
   ContStack* contStack_ = nullptr;
-  // A continuation stack that the trap occurred on but which has no frame in
-  // this iteration (its only frame was torn down by a trapping return_call).
+  // A continuation stack that the exit or trap occurred on but which has no
+  // frame in this iteration (its only frame was torn down by a return_call).
   // Exception unwinding must free it even though no iterated frame is on it.
   ContStack* unwoundContStack_ = nullptr;
+#endif
+#ifdef JS_HW_SHADOW_STACK
+  // These fields track the shadow stack pointer while unwinding the stack for
+  // exception handling. They are nullptr if we're not unwinding or if the
+  // shadow stack is disabled.
+  //
+  // The shadow stack pointer to the entry corresponding to the current frame
+  // (i.e., the entry containing fp_->returnAddress()).
+  uintptr_t* shadowStackPointer_ = nullptr;
+  // The shadow stack pointer corresponding to the resume/exit point of the
+  // current frame's continuation stack. In case we do need to resume in this
+  // stack to handle the exception, we switch to the continuation's shadow stack
+  // using this pointer. It is nullptr if the current frame is on the main
+  // stack.
+  uintptr_t* shadowStackSwitchPointer_ = nullptr;
 #endif
 
   //
@@ -120,9 +138,27 @@ class WasmFrameIter {
   void popContBaseFrame();
 #endif
 
+#ifdef JS_HW_SHADOW_STACK
+  // Advance the shadow stack pointer by exactly one entry with the provided
+  // return address.
+  void unwindShadowStackEntry(const void* returnAddress);
+#endif
+
  public:
   // See comment above this class definition.
-  explicit WasmFrameIter(jit::JitActivation* activation, Frame* fp = nullptr);
+  //
+  // When unwinding, `shadowStackPointer` is either the value read on entry to
+  // the exception handler, or handed over from the JSJitFrameIter. It's
+  // internally adjusted to point to the shadow stack entry corresponding to
+  // the current frame's return address, popping the entry for the Wasm exit
+  // frame, or for the frame wasm::StartUnwinding() unwound on a trap.
+  //
+  // `enteredFromJitExit` is true when `fp` is the frame of a JIT exit whose JS
+  // callee frames are being iterated. These always run on the main stack, so
+  // the exit has switched stacks if `fp` is on a continuation stack.
+  explicit WasmFrameIter(jit::JitActivation* activation, Frame* fp = nullptr,
+                         uintptr_t* shadowStackPointer = nullptr,
+                         bool enteredFromJitExit = false);
 
   // Iterate over frames from a known starting (instance, fp, ra).
   WasmFrameIter(Instance* instance, Frame* fp, void* returnAddress);
@@ -175,6 +211,13 @@ class WasmFrameIter {
     return instance_;
   }
 
+  // The instance that the wasm exit.
+  Instance* exitInstance() const { return exitInstance_; }
+
+  // Forget the exit instance, so that exitInstance() reports nullptr for the
+  // rest of the iteration. Used by callers that only need to observe it once.
+  void resetExitInstance() { exitInstance_ = nullptr; }
+
   // The wasm function frame pointer.
   Frame* frame() const {
     MOZ_ASSERT(!done());
@@ -196,6 +239,14 @@ class WasmFrameIter {
     return currentFrameStackSwitched_;
   }
 
+  // Whether the current frame made a return call as a regular call, see
+  // ReturnCallFallback. Semantically the frame has already returned, so it is
+  // hidden from stack traces, the debugger, and exception handling.
+  bool currentFrameIsReturnCallFallback() const {
+    MOZ_ASSERT(!done());
+    return currentFrameIsReturnCallFallback_;
+  }
+
 #ifdef ENABLE_WASM_JSPI
   ContStack* contStack() const {
     MOZ_ASSERT(!done());
@@ -206,6 +257,22 @@ class WasmFrameIter {
   // described there.
   ContStack* unwoundContStack() const { return unwoundContStack_; }
 #endif
+
+  uintptr_t* shadowStackPointer() const {
+#ifdef JS_HW_SHADOW_STACK
+    return shadowStackPointer_;
+#else
+    return nullptr;
+#endif
+  }
+
+  uintptr_t* shadowStackSwitchPointer() const {
+#ifdef JS_HW_SHADOW_STACK
+    return shadowStackSwitchPointer_;
+#else
+    return nullptr;
+#endif
+  }
 
   //
   // Debug information about the current frame
@@ -388,6 +455,59 @@ void SetExitFP(jit::MacroAssembler& masm, ExitReason reason,
                jit::Register activation, jit::Register scratch);
 void ClearExitFP(jit::MacroAssembler& masm, jit::Register activation);
 
+// [SMDOC] Wasm FP environment (denormals)
+//
+// AudioWorklets want to disable denormal FP support for performance reasons on
+// x86/x64 processors.
+//
+// This means changing the FP state to enable:
+//   1. 'flush-to-zero' (FTZ) - instruction outputs don't emit denormals
+//   2. 'denormals-are-zero' (DAZ) - instruction inputs ignore denormals
+//
+// Disabling this across all of SpiderMonkey can lead to surprising results and
+// is difficult to verify for correctness. Instead, we limit the scope of this
+// to just wasm JIT code. Specifically the body of wasm functions after all JS
+// value conversions are done.
+//
+// To make this as efficient as possible, we store on wasm::Instance:
+//   1. hasWasmMxcsr - snapshot of ContextOptions::wasmDisablesDenormals()
+//   2. ieeeMxcsr_ - snapshot of thread's mxcsr
+//   3. wasmMxcsr_ - ieeeMxcsr_ with FTZ/DAZ set iff `wasmDisablesDenormals`
+//
+// Entering wasm code does: `if hasWasmMxcsr: ldmxcsr wasmMxcsr_`.
+// Leaving wasm code does: `if hasWasmMxcsr: ldmxcsr ieeeMxcsr_`.
+//
+// We need to do this on the following locations:
+//   1. Interpreter entry - Handled directly in GenerateInterpEntry.
+//   2. Interpreter exit - Handled by GenerateExitPrologue/Epilogue in
+//        GenerateImportInterpExit.
+//   3. JS JIT entry - Handled directly in GenerateJitEntry.
+//   4. JS JIT 'direct' entry - Handled directly in GenerateDirectCallFromJit.
+//   5. JS JIT exit - Handled by GenerateJitExitPrologue/Epilogue.
+//   6. Calls into the VM - Handled by GenerateExitPrologue/Epilogue
+//      in GenerateBuiltinThunk.
+//   7. Trap exit (signal handler) - Handled directly in GenerateTrapExit.
+//   8. Debug breakpoints - Handled by GenerateExitPrologue/Epilogue in
+//      GenerateDebugStub.
+//   9. Throwing - GenerateThrowStub is always jumped to in the system FP state.
+//   10. Catching - GenerateJumpToCatchHandler handles the switch back to wasm
+//   FP
+//       state.
+//
+// Entering must happen from the system FP state, and that is asserted.
+// Leaving is idempotent and has no such requirement: unwinding reaches some
+// of the locations above with the system FP state already restored.
+//
+// We currently only do this on x86/x64 and not ARM64. ARM64 processors do not
+// exhibit the same performance issues as x86.
+void GenerateEnterWasmFPEnvironment(jit::MacroAssembler& masm,
+                                    jit::Register instance);
+void GenerateLeaveWasmFPEnvironment(jit::MacroAssembler& masm,
+                                    jit::Register instance);
+
+// Debug-only checks that the FP environment has denormals enabled.
+void AssertDenormalsEnabled(jit::MacroAssembler& masm);
+
 #ifdef ENABLE_WASM_JSPI
 // [SMDOC] Wasm dynamic stack switches on 'exit'
 //
@@ -504,8 +624,8 @@ void GenerateExitEpilogue(jit::MacroAssembler& masm, ExitReason reason,
 void GenerateMinimalPrologue(jit::MacroAssembler& masm, uint32_t* entry);
 void GenerateMinimalEpilogue(jit::MacroAssembler& masm, uint32_t* ret);
 
-void GenerateJitExitPrologue(jit::MacroAssembler& masm, uint32_t fallbackOffset,
-                             ImportOffsets* offsets);
+void GenerateJitExitPrologue(jit::MacroAssembler& masm,
+                             CallableOffsets* offsets);
 void GenerateJitExitEpilogue(jit::MacroAssembler& masm,
                              CallableOffsets* offsets);
 
@@ -514,10 +634,13 @@ void GenerateJitEntryPrologue(jit::MacroAssembler& masm,
 void GenerateJitEntryEpilogue(jit::MacroAssembler& masm,
                               CallableOffsets* offsets);
 
+// If `badSigTrap` is non-null and a signature check is generated, the
+// location of the IndirectCallBadSig trap instruction is written there.
 void GenerateFunctionPrologue(jit::MacroAssembler& masm,
                               const CallIndirectId& callIndirectId,
                               const mozilla::Maybe<uint32_t>& tier1FuncIndex,
-                              FuncOffsets* offsets);
+                              FuncOffsets* offsets,
+                              FaultingCodeRange* badSigTrap = nullptr);
 void GenerateFunctionEpilogue(jit::MacroAssembler& masm, unsigned framePushed,
                               FuncOffsets* offsets);
 

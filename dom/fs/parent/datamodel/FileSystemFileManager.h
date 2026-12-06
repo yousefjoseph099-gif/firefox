@@ -7,6 +7,7 @@
 
 #include "ErrorList.h"
 #include "mozilla/UniquePtr.h"
+#include "mozilla/dom/FileSystemCipherKeyManager.h"
 #include "mozilla/dom/FileSystemTypes.h"
 #include "mozilla/dom/QMResult.h"
 #include "nsIFile.h"
@@ -69,11 +70,14 @@ Result<nsCOMPtr<nsIFile>, QMResult> GetDatabaseFile(
  *
  * @param aOrigin Specified origin
  * @param aDirectoryLockId Directory lock id from the quota manager
+ * @param aMaybeCipherKey Key the database is encrypted with, for a private
+ * origin
  * @return Result<nsCOMPtr<nsIFileURL>, QMResult> Database file URL object
  */
 Result<nsCOMPtr<nsIFileURL>, QMResult> GetDatabaseFileURL(
     const quota::OriginMetadata& aOriginMetadata,
-    const int64_t aDirectoryLockId);
+    const int64_t aDirectoryLockId,
+    const Maybe<FileSystemCipherKey>& aMaybeCipherKey);
 
 /**
  * @brief Creates and removes disk-backed representations of the file systems'
@@ -123,6 +127,9 @@ class FileSystemFileManager {
    * @return Result<nsCOMPtr<nsIFile>, QMResult> File or error.
    */
   Result<nsCOMPtr<nsIFile>, QMResult> GetFile(const FileId& aFileId) const;
+
+  nsresult GetExistingFile(const FileId& aFileId,
+                           nsCOMPtr<nsIFile>& aFile) const;
 
   /**
    * @brief Get or create a disk-backed file object for a specified entry id.

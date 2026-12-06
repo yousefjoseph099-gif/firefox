@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "api/crypto/frame_decryptor_interface.h"
 #include "api/dtls_transport_interface.h"
 #include "api/frame_transformer_interface.h"
@@ -49,6 +50,14 @@ class RtpReceiverObserverInterface {
   // TODO: crbug.com/40821064 - make virtual after Chromium roll.
   virtual void OnFirstPacketReceivedAfterReceptiveChange(MediaType media_type) {
   }
+
+  // Triggered on the signaling thread when the received SSRC or CSRC set
+  // changes. Frame delivery notifications are posted asynchronously from the
+  // media thread to the signaling thread, where observer callbacks are invoked
+  // after the receiver's source maps are updated.
+  // May also be called synchronously from SetObserver() if sources are already
+  // known.
+  virtual void OnSourceChanged(bool ssrc_changed, bool csrc_changed) {}
 
  protected:
   virtual ~RtpReceiverObserverInterface() {}
@@ -140,7 +149,9 @@ class RTC_EXPORT RtpReceiverInterface : public RefCountInterface,
   // TODO: issues.webrtc.org/479862368 - make pure virtual when all
   // implementations are updated
   virtual RTCErrorOr<scoped_refptr<SframeDecryptorInterface>>
-  CreateSframeDecryptorOrError(SframeCipherSuite cipher_suite) {
+  CreateSframeDecryptorOrError(SframeCipherSuite cipher_suite,
+                               absl_nonnull SframeDecryptErrorCallback
+                                   error_callback) {
     RTC_DCHECK_NOTREACHED();
     return RTCError();
   }

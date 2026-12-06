@@ -46,6 +46,7 @@ class ABIArgIter;
 namespace wasm {
 
 struct CodeMetadata;
+struct StackMap;
 struct TableDesc;
 struct V128;
 
@@ -240,6 +241,19 @@ const char* ToString(TrapMachineInsn tmi);
 // resulting FaultingCodeRange is ignored.  Hence the burden of
 // error/consistency checking is placed on the (infrequently used) access
 // routines rather than the constructors.
+//
+// In typical use, there are two reasons why FaultingCodeRange may fail
+// `isValid()`:
+//
+// * The generating assembler OOMd.  In this case, routines handling
+//   FaultingCodeRanges will ignore the ranges, and at the end of compilation
+//   the assembler's OOM flag is checked and as a result all code and metadata
+//   resulting from the compilation is discarded.
+//
+// * or, the FaultingCodeRange was deliberately created as invalid, using
+//   `FaultingCodeRange()`.  This can be used to signify to callers that "no
+//   trap required here / no stackmap required here" and is detected and handled
+//   accordingly.
 
 class FaultingCodeRange {
   // Definitions that summarise the range of instruction lengths in the code we
@@ -884,6 +898,11 @@ struct TrapData {
   // validly constructed, but has no debug frame yet.
   bool failedUnwindSignatureMismatch;
 
+  // Indicates whether wasm::StartUnwinding() actually unwound the frame within
+  // which the trap occurred. This is used to unwind the corresponding shadow
+  // stack entry in wasm::HandleExceptionWasm.
+  bool unwoundFrame;
+
   struct FaultInfo {
     uint32_t memoryIndex;
     uint64_t byteOffset;
@@ -892,6 +911,18 @@ struct TrapData {
   // For Trap::OutOfBounds triggered by a memory fault, the memory index and
   // byte offset of the faulting address within the memory's mapped region.
   mozilla::Maybe<FaultInfo> faultInfo;
+};
+
+// A class that abstractifies the process of adding stackmaps to a collection
+// thereof.  The idea is that an instantiation of this interface can perform any
+// action it wants in `addMap`, and `addMap` will be called deep within the
+// assembler stack, normally to add a stackmap corresponding to a trap site.
+// This decouples the assembler stack from any knowledge of how baseline/Ion
+// manage stackmaps.
+class StackMapRegistry {
+ public:
+  [[nodiscard]]
+  virtual bool addMap(StackMap* map, FaultingCodeRange insnRange) = 0;
 };
 
 // The (,Callable,Func)Offsets classes are used to record the offsets of
@@ -922,17 +953,6 @@ struct CallableOffsets : Offsets {
 };
 
 WASM_DECLARE_CACHEABLE_POD(CallableOffsets);
-
-struct ImportOffsets : CallableOffsets {
-  MOZ_IMPLICIT ImportOffsets() : afterFallbackCheck(0) {}
-
-  // The entry point after initial prologue check.
-  uint32_t afterFallbackCheck;
-
-  WASM_CHECK_CACHEABLE_POD_WITH_PARENT(CallableOffsets, afterFallbackCheck);
-};
-
-WASM_DECLARE_CACHEABLE_POD(ImportOffsets);
 
 struct FuncOffsets : CallableOffsets {
   MOZ_IMPLICIT FuncOffsets() : uncheckedCallEntry(0), tierEntry(0) {}
@@ -993,14 +1013,11 @@ class CodeRange {
   union {
     struct {
       uint32_t funcIndex_;
-      union {
-        struct {
-          uint16_t beginToUncheckedCallEntry_;
-          uint16_t beginToTierEntry_;
-          bool hasUnwindInfo_;
-        } func;
-        uint16_t jitExitEntry_;
-      };
+      struct {
+        uint16_t beginToUncheckedCallEntry_;
+        uint16_t beginToTierEntry_;
+        bool hasUnwindInfo_;
+      } func;
     };
     Trap trap_;
   } u;
@@ -1017,7 +1034,6 @@ class CodeRange {
   CodeRange(Kind kind, uint32_t funcIndex, Offsets offsets);
   CodeRange(Kind kind, CallableOffsets offsets);
   CodeRange(Kind kind, uint32_t funcIndex, CallableOffsets);
-  CodeRange(Kind kind, uint32_t funcIndex, ImportOffsets offsets);
   CodeRange(uint32_t funcIndex, FuncOffsets offsets, bool hasUnwindInfo);
 
   void offsetBy(uint32_t offset) {
@@ -1113,10 +1129,6 @@ class CodeRange {
     MOZ_ASSERT(isFunction());
     return u.func.hasUnwindInfo_;
   }
-  uint32_t importJitExitEntry() const {
-    MOZ_ASSERT(isImportJitExit());
-    return begin_ + u.jitExitEntry_;
-  }
 
   // A sorted array of CodeRanges can be looked up via BinarySearch and
   // OffsetInCode.
@@ -1151,14 +1163,15 @@ enum class CallSiteKind : uint8_t {
   FuncRef,        // call using direct function reference
   FuncRefFast,    // call using direct function reference within same-instance
   ReturnFunc,     // return call to a specific function
-  ReturnStub,     // return call trampoline
   Symbolic,       // call to a single symbolic callee
   EnterFrame,     // call to a enter frame handler
   LeaveFrame,     // call to a leave frame handler
   CollapseFrame,  // call to a leave frame handler during tail call
   StackSwitch,    // stack switch point
   Breakpoint,     // call to instruction breakpoint
-  RequestTierUp   // call to request tier-2 compilation of this function
+  RequestTierUp,  // call to request tier-2 compilation of this function
+  // return call made as a regular call
+  ReturnCallFallback
 };
 
 WASM_DECLARE_CACHEABLE_POD(CallSiteKind);
@@ -1231,11 +1244,13 @@ class CallSiteDesc {
   bool isImportCall() const { return kind() == CallSiteKind::Import; }
   bool isIndirectCall() const { return kind() == CallSiteKind::Indirect; }
   bool isFuncRefCall() const { return kind() == CallSiteKind::FuncRef; }
-  bool isReturnStub() const { return kind() == CallSiteKind::ReturnStub; }
   bool isStackSwitch() const { return kind() == CallSiteKind::StackSwitch; }
+  bool isReturnCallFallback() const {
+    return kind() == CallSiteKind::ReturnCallFallback;
+  }
   bool mightBeCrossInstance() const {
     return isImportCall() || isIndirectCall() || isFuncRefCall() ||
-           isReturnStub() || isStackSwitch();
+           isStackSwitch() || isReturnCallFallback();
   }
 };
 

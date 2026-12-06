@@ -464,6 +464,52 @@ EncodeSupportSet PEMFactory::Supports(const EncoderConfig& aConfig) const {
   return EncodeSupportSet{};
 }
 
+RefPtr<PEMSupportsEncoderPromise> PEMFactory::SupportsAsync(
+    const EncoderConfig& aConfig) const {
+  nsTArray<RefPtr<PEMSupportsEncoderPromise>> promises(mCurrentPEMs.Length());
+  for (const auto& m : mCurrentPEMs) {
+    if (!m->Supports(aConfig).isEmpty()) {
+      promises.AppendElement(m->SupportsAsync(aConfig));
+    }
+  }
+  return PEMSupportsEncoderPromise::AllSettled(GetCurrentSerialEventTarget(),
+                                               promises)
+      ->Then(
+          GetCurrentSerialEventTarget(), __func__,
+          [](CopyableTArray<PEMSupportsEncoderPromise::ResolveOrRejectValue>&&
+                 aValues) -> RefPtr<PEMSupportsEncoderPromise> {
+            EncodeSupportSet support{};
+            for (const auto& value : aValues) {
+              if (value.IsResolve()) {
+                support += value.ResolveValue();
+              }
+            }
+            return PEMSupportsEncoderPromise::CreateAndResolve(support,
+                                                               __func__);
+          },
+          [] {
+            MOZ_CRASH("AllSettled does not reject");
+            return RefPtr<PEMSupportsEncoderPromise>(nullptr);
+          });
+}
+
+Maybe<uint32_t> PEMFactory::MaxPixelsPerFrame(CodecType aCodec) const {
+  Maybe<uint32_t> max;
+  for (const auto& m : mCurrentPEMs) {
+    if (m->SupportsCodec(aCodec).isEmpty()) {
+      continue;
+    }
+    Maybe<uint32_t> pemMax = m->MaxPixelsPerFrame(aCodec);
+    if (!pemMax) {
+      return Nothing();
+    }
+    if (!max || *pemMax > *max) {
+      max = pemMax;
+    }
+  }
+  return max;
+}
+
 EncodeSupportSet PEMFactory::SupportsCodec(CodecType aCodec) const {
   EncodeSupportSet supports{};
   for (const auto& m : mCurrentPEMs) {

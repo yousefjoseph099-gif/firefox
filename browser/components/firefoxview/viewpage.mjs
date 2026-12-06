@@ -4,11 +4,11 @@
 
 import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
 
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/firefoxview/card-container.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/firefoxview/fxview-empty-state.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/firefoxview/fxview-tab-list.mjs";
 
 const lazy = {};
@@ -77,9 +77,14 @@ export class ViewPageContent extends MozLitElement {
     this.recordContextMenuTelemetry("copy-link", e);
   }
 
+  getUserContextIdToOpen(_row) {
+    return undefined;
+  }
+
   openInNewWindow(e) {
     this.getWindow().openTrustedLinkIn(this.triggerNode.url, "window", {
       private: false,
+      userContextId: this.getUserContextIdToOpen(this.triggerNode),
     });
     this.recordContextMenuTelemetry("open-in-new-window", e);
   }

@@ -40,7 +40,6 @@ class GeckoMediaPluginServiceParent final
   static already_AddRefed<GeckoMediaPluginServiceParent> GetSingleton();
 
   GeckoMediaPluginServiceParent();
-  nsresult Init() override;
 
   NS_DECL_ISUPPORTS_INHERITED
 
@@ -83,6 +82,28 @@ class GeckoMediaPluginServiceParent final
 
   void SendFlushFOGData(nsTArray<RefPtr<FlushFOGDataPromise>>& promises);
 
+#ifdef MOZ_WMF_CDM
+  // Removes $profileDir/gmp/$platform/mfcdm-throwaway, where the
+  // MediaFoundation CDM process keeps its throwaway stores. Runs on the GMP
+  // thread when the service starts.
+  void RemoveMFCDMThrowawayStorage();
+
+  // Creates that directory on the GMP thread and lets the MediaFoundation CDM
+  // process use it. Resolves, always with true, once the GMP thread has also
+  // run every task queued before, such as the removals at startup.
+  RefPtr<GenericPromise> EnsureMFCDMThrowawayStorage();
+
+  // Removes the MediaFoundation CDM stores that no node ID refers to anymore,
+  // such as stores that a running CDM kept open while its site was cleared.
+  // Runs on the GMP thread when the service starts.
+  void RemoveUnreferencedMFCDMStorage();
+
+  // Removes the throwaway stores of this profile that the MediaFoundation CDM
+  // process created in a temporary directory because the profile's throwaway
+  // storage was missing. Runs on the GMP thread when the service starts.
+  void RemoveMFCDMTempStores();
+#endif
+
 #if defined(XP_WIN)
   using GetUntrustedModulesDataPromise =
       PGMPParent::GetUntrustedModulesDataPromise;
@@ -121,9 +142,24 @@ class GeckoMediaPluginServiceParent final
   nsresult GetNodeId(const nsAString& aOrigin, const nsAString& aTopLevelOrigin,
                      const nsAString& aGMPName, nsACString& aOutId);
 
+#ifdef MOZ_WMF_CDM
+  // Creates $profileDir/gmp/$platform/$gmpName/storage/$nodeId, which a
+  // MediaFoundation CDM uses as its store, and lets the CDM process use it.
+  nsresult EnsureMFCDMStorageDir(const nsAString& aGMPName,
+                                 const nsACString& aNodeId);
+
+  already_AddRefed<nsIFile> GetMFCDMThrowawayDir();
+  void CreateMFCDMThrowawayStorage();
+
+  // GMP thread only. True once a MediaFoundation CDM process needs the
+  // throwaway storage to exist, also when creating it failed.
+  bool mMFCDMProcessNeedsThrowawayStorage = false;
+#endif
+
   void UnloadPlugins();
   void CrashPlugins();
   void NotifySyncShutdownComplete();
+  void RejectPendingInitPromise();
 
   void RemoveOnGMPThread(const nsAString& aDirectory,
                          const bool aDeleteFromDisk, const bool aCanDefer);
@@ -148,6 +184,9 @@ class GeckoMediaPluginServiceParent final
   friend class GMPParent;
   void ReAddOnGMPThread(const RefPtr<GMPParent>& aOld);
   void PluginTerminated(const RefPtr<GMPParent>& aOld);
+  nsresult InitMainThread() override;
+  void UninitMainThread() override;
+  void OnShutdown() override;
   void InitializePlugins(nsISerialEventTarget* GMPThread) override;
   RefPtr<GenericPromise> LoadFromEnvironment();
   RefPtr<GenericPromise> AddOnGMPThread(nsString aDirectory);
@@ -217,7 +256,8 @@ class GeckoMediaPluginServiceParent final
 
   nsTArray<nsString> mPluginsWaitingForDeletion;
 
-  nsCOMPtr<nsIFile> mStorageBaseDir;
+  // Set by InitStorage() on the main thread, readable from any thread.
+  nsCOMPtr<nsIFile> mStorageBaseDir MOZ_GUARDED_BY(mMutex);
 
   // Hashes of (origin,topLevelOrigin) to the node id for
   // non-persistent sessions.
@@ -238,8 +278,7 @@ class GeckoMediaPluginServiceParent final
 
   // Tracks how many IPC connections to GMPServices running in content
   // processes we have. When this is empty we can safely shut down.
-  // Synchronized across thread via mMutex in base class.
-  nsTArray<GMPServiceParent*> mServiceParents;
+  nsTArray<GMPServiceParent*> mServiceParents MOZ_GUARDED_BY(mMutex);
 
   uint32_t mDirectoriesAdded = 0;
   uint32_t mDirectoriesInProgress = 0;
@@ -282,7 +321,7 @@ class GMPServiceParent final : public PGMPServiceParent {
   ipc::IPCResult RecvLaunchGMP(const NodeIdVariant& aNodeIdVariant,
                                const nsACString& aAPI,
                                nsTArray<nsCString>&& aTags,
-                               nsTArray<ProcessId>&& aAlreadyBridgedTo,
+                               nsTArray<GeckoChildID>&& aAlreadyBridgedTo,
                                LaunchGMPResolver&& aResolve) override;
 
   // Releases the profile-before-change shutdown blocker. Called from

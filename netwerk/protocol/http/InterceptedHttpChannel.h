@@ -72,6 +72,8 @@ class InterceptedHttpChannel final
   nsCOMPtr<nsIInputStream> mBodyReader;
   nsCOMPtr<nsISupports> mReleaseHandle;
   nsCOMPtr<nsIProgressEventSink> mProgressSink;
+  // Lets the retargeted OnDataAvailable avoid reading mProgressSink.
+  Atomic<bool> mHasProgressSink{false};
   nsCOMPtr<nsIInterceptedBodyCallback> mBodyCallback;
   nsCOMPtr<nsICacheInfoChannel> mSynthesizedCacheInfo;
   RefPtr<nsInputStreamPump> mPump;
@@ -88,6 +90,9 @@ class InterceptedHttpChannel final
   nsString mStatusHost;
   Atomic<bool> mCallingStatusAndProgress;
   bool mInterceptionReset{false};
+  // Set once the interception was reset or a response was synthesized. Any
+  // further attempt to reset or synthesize must be rejected.
+  bool mInterceptionHandled{false};
 
   /**
    *  InterceptionTimeStamps is used to record the time stamps of the

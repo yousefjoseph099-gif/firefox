@@ -5,6 +5,7 @@
 package org.mozilla.fenix.wallpapers
 
 import android.content.res.Configuration
+import android.util.Size
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -27,22 +28,22 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.mozilla.fenix.components.AppStore
 import org.mozilla.fenix.components.appstate.AppAction
 import org.mozilla.fenix.utils.Settings
-import org.mozilla.fenix.utils.toHexColor
-import org.mozilla.fenix.wallpapers.LegacyWallpaperMigration.Companion.TURNING_RED_PANDA_WALLPAPER_CARD_COLOR_DARK
-import org.mozilla.fenix.wallpapers.LegacyWallpaperMigration.Companion.TURNING_RED_PANDA_WALLPAPER_CARD_COLOR_LIGHT
-import org.mozilla.fenix.wallpapers.LegacyWallpaperMigration.Companion.TURNING_RED_PANDA_WALLPAPER_NAME
-import org.mozilla.fenix.wallpapers.LegacyWallpaperMigration.Companion.TURNING_RED_WALLPAPER_TEXT_COLOR
 
 class WallpapersUseCasesTest {
 
     @get:Rule val temporaryFolder = TemporaryFolder()
+
+    private val displaySize =
+        mockk<Size> {
+            every { width } returns 1080
+            every { height } returns 1920
+        }
 
     // initialize this once, so it can be shared throughout tests
     private val baseFakeDate = Date()
@@ -57,12 +58,7 @@ class WallpapersUseCasesTest {
             every { currentWallpaperCardColorLight = any() } just Runs
             every { currentWallpaperCardColorDark } returns 0L
             every { currentWallpaperCardColorDark = any() } just Runs
-            every { shouldMigrateLegacyWallpaper } returns false
-            every { shouldMigrateLegacyWallpaper = any() } just Runs
-            every { shouldMigrateLegacyWallpaperCardColors } returns false
-            every { shouldMigrateLegacyWallpaperCardColors = any() } just Runs
         }
-    private lateinit var mockMigrationHelper: LegacyWallpaperMigration
 
     private val mockMetadataFetcher = mockk<WallpaperMetadataFetcher>()
     private val mockDownloader =
@@ -75,19 +71,6 @@ class WallpapersUseCasesTest {
         }
 
     private val mockFolder: File by lazy { temporaryFolder.newFolder() }
-    private val downloadWallpaper: (Wallpaper) -> Wallpaper.ImageFileState = { Wallpaper.ImageFileState.Downloaded }
-
-    @Before
-    fun setup() {
-        mockMigrationHelper =
-            spyk(
-                LegacyWallpaperMigration(
-                    storageRootDirectory = mockFolder,
-                    settings = mockSettings,
-                    downloadWallpaper,
-                )
-            )
-    }
 
     @Test
     fun `WHEN retrieving users wallpaper choice THEN appstore is updated with wallpaper lacking metadata`() = runTest {
@@ -100,7 +83,7 @@ class WallpapersUseCasesTest {
         every { mockSettings.currentWallpaperCardColorLight } returns cardColorLight
         every { mockSettings.currentWallpaperCardColorDark } returns cardColorDark
         val chosenWallpaper =
-            Wallpaper.Default.copy(
+            Wallpaper.Solid.copy(
                 name = name,
                 textColor = textColor,
                 cardColorLight = cardColorLight,
@@ -113,13 +96,12 @@ class WallpapersUseCasesTest {
     }
 
     @Test
-    fun `WHEN initializing THEN the default wallpaper is not downloaded`() = runTest {
+    fun `WHEN initializing THEN the solid wallpaper is not downloaded`() = runTest {
         val fakeRemoteWallpapers =
             listOf("first", "second", "third").map { name ->
                 makeFakeRemoteWallpaper(TimeRelation.LATER, name)
             }
         every { mockSettings.currentWallpaperName } returns ""
-        every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
         coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
         coEvery { mockMetadataFetcher.downloadWallpaperList() } returns fakeRemoteWallpapers
         coEvery { mockDownloader.downloadThumbnail(any()) } returns Wallpaper.ImageFileState.Downloaded
@@ -129,22 +111,20 @@ class WallpapersUseCasesTest {
                 mockDownloader,
                 mockFileManager,
                 mockMetadataFetcher,
-                mockMigrationHelper,
                 mockSettings,
                 "en-US",
             )
             .invoke()
 
-        coVerify(exactly = 0) { mockDownloader.downloadWallpaper(Wallpaper.Default) }
+        coVerify(exactly = 0) { mockDownloader.downloadWallpaper(Wallpaper.Solid) }
     }
 
     @Test
-    fun `WHEN initializing THEN default wallpaper is included in available wallpapers`() = runTest {
+    fun `WHEN initializing THEN the solid wallpaper is included in available wallpapers`() = runTest {
         val fakeRemoteWallpapers =
             listOf("first", "second", "third").map { name ->
                 makeFakeRemoteWallpaper(TimeRelation.LATER, name)
             }
-        every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
         every { mockSettings.currentWallpaperName } returns ""
         coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
         coEvery { mockMetadataFetcher.downloadWallpaperList() } returns fakeRemoteWallpapers
@@ -155,13 +135,12 @@ class WallpapersUseCasesTest {
                 mockDownloader,
                 mockFileManager,
                 mockMetadataFetcher,
-                mockMigrationHelper,
                 mockSettings,
                 "en-US",
             )
             .invoke()
 
-        assertTrue(appStore.state.wallpaperState.availableWallpapers.contains(Wallpaper.Default))
+        assertTrue(appStore.state.wallpaperState.availableWallpapers.contains(Wallpaper.Solid))
     }
 
     @Test
@@ -176,7 +155,6 @@ class WallpapersUseCasesTest {
                     makeFakeRemoteWallpaper(TimeRelation.BEFORE, name)
                 }
             val possibleWallpapers = fakeRemoteWallpapers + fakeExpiredRemoteWallpapers
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
             every { mockSettings.currentWallpaperName } returns ""
             coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
             coEvery { mockMetadataFetcher.downloadWallpaperList() } returns possibleWallpapers
@@ -187,7 +165,6 @@ class WallpapersUseCasesTest {
                     mockDownloader,
                     mockFileManager,
                     mockMetadataFetcher,
-                    mockMigrationHelper,
                     mockSettings,
                     "en-US",
                 )
@@ -195,7 +172,7 @@ class WallpapersUseCasesTest {
 
             val expectedFilteredWallpaper = fakeExpiredRemoteWallpapers[0]
             assertFalse(appStore.state.wallpaperState.availableWallpapers.contains(expectedFilteredWallpaper))
-            coVerify { mockFileManager.clean(Wallpaper.Default, fakeRemoteWallpapers) }
+            coVerify { mockFileManager.clean(Wallpaper.Solid, fakeRemoteWallpapers) }
         }
 
     @Test
@@ -208,7 +185,6 @@ class WallpapersUseCasesTest {
             val expiredWallpaper = makeFakeRemoteWallpaper(TimeRelation.BEFORE, "expired")
             val allWallpapers = listOf(expiredWallpaper) + fakeRemoteWallpapers
             every { mockSettings.currentWallpaperName } returns "expired"
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
             coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns expiredWallpaper
             coEvery { mockMetadataFetcher.downloadWallpaperList() } returns allWallpapers
             coEvery { mockDownloader.downloadThumbnail(any()) } returns Wallpaper.ImageFileState.Downloaded
@@ -218,7 +194,6 @@ class WallpapersUseCasesTest {
                     mockDownloader,
                     mockFileManager,
                     mockMetadataFetcher,
-                    mockMigrationHelper,
                     mockSettings,
                     "en-US",
                 )
@@ -230,43 +205,6 @@ class WallpapersUseCasesTest {
         }
 
     @Test
-    fun `GIVEN wallpapers that expired and an expired one is selected and card colors have not been migrated WHEN invoking initialize use case THEN migrate card colors`() =
-        runTest {
-            val fakeRemoteWallpapers =
-                listOf("first", "second", "third").map { name ->
-                    makeFakeRemoteWallpaper(TimeRelation.LATER, name)
-                }
-            val expiredWallpaper = makeFakeRemoteWallpaper(TimeRelation.BEFORE, TURNING_RED_PANDA_WALLPAPER_NAME)
-            val allWallpapers = listOf(expiredWallpaper) + fakeRemoteWallpapers
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
-            every { mockSettings.currentWallpaperName } returns TURNING_RED_PANDA_WALLPAPER_NAME
-            every { mockSettings.shouldMigrateLegacyWallpaperCardColors } returns true
-            every { mockSettings.currentWallpaperTextColor } returns TURNING_RED_WALLPAPER_TEXT_COLOR.toHexColor()
-            coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns expiredWallpaper
-            coEvery { mockMetadataFetcher.downloadWallpaperList() } returns allWallpapers
-            coEvery { mockDownloader.downloadThumbnail(any()) } returns Wallpaper.ImageFileState.Downloaded
-
-            WallpapersUseCases.DefaultInitializeWallpaperUseCase(
-                    appStore,
-                    mockDownloader,
-                    mockFileManager,
-                    mockMetadataFetcher,
-                    mockMigrationHelper,
-                    mockSettings,
-                    "en-US",
-                )
-                .invoke()
-
-            verify { mockMigrationHelper.migrateExpiredWallpaperCardColors() }
-            verify {
-                mockSettings.currentWallpaperCardColorLight = TURNING_RED_PANDA_WALLPAPER_CARD_COLOR_LIGHT.toHexColor()
-            }
-            verify {
-                mockSettings.currentWallpaperCardColorDark = TURNING_RED_PANDA_WALLPAPER_CARD_COLOR_DARK.toHexColor()
-            }
-        }
-
-    @Test
     fun `GIVEN wallpapers that are in promotions outside of locale WHEN invoking initialize use case THEN promotional wallpapers are filtered out`() =
         runTest {
             val fakeRemoteWallpapers =
@@ -274,7 +212,6 @@ class WallpapersUseCasesTest {
                     makeFakeRemoteWallpaper(TimeRelation.LATER, name)
                 }
             val locale = "en-CA"
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
             every { mockSettings.currentWallpaperName } returns ""
             coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
             coEvery { mockMetadataFetcher.downloadWallpaperList() } returns fakeRemoteWallpapers
@@ -284,14 +221,13 @@ class WallpapersUseCasesTest {
                     mockDownloader,
                     mockFileManager,
                     mockMetadataFetcher,
-                    mockMigrationHelper,
                     mockSettings,
                     locale,
                 )
                 .invoke()
 
             assertEquals(
-                listOf(Wallpaper.EdgeToEdge, Wallpaper.Default),
+                listOf(Wallpaper.Gradient, Wallpaper.Solid),
                 appStore.state.wallpaperState.availableWallpapers,
             )
         }
@@ -303,7 +239,6 @@ class WallpapersUseCasesTest {
                 listOf("first", "second", "third").map { name ->
                     makeFakeRemoteWallpaper(TimeRelation.LATER, name)
                 }
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
             every { mockSettings.currentWallpaperName } returns ""
             coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
             coEvery { mockMetadataFetcher.downloadWallpaperList() } returns fakeRemoteWallpapers
@@ -314,7 +249,6 @@ class WallpapersUseCasesTest {
                     mockDownloader,
                     mockFileManager,
                     mockMetadataFetcher,
-                    mockMigrationHelper,
                     mockSettings,
                     "en-US",
                 )
@@ -333,7 +267,6 @@ class WallpapersUseCasesTest {
                     makeFakeRemoteWallpaper(TimeRelation.LATER, name)
                 }
             every { mockSettings.currentWallpaperName } returns ""
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
             coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
             coEvery { mockMetadataFetcher.downloadWallpaperList() } returns fakeRemoteWallpapers
             coEvery { mockDownloader.downloadThumbnail(any()) } returns Wallpaper.ImageFileState.Downloaded
@@ -343,7 +276,6 @@ class WallpapersUseCasesTest {
                     mockDownloader,
                     mockFileManager,
                     mockMetadataFetcher,
-                    mockMigrationHelper,
                     mockSettings,
                     "en-US",
                 )
@@ -368,7 +300,6 @@ class WallpapersUseCasesTest {
                 }
             val failedWallpaper = makeFakeRemoteWallpaper(TimeRelation.LATER, "failed")
             every { mockSettings.currentWallpaperName } returns ""
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
             coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
             coEvery { mockMetadataFetcher.downloadWallpaperList() } returns
                 listOf(failedWallpaper) + fakeRemoteWallpapers
@@ -380,7 +311,6 @@ class WallpapersUseCasesTest {
                     mockDownloader,
                     mockFileManager,
                     mockMetadataFetcher,
-                    mockMigrationHelper,
                     mockSettings,
                     "en-US",
                 )
@@ -397,7 +327,6 @@ class WallpapersUseCasesTest {
                 listOf("first", "second", "third").map { name ->
                     makeFakeRemoteWallpaper(TimeRelation.LATER, name)
                 }
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
             every { mockSettings.currentWallpaperName } returns ""
             coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
             coEvery { mockMetadataFetcher.downloadWallpaperList() } returns fakeRemoteWallpapers
@@ -408,13 +337,12 @@ class WallpapersUseCasesTest {
                     mockDownloader,
                     mockFileManager,
                     mockMetadataFetcher,
-                    mockMigrationHelper,
                     mockSettings,
                     "en-US",
                 )
                 .invoke()
 
-            assertTrue(appStore.state.wallpaperState.currentWallpaper == Wallpaper.Default)
+            assertTrue(appStore.state.wallpaperState.currentWallpaper == Wallpaper.Solid)
         }
 
     @Test
@@ -427,7 +355,6 @@ class WallpapersUseCasesTest {
                 }
             val possibleWallpapers = listOf(selectedWallpaper) + fakeRemoteWallpapers
             every { mockSettings.currentWallpaperName } returns selectedWallpaper.name
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
             coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
             coEvery { mockMetadataFetcher.downloadWallpaperList() } returns possibleWallpapers
             coEvery { mockDownloader.downloadThumbnail(any()) } returns Wallpaper.ImageFileState.Downloaded
@@ -437,14 +364,13 @@ class WallpapersUseCasesTest {
                     mockDownloader,
                     mockFileManager,
                     mockMetadataFetcher,
-                    mockMigrationHelper,
                     mockSettings,
                     "en-US",
                 )
                 .invoke()
 
             val expectedWallpapers =
-                (listOf(Wallpaper.EdgeToEdge, Wallpaper.Default) + possibleWallpapers).map {
+                (listOf(Wallpaper.Gradient, Wallpaper.Solid) + possibleWallpapers).map {
                     it.copy(thumbnailFileState = Wallpaper.ImageFileState.Downloaded)
                 }
             assertEquals(selectedWallpaper, appStore.state.wallpaperState.currentWallpaper)
@@ -613,7 +539,8 @@ class WallpapersUseCasesTest {
                 every { name } returns "test"
             }
             val orientation = Configuration.ORIENTATION_PORTRAIT
-            val defaultLoadBitmapUseCase = spyk(WallpapersUseCases.DefaultLoadBitmapUseCase { mockFolder })
+            val defaultLoadBitmapUseCase =
+                spyk(WallpapersUseCases.DefaultLoadBitmapUseCase({ mockFolder }, { displaySize }))
             coEvery { defaultLoadBitmapUseCase.loadWallpaperFromDisk(wallpaper, orientation) } returns mockk()
 
             defaultLoadBitmapUseCase.invoke(wallpaper, orientation)
@@ -628,7 +555,8 @@ class WallpapersUseCasesTest {
                 every { name } returns "test"
             }
             val orientation = Configuration.ORIENTATION_LANDSCAPE
-            val defaultLoadBitmapUseCase = spyk(WallpapersUseCases.DefaultLoadBitmapUseCase { mockFolder })
+            val defaultLoadBitmapUseCase =
+                spyk(WallpapersUseCases.DefaultLoadBitmapUseCase({ mockFolder }, { displaySize }))
             coEvery { defaultLoadBitmapUseCase.loadWallpaperFromDisk(wallpaper, orientation) } returns mockk()
 
             defaultLoadBitmapUseCase.invoke(wallpaper, orientation)
@@ -642,12 +570,16 @@ class WallpapersUseCasesTest {
             val wallpaper: Wallpaper = mockk { every { name } returns "test" }
             val ioBlockEntered = CompletableDeferred<Unit>()
 
-            val useCase = WallpapersUseCases.DefaultLoadBitmapUseCase {
-                ioBlockEntered.complete(Unit)
-                suspendCancellableCoroutine {
-                    // never resumed; will be ended via cancellation
-                }
-            }
+            val useCase =
+                WallpapersUseCases.DefaultLoadBitmapUseCase(
+                    getFilesDir = {
+                        ioBlockEntered.complete(Unit)
+                        suspendCancellableCoroutine {
+                            // never resumed; will be ended via cancellation
+                        }
+                    },
+                    getDisplaySize = { displaySize },
+                )
 
             var codeAfterLoadRan = false
             val job = launch {
@@ -663,65 +595,35 @@ class WallpapersUseCasesTest {
         }
 
     @Test
-    fun `GIVEN EdgeToEdgeBackground feature is enabled by Nimbus WHEN loading the wallpapers list THEN EdgeToEdge is in the list`() =
-        runTest {
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns true
-            every { mockSettings.currentWallpaperName } returns ""
-            coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
-            coEvery { mockMetadataFetcher.downloadWallpaperList() } returns emptyList()
+    fun `WHEN loading the wallpapers list THEN the gradient wallpaper is in the list`() = runTest {
+        every { mockSettings.currentWallpaperName } returns ""
+        coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
+        coEvery { mockMetadataFetcher.downloadWallpaperList() } returns emptyList()
 
-            WallpapersUseCases.DefaultInitializeWallpaperUseCase(
-                    appStore,
-                    mockDownloader,
-                    mockFileManager,
-                    mockMetadataFetcher,
-                    mockMigrationHelper,
-                    mockSettings,
-                    "en-US",
-                )
-                .invoke()
-
-            assertEquals(
-                listOf(Wallpaper.EdgeToEdge, Wallpaper.Default),
-                appStore.state.wallpaperState.availableWallpapers,
+        WallpapersUseCases.DefaultInitializeWallpaperUseCase(
+                appStore,
+                mockDownloader,
+                mockFileManager,
+                mockMetadataFetcher,
+                mockSettings,
+                "en-US",
             )
-        }
+            .invoke()
+
+        assertEquals(
+            listOf(Wallpaper.Gradient, Wallpaper.Solid),
+            appStore.state.wallpaperState.availableWallpapers,
+        )
+    }
 
     @Test
-    fun `GIVEN EdgeToEdgeBackground feature is disabled by Nimbus WHEN loading the wallpapers list THEN EdgeToEdge is not in the list`() =
-        runTest {
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns false
-            every { mockSettings.currentWallpaperName } returns ""
-            coEvery { mockFileManager.lookupExpiredWallpaper(any()) } returns null
-            coEvery { mockMetadataFetcher.downloadWallpaperList() } returns emptyList()
+    fun `WHEN the gradient wallpaper is persisted THEN the gradient wallpaper is selected`() = runTest {
+        every { mockSettings.currentWallpaperName } returns Wallpaper.GRADIENT
 
-            WallpapersUseCases.DefaultInitializeWallpaperUseCase(
-                    appStore,
-                    mockDownloader,
-                    mockFileManager,
-                    mockMetadataFetcher,
-                    mockMigrationHelper,
-                    mockSettings,
-                    "en-US",
-                )
-                .invoke()
+        WallpapersUseCases.DefaultFetchCurrentWallpaperUseCase(mockSettings, appStore).invoke()
 
-            assertEquals(
-                listOf(Wallpaper.Default),
-                appStore.state.wallpaperState.availableWallpapers,
-            )
-        }
-
-    @Test
-    fun `GIVEN EdgeToEdgeBackground feature is disabled by Nimbus WHEN EdgeToEdge wallpaper is persisted THEN default wallpaper is selected`() =
-        runTest {
-            every { mockSettings.enableHomepageEdgeToEdgeBackgroundFeature } returns false
-            every { mockSettings.currentWallpaperName } returns Wallpaper.EDGE_TO_EDGE
-
-            WallpapersUseCases.DefaultFetchCurrentWallpaperUseCase(mockSettings, appStore).invoke()
-
-            assertEquals(Wallpaper.Default, appStore.state.wallpaperState.currentWallpaper)
-        }
+        assertEquals(Wallpaper.Gradient, appStore.state.wallpaperState.currentWallpaper)
+    }
 
     private enum class TimeRelation {
         BEFORE,

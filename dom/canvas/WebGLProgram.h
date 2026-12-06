@@ -86,6 +86,12 @@ struct LocationInfo final {
   const uint32_t indexIntoUniform;
   SamplerUniformInfo* const samplerInfo;
 
+  bool HasSampleUniformInformation() const { return samplerInfo != nullptr; }
+
+  SamplerUniformInfo* GetSamplerUnformInformation() const {
+    return samplerInfo;
+  }
+
   auto PrettyName() const {
     auto ret = info.info.name;
     if (info.isArray) {
@@ -145,6 +151,12 @@ struct LinkedProgramInfo final : public RefCounted<LinkedProgramInfo>,
 };
 
 }  // namespace webgl
+
+// query how many attribute locations an attribute takes
+uint8_t NumUsedLocationsByElemType(GLenum elemType);
+
+// returns the last index offset for a given type
+uint8_t MaxLocationIndexOffsetByElemType(GLenum elemType);
 
 class WebGLProgram final : public WebGLContextBoundObject {
   friend class WebGLTransformFeedback;

@@ -114,7 +114,8 @@ bool OT::cff2::accelerator_t::get_extents_at (hb_font_t *font,
 					      hb_codepoint_t glyph,
 					      hb_glyph_extents_t *extents,
 					      hb_array_t<const int> coords,
-					      int64_t *budget) const
+					      int64_t *budget,
+					      bool scaled) const
 {
 #ifdef HB_NO_OT_FONT_CFF
   /* XXX Remove check when this code moves to .hh file. */
@@ -123,6 +124,9 @@ bool OT::cff2::accelerator_t::get_extents_at (hb_font_t *font,
 
   if (unlikely (!is_valid () || (glyph >= num_glyphs))) return false;
 
+  int64_t stack_budget = HB_BUDGET_GLYPH;
+  if (!budget) budget = &stack_budget;
+
   unsigned int fd = fdSelect->get_fd (glyph);
   const hb_ubytes_t str = (*charStrings)[glyph];
   cff2_cs_interp_env_t<number_t> env (str, *this, fd, coords.arrayZ, coords.length);
@@ -130,28 +134,17 @@ bool OT::cff2::accelerator_t::get_extents_at (hb_font_t *font,
   cff2_extents_param_t  param;
   if (unlikely (!interp.interpret (param, budget))) return false;
 
-  if (param.min_x >= param.max_x)
-  {
-    extents->width = 0;
-    extents->x_bearing = 0;
-  }
+  /* An axis with no extent collapses to the origin. */
+  bool has_x = param.min_x < param.max_x;
+  bool has_y = param.min_y < param.max_y;
+  hb_extents_t<> bounds (has_x ? (float) param.min_x.to_real () : 0.f,
+			 has_y ? (float) param.min_y.to_real () : 0.f,
+			 has_x ? (float) param.max_x.to_real () : 0.f,
+			 has_y ? (float) param.max_y.to_real () : 0.f);
+  if (scaled)
+    font->scale_glyph_extents (bounds, extents);
   else
-  {
-    extents->x_bearing = roundf (param.min_x.to_real ());
-    extents->width = roundf (param.max_x.to_real () - extents->x_bearing);
-  }
-  if (param.min_y >= param.max_y)
-  {
-    extents->height = 0;
-    extents->y_bearing = 0;
-  }
-  else
-  {
-    extents->y_bearing = roundf (param.max_y.to_real ());
-    extents->height = roundf (param.min_y.to_real () - extents->y_bearing);
-  }
-
-  font->scale_glyph_extents (extents);
+    *extents = bounds.to_glyph_extents ();
 
   return true;
 }
@@ -205,13 +198,19 @@ struct cff2_path_procs_path_t : path_procs_t<cff2_path_procs_path_t, cff2_cs_int
 
 struct cff2_cs_opset_path_t : cff2_cs_opset_t<cff2_cs_opset_path_t, cff2_path_param_t, number_t, cff2_path_procs_path_t> {};
 
-bool OT::cff2::accelerator_t::get_path (hb_font_t *font, hb_codepoint_t glyph, hb_draw_session_t &draw_session) const
+bool OT::cff2::accelerator_t::get_path (hb_font_t *font, hb_codepoint_t glyph,
+				       hb_draw_session_t &draw_session,
+				       int64_t *budget) const
 {
+  int64_t stack_budget = HB_BUDGET_GLYPH;
+  if (!budget) budget = &stack_budget;
+
   return get_path_at (font,
 		      glyph,
 		      draw_session,
 		      hb_array (font->coords,
-				font->has_nonzero_coords ? font->num_coords : 0));
+				font->has_nonzero_coords ? font->num_coords : 0),
+		      budget);
 }
 
 bool OT::cff2::accelerator_t::get_path_at (hb_font_t *font, hb_codepoint_t glyph, hb_draw_session_t &draw_session, hb_array_t<const int> coords, int64_t *budget) const
@@ -222,6 +221,9 @@ bool OT::cff2::accelerator_t::get_path_at (hb_font_t *font, hb_codepoint_t glyph
 #endif
 
   if (unlikely (!is_valid () || (glyph >= num_glyphs))) return false;
+
+  int64_t stack_budget = HB_BUDGET_GLYPH;
+  if (!budget) budget = &stack_budget;
 
   unsigned int fd = fdSelect->get_fd (glyph);
   const hb_ubytes_t str = (*charStrings)[glyph];

@@ -9,12 +9,20 @@
  */
 
 #include "libyuv/row_sve.h"
+#include "libyuv/compare_row.h"
 #include "libyuv/row.h"
 
 #ifdef __cplusplus
 namespace libyuv {
 extern "C" {
 #endif
+
+// Note: every register written by an inline asm block (vector, general
+// purpose, mask/predicate, "cc" for flags and "memory" for stores) must be
+// listed in its clobber list, even when the ABI treats it as caller-saved.
+// With LTO/LTCG the compiler may keep values live in any register across the
+// asm statement, and other OS ABIs (e.g. Windows) differ in which registers
+// are callee-saved. List "memory" first, then "cc", then registers.
 
 #if !defined(LIBYUV_DISABLE_SVE) && defined(__aarch64__)
 
@@ -769,7 +777,7 @@ void DivideRow_16_SVE2(const uint16_t* src_y,
       "cnth   %x[vl]                                     \n"
       "dup    z0.h, %w[scale]                            \n"
       "subs   %w[width], %w[width], %w[vl], lsl #1       \n"
-      "b.le    2f                                        \n"
+      "b.lt    2f                                        \n"
 
       // Run bulk of computation with the same predicates to avoid predicate
       // generation overhead.
@@ -784,7 +792,7 @@ void DivideRow_16_SVE2(const uint16_t* src_y,
       "st1h   {z1.h}, p0, [%[dst]]                       \n"
       "st1h   {z2.h}, p0, [%[dst], #1, mul vl]           \n"
       "incb   %[dst], all, mul #2                        \n"
-      "b.gt    1b                                        \n"
+      "b.ge    1b                                        \n"
 
       "2:                                                \n"
       "adds     %w[width], %w[width], %w[vl], lsl #1     \n"
@@ -819,6 +827,10 @@ void DivideRow_16_SVE2(const uint16_t* src_y,
   "fmul        z1.s, z1.s, z4.s                      \n" \
   "fmul        z2.s, z2.s, z4.s                      \n" \
   "fmul        z3.s, z3.s, z4.s                      \n" \
+  "fmul        z0.s, z0.s, z5.s                      \n" \
+  "fmul        z1.s, z1.s, z5.s                      \n" \
+  "fmul        z2.s, z2.s, z5.s                      \n" \
+  "fmul        z3.s, z3.s, z5.s                      \n" \
   "uqshrnb     z0.h, z0.s, #13                       \n" \
   "uqshrnb     z1.h, z1.s, #13                       \n" \
   "uqshrnb     z2.h, z2.s, #13                       \n" \
@@ -832,6 +844,7 @@ void HalfFloatRow_SVE2(const uint16_t* src,
   asm("cntw %x0" : "=r"(vl));
   asm volatile(
       "mov         z4.s, %s[scale]                       \n"
+      "mov         z5.s, %s[bias]                        \n"
       "subs        %w[width], %w[width], %w[vl], lsl #2  \n"
       "b.lt        2f                                    \n"
 
@@ -873,14 +886,16 @@ void HalfFloatRow_SVE2(const uint16_t* src,
       "st1h        {z3.s}, p3, [%[dst], #3, mul vl]      \n"
 
       "99:                                               \n"
-      : [src] "+r"(src),                        // %[src]
-        [dst] "+r"(dst),                        // %[dst]
-        [width] "+r"(width)                     // %[width]
-      : [vl] "r"(vl),                           // %[vl]
-        [vl2] "r"(vl * 2),                      // %[vl2]
-        [vl3] "r"(vl * 3),                      // %[vl3]
-        [scale] "w"(scale * 1.9259299444e-34f)  // %[scale]
-      : "cc", "memory", "z0", "z1", "z2", "z3", "z4", "p0", "p1", "p2", "p3");
+      : [src] "+r"(src),               // %[src]
+        [dst] "+r"(dst),               // %[dst]
+        [width] "+r"(width)            // %[width]
+      : [vl] "r"(vl),                  // %[vl]
+        [vl2] "r"(vl * 2),             // %[vl2]
+        [vl3] "r"(vl * 3),             // %[vl3]
+        [scale] "w"(scale),            // %[scale]
+        [bias] "w"(1.9259299444e-34f)  // %[bias] 2^-112
+      : "cc", "memory", "z0", "z1", "z2", "z3", "z4", "z5", "p0", "p1", "p2",
+        "p3");
 }
 
 void HalfFloat1Row_SVE2(const uint16_t* src,
@@ -1151,12 +1166,17 @@ void HalfMergeUVRow_SVE2(const uint8_t* src_u,
       "incb     %[src_u1]                               \n"
       "incb     %[src_v]                                \n"
       "incb     %[src_v1]                               \n"
-      "urhadd   z1.b, p0/m, z1.b, z2.b                  \n"
-      "urhadd   z3.b, p0/m, z3.b, z4.b                  \n"
-      "mov      z2.b, p0/m, z3.b                        \n"
+      "uaddlb   z5.h, z1.b, z2.b                        \n"
+      "uaddlb   z6.h, z3.b, z4.b                        \n"
+      "uaddlt   z1.h, z1.b, z2.b                        \n"
+      "uaddlt   z3.h, z3.b, z4.b                        \n"
+      "add      z1.h, z1.h, z5.h                        \n"
+      "add      z3.h, z3.h, z6.h                        \n"
+      "rshrnb   z1.b, z1.h, #2                          \n"
+      "rshrnt   z1.b, z3.h, #2                          \n"
       "subs     %w[width], %w[width], %w[vl]            \n"
-      "st2b     {z1.b, z2.b}, p0, [%[dst_uv]]           \n"
-      "incb     %[dst_uv], all, mul #2                  \n"
+      "st1b     {z1.b}, p0, [%[dst_uv]]                 \n"
+      "incb     %[dst_uv]                               \n"
       "b.ge     1b                                      \n"
 
       "2:                                               \n"
@@ -1168,21 +1188,26 @@ void HalfMergeUVRow_SVE2(const uint8_t* src_u,
       "ld1b     {z2.b}, p0/z, [%[src_u1]]               \n"
       "ld1b     {z3.b}, p0/z, [%[src_v]]                \n"
       "ld1b     {z4.b}, p0/z, [%[src_v1]]               \n"
-      "urhadd   z1.b, p0/m, z1.b, z2.b                  \n"
-      "urhadd   z3.b, p0/m, z3.b, z4.b                  \n"
-      "mov      z2.b, p0/m, z3.b                        \n"
-      "st2b     {z1.b, z2.b}, p0, [%[dst_uv]]           \n"
+      "uaddlb   z5.h, z1.b, z2.b                        \n"
+      "uaddlb   z6.h, z3.b, z4.b                        \n"
+      "uaddlt   z1.h, z1.b, z2.b                        \n"
+      "uaddlt   z3.h, z3.b, z4.b                        \n"
+      "add      z1.h, z1.h, z5.h                        \n"
+      "add      z3.h, z3.h, z6.h                        \n"
+      "rshrnb   z1.b, z1.h, #2                          \n"
+      "rshrnt   z1.b, z3.h, #2                          \n"
+      "st1b     {z1.b}, p0, [%[dst_uv]]                 \n"
 
       "99:                                              \n"
-      : [src_u] "+r"(src_u),      // %[src_u]
-        [src_u1] "+r"(src_u1),    // %[src_u1]
-        [src_v] "+r"(src_v),      // %[src_v]
-        [src_v1] "+r"(src_v1),    // %[src_v1]
-        [dst_uv] "+r"(dst_uv),    // %[dst_uv]
-        [width] "+r"(width),      // %[width]
-        [vl] "=&r"(vl)            // %[vl]
+      : [src_u] "+r"(src_u),    // %[src_u]
+        [src_u1] "+r"(src_u1),  // %[src_u1]
+        [src_v] "+r"(src_v),    // %[src_v]
+        [src_v1] "+r"(src_v1),  // %[src_v1]
+        [dst_uv] "+r"(dst_uv),  // %[dst_uv]
+        [width] "+r"(width),    // %[width]
+        [vl] "=&r"(vl)          // %[vl]
       :
-      : "cc", "memory", "z1", "z2", "z3", "z4", "p0");
+      : "cc", "memory", "z1", "z2", "z3", "z4", "z5", "z6", "p0");
 }
 
 void CopyRow_SVE2(const uint8_t* src, uint8_t* dst, int width) {
@@ -1203,7 +1228,7 @@ void CopyRow_SVE2(const uint8_t* src, uint8_t* dst, int width) {
       "st1b     {z0.b}, p0, [%[dst], #0, mul vl]        \n"
       "st1b     {z1.b}, p0, [%[dst], #1, mul vl]        \n"
       "incb     %[dst], all, mul #2                     \n"
-      "b.gt     1b                                      \n"
+      "b.ge     1b                                      \n"
 
       "2:                                               \n"
       "adds     %w[width], %w[width], %w[vl2]           \n"
@@ -1219,10 +1244,7 @@ void CopyRow_SVE2(const uint8_t* src, uint8_t* dst, int width) {
       "b.gt     3b                                      \n"
 
       "99:                                              \n"
-      : [src] "+r"(src),
-        [dst] "+r"(dst),
-        [width] "+r"(width),
-        [vl] "=&r"(vl),
+      : [src] "+r"(src), [dst] "+r"(dst), [width] "+r"(width), [vl] "=&r"(vl),
         [vl2] "=&r"(vl2)
       :
       : "cc", "memory", "z0", "z1", "p0");
@@ -1275,11 +1297,8 @@ void InterpolateRow_SVE2(uint8_t* dst_ptr,
         "st1b     {z2.b}, p0, [%[dst_ptr]]                \n"
 
         "99:                                              \n"
-        : [src_ptr] "+r"(src_ptr),
-          [src_ptr1] "+r"(src_ptr1),
-          [dst_ptr] "+r"(dst_ptr),
-          [width] "+r"(width),
-          [vl] "=&r"(vl)
+        : [src_ptr] "+r"(src_ptr), [src_ptr1] "+r"(src_ptr1),
+          [dst_ptr] "+r"(dst_ptr), [width] "+r"(width), [vl] "=&r"(vl)
         :
         : "cc", "memory", "z2", "z3", "p0");
     return;
@@ -1433,18 +1452,18 @@ void YUY2ToUVRow_SVE2(const uint8_t* src_yuy2,
       "subs     %w[width], %w[width], %w[vl]            \n"
       "st1b     {z0.b}, p1, [%[dst_u]]                  \n"
       "st1b     {z2.b}, p1, [%[dst_v]]                  \n"
-      "incp     %[dst_u], p1.b                          \n"
-      "incp     %[dst_v], p1.b                          \n"
+      "add      %[dst_u], %[dst_u], %x[vl_half]         \n"
+      "add      %[dst_v], %[dst_v], %x[vl_half]         \n"
       "b.ge     1b                                      \n"
 
       "2:                                               \n"
       "adds     %w[width], %w[width], %w[vl]            \n"
       "b.eq     99f                                     \n"
 
-      "whilelt  p0.b, wzr, %w[width]                    \n"
       "add      %w[width_half], %w[width], #1           \n"
       "lsr      %w[width_half], %w[width_half], #1      \n"
       "whilelt  p1.b, wzr, %w[width_half]               \n"
+      "zip1     p0.b, p1.b, p1.b                        \n"
       "ld2b     {z0.b, z1.b}, p0/z, [%[src_yuy2]]       \n"
       "ld2b     {z4.b, z5.b}, p0/z, [%[src_yuy2_1]]     \n"
       "urhadd   z1.b, p0/m, z1.b, z5.b                  \n"
@@ -1497,18 +1516,18 @@ void UYVYToUVRow_SVE2(const uint8_t* src_uyvy,
       "subs     %w[width], %w[width], %w[vl]            \n"
       "st1b     {z1.b}, p1, [%[dst_u]]                  \n"
       "st1b     {z2.b}, p1, [%[dst_v]]                  \n"
-      "incp     %[dst_u], p1.b                          \n"
-      "incp     %[dst_v], p1.b                          \n"
+      "add      %[dst_u], %[dst_u], %x[vl_half]         \n"
+      "add      %[dst_v], %[dst_v], %x[vl_half]         \n"
       "b.ge     1b                                      \n"
 
       "2:                                               \n"
       "adds     %w[width], %w[width], %w[vl]            \n"
       "b.eq     99f                                     \n"
 
-      "whilelt  p0.b, wzr, %w[width]                    \n"
       "add      %w[width_half], %w[width], #1           \n"
       "lsr      %w[width_half], %w[width_half], #1      \n"
       "whilelt  p1.b, wzr, %w[width_half]               \n"
+      "zip1     p0.b, p1.b, p1.b                        \n"
       "ld2b     {z0.b, z1.b}, p0/z, [%[src_uyvy]]       \n"
       "ld2b     {z4.b, z5.b}, p0/z, [%[src_uyvy_1]]     \n"
       "urhadd   z0.b, p0/m, z0.b, z4.b                  \n"
@@ -1701,17 +1720,36 @@ void HalfWidthRow_16To8_SVE2(const uint16_t* src_uv,
       "st1b     {z0.h}, p2, [%[dst_ptr]]                \n"
 
       "99:                                              \n"
-      : [src_ptr] "+r"(src_uv),        // %[src_ptr]
-        [src_ptr1] "+r"(src_uv1),      // %[src_ptr1]
-        [dst_ptr] "+r"(dst_uv),        // %[dst_ptr]
-        [width] "+r"(width),           // %[width]
-        [vl] "=&r"(vl),                // %[vl]
-        [vl_input] "=&r"(vl_input)     // %[vl_input]
-      : [shift] "r"(shift)             // %[shift]
+      : [src_ptr] "+r"(src_uv),     // %[src_ptr]
+        [src_ptr1] "+r"(src_uv1),   // %[src_ptr1]
+        [dst_ptr] "+r"(dst_uv),     // %[dst_ptr]
+        [width] "+r"(width),        // %[width]
+        [vl] "=&r"(vl),             // %[vl]
+        [vl_input] "=&r"(vl_input)  // %[vl_input]
+      : [shift] "r"(shift)          // %[shift]
       : "cc", "memory", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z31",
         "p0", "p1", "p2");
 }
 #endif  // HAS_HALFWIDTHROW_16TO8_SVE2
+
+#ifdef HAS_SSIM4X4ROW_SVE2
+void Ssim4x4Row_SVE2(const uint8_t* src_a,
+                     int stride_a,
+                     const uint8_t* src_b,
+                     int stride_b,
+                     uint32_t* dst,
+                     int width) {
+  Ssim4x4Row_SVE_SC(src_a, stride_a, src_b, stride_b, dst, width);
+}
+#endif  // HAS_SSIM4X4ROW_SVE2
+
+#ifdef HAS_SSIMWINDOWROW_SVE2
+float SsimWindowRow_SVE2(const uint32_t* row0,
+                         const uint32_t* row1,
+                         int num_windows) {
+  return SsimWindowRow_SVE_SC(row0, row1, num_windows);
+}
+#endif  // HAS_SSIMWINDOWROW_SVE2
 
 #endif  // !defined(LIBYUV_DISABLE_SVE) && defined(__aarch64__)
 

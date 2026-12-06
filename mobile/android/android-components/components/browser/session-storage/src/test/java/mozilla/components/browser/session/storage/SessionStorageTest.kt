@@ -4,9 +4,13 @@
 
 package mozilla.components.browser.session.storage
 
+import android.util.JsonWriter
 import androidx.core.net.toUri
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import java.io.IOException
 import kotlin.test.assertNotNull
+import kotlinx.coroutines.test.runTest
+import mozilla.components.browser.session.storage.facts.SessionStorageFacts
 import mozilla.components.browser.state.ext.getUrl
 import mozilla.components.browser.state.state.BrowserState
 import mozilla.components.browser.state.state.EngineState
@@ -14,6 +18,9 @@ import mozilla.components.browser.state.state.ReaderState
 import mozilla.components.browser.state.state.TabSessionState
 import mozilla.components.browser.state.state.createTab
 import mozilla.components.browser.state.state.recover.RecoverableTab
+import mozilla.components.concept.engine.EngineSessionState
+import mozilla.components.support.base.Component
+import mozilla.components.support.base.facts.processor.CollectionProcessor
 import mozilla.components.support.ktx.util.writeString
 import mozilla.components.support.test.fakes.engine.FakeEngine
 import mozilla.components.support.test.fakes.engine.FakeEngineSessionState
@@ -31,7 +38,7 @@ import org.mockito.Mockito.verify
 @RunWith(AndroidJUnit4::class)
 class SessionStorageTest {
     @Test
-    fun `Restored browser state should contain tabs of saved state`() {
+    fun `Restored browser state should contain tabs of saved state`() = runTest {
         // Build the state
 
         val engineSessionState1 = FakeEngineSessionState("engineState1")
@@ -52,7 +59,7 @@ class SessionStorageTest {
 
         val engine = FakeEngine()
 
-        val storage = SessionStorage(testContext, engine)
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
         val persisted = storage.save(state)
         assertTrue(persisted)
 
@@ -70,7 +77,7 @@ class SessionStorageTest {
     }
 
     @Test
-    fun `Predicate is applied when restoring browser state`() {
+    fun `Predicate is applied when restoring browser state`() = runTest {
         // Build the state
 
         val engineSessionState1 = FakeEngineSessionState("engineState1")
@@ -98,7 +105,7 @@ class SessionStorageTest {
 
         val engine = FakeEngine()
 
-        val storage = SessionStorage(testContext, engine)
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
         val persisted = storage.save(state)
         assertTrue(persisted)
 
@@ -119,7 +126,7 @@ class SessionStorageTest {
     }
 
     @Test
-    fun `Tabs with unreadable URI are not restored when restoring browser state`() {
+    fun `Tabs with unreadable URI are not restored when restoring browser state`() = runTest {
         // Build the state
 
         val engineSessionState1 = FakeEngineSessionState("engineState1")
@@ -140,7 +147,7 @@ class SessionStorageTest {
         val engine = FakeEngine()
         val context = testContext
 
-        val storage = spy(SessionStorage(context, engine))
+        val storage = spy(SessionStorage(context, engine, applicationScope = this))
         doReturn(true).`when`(storage).isUriReadable(tab1.getUrl()!!.toUri())
         doReturn(false).`when`(storage).isUriReadable(tab2.getUrl()!!.toUri())
         val persisted = storage.save(state)
@@ -160,10 +167,10 @@ class SessionStorageTest {
     }
 
     @Test
-    fun `Saving empty state`() {
+    fun `Saving empty state`() = runTest {
         val engine = FakeEngine()
 
-        val storage = spy(SessionStorage(testContext, engine))
+        val storage = spy(SessionStorage(testContext, engine, applicationScope = this))
         storage.save(BrowserState())
 
         verify(storage).clear()
@@ -172,7 +179,182 @@ class SessionStorageTest {
     }
 
     @Test
-    fun `Should return empty browser state after clearing`() {
+    fun `Restore emits a fact with the duration, file size and tab counts`() = runTest {
+        val state =
+            BrowserState(
+                tabs =
+                    listOf(
+                        createTab("https://www.mozilla.org", id = "tab1"),
+                        createTab("https://getpocket.com", id = "tab2"),
+                    ),
+                selectedTabId = "tab1",
+            )
+        val engine = FakeEngine()
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
+        assertTrue(storage.save(state))
+
+        CollectionProcessor.withFactCollection { facts ->
+            assertNotNull(storage.restore())
+
+            val fact = facts.single { it.item == SessionStorageFacts.Items.RESTORE }
+            assertEquals(Component.BROWSER_SESSION_STORAGE, fact.component)
+            assertEquals(2, fact.metadata?.get(SessionStorageFacts.Metadata.TABS_IN_FILE))
+            assertEquals(2, fact.metadata?.get(SessionStorageFacts.Metadata.TABS_RESTORED))
+            assertEquals(
+                getFileForEngine(testContext, engine).baseFile.length(),
+                fact.metadata?.get(SessionStorageFacts.Metadata.FILE_BYTES),
+            )
+            assertTrue((fact.metadata?.get(SessionStorageFacts.Metadata.DURATION_MS) as Long) >= 0)
+        }
+    }
+
+    @Test
+    fun `Restore counts discarded tabs as tabs in the file but not as restored tabs`() = runTest {
+        val state =
+            BrowserState(
+                tabs =
+                    listOf(
+                        createTab("https://www.mozilla.org", id = "tab1"),
+                        createTab("https://getpocket.com", id = "tab2"),
+                        createTab("https://www.firefox.com", id = "tab3"),
+                    ),
+                selectedTabId = "tab1",
+            )
+        val storage = SessionStorage(testContext, FakeEngine(), applicationScope = this)
+        assertTrue(storage.save(state))
+
+        CollectionProcessor.withFactCollection { facts ->
+            val restored = storage.restore { it.state.id == "tab1" }
+            assertEquals(1, restored?.tabs?.size)
+
+            val fact = facts.single { it.item == SessionStorageFacts.Items.RESTORE }
+            assertEquals(3, fact.metadata?.get(SessionStorageFacts.Metadata.TABS_IN_FILE))
+            assertEquals(1, fact.metadata?.get(SessionStorageFacts.Metadata.TABS_RESTORED))
+        }
+    }
+
+    @Test
+    fun `Restore of a broken file emits no fact`() = runTest {
+        val engine = FakeEngine()
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
+        getFileForEngine(testContext, engine).writeString { "{" }
+
+        CollectionProcessor.withFactCollection { facts ->
+            assertNull(storage.restore())
+
+            assertTrue(facts.isEmpty())
+        }
+    }
+
+    @Test
+    fun `Save emits a fact with the duration, file size and number of tabs without private tabs`() = runTest {
+        val engine = FakeEngine()
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
+        val state =
+            BrowserState(
+                tabs =
+                    listOf(
+                        createTab("https://www.mozilla.org", id = "tab1"),
+                        createTab("https://getpocket.com", id = "tab2"),
+                        createTab("https://www.firefox.com", id = "private", private = true),
+                    )
+            )
+
+        CollectionProcessor.withFactCollection { facts ->
+            assertTrue(storage.save(state))
+
+            val fact = facts.single()
+            assertEquals(SessionStorageFacts.Items.SAVE, fact.item)
+            assertEquals(2, fact.metadata?.get(SessionStorageFacts.Metadata.TABS_IN_FILE))
+            assertEquals(
+                getFileForEngine(testContext, engine).baseFile.length(),
+                fact.metadata?.get(SessionStorageFacts.Metadata.FILE_BYTES),
+            )
+            assertTrue((fact.metadata?.get(SessionStorageFacts.Metadata.DURATION_MS) as Long) >= 0)
+        }
+    }
+
+    @Test
+    fun `Saving an empty state emits no fact`() = runTest {
+        val storage = SessionStorage(testContext, FakeEngine(), applicationScope = this)
+
+        CollectionProcessor.withFactCollection { facts ->
+            assertTrue(storage.save(BrowserState()))
+
+            assertTrue(facts.isEmpty())
+        }
+    }
+
+    @Test
+    fun `Restore emits no fact when there is no saved session`() = runTest {
+        val storage = SessionStorage(testContext, FakeEngine(), applicationScope = this)
+        storage.clear()
+
+        CollectionProcessor.withFactCollection { facts ->
+            assertNull(storage.restore())
+
+            assertTrue(facts.isEmpty())
+        }
+    }
+
+    @Test
+    fun `Restore emits no fact when every tab is discarded`() = runTest {
+        val state =
+            BrowserState(
+                tabs =
+                    listOf(
+                        createTab("https://www.mozilla.org", id = "tab1"),
+                        createTab("https://getpocket.com", id = "tab2"),
+                    ),
+                selectedTabId = "tab1",
+            )
+        val storage = SessionStorage(testContext, FakeEngine(), applicationScope = this)
+        assertTrue(storage.save(state))
+
+        CollectionProcessor.withFactCollection { facts ->
+            assertNull(storage.restore { false })
+
+            assertTrue(facts.isEmpty())
+        }
+    }
+
+    @Test
+    fun `Save emits no fact when the write fails`() = runTest {
+        val storage = SessionStorage(testContext, FakeEngine(), applicationScope = this)
+        val tab = createTabWithEngineStateThatThrows(IOException("Write failed"))
+
+        CollectionProcessor.withFactCollection { facts ->
+            assertFalse(storage.save(BrowserState(tabs = listOf(tab))))
+
+            assertTrue(facts.isEmpty())
+        }
+    }
+
+    @Test
+    fun `Save emits no fact when it runs out of memory`() = runTest {
+        val storage = SessionStorage(testContext, FakeEngine(), applicationScope = this)
+        val tab = createTabWithEngineStateThatThrows(OutOfMemoryError())
+
+        CollectionProcessor.withFactCollection { facts ->
+            assertFalse(storage.save(BrowserState(tabs = listOf(tab))))
+
+            assertTrue(facts.isEmpty())
+        }
+    }
+
+    private fun createTabWithEngineStateThatThrows(throwable: Throwable): TabSessionState {
+        val engineState =
+            object : EngineSessionState {
+                override fun writeTo(writer: JsonWriter) {
+                    throw throwable
+                }
+            }
+        return createTab("https://www.mozilla.org", id = "tab1")
+            .copy(engineState = EngineState(engineSessionState = engineState))
+    }
+
+    @Test
+    fun `Should return empty browser state after clearing`() = runTest {
         val engine = FakeEngine()
 
         val tab1 = createTab("https://www.mozilla.org", id = "tab1")
@@ -186,7 +368,7 @@ class SessionStorageTest {
 
         // Persist the state
 
-        val storage = SessionStorage(testContext, engine)
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
         val persisted = storage.save(state)
         assertTrue(persisted)
 
@@ -207,7 +389,7 @@ class SessionStorageTest {
      * test input to make the test pass since such an input does exist on actual devices too.
      */
     @Test
-    fun deserializeVersion2BrowsingSessionLegacyOrgJson() {
+    fun deserializeVersion2BrowsingSessionLegacyOrgJson() = runTest {
         // Do not change this string! (See comment above)
         val json =
             """
@@ -219,7 +401,7 @@ class SessionStorageTest {
 
         assertTrue(getFileForEngine(testContext, engine).writeString { json })
 
-        val storage = SessionStorage(testContext, engine)
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
         val browsingSession = storage.restore()
 
         assertNotNull(browsingSession)
@@ -258,7 +440,7 @@ class SessionStorageTest {
      * test input to make the test pass since such an input does exist on actual devices too.
      */
     @Test
-    fun deserializeVersion2BrowsingSessionJsonWriter() {
+    fun deserializeVersion2BrowsingSessionJsonWriter() = runTest {
         // Do not change this string! (See comment above)
         val json =
             """
@@ -270,7 +452,7 @@ class SessionStorageTest {
 
         assertTrue(getFileForEngine(testContext, engine).writeString { json })
 
-        val storage = SessionStorage(testContext, engine)
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
         val browsingSession = storage.restore()
 
         assertNotNull(browsingSession)
@@ -308,7 +490,7 @@ class SessionStorageTest {
     }
 
     @Test
-    fun `Restored browsing session contains all expected session properties`() {
+    fun `Restored browsing session contains all expected session properties`() = runTest {
         val firstTab =
             createTab(
                     id = "first-tab",
@@ -346,7 +528,7 @@ class SessionStorageTest {
 
         val engine = FakeEngine()
 
-        val storage = SessionStorage(testContext, engine)
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
         val persisted = storage.save(state)
         assertTrue(persisted)
 
@@ -380,7 +562,7 @@ class SessionStorageTest {
     }
 
     @Test
-    fun `Saving state with selected tab id for a tab that does not exist`() {
+    fun `Saving state with selected tab id for a tab that does not exist`() = runTest {
         val state =
             BrowserState(
                 tabs =
@@ -393,7 +575,7 @@ class SessionStorageTest {
 
         val engine = FakeEngine()
 
-        val storage = SessionStorage(testContext, engine)
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
         val persisted = storage.save(state)
         assertTrue(persisted)
 
@@ -411,7 +593,7 @@ class SessionStorageTest {
     }
 
     @Test
-    fun `WHEN saving state with crash parent tab THEN don't save tab`() {
+    fun `WHEN saving state with crash parent tab THEN don't save tab`() = runTest {
         val state =
             BrowserState(
                 tabs =
@@ -424,7 +606,7 @@ class SessionStorageTest {
 
         val engine = FakeEngine()
 
-        val storage = SessionStorage(testContext, engine)
+        val storage = SessionStorage(testContext, engine, applicationScope = this)
         val persisted = storage.save(state)
         assertTrue(persisted)
 

@@ -9,12 +9,13 @@
  */
 #include "modules/video_coding/codecs/av1/libaom_av1_encoder.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -28,6 +29,7 @@
 #include "api/units/timestamp.h"
 #include "api/video/encoded_image.h"
 #include "api/video/render_resolution.h"
+#include "api/video/video_bitrate_allocation.h"
 #include "api/video/video_codec_constants.h"
 #include "api/video/video_codec_type.h"
 #include "api/video/video_content_type.h"
@@ -50,7 +52,6 @@
 #include "rtc_base/checks.h"
 #include "rtc_base/experiments/encoder_info_settings.h"
 #include "rtc_base/experiments/encoder_speed_experiment.h"
-#include "rtc_base/experiments/psnr_experiment.h"
 #include "rtc_base/logging.h"
 #include "system_wrappers/include/clock.h"
 #include "third_party/libaom/source/libaom/aom/aom_codec.h"
@@ -96,6 +97,22 @@ constexpr int kHighQindex = 205;  // High qindex threshold for QP scaling.
 constexpr int kBitDepth = 8;
 constexpr int kLagInFrames = 0;  // No look ahead.
 constexpr double kMinFrameRateFps = 1.0;
+// Rate controller buffer level threshold, in percent of the optimal buffer
+// level, below which libaom starts dropping frames.
+constexpr unsigned int kFrameDropThreshold = 30;
+
+VideoBitrateAllocation KeepBaseTemporalLayerOnly(
+    const VideoBitrateAllocation& allocation) {
+  VideoBitrateAllocation tl0_allocation = allocation;
+  for (size_t sid = 0; sid < kMaxSpatialLayers; ++sid) {
+    for (size_t tid = 1; tid < kMaxTemporalStreams; ++tid) {
+      if (tl0_allocation.HasBitrate(sid, tid)) {
+        tl0_allocation.SetBitrate(sid, tid, 0);
+      }
+    }
+  }
+  return tl0_allocation;
+}
 
 aom_superblock_size_t GetSuperblockSize(int width, int height, int threads) {
   int resolution = width * height;
@@ -153,6 +170,10 @@ class LibaomAv1Encoder final : public VideoEncoder {
 
   void SetRates(const RateControlParameters& parameters) override;
 
+  void SetComplexity(
+      std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+      ComplexityControlMode complexity_control_mode) override;
+
   EncoderInfo GetEncoderInfo() const override;
 
  private:
@@ -184,6 +205,17 @@ class LibaomAv1Encoder final : public VideoEncoder {
   // Adjust sclaing factors assuming that the top active SVC layer
   // will be the input resolution.
   void AdjustScalingFactorsForTopActiveLayer();
+
+  // Enables or disables frame dropping in libaom rate controller. Has no
+  // effect when frame dropping is disabled in `encoder_settings_`.
+  void SetFrameDropping(bool enabled);
+
+  // Updates encoder and SVC state for `frame` (including repeat-frame modes)
+  // and returns the layer configs to encode, an empty vector if `frame` is
+  // intentionally dropped, or `std::nullopt` on error.
+  std::optional<std::vector<ScalableVideoController::LayerFrameConfig>>
+  PrepareLayerFrames(const VideoFrame& frame,
+                     const std::vector<VideoFrameType>* frame_types);
 
   EncoderSpeedController::ReferenceClass AsSpeedControllerFrameType(
       const ScalableVideoController::LayerFrameConfig& layer_frame) const;
@@ -224,16 +256,18 @@ class LibaomAv1Encoder final : public VideoEncoder {
   const LibaomAv1EncoderInfoSettings encoder_info_override_;
 
   // Determine whether the frame should be sampled for PSNR.
-  // TODO(webrtc:388070060): Remove after rollout.
-  const PsnrExperiment psnr_experiment_;
   FrameSampler psnr_frame_sampler_;
   const bool drop_repeat_frames_on_enhancement_layers_;
-  std::map<int, uint32_t> last_encoded_timestamp_by_sid_;
+  VideoBitrateAllocation configured_bitrates_;
+  bool tl0_only_for_keep_alive_ = false;
+  std::optional<uint32_t> last_keep_alive_rtp_timestamp_;
 
   const EncoderSpeedExperiment encoder_speed_experiment_;
   // One speed controller per spatial layer.
   std::vector<std::unique_ptr<webrtc::EncoderSpeedController>>
       speed_controllers_;
+  // Fixed speed per spatial layer, used when `speed_controllers_` is empty.
+  std::vector<int> fixed_speeds_;
   // Don't use when setting input frame timestamps!
   Clock* const realtime_clock_;
 };
@@ -277,12 +311,11 @@ LibaomAv1Encoder::LibaomAv1Encoder(const Environment& env,
       timestamp_(0),
       env_(env),
       encoder_info_override_(env_.field_trials()),
-      psnr_experiment_(env.field_trials()),
-      psnr_frame_sampler_(psnr_experiment_.SamplingInterval()),
+      psnr_frame_sampler_(FrameSampler::kDefaultPsnrFrameSamplingInterval),
       drop_repeat_frames_on_enhancement_layers_(env.field_trials().IsEnabled(
           "WebRTC-LibaomAv1Encoder-DropRepeatFramesOnEnhancementLayers")),
       encoder_speed_experiment_(env.field_trials()),
-      realtime_clock_(Clock::GetRealTimeClockOnlyUseForRelativeTime()) {}
+      realtime_clock_(&env_.clock()) {}
 
 LibaomAv1Encoder::~LibaomAv1Encoder() {
   Release();
@@ -313,7 +346,7 @@ int LibaomAv1Encoder::InitEncode(const VideoCodec* codec_settings,
   }
   if (encoder_settings_.numberOfSimulcastStreams > 1) {
     RTC_LOG(LS_WARNING) << "Simulcast is not implemented by LibaomAv1Encoder.";
-    return result;
+    return WEBRTC_VIDEO_CODEC_ERR_SIMULCAST_PARAMETERS_NOT_SUPPORTED;
   }
   scalability_mode_ = encoder_settings_.GetScalabilityMode();
   if (!scalability_mode_.has_value()) {
@@ -344,7 +377,8 @@ int LibaomAv1Encoder::InitEncode(const VideoCodec* codec_settings,
   cfg_.g_timebase.num = 1;
   cfg_.g_timebase.den = kVideoPayloadTypeFrequency;
   cfg_.rc_target_bitrate = encoder_settings_.startBitrate;  // kilobits/sec.
-  cfg_.rc_dropframe_thresh = encoder_settings_.GetFrameDropEnabled() ? 30 : 0;
+  cfg_.rc_dropframe_thresh =
+      encoder_settings_.GetFrameDropEnabled() ? kFrameDropThreshold : 0;
   cfg_.g_input_bit_depth = kBitDepth;
   cfg_.kf_mode = AOM_KF_DISABLED;
   cfg_.rc_min_quantizer = kMinQp;
@@ -384,8 +418,10 @@ int LibaomAv1Encoder::InitEncode(const VideoCodec* codec_settings,
   inited_ = true;
 
   // Set control parameters
-  SET_ENCODER_PARAM_OR_RETURN_ERROR(AOME_SET_CPUUSED,
-                                    GetCpuSpeed(cfg_.g_w, cfg_.g_h));
+  const int initial_cpu_speed = GetCpuSpeed(cfg_.g_w, cfg_.g_h);
+  SET_ENCODER_PARAM_OR_RETURN_ERROR(AOME_SET_CPUUSED, initial_cpu_speed);
+  fixed_speeds_.assign(SvcEnabled() ? svc_params_->number_spatial_layers : 1,
+                       initial_cpu_speed);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_CDEF, 1);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_TPL_MODEL, 0);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_DELTAQ_MODE, 0);
@@ -440,30 +476,9 @@ int LibaomAv1Encoder::InitEncode(const VideoCodec* codec_settings,
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_POSTENCODE_DROP_RTC, 1);
 
   if (encoder_speed_experiment_.IsDynamicSpeedEnabled()) {
-    LibaomSpeedConfigFactory speed_config_factory(
-        codec_settings->GetVideoEncoderComplexity(), codec_settings->mode);
-    RTC_DCHECK(speed_controllers_.empty());
-
-    if (SvcEnabled()) {
-      for (int si = 0; si < svc_params_->number_spatial_layers; ++si) {
-        EncoderSpeedController::Config speed_config =
-            speed_config_factory.GetSpeedConfig(
-                encoder_settings_.spatialLayers[si].width,
-                encoder_settings_.spatialLayers[si].height,
-                svc_controller_->StreamConfig().num_temporal_layers,
-                env_.field_trials());
-
-        speed_controllers_.push_back(
-            EncoderSpeedController::Create(speed_config, GetFrameInterval(si)));
-      }
-    } else {
-      EncoderSpeedController::Config speed_config =
-          speed_config_factory.GetSpeedConfig(
-              encoder_settings_.width, encoder_settings_.height,
-              /*num_temporal_layers=*/1, env_.field_trials());
-      speed_controllers_.push_back(EncoderSpeedController::Create(
-          speed_config, GetFrameInterval(/*spatial_index=*/0)));
-    }
+    const VideoCodecComplexity complexity =
+        codec_settings->GetVideoEncoderComplexity();
+    SetComplexity({&complexity, 1}, ComplexityControlMode::kVariable);
   }
 
   return WEBRTC_VIDEO_CODEC_OK;
@@ -671,6 +686,10 @@ int32_t LibaomAv1Encoder::Release() {
     inited_ = false;
   }
   speed_controllers_.clear();
+  fixed_speeds_.clear();
+  configured_bitrates_ = VideoBitrateAllocation();
+  tl0_only_for_keep_alive_ = false;
+  last_keep_alive_rtp_timestamp_.reset();
   rates_configured_ = false;
   return WEBRTC_VIDEO_CODEC_OK;
 }
@@ -730,6 +749,94 @@ void LibaomAv1Encoder::AdjustScalingFactorsForTopActiveLayer() {
   }
 }
 
+void LibaomAv1Encoder::SetFrameDropping(bool enabled) {
+  const unsigned int threshold =
+      enabled && encoder_settings_.GetFrameDropEnabled() ? kFrameDropThreshold
+                                                         : 0;
+  if (cfg_.rc_dropframe_thresh == threshold) {
+    return;
+  }
+  cfg_.rc_dropframe_thresh = threshold;
+  aom_codec_err_t error_code = aom_codec_enc_config_set(&ctx_, &cfg_);
+  if (error_code != AOM_CODEC_OK) {
+    RTC_LOG(LS_WARNING) << "Error configuring frame dropping, error code: "
+                        << error_code;
+  }
+}
+
+std::optional<std::vector<ScalableVideoController::LayerFrameConfig>>
+LibaomAv1Encoder::PrepareLayerFrames(
+    const VideoFrame& frame,
+    const std::vector<VideoFrameType>* frame_types) {
+  const bool keyframe_required =
+      frame_types != nullptr &&
+      absl::c_linear_search(*frame_types, VideoFrameType::kVideoFrameKey);
+
+  if (drop_repeat_frames_on_enhancement_layers_) {
+    const bool is_keep_alive_frame =
+        frame.repeat_mode() == VideoFrame::RepeatMode::kKeepAlive;
+    // A keep-alive frame dropped by the rate controller is not retried by the
+    // frame cadence adapter, which leaves the base temporal layer without
+    // updates until the next keep-alive frame. Frame dropping is restored on
+    // the next frame which is not a keep-alive frame.
+    SetFrameDropping(/*enabled=*/!is_keep_alive_frame);
+
+    // While in a converged (`kKeepAlive`) state, temporarily zero non-TL0
+    // bitrates in `svc_controller_` so keep-alive frames fast-forward to T0.
+    // Restore `configured_bitrates_` on new/non-keep-alive input frames or
+    // when a keyframe is requested.
+    const bool use_tl0_only = is_keep_alive_frame && !keyframe_required;
+    if (use_tl0_only != tl0_only_for_keep_alive_) {
+      svc_controller_->OnRatesUpdated(
+          use_tl0_only ? KeepBaseTemporalLayerOnly(configured_bitrates_)
+                       : configured_bitrates_);
+      tl0_only_for_keep_alive_ = use_tl0_only;
+    }
+
+    // `last_keep_alive_rtp_timestamp_` tracks consecutive keep-alive frames
+    // only; any other frame resets it.
+    if (use_tl0_only) {
+      if (last_keep_alive_rtp_timestamp_.has_value()) {
+        // Keep-alive repeat frames are expected at most once every 500 ms.
+        const uint32_t delta_rtp =
+            frame.rtp_timestamp() - *last_keep_alive_rtp_timestamp_;
+        if (delta_rtp < kVideoPayloadTypeFrequency / 2) {
+          RTC_LOG(LS_WARNING)
+              << "Keep-alive repeat frames arriving too frequently: delta_rtp="
+              << delta_rtp;
+        }
+      }
+      last_keep_alive_rtp_timestamp_ = frame.rtp_timestamp();
+    } else {
+      last_keep_alive_rtp_timestamp_.reset();
+    }
+  }
+
+  std::vector<ScalableVideoController::LayerFrameConfig> layer_frames =
+      svc_controller_->NextFrameConfig(keyframe_required);
+  if (layer_frames.empty()) {
+    RTC_LOG(LS_ERROR) << "SVCController returned no configuration for a frame.";
+    return std::nullopt;
+  }
+
+  if (drop_repeat_frames_on_enhancement_layers_ && !keyframe_required &&
+      frame.repeat_mode() == VideoFrame::RepeatMode::kQualityConvergence &&
+      absl::c_all_of(
+          layer_frames,
+          [](const ScalableVideoController::LayerFrameConfig& layer_frame) {
+            return layer_frame.TemporalId() > 0;
+          })) {
+    RTC_LOG(LS_VERBOSE) << "Dropping repeat frame on enhancement layers.";
+    for (const ScalableVideoController::LayerFrameConfig& layer_frame :
+         layer_frames) {
+      svc_controller_->OnFrameDropped(layer_frame);
+    }
+    layer_frames.clear();
+  }
+
+  return layer_frames;
+}
+
 EncoderSpeedController::ReferenceClass
 LibaomAv1Encoder::AsSpeedControllerFrameType(
     const ScalableVideoController::LayerFrameConfig& layer_frame) const {
@@ -782,46 +889,15 @@ int32_t LibaomAv1Encoder::Encode(
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
 
-  bool keyframe_required =
-      frame_types != nullptr &&
-      absl::c_linear_search(*frame_types, VideoFrameType::kVideoFrameKey);
-
-  std::vector<ScalableVideoController::LayerFrameConfig> layer_frames =
-      svc_controller_->NextFrameConfig(keyframe_required);
-
-  if (layer_frames.empty()) {
-    RTC_LOG(LS_ERROR) << "SVCController returned no configuration for a frame.";
+  std::optional<std::vector<ScalableVideoController::LayerFrameConfig>>
+      layer_frames = PrepareLayerFrames(frame, frame_types);
+  if (!layer_frames.has_value()) {
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
-
-  if (drop_repeat_frames_on_enhancement_layers_ && frame.is_repeat_frame()) {
-    bool all_layers_droppable = !layer_frames.empty();
-    for (const auto& layer_frame : layer_frames) {
-      if (layer_frame.TemporalId() == 0) {
-        all_layers_droppable = false;
-        break;
-      }
-      if (auto it =
-              last_encoded_timestamp_by_sid_.find(layer_frame.SpatialId());
-          it != last_encoded_timestamp_by_sid_.end()) {
-        // Get the time since the last encoded frame for this spatial layer.
-        // Don't drop enhancement layer repeat frame if last encode was more
-        // than 500ms ago.
-        if ((frame.rtp_timestamp() - it->second) >
-            kVideoPayloadTypeFrequency / 2) {
-          all_layers_droppable = false;
-          break;
-        }
-      }
-    }
-
-    if (all_layers_droppable) {
-      RTC_LOG(LS_VERBOSE) << "Dropping repeat frame on enhancement layers.";
-      for (const auto& layer_frame : layer_frames) {
-        svc_controller_->OnEncodeDone(layer_frame);
-      }
-      return WEBRTC_VIDEO_CODEC_OK;  // Frame dropped
-    }
+  if (layer_frames->empty()) {
+    // Frame intentionally dropped (e.g. a repeat frame on an enhancement
+    // layer).
+    return WEBRTC_VIDEO_CODEC_OK;
   }
 
   scoped_refptr<VideoFrameBuffer> buffer = frame.video_frame_buffer();
@@ -837,6 +913,12 @@ int32_t LibaomAv1Encoder::Encode(
     scaled_image = buffer->Scale(
         encoder_settings_.spatialLayers[last_active_layer_].width,
         encoder_settings_.spatialLayers[last_active_layer_].height);
+    if (!scaled_image) {
+      RTC_LOG(LS_ERROR) << "Failed to scale "
+                        << VideoFrameBufferTypeToString(buffer->type())
+                        << " image. Can't encode frame.";
+      return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+    }
   }
 
   scoped_refptr<VideoFrameBuffer> mapped_buffer;
@@ -921,7 +1003,7 @@ int32_t LibaomAv1Encoder::Encode(
 
   const size_t num_spatial_layers =
       svc_params_ ? svc_params_->number_spatial_layers : 1;
-  auto next_layer_frame = layer_frames.begin();
+  auto next_layer_frame = layer_frames->begin();
   std::vector<std::pair<EncodedImage, CodecSpecificInfo>> encoded_images;
   // Index into `encoded_images` indicating the last active layer which produced
   // an encoded image. Used to correctly set `end_of_picture`.
@@ -933,7 +1015,7 @@ int32_t LibaomAv1Encoder::Encode(
     std::optional<ScalableVideoController::LayerFrameConfig>
         non_encoded_layer_frame;
     ScalableVideoController::LayerFrameConfig* layer_frame;
-    if (next_layer_frame != layer_frames.end() &&
+    if (next_layer_frame != layer_frames->end() &&
         next_layer_frame->SpatialId() == static_cast<int>(sid)) {
       layer_frame = &*next_layer_frame;
       ++next_layer_frame;
@@ -1034,11 +1116,12 @@ int32_t LibaomAv1Encoder::Encode(
     } else {
       // No speed controller used.
 
-      if (kEnablePsnrStats && psnr_experiment_.IsEnabled() &&
-          psnr_frame_sampler_.ShouldBeSampled(frame)) {
+      if (kEnablePsnrStats && psnr_frame_sampler_.ShouldBeSampled(frame)) {
         flags |= AOM_EFLAG_CALCULATE_PSNR;
       }
 
+      RTC_DCHECK_GT(fixed_speeds_.size(), sid);
+      SET_ENCODER_PARAM_OR_RETURN_ERROR(AOME_SET_CPUUSED, fixed_speeds_[sid]);
       output = DoEncode(duration, flags, layer_frame);
       if (output.status_code != AOM_CODEC_OK) {
         RTC_LOG(LS_WARNING)
@@ -1076,10 +1159,6 @@ int32_t LibaomAv1Encoder::Encode(
     codec_specifics.end_of_picture = i == last_encoded_image_index;
     if (encoded_image.size() > 0) {
       encoded_image_callback_->OnEncodedImage(encoded_image, &codec_specifics);
-      if (encoded_image.SpatialIndex().has_value()) {
-        last_encoded_timestamp_by_sid_[*encoded_image.SpatialIndex()] =
-            frame.rtp_timestamp();
-      }
       continue;
     }
     // Size 0 indicates a dropped frame (inserted above).
@@ -1220,9 +1299,11 @@ void LibaomAv1Encoder::SetRates(const RateControlParameters& parameters) {
     return;
   }
 
-  // The bitrates caluclated internally in libaom when `AV1E_SET_SVC_PARAMS` is
+  // The bitrates calculated internally in libaom when `AV1E_SET_SVC_PARAMS` is
   // called depends on the currently configured `rc_target_bitrate`. If the
   // total target bitrate is not updated first a division by zero could happen.
+  configured_bitrates_ = parameters.bitrate;
+  tl0_only_for_keep_alive_ = false;
   svc_controller_->OnRatesUpdated(parameters.bitrate);
   cfg_.rc_target_bitrate = parameters.bitrate.get_sum_kbps();
 
@@ -1254,6 +1335,71 @@ void LibaomAv1Encoder::SetRates(const RateControlParameters& parameters) {
   }
 
   rates_configured_ = true;
+}
+
+void LibaomAv1Encoder::SetComplexity(
+    std::span<const VideoCodecComplexity> complexity_by_spatial_layer,
+    ComplexityControlMode complexity_control_mode) {
+  if (!inited_) {
+    return;
+  }
+
+  const size_t num_spatial_layers =
+      SvcEnabled() ? svc_params_->number_spatial_layers : 1;
+  auto get_layer_complexity = [&](size_t si) {
+    if (complexity_by_spatial_layer.empty()) {
+      return VideoCodecComplexity::kComplexityNormal;
+    }
+    return complexity_by_spatial_layer[std::min(
+        si, complexity_by_spatial_layer.size() - 1)];
+  };
+
+  switch (complexity_control_mode) {
+    case ComplexityControlMode::kConstant:
+      speed_controllers_.clear();
+      for (size_t si = 0; si < num_spatial_layers; ++si) {
+        switch (get_layer_complexity(si)) {
+          case VideoCodecComplexity::kComplexityLow:
+            fixed_speeds_[si] = 11;
+            break;
+          case VideoCodecComplexity::kComplexityNormal:
+            fixed_speeds_[si] = 10;
+            break;
+          case VideoCodecComplexity::kComplexityHigh:
+            fixed_speeds_[si] = 9;
+            break;
+          case VideoCodecComplexity::kComplexityHigher:
+            fixed_speeds_[si] = 8;
+            break;
+          case VideoCodecComplexity::kComplexityMax:
+            fixed_speeds_[si] = 5;
+            break;
+        }
+      }
+      break;
+    case ComplexityControlMode::kVariable: {
+      const int num_temporal_layers =
+          SvcEnabled() ? svc_controller_->StreamConfig().num_temporal_layers
+                       : 1;
+      speed_controllers_.resize(num_spatial_layers);
+      for (size_t si = 0; si < num_spatial_layers; ++si) {
+        LibaomSpeedConfigFactory speed_config_factory(get_layer_complexity(si),
+                                                      encoder_settings_.mode);
+        const int width =
+            SvcEnabled() ? std::span(encoder_settings_.spatialLayers)[si].width
+                         : encoder_settings_.width;
+        const int height =
+            SvcEnabled() ? std::span(encoder_settings_.spatialLayers)[si].height
+                         : encoder_settings_.height;
+        EncoderSpeedController::Config speed_config =
+            speed_config_factory.GetSpeedConfig(width, height,
+                                                num_temporal_layers);
+        speed_controllers_[si] =
+            EncoderSpeedController::Create(speed_config, GetFrameInterval(si));
+      }
+      break;
+    }
+  }
 }
 
 VideoEncoder::EncoderInfo LibaomAv1Encoder::GetEncoderInfo() const {

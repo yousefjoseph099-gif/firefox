@@ -6,9 +6,12 @@
 #define jit_IonTypes_h
 
 #include "mozilla/HashFunctions.h"
+#include "mozilla/Maybe.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdint.h>
+#include <type_traits>
 
 #include "jstypes.h"
 #include "NamespaceImports.h"
@@ -30,12 +33,7 @@ class IonCompilationId {
  public:
   explicit IonCompilationId(uint64_t id)
       : idLo_(id & UINT32_MAX), idHi_(id >> 32) {}
-  bool operator==(const IonCompilationId& other) const {
-    return idLo_ == other.idLo_ && idHi_ == other.idHi_;
-  }
-  bool operator!=(const IonCompilationId& other) const {
-    return !operator==(other);
-  }
+  bool operator==(const IonCompilationId& other) const = default;
 };
 
 namespace jit {
@@ -130,12 +128,6 @@ enum class BailoutKind : uint8_t {
   // mark the hadLICMInvalidation flag on the script.
   LICM,
 
-  // An instruction moved up by InstructionReordering.  If this
-  // instruction bails out, we will mark the ReorderingBailout flag on
-  // the script. If this happens too frequently, we will invalidate
-  // the script.
-  InstructionReordering,
-
   // An instruction created or hoisted by tryHoistBoundsCheck.
   // If this instruction bails out, we will invalidate the current Warp script
   // and mark the HoistBoundsCheckBailout flag on the script.
@@ -217,8 +209,6 @@ inline const char* BailoutKindString(BailoutKind kind) {
       return "TypePolicy";
     case BailoutKind::LICM:
       return "LICM";
-    case BailoutKind::InstructionReordering:
-      return "InstructionReordering";
     case BailoutKind::HoistBoundsCheck:
       return "HoistBoundsCheck";
     case BailoutKind::EagerTruncation:
@@ -473,6 +463,39 @@ class SimdConstant {
   bool isOneBits() const {
     MOZ_ASSERT(defined());
     return ~u.i64x2[0] == 0 && ~u.i64x2[1] == 0;
+  }
+
+  // Returns the common lane value if every |T|-typed lane holds the same bit
+  // pattern.
+  template <typename T>
+  mozilla::Maybe<T> splatIntValue() const {
+    static_assert(std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t> ||
+                  std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>);
+
+    MOZ_ASSERT(defined());
+
+    constexpr auto allEqual = [](const auto& lanes) {
+      return std::all_of(std::begin(lanes), std::end(lanes),
+                         [&](const auto& lane) { return lane == lanes[0]; });
+    };
+
+    if constexpr (std::is_same_v<T, int8_t>) {
+      I8x16 lanes;
+      memcpy(&lanes, bytes(), sizeof(lanes));
+      return allEqual(lanes) ? mozilla::Some(lanes[0]) : mozilla::Nothing();
+    } else if constexpr (std::is_same_v<T, int16_t>) {
+      I16x8 lanes;
+      memcpy(&lanes, bytes(), sizeof(lanes));
+      return allEqual(lanes) ? mozilla::Some(lanes[0]) : mozilla::Nothing();
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+      I32x4 lanes;
+      memcpy(&lanes, bytes(), sizeof(lanes));
+      return allEqual(lanes) ? mozilla::Some(lanes[0]) : mozilla::Nothing();
+    } else {
+      I64x2 lanes;
+      memcpy(&lanes, bytes(), sizeof(lanes));
+      return allEqual(lanes) ? mozilla::Some(lanes[0]) : mozilla::Nothing();
+    }
   }
 
   // SimdConstant is a HashPolicy.  Currently we discriminate by type, but it
@@ -768,6 +791,10 @@ enum class RoundingMode { Down, Up, NearestTiesToEven, TowardsZero };
 // stack limit up to this maximum frame size. This works because the jit stack
 // limit has a generous buffer before the real end of the native stack.
 static const uint32_t MAX_UNCHECKED_LEAF_FRAME_SIZE = 64;
+
+// We can assume that a stack frame of this size won't underflow the stack
+// pointer.
+static const uint32_t MAX_UNCHECKED_UNDERFLOW_SIZE = 4096;
 
 // Truncating conversion modifiers.
 using TruncFlags = uint32_t;

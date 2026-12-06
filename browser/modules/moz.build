@@ -62,8 +62,8 @@ with Files("ExtensionsUI.sys.mjs"):
 with Files("LaterRun.sys.mjs"):
     BUG_COMPONENT = ("Firefox", "Tours")
 
-with Files("PartnerLinkAttribution.sys.mjs"):
-    BUG_COMPONENT = ("Firefox", "Search")
+with Files("PermissionL10n.sys.mjs"):
+    BUG_COMPONENT = ("Firefox", "Site Permissions")
 
 with Files("PermissionUI.sys.mjs"):
     BUG_COMPONENT = ("Firefox", "Site Permissions")
@@ -111,6 +111,14 @@ BROWSER_CHROME_MANIFESTS += [
 ]
 XPCSHELL_TESTS_MANIFESTS += ["test/unit/xpcshell.toml"]
 
+if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+    MOZ_SRC_FILES += [
+        "ASWebAuthSessionService.sys.mjs",
+    ]
+    XPCOM_MANIFESTS += [
+        "components.conf",
+    ]
+
 EXTRA_JS_MODULES += [
     "AboutNewTab.sys.mjs",
     "BrowserDOMWindow.sys.mjs",
@@ -119,7 +127,6 @@ EXTRA_JS_MODULES += [
     "BrowserWindowTracker.sys.mjs",
     "ContentCrashHandlers.sys.mjs",
     "Dedupe.sys.mjs",
-    "Discovery.sys.mjs",
     "EveryWindow.sys.mjs",
     "ExtensionsUI.sys.mjs",
     "FaviconLoader.sys.mjs",
@@ -130,7 +137,6 @@ EXTRA_JS_MODULES += [
     "LinksCache.sys.mjs",
     "MenuSectionLayout.sys.mjs",
     "PageActions.sys.mjs",
-    "PartnerLinkAttribution.sys.mjs",
     "PermissionPromptTargeting.sys.mjs",
     "PermissionUI.sys.mjs",
     "PopupAndRedirectBlockerObserver.sys.mjs",
@@ -148,12 +154,26 @@ EXTRA_JS_MODULES += [
 ]
 
 MOZ_SRC_FILES += [
+    "BrowserThumbnails.sys.mjs",
     "CanvasPermissionPromptHelper.sys.mjs",
     "ContextId.sys.mjs",
     "ObserverForwarder.sys.mjs",
+    "PermissionL10n.sys.mjs",
     "PrivateBrowsingUI.sys.mjs",
     "SerialDeviceSharingHelper.sys.mjs",
+    "UIDensityTelemetry.sys.mjs",
+    "WindowLock.sys.mjs",
 ]
+
+if CONFIG["MOZ_DATA_REPORTING"]:
+    MOZ_SRC_FILES += [
+        "DataNotificationInfoBar.sys.mjs",
+    ]
+
+if not CONFIG["MOZILLA_OFFICIAL"]:
+    MOZ_SRC_FILES += [
+        "DevelopmentHelpers.sys.mjs",
+    ]
 
 if CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
     EXTRA_JS_MODULES += [

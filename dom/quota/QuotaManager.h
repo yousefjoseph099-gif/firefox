@@ -18,6 +18,7 @@
 #include "mozilla/Mutex.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/Result.h"
+#include "mozilla/StaticString.h"
 #include "mozilla/ThreadBound.h"
 #include "mozilla/dom/Nullable.h"
 #include "mozilla/dom/UnboundedMPSCQueue.h"
@@ -33,6 +34,7 @@
 #include "mozilla/dom/quota/OpenClientDirectoryInfo.h"
 #include "mozilla/dom/quota/OriginOperationCallbacks.h"
 #include "mozilla/dom/quota/PersistenceType.h"
+#include "mozilla/dom/quota/WriteLease.h"
 #include "nsCOMPtr.h"
 #include "nsClassHashtable.h"
 #include "nsDebug.h"
@@ -48,11 +50,19 @@
 #define GTEST_CLASS(testFixture, testName) testFixture##_##testName##_Test
 
 class mozIStorageConnection;
+class mozIStorageStatement;
 class nsIEventTarget;
 class nsIFile;
 class nsIRunnable;
 class nsIThread;
 class nsITimer;
+
+namespace mozilla::dom::quota {
+class CipherKeyStoreBackend;
+template <typename CipherStrategy>
+class CipherKeyManager;
+struct NSSCipherStrategy;
+}  // namespace mozilla::dom::quota
 
 namespace mozilla {
 
@@ -91,9 +101,10 @@ class SaveOriginAccessTimeOp;
 class UniversalDirectoryLock;
 
 namespace test {
+class GTEST_CLASS(TestGroupInfo, ReplacementNullsMGroupInfo);
 class GTEST_CLASS(TestQuotaManagerAndShutdownFixture,
                   ThumbnailPrivateIdentityTemporaryOriginCount);
-}
+}  // namespace test
 
 class QuotaManager final : public BackgroundThreadObject {
   friend class CanonicalQuotaObject;
@@ -116,6 +127,7 @@ class QuotaManager final : public BackgroundThreadObject {
   friend class PersistOp;
   friend class SaveOriginAccessTimeOp;
   friend class ShutdownStorageOp;
+  friend class test::GTEST_CLASS(TestGroupInfo, ReplacementNullsMGroupInfo);
   friend class test::GTEST_CLASS(TestQuotaManagerAndShutdownFixture,
                                  ThumbnailPrivateIdentityTemporaryOriginCount);
   friend class UniversalDirectoryLock;
@@ -261,6 +273,11 @@ class QuotaManager final : public BackgroundThreadObject {
 
   void UnloadQuota();
 
+  // Upserts the origin row for every OriginInfo whose row is missing or stale
+  // after a full scan and marks the cache complete if every origin directory
+  // is represented. Failures leave the cache marked incomplete.
+  Result<Ok, nsresult> PopulateCacheAfterScan();
+
   void RemoveOriginFromCache(const OriginMetadata& aOriginMetadata);
 
   void RemoveOriginFromCacheForEviction(const OriginMetadata& aOriginMetadata);
@@ -309,9 +326,12 @@ class QuotaManager final : public BackgroundThreadObject {
   nsresult CreateDirectoryMetadata2(nsIFile& aDirectory,
                                     FullOriginMetadata& aFullOriginMetadata);
 
-  // Clears the dirty flag before writing metadata, restoring it on failure.
-  nsresult SettleDirectoryMetadata2(nsIFile& aDirectory,
-                                    FullOriginMetadata& aFullOriginMetadata);
+  // DB-only metadata update (no .metadata-v2 file I/O).
+  nsresult UpdateOriginMetadata(FullOriginMetadata& aFullOriginMetadata);
+
+  // DB-only settle: clears dirty flag, upserts to DB, restores dirty on
+  // failure.
+  nsresult SettleOriginMetadata(FullOriginMetadata& aFullOriginMetadata);
 
   nsresult RestoreDirectoryMetadata2(nsIFile* aDirectory);
 
@@ -325,6 +345,12 @@ class QuotaManager final : public BackgroundThreadObject {
 
   Result<std::pair<FullOriginMetadata, bool /* restore status */>, nsresult>
   LoadFullOriginMetadataWithRestoreAndStatus(nsIFile* aDirectory);
+
+  using OriginAccessTimeMap = nsTHashMap<nsCStringHashKey, int64_t>;
+
+  // Loads the last access time of every origin row in the storage database,
+  // keyed by OriginMetadata::GetCompositeKey().
+  Result<OriginAccessTimeMap, nsresult> LoadOriginAccessTimes();
 
   Result<OriginMetadata, nsresult> GetOriginMetadata(nsIFile* aDirectory);
 
@@ -388,8 +414,7 @@ class QuotaManager final : public BackgroundThreadObject {
 
   // Collect inactive and the least recently used origins.
   uint64_t CollectOriginsForEviction(
-      uint64_t aMinSizeToBeFreed,
-      nsTArray<RefPtr<OriginDirectoryLock>>& aLocks);
+      int64_t aMinSizeToBeFreed, nsTArray<RefPtr<OriginDirectoryLock>>& aLocks);
 
   /**
    * Helper method to invoke the provided predicate on all "pending" OriginInfo
@@ -434,9 +459,53 @@ class QuotaManager final : public BackgroundThreadObject {
 
   RefPtr<BoolPromise> TemporaryStorageInitialized();
 
-  nsresult FlagOriginInfoAsDirtyOnDisk(
-      DirtyTrackingAutoLock& aProofOfLock,
-      const OriginStateMetadata& aStateMetadata);
+  // Runs one FlushDirtyOriginInfos round on the IO thread. Testing only.
+  RefPtr<BoolPromise> FlushDirtyOriginInfosForTesting();
+
+  using WriteLeasePromise = MozPromise<WriteLease, nsresult, true>;
+
+  // Acquires a write lease on the origin and makes sure its dirty flag is
+  // recorded on disk before resolving. While a lease is held, the origin is
+  // not settled by FlushDirtyOriginInfos. Clients take a lease right before a
+  // write and drop it when the write is done, so idle origins can settle.
+  // Resolves with an empty lease if the origin has no OriginInfo (nothing to
+  // protect). May be called on any serial event target except the IO thread;
+  // the promise resolves on the calling target.
+  RefPtr<WriteLeasePromise> AcquireWriteLease(
+      const OriginMetadata& aOriginMetadata);
+
+  // Synchronous fast path of AcquireWriteLease. Returns Some when no IO is
+  // needed to record the dirty flag (already recorded, private origin, or no
+  // directory yet), Nothing otherwise, in which case no lease was taken and
+  // AcquireWriteLease must be used. May be called on any thread.
+  Maybe<WriteLease> TryAcquireWriteLease(const OriginMetadata& aOriginMetadata);
+
+  void ReleaseWriteLease(RefPtr<OriginInfo> aOriginInfo);
+
+  // Lease API for IO thread work that mutates origin metadata: quota manager
+  // operations (PersistOp, SaveOriginAccessTimeOp, ClearClientOp) and quota
+  // clients that reach origin data through a directory lock other than
+  // OpenClientDirectory (e.g. IndexedDB maintenance). The caller must hold a
+  // directory lock on the origin for the whole lease so that the OriginInfo
+  // cannot be replaced meanwhile.
+  //
+  // Records the dirty flag synchronously, without holding mQuotaMutex over the
+  // IO, and acquires the lease. Fails if the origin has no OriginInfo or the
+  // flag could not be recorded; the caller must then not mutate the origin.
+  // IO thread only.
+  Result<WriteLease, nsresult> AcquireWriteLeaseOnIOThread(
+      const OriginMetadata& aOriginMetadata);
+
+  // Blocking variant of AcquireWriteLease for threads that may wait: takes the
+  // fast path if possible, otherwise runs AcquireWriteLeaseOnIOThread on the
+  // IO thread and waits for the result. The IO thread itself blocks on the
+  // main thread (GetOrCreateCipherKeyManager) and on the PBackground thread
+  // (CollectOriginsHelper), so calling this from either of them or from the
+  // IO thread would deadlock; the caller must not be on any of those, and IO
+  // thread work must never wait on a thread that calls this. mQuotaMutex must
+  // not be held. The caller must hold a directory lock on the origin.
+  Result<WriteLease, nsresult> AcquireWriteLeaseSync(
+      const OriginMetadata& aOriginMetadata);
 
   void FlushDirtyOriginInfos();
 
@@ -573,7 +642,7 @@ class QuotaManager final : public BackgroundThreadObject {
     return mTemporaryStorageInitialized;
   }
 
-  void RegisterDirtyOriginInfo(DirtyTrackingAutoLock& aProofOfLock);
+  void RegisterDirtyOriginInfo(RefPtr<OriginInfo> aOriginInfo);
 
  private:
   nsresult InitializeTemporaryStorageInternal();
@@ -671,7 +740,7 @@ class QuotaManager final : public BackgroundThreadObject {
     }
   }
 
-  void AssertCurrentThreadOwnsQuotaMutex() {
+  void AssertCurrentThreadOwnsQuotaMutex() const {
     mQuotaMutex.AssertCurrentThreadOwns();
   }
 
@@ -715,13 +784,20 @@ class QuotaManager final : public BackgroundThreadObject {
 
   void SetThumbnailPrivateIdentityId(uint32_t aThumbnailPrivateIdentityId);
 
-  uint64_t GetGroupLimit() const;
-  static uint64_t GetGroupLimitForLimit(uint64_t aLimit);
+  int64_t GetGroupLimit() const;
+  static int64_t GetGroupLimitForLimit(int64_t aLimit);
 
   Maybe<OriginStateMetadata> GetOriginStateMetadata(
       const OriginMetadata& aOriginMetadata);
 
+  // Reads the origin's row from the storage database. IO thread only.
+  Maybe<OriginStateMetadata> GetCachedOriginStateMetadataForTesting(
+      const OriginMetadata& aOriginMetadata);
+
   std::pair<uint64_t, uint64_t> GetUsageAndLimitForEstimate(
+      const OriginMetadata& aOriginMetadata);
+
+  std::pair<uint64_t, uint64_t> GetGroupUsageAndLimitForEstimate(
       const OriginMetadata& aOriginMetadata);
 
   uint64_t GetOriginUsage(const PrincipalMetadata& aPrincipalMetadata);
@@ -807,6 +883,14 @@ class QuotaManager final : public BackgroundThreadObject {
   OriginMetadataArray GetTemporaryOrigins(
       PersistenceType aPersistenceType) const;
 
+  Result<RefPtr<CipherKeyManager<NSSCipherStrategy>>, nsresult>
+  GetOrCreateCipherKeyManager(const nsACString& aOrigin,
+                              Client::Type aClientType);
+
+  bool IsStorageEncryptionEnabled() const { return mStorageEncryptionEnabled; }
+
+  bool IsOriginEncrypted(const OriginMetadata& aOriginMetadata);
+
  private:
   virtual ~QuotaManager();
 
@@ -830,6 +914,10 @@ class QuotaManager final : public BackgroundThreadObject {
 
   void LockedRemoveQuotaForOrigin(const OriginMetadata& aOriginMetadata);
 
+  // Records the quotamanager.temporary_storage_usage_underflow event if
+  // mTemporaryStorageUsage is negative.
+  void LockedMaybeRecordTemporaryStorageUsageUnderflow(StaticString aCallSite);
+
   bool LockedHasGroupInfoPair(const nsACString& aGroup) const;
 
   already_AddRefed<GroupInfo> LockedGetOrCreateGroupInfo(
@@ -839,6 +927,18 @@ class QuotaManager final : public BackgroundThreadObject {
   already_AddRefed<OriginInfo> LockedGetOriginInfo(
       PersistenceType aPersistenceType,
       const OriginMetadata& aOriginMetadata) const;
+
+  // True when every non-private temporary origin has an OriginInfo with an
+  // existing directory and an up-to-date origin row.
+  bool LockedIsCacheComplete() const;
+
+  Result<Ok, nsresult> StartCacheTransaction();
+
+  Result<Ok, nsresult> CommitCacheTransaction();
+
+  void RollbackCacheTransactionIfInProgress();
+
+  Result<Ok, nsresult> MarkCacheComplete();
 
   nsresult UpgradeFromIndexedDBDirectoryToPersistentStorageDirectory(
       nsIFile* aIndexedDBDir);
@@ -861,6 +961,8 @@ class QuotaManager final : public BackgroundThreadObject {
   nsresult UpgradeStorageFrom2_1To2_2(mozIStorageConnection* aConnection);
 
   nsresult UpgradeStorageFrom2_2To2_3(mozIStorageConnection* aConnection);
+
+  nsresult UpgradeStorageFrom2_3To2_4(mozIStorageConnection* aConnection);
 
   nsresult MaybeCreateOrUpgradeStorage(mozIStorageConnection& aConnection);
 
@@ -917,11 +1019,13 @@ class QuotaManager final : public BackgroundThreadObject {
 
   nsresult InitializeOrigin(nsIFile* aDirectory,
                             const FullOriginMetadata& aFullOriginMetadata,
-                            bool aForGroup = false);
+                            bool aForGroup, bool aDeriveAccessTimeFromDisk);
 
   nsresult InitializeOrigin(nsIFile* aDirectory,
                             const FullOriginMetadata& aFullOriginMetadata,
-                            bool aForGroup, OriginCacheMap& aCacheMap);
+                            bool aForGroup, OriginCacheMap& aCacheMap,
+                            bool aDeriveAccessTimeFromDisk,
+                            int64_t& aComputedAccessTime);
 
   using OriginInfosFlatTraversable =
       nsTArray<NotNull<RefPtr<const OriginInfo>>>;
@@ -1157,6 +1261,23 @@ class QuotaManager final : public BackgroundThreadObject {
    */
   void IncreaseSaveOriginAccessTimeCountInternal();
 
+  Maybe<WriteLease> LockedTryAcquireWriteLease(
+      const OriginMetadata& aOriginMetadata);
+
+  // Records the dirty flag in the origin's row of the storage database. IO
+  // thread only; auto-commits. mQuotaMutex must not be held. Returns true if
+  // the row was missing and a full row was upserted from the OriginInfo.
+  Result<bool, nsresult> FlagOriginInfoAsDirtyOnDisk(
+      const OriginMetadata& aOriginMetadata);
+
+  // FlagOriginInfoAsDirtyOnDisk followed by LockedMarkDirtyOnDisk on
+  // aOriginInfo, the OriginInfo the caller resolved for aOriginMetadata. Both
+  // happen on the IO thread so that no IO thread metadata writer can run in
+  // between and upsert the row back to clean while the OriginInfo still
+  // reports the flag as recorded. IO thread only.
+  nsresult MarkOriginDirtyOnDisk(const OriginMetadata& aOriginMetadata,
+                                 OriginInfo& aOriginInfo);
+
   template <typename Collect, typename Pred>
   static OriginInfosFlatTraversable CollectLRUOriginInfosUntil(
       Collect&& aCollect, Pred&& aPred);
@@ -1167,6 +1288,7 @@ class QuotaManager final : public BackgroundThreadObject {
   nsCOMPtr<mozIStorageConnection> mStorageConnection;
 
   RefPtr<OriginUpserter> mOriginUpserter;
+  nsCOMPtr<mozIStorageStatement> mFlagOriginInfoAsDirtyStmt;
 
   EnumeratedArray<Client::Type, nsCString, size_t(Client::TYPE_MAX)>
       mShutdownSteps;
@@ -1280,8 +1402,22 @@ class QuotaManager final : public BackgroundThreadObject {
 
   MozPromiseHolder<BoolPromise> mInitializeAllTemporaryOriginsPromiseHolder;
 
-  uint64_t mTemporaryStorageLimit;
-  uint64_t mTemporaryStorageUsage;
+  // Technically the limits should be unsigned, but mTemporaryStorageUsage can
+  // go below zero sometimes. We suppose this could either be of because a race
+  // condition in the order of completion of the quota operations, leading a
+  // temporary negative value until everything completes; or because of bugs
+  // elsewhere in our implementation leading to underflow in our usage values.
+  // In any case having signed integers ensures comparisons between numbers make
+  // sense. See bug 1585978 for details.
+  int64_t mTemporaryStorageLimit;
+  int64_t mTemporaryStorageUsage;
+  // How many times a negative mTemporaryStorageUsage was seen. Used to
+  // throttle temporary_storage_usage_underflow telemetry events.
+  uint32_t mTemporaryStorageUsageUnderflowCount = 0;
+  // Sum of all origin reservations (see OriginInfo::mReservedUsage). Counted
+  // against mTemporaryStorageLimit but not part of mTemporaryStorageUsage.
+  int64_t mTemporaryStorageReservedUsage = 0;
+
   int64_t mNextDirectoryLockId;
   bool mStorageInitialized;
   bool mPersistentStorageInitialized;
@@ -1292,7 +1428,13 @@ class QuotaManager final : public BackgroundThreadObject {
   bool mAllTemporaryOriginsInitialized;
   bool mCacheUsable;
   bool mCacheRequiresFullScan;
+  // True on the IO thread while the repository scan runs, for the rows that
+  // PopulateCacheAfterScan will write once the scan is done.
+  bool mFullScanInProgress = false;
   std::atomic<bool> mUsageModificationDisabled{false};
+  bool mStorageEncryptionEnabled = false;
+
+  RefPtr<CipherKeyStoreBackend> mCipherKeyStore;
 };
 
 }  // namespace mozilla::dom::quota

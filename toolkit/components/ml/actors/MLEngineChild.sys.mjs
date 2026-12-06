@@ -14,6 +14,7 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 const lazy = XPCOMUtils.declareLazy({
   BasePromiseWorker: "resource://gre/modules/PromiseWorker.sys.mjs",
+  MLTelemetry: "chrome://global/content/ml/MLTelemetry.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   PipelineOptions: "chrome://global/content/ml/EngineProcess.sys.mjs",
@@ -24,7 +25,7 @@ const lazy = XPCOMUtils.declareLazy({
   console: () =>
     console.createInstance({
       maxLogLevelPref: "browser.ml.logLevel",
-      prefix: "GeckoMLEngineChild",
+      logModule: "GeckoMLEngineChild",
     }),
   // Prefs:
   CACHE_TIMEOUT_MS: { pref: "browser.ml.modelCacheTimeout" },
@@ -39,25 +40,6 @@ const lazy = XPCOMUtils.declareLazy({
   mlUtils: { service: "@mozilla.org/ml-utils;1", iid: Ci.nsIMLUtils },
 });
 
-/**
- * Cached resolution of "best-onnx" for this inference-child process. Null
- * until the first request probes native ONNX availability (or an engine
- * creation observes it); thereafter set to the concrete backend to use.
- * See `dom/onnx/InferenceSession.cpp` for the underlying ORT load.
- *
- * @type {null | "onnx" | "onnx-native"}
- */
-let gBestOnnxBackend = null;
-
-/**
- * In-flight availability probe deduplicating concurrent cold-cache "best-onnx"
- * resolutions onto a single worker check. Mirrors the chrome-side cache in
- * `EngineProcess.sys.mjs`: reset to null on failure so a later request retries.
- *
- * @type {null | Promise<string>}
- */
-let gBestOnnxBackendPromise = null;
-
 const SAFE_OVERRIDE_OPTIONS = [
   "dtype",
   "logLevel",
@@ -67,6 +49,28 @@ const SAFE_OVERRIDE_OPTIONS = [
   "timeoutMS",
   "tokenizerRevision",
 ];
+
+/**
+ * Structured clone keeps only an Error's name, message and stack, so the HTTP
+ * status and service error code a BackendError carries are sent beside the
+ * error and reattached by MLEngineParent.
+ *
+ * @param {any} error
+ * @returns {{status?: number, error?: any} | null}
+ */
+function getErrorDetails(error) {
+  if (!error || typeof error !== "object") {
+    return null;
+  }
+  const details = {};
+  if (typeof error.status === "number") {
+    details.status = error.status;
+  }
+  if (error.error !== undefined && error.error !== null) {
+    details.error = error.error;
+  }
+  return Object.keys(details).length ? details : null;
+}
 
 /**
  * The engine child is responsible for the life cycle and instantiation of the local
@@ -155,6 +159,7 @@ export class MLEngineChild extends JSProcessActorChild {
             type: "EnginePort:EngineReady",
             error: null,
             resolvedBackend: currentEngineDispatcher.pipelineOptions?.backend,
+            resolvedModelId: currentEngineDispatcher.pipelineOptions?.modelId,
           });
           return;
         }
@@ -186,11 +191,13 @@ export class MLEngineChild extends JSProcessActorChild {
         // The parent's requested backend may resolve to a more specific
         // one, e.g. "best-onnx" will resolve to "onnx" or "onnx-native".
         resolvedBackend: dispatcher.pipelineOptions?.backend,
+        resolvedModelId: dispatcher.pipelineOptions?.modelId,
       });
     } catch (error) {
       port.postMessage({
         type: "EnginePort:EngineReady",
         error,
+        failedStep: lazy.MLTelemetry.failedStep(error),
       });
     }
   }
@@ -235,12 +242,11 @@ export class MLEngineChild extends JSProcessActorChild {
 
   /**
    * Resolves a requested backend to a concrete backend identifier. "best-onnx"
-   * returns the cached choice if one exists, otherwise probes native ONNX
-   * availability once per process (deduped via an in-flight promise) and caches
-   * onnx-native or onnx accordingly. If the probe itself fails we leave the
-   * cache unset and fall back to optimistically trying onnx-native, letting the
-   * engine-creation try/catch resolve the real outcome. Any other value is
-   * already concrete.
+   * asks the parent for native ONNX availability, which is cached once per
+   * parent process in `EngineProcess`, and resolves to onnx-native or onnx
+   * accordingly. A `false` result is taken at face value (native unavailable or
+   * the probe failed) and resolves to wasm onnx. Any other value is already
+   * concrete.
    *
    * @param {string} backend - Requested backend or "best-onnx".
    * @returns {Promise<string>} Resolved backend identifier.
@@ -249,32 +255,17 @@ export class MLEngineChild extends JSProcessActorChild {
     if (backend !== lazy.BACKENDS.bestOnnx) {
       return backend;
     }
-    if (gBestOnnxBackend) {
-      return gBestOnnxBackend;
-    }
-    if (!gBestOnnxBackendPromise) {
-      gBestOnnxBackendPromise = this.#resolveBestOnnxBackend();
-    }
-    const promise = gBestOnnxBackendPromise;
-    return promise.catch(() => {
-      if (gBestOnnxBackendPromise === promise) {
-        gBestOnnxBackendPromise = null;
-      }
-      return lazy.BACKENDS.onnxNative;
-    });
+    const available = await this.#getNativeOnnxRuntimeAvailability();
+    return available ? lazy.BACKENDS.onnxNative : lazy.BACKENDS.onnx;
   }
 
   /**
-   * Runs the availability probe and records the result in `gBestOnnxBackend`.
+   * Asks the parent for the shared native ONNX availability value.
    *
-   * @returns {Promise<string>}
+   * @returns {Promise<boolean>}
    */
-  async #resolveBestOnnxBackend() {
-    const available = await this.requestIsNativeOnnxRuntimeAvailable();
-    gBestOnnxBackend = available
-      ? lazy.BACKENDS.onnxNative
-      : lazy.BACKENDS.onnx;
-    return gBestOnnxBackend;
+  #getNativeOnnxRuntimeAvailability() {
+    return this.sendQuery("MLEngine:GetNativeOnnxRuntimeAvailability");
   }
 
   /**
@@ -297,7 +288,7 @@ export class MLEngineChild extends JSProcessActorChild {
    * Retrieves a model file and headers by communicating with the parent actor.
    *
    * @param {object} config - The configuration accepted by the parent function.
-   * @returns {Promise<[string, object]>} The file local path and headers
+   * @returns {Promise<[Blob, object]>} The model file and headers
    */
   getModelFile(config) {
     return this.sendQuery("MLEngine:GetModelFile", config);
@@ -318,8 +309,9 @@ export class MLEngineChild extends JSProcessActorChild {
    * @param {string} engineId - The ID of the engine to remove.
    * @param {boolean} shutDownIfEmpty - If true, shuts down the engine process if no engines remain.
    * @param {boolean} replacement - Flag indicating whether the engine is being replaced.
+   * @param {boolean} [idle] - Whether the engine is shutting down because it was idle for timeoutMS.
    */
-  async removeEngine(engineId, shutDownIfEmpty, replacement) {
+  async removeEngine(engineId, shutDownIfEmpty, replacement, idle = false) {
     this.#engineDispatchers.delete(engineId);
     this.#enginesPresent.delete(engineId);
 
@@ -328,6 +320,7 @@ export class MLEngineChild extends JSProcessActorChild {
         engineId,
         shutdown: shutDownIfEmpty,
         replacement,
+        idle,
       });
     } catch (error) {
       lazy.console.error("Failed to send MLEngine:Removed", error);
@@ -403,8 +396,18 @@ class EngineDispatcher {
   /** @type {number | null} */
   #keepAliveTimeout = null;
 
+  /**
+   * The request ids of the runs in progress.
+   *
+   * @type {Set<number>}
+   */
+  #runningRequests = new Set();
+
   /** @type {Promise<InferenceEngine>} */
   #engine;
+
+  /** @type {Set<number>} */
+  #pendingRuns = new Set();
 
   /** @type {?string} */
   #taskName;
@@ -478,22 +481,32 @@ class EngineDispatcher {
       const opts = /** @type {PipelineOptions} */ (this.pipelineOptions);
       let wasm = null;
       if (lazy.WASM_BACKENDS.includes(opts.backend || lazy.BACKENDS.onnx)) {
-        wasm = await this.mlEngineChild.getWasmArrayBuffer(opts.backend);
+        try {
+          wasm = await this.mlEngineChild.getWasmArrayBuffer(opts.backend);
+        } catch (error) {
+          lazy.MLTelemetry.setFailedStep(error, "runtime-load");
+          throw error;
+        }
       }
-      return InferenceEngine.create({
-        workerUrl: workerConfig.url,
-        workerOptions: workerConfig.options,
-        wasm,
-        pipelineOptions: opts,
-        notificationsCallback,
-        getModelFileFn: this.mlEngineChild.getModelFile.bind(
-          this.mlEngineChild
-        ),
-        notifyModelDownloadCompleteFn:
-          this.mlEngineChild.notifyModelDownloadComplete.bind(
+      try {
+        return await InferenceEngine.create({
+          workerUrl: workerConfig.url,
+          workerOptions: workerConfig.options,
+          wasm,
+          pipelineOptions: opts,
+          notificationsCallback,
+          getModelFileFn: this.mlEngineChild.getModelFile.bind(
             this.mlEngineChild
           ),
-      });
+          notifyModelDownloadCompleteFn:
+            this.mlEngineChild.notifyModelDownloadComplete.bind(
+              this.mlEngineChild
+            ),
+        });
+      } catch (error) {
+        lazy.MLTelemetry.setFailedStep(error, "model-load");
+        throw error;
+      }
     };
 
     const triedNativeForBestOnnx =
@@ -501,41 +514,18 @@ class EngineDispatcher {
       this.pipelineOptions.backend === lazy.BACKENDS.onnxNative;
 
     try {
-      const engine = await tryCreate();
-      if (triedNativeForBestOnnx) {
-        gBestOnnxBackend = lazy.BACKENDS.onnxNative;
-      }
-      return engine;
+      return await tryCreate();
     } catch (error) {
-      // best-onnx promised the caller a working onnx engine. If the native
-      // attempt failed, fall back to the wasm onnx backend. The
-      // NotSupportedError raised from dom/onnx/InferenceSession.cpp gets
-      // wrapped at Pipeline.mjs:87, which strips the original .name, so
-      // match on the message text from the C++ source instead. On that
-      // match we cache the wasm choice; on any other failure we still
-      // retry once with wasm but leave the cache alone.
+      // best-onnx promised the caller a working onnx engine. The availability
+      // gate should keep native creation from being attempted when it can't
+      // load, but if it fails anyway, fall back once to the wasm onnx backend.
       if (!triedNativeForBestOnnx) {
         throw error;
       }
-      // KEEP IN SYNC: dom/onnx/InferenceSession.cpp raises this exact
-      // string via MaybeRejectWithNotSupportedError when libonnxruntime
-      // is missing. We match on message text because the BackendError
-      // wrapper at Pipeline.mjs:87 strips the original error name.
-      const isOrtUnavailable =
-        /onnxruntime shared library could not be loaded/.test(
-          error?.message ?? ""
-        );
-      if (isOrtUnavailable) {
-        gBestOnnxBackend = lazy.BACKENDS.onnx;
-        lazy.console.warn(
-          "Native onnx runtime not available; falling back to wasm onnx backend."
-        );
-      } else {
-        lazy.console.warn(
-          "onnx-native engine creation failed; retrying with wasm onnx backend.",
-          error
-        );
-      }
+      lazy.console.warn(
+        "onnx-native engine creation failed; retrying with wasm onnx backend.",
+        error
+      );
       this.pipelineOptions.backend = lazy.BACKENDS.onnx;
       this.pipelineOptions = new lazy.PipelineOptions(this.pipelineOptions);
       return tryCreate();
@@ -574,9 +564,7 @@ class EngineDispatcher {
 
     this.#engine
       .then(() => {
-        this.#status = "IDLE";
-        // Trigger the keep alive timer.
-        void this.keepAlive();
+        this.#setStatus("IDLE");
       })
       .catch(error => {
         if (
@@ -612,21 +600,41 @@ class EngineDispatcher {
   }
 
   /**
+   * Moves the engine to a new status. A terminating engine only moves to
+   * TERMINATED.
+   *
+   * @param {EngineStatus} status
+   */
+  #setStatus(status) {
+    if (
+      this.#status === "TERMINATED" ||
+      (this.#status === "TERMINATING" && status !== "TERMINATED")
+    ) {
+      return;
+    }
+    this.#status = status;
+    this.#keepAlive();
+  }
+
+  /**
    * The worker will be shutdown automatically after some amount of time of not being used, unless:
    *
    * - timeoutMS is set to -1
+   * - a run is in progress
+   * - the engine is terminating
    */
-  keepAlive() {
+  #keepAlive() {
     if (this.#keepAliveTimeout) {
       // Clear any previous timeout.
       lazy.clearTimeout(this.#keepAliveTimeout);
     }
-    if (this.timeoutMS && this.timeoutMS >= 0) {
+    if (this.#status === "IDLE" && this.timeoutMS > 0) {
       this.#keepAliveTimeout = lazy.setTimeout(
         this.terminate.bind(
           this,
           /* shutDownIfEmpty */ true,
-          /* replacement */ false
+          /* replacement */ false,
+          /* idle */ true
         ),
         this.timeoutMS
       );
@@ -667,9 +675,11 @@ class EngineDispatcher {
           };
 
           const { requestId, request, engineRunOptions } = data;
+          this.#pendingRuns.add(requestId);
           try {
             await this.isReady();
           } catch (error) {
+            this.#pendingRuns.delete(requestId);
             port.postMessage({
               type: "EnginePort:RunResponse",
               requestId,
@@ -684,14 +694,18 @@ class EngineDispatcher {
             return;
           }
 
-          // Do not run the keepAlive timer until we are certain that the engine loaded,
-          // as the engine shouldn't be killed while it is initializing.
-          this.keepAlive();
-
-          this.#status = "RUNNING";
+          this.#runningRequests.add(requestId);
+          this.#setStatus("RUNNING");
           const engine = await this.#engine;
 
           try {
+            if (!this.#pendingRuns.has(requestId)) {
+              throw new DOMException(
+                "Inference run was canceled before starting",
+                "AbortError"
+              );
+            }
+            this.#pendingRuns.delete(requestId);
             const response = await engine.run(
               request,
               requestId,
@@ -710,6 +724,7 @@ class EngineDispatcher {
               error: null,
               resourcesBefore,
               resourcesAfter,
+              resolvedModelId: this.pipelineOptions?.modelId,
             });
           } catch (error) {
             port.postMessage({
@@ -717,9 +732,28 @@ class EngineDispatcher {
               requestId,
               response: null,
               error,
+              errorDetails: getErrorDetails(error),
+              resolvedModelId: this.pipelineOptions?.modelId,
             });
+          } finally {
+            this.#runningRequests.delete(requestId);
+            if (!this.#runningRequests.size) {
+              this.#setStatus("IDLE");
+            }
           }
-          this.#status = "IDLE";
+          break;
+        }
+        case "EnginePort:Cancel": {
+          if (this.#pendingRuns.has(data.requestId)) {
+            this.#pendingRuns.delete(data.requestId);
+            break;
+          }
+          try {
+            const engine = await this.#engine;
+            await engine.cancel(data.requestId);
+          } catch (error) {
+            lazy.console.error("Failed to cancel the run", error);
+          }
           break;
         }
         default:
@@ -734,30 +768,28 @@ class EngineDispatcher {
    *
    * @param {boolean} shutDownIfEmpty - If true, shuts down the engine process if no engines remain.
    * @param {boolean} replacement - Flag indicating whether the engine is being replaced.
+   * @param {boolean} [idle] - Whether the engine is shutting down because it was idle for timeoutMS.
    */
-  async terminate(shutDownIfEmpty, replacement) {
-    if (this.#keepAliveTimeout) {
-      lazy.clearTimeout(this.#keepAliveTimeout);
-      this.#keepAliveTimeout = null;
-    }
+  async terminate(shutDownIfEmpty, replacement, idle = false) {
     if (this.#port) {
       // This call will trigger back an EnginePort:Discard that will close the port
-      this.#port.postMessage({ type: "EnginePort:EngineTerminated" });
+      this.#port.postMessage({ type: "EnginePort:EngineTerminated", idle });
     }
 
-    this.#status = "TERMINATING";
+    this.#setStatus("TERMINATING");
     try {
       const engine = await this.#engine;
       await engine.terminate();
     } catch (error) {
       lazy.console.error("Failed to get the engine", error);
     }
-    this.#status = "TERMINATED";
+    this.#setStatus("TERMINATED");
 
     await this.mlEngineChild.removeEngine(
       this.#engineId,
       shutDownIfEmpty,
-      replacement
+      replacement,
+      idle
     );
   }
 }
@@ -772,12 +804,11 @@ class EngineDispatcher {
  * the model hub root or an absolute URL.
  * @param {string | null | undefined} config.modelHubRootUrl - root url of the model hub. When not provided, uses the default from prefs.
  * @param {string | null | undefined} config.modelHubUrlTemplate - url template of the model hub. When not provided, uses the default from prefs.
- * @param {function(object):Promise<[string, object]>} config.getModelFileFn - A function that actually retrieves the model and headers.
+ * @param {function(object):Promise<[Blob, object]>} config.getModelFileFn - A function that actually retrieves the model and headers.
  * @param {string | null | undefined} config.featureId - The feature id
  * @param {string} config.sessionId - Shared across the same session.
- * @param {object} config.telemetryData - Additional telemetry data.
  * @returns {Promise<BasePromiseWorker.Meta>} A promise that resolves to a Meta object containing the URL, response headers,
- * and model path.
+ * and the model file as a blob.
  */
 async function getModelFile({
   engineId,
@@ -788,9 +819,8 @@ async function getModelFile({
   modelHubUrlTemplate,
   featureId,
   sessionId,
-  telemetryData,
 }) {
-  const [data, headers] = await getModelFileFn({
+  const [blob, headers] = await getModelFileFn({
     engineId: engineId || lazy.DEFAULT_ENGINE_ID,
     taskName,
     url,
@@ -798,9 +828,8 @@ async function getModelFile({
     urlTemplate: modelHubUrlTemplate || lazy.MODEL_HUB_URL_TEMPLATE,
     featureId,
     sessionId,
-    telemetryData,
   });
-  return new lazy.BasePromiseWorker.Meta([url, headers, data], {});
+  return new lazy.BasePromiseWorker.Meta([url, headers, blob], {});
 }
 
 /**
@@ -819,7 +848,7 @@ class InferenceEngine {
    * @param {?ArrayBuffer} config.wasm
    * @param {PipelineOptions} config.pipelineOptions
    * @param {?function(ProgressAndStatusCallbackParams):void} config.notificationsCallback The callback to call for updating about notifications such as dowload progress status.
-   * @param {function(object):Promise<[string, object]>} config.getModelFileFn - A function that actually retrieves the model and headers.
+   * @param {function(object):Promise<[Blob, object]>} config.getModelFileFn - A function that actually retrieves the model and headers.
    * @param {function(object):Promise<void>} config.notifyModelDownloadCompleteFn - A function to notify that all files needing downloads are completed.
    * @returns {Promise<InferenceEngine>}
    */
@@ -853,23 +882,16 @@ class InferenceEngine {
           modelHubUrlTemplate: pipelineOptions.modelHubUrlTemplate,
           featureId: pipelineOptions.featureId,
           sessionId,
-          // We have model, revision that are parsed for the url.
-          // However, we want to save in telemetry the ones that are configured
-          // for the pipeline. This allows consistent reporting regarding of how
-          // the backend constructs the url.
-          telemetryData: {
-            modelId: pipelineOptions.modelId,
-            modelRevision: pipelineOptions.modelRevision,
-          },
         }),
       onInferenceProgress: notificationsCallback ?? (() => {}),
       notifyModelDownloadComplete: async (sessionId = "") =>
         notifyModelDownloadCompleteFn({
           sessionId,
           featureId: pipelineOptions.featureId,
+          purpose: pipelineOptions.purpose,
           engineId: pipelineOptions.engineId,
-          modelId: pipelineOptions.modelId,
-          modelRevision: pipelineOptions.modelRevision,
+          model: pipelineOptions.modelId,
+          revision: pipelineOptions.modelRevision,
         }),
     };
 
@@ -879,12 +901,34 @@ class InferenceEngine {
       workerOptions,
       functions
     );
+    // Rebuilds the BackendError a backend threw (see toMsg in Pipeline.mjs),
+    // keeping the status and error code the service reported.
+    worker.ExceptionHandlers.BackendError = data => {
+      const error = new Error(data.message);
+      error.name = data.name;
+      error.backendName = data.backendName;
+      if (data.stack) {
+        error.stack = data.stack;
+      }
+      if ("status" in data) {
+        error.status = data.status;
+      }
+      if ("error" in data) {
+        error.error = data.error;
+      }
+      return error;
+    };
 
     const startTime = ChromeUtils.now();
     const args = [wasm, pipelineOptions];
     const closure = {};
     const transferables = wasm instanceof ArrayBuffer ? [wasm] : [];
-    await worker.post("initializeEngine", args, closure, transferables);
+    try {
+      await worker.post("initializeEngine", args, closure, transferables);
+    } catch (error) {
+      worker.terminate();
+      throw error;
+    }
     ChromeUtils.addProfilerMarker(
       "MLEngineChild",
       { startTime },
@@ -914,6 +958,17 @@ class InferenceEngine {
       );
     }
     return this.#worker.post("run", [request, requestId, engineRunOptions]);
+  }
+
+  /**
+   * @param {string} requestId - The identifier of the run to cancel.
+   * @returns {Promise<void>}
+   */
+  async cancel(requestId) {
+    if (!this.#worker) {
+      return;
+    }
+    await this.#worker.post("cancel", [requestId]);
   }
 
   async terminate() {

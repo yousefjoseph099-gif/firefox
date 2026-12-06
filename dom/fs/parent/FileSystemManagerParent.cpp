@@ -5,12 +5,14 @@
 #include "FileSystemManagerParent.h"
 
 #include "FileSystemDatabaseManager.h"
+#include "FileSystemEncryptedFileStreams.h"
 #include "FileSystemParentTypes.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/dom/FileBlobImpl.h"
 #include "mozilla/dom/FileSystemAccessHandle.h"
 #include "mozilla/dom/FileSystemAccessHandleControlParent.h"
 #include "mozilla/dom/FileSystemAccessHandleParent.h"
+#include "mozilla/dom/FileSystemCipherKeyManager.h"
 #include "mozilla/dom/FileSystemDataManager.h"
 #include "mozilla/dom/FileSystemLog.h"
 #include "mozilla/dom/FileSystemTypes.h"
@@ -80,18 +82,34 @@ IPCResult FileSystemManagerParent::RecvGetDirectoryHandle(
   MOZ_ASSERT(!aRequest.handle().parentId().IsEmpty());
   MOZ_ASSERT(mDataManager);
 
-  auto reportError = [&aResolver](const QMResult& aRv) {
+  auto entryId =
+      mDataManager->MutableDatabaseManagerPtr()->GetOrCreateDirectory(
+          aRequest.handle(), /* aCreate */ false);
+  if (entryId.isOk()) {
+    aResolver(FileSystemGetHandleResponse(entryId.unwrap()));
+    return IPC_OK();
+  }
+  if (!aRequest.create() ||
+      ToNSResult(entryId.inspectErr()) != NS_ERROR_DOM_NOT_FOUND_ERR) {
+    aResolver(FileSystemGetHandleResponse(ToNSResult(entryId.unwrapErr())));
+    return IPC_OK();
+  }
+
+  auto reportError = [&aResolver](const auto& aRv) {
     FileSystemGetHandleResponse response(ToNSResult(aRv));
     aResolver(response);
   };
 
-  QM_TRY_UNWRAP(fs::EntryId entryId,
+  QM_TRY_UNWRAP(auto writeLease, mDataManager->AcquireWriteLease(), IPC_OK(),
+                reportError);
+
+  QM_TRY_UNWRAP(fs::EntryId newEntryId,
                 mDataManager->MutableDatabaseManagerPtr()->GetOrCreateDirectory(
                     aRequest.handle(), aRequest.create()),
                 IPC_OK(), reportError);
-  MOZ_ASSERT(!entryId.IsEmpty());
+  MOZ_ASSERT(!newEntryId.IsEmpty());
 
-  FileSystemGetHandleResponse response(entryId);
+  FileSystemGetHandleResponse response(newEntryId);
   aResolver(response);
 
   return IPC_OK();
@@ -103,19 +121,35 @@ IPCResult FileSystemManagerParent::RecvGetFileHandle(
   MOZ_ASSERT(!aRequest.handle().parentId().IsEmpty());
   MOZ_ASSERT(mDataManager);
 
-  auto reportError = [&aResolver](const QMResult& aRv) {
+  auto entryId = mDataManager->MutableDatabaseManagerPtr()->GetOrCreateFile(
+      aRequest.handle(), /* aCreate */ false);
+  if (entryId.isOk()) {
+    aResolver(FileSystemGetHandleResponse(entryId.unwrap()));
+    return IPC_OK();
+  }
+  if (!aRequest.create() ||
+      ToNSResult(entryId.inspectErr()) != NS_ERROR_DOM_NOT_FOUND_ERR) {
+    aResolver(FileSystemGetHandleResponse(ToNSResult(entryId.unwrapErr())));
+    return IPC_OK();
+  }
+
+  auto reportError = [&aResolver](const auto& aRv) {
     FileSystemGetHandleResponse response(ToNSResult(aRv));
     aResolver(response);
   };
 
-  QM_TRY_UNWRAP(fs::EntryId entryId,
+  QM_TRY_UNWRAP(auto writeLease, mDataManager->AcquireWriteLease(), IPC_OK(),
+                reportError);
+
+  QM_TRY_UNWRAP(fs::EntryId newEntryId,
                 mDataManager->MutableDatabaseManagerPtr()->GetOrCreateFile(
                     aRequest.handle(), aRequest.create()),
                 IPC_OK(), reportError);
-  MOZ_ASSERT(!entryId.IsEmpty());
+  MOZ_ASSERT(!newEntryId.IsEmpty());
 
-  FileSystemGetHandleResponse response(entryId);
+  FileSystemGetHandleResponse response(newEntryId);
   aResolver(response);
+
   return IPC_OK();
 }
 
@@ -198,9 +232,15 @@ mozilla::ipc::IPCResult FileSystemManagerParent::RecvGetWritable(
 
   const fs::FileMode mode = mDataManager->GetMode(aRequest.keepData());
 
-  auto reportError = [aResolver](const auto& aRv) {
+  // Locking the entry starts usage tracking, which already writes to the file
+  // system database, and the child then writes to the file directly, so the
+  // origin must be marked dirty on disk before any of that.
+  auto reportError = [&aResolver](const auto& aRv) {
     aResolver(ToNSResult(aRv));
   };
+
+  QM_TRY_UNWRAP(auto writeLease, mDataManager->AcquireWriteLease(), IPC_OK(),
+                reportError);
 
   // TODO: Get rid of mode and switching based on it, have the right unlocking
   // automatically
@@ -237,17 +277,26 @@ mozilla::ipc::IPCResult FileSystemManagerParent::RecvGetWritable(
     }
   }
 
+  const auto& originMetadata = mDataManager->OriginMetadataRef();
+
+  const RefPtr<fs::FileSystemCipherKeyManager> cipherKeyManager =
+      mDataManager->MaybeCipherKeyManager();
+  MOZ_ASSERT(!originMetadata.mIsPrivate || cipherKeyManager);
+
+  QM_TRY_UNWRAP(nsCOMPtr<nsIRandomAccessStream> stream,
+                originMetadata.mIsPrivate
+                    ? fs::CreateEncryptedFileRandomAccessStream(
+                          originMetadata, *cipherKeyManager, fileId, file)
+                    : CreateFileRandomAccessStream(
+                          originMetadata.mPersistenceType, originMetadata,
+                          quota::Client::FILESYSTEM, file, -1, -1,
+                          nsIFileRandomAccessStream::DEFER_OPEN),
+                IPC_OK(), reportError);
+
   auto writableFileStreamParent =
       MakeNotNull<RefPtr<FileSystemWritableFileStreamParent>>(
-          this, aRequest.entryId(), fileId, mode == fs::FileMode::EXCLUSIVE);
-
-  QM_TRY_UNWRAP(
-      nsCOMPtr<nsIRandomAccessStream> stream,
-      CreateFileRandomAccessStream(quota::PERSISTENCE_TYPE_DEFAULT,
-                                   mDataManager->OriginMetadataRef(),
-                                   quota::Client::FILESYSTEM, file, -1, -1,
-                                   nsIFileRandomAccessStream::DEFER_OPEN),
-      IPC_OK(), reportError);
+          this, entryId, fileId, mode == fs::FileMode::EXCLUSIVE,
+          std::move(writeLease));
 
   RandomAccessStreamParams streamParams =
       mozilla::ipc::SerializeRandomAccessStream(
@@ -274,32 +323,81 @@ mozilla::ipc::IPCResult FileSystemManagerParent::RecvGetWritable(
 IPCResult FileSystemManagerParent::RecvGetFile(
     FileSystemGetFileRequest&& aRequest, GetFileResolver&& aResolver) {
   AssertIsOnIOTarget();
+  MOZ_ASSERT(mDataManager);
+
+  // TODO: The implementation should support PBM.
+  if (mDataManager->OriginMetadataRef().mIsPrivate) {
+    aResolver(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
+    return IPC_OK();
+  }
 
   // XXX Spec https://www.w3.org/TR/FileAPI/#dfn-file wants us to snapshot the
   // state of the file at getFile() time
 
   // You can create a File with getFile() even if the file is locked
   // XXX factor out this part of the code for accesshandle/ and getfile
-  auto reportError = [aResolver](const auto& rv) {
+
+  QM_TRY_UNWRAP(auto properties,
+                GetFileProperties(aRequest.entryId(), /* aCreate */ false),
+                IPC_OK(),
+                [&aResolver](const auto& aRv) { aResolver(ToNSResult(aRv)); });
+  if (properties) {
+    aResolver(std::move(*properties));
+    return IPC_OK();
+  }
+
+  // The entry exists, but its file id or backing file needs to be created.
+  auto reportError = [&aResolver](const auto& rv) {
     LOG(("getFile() Failed!"));
     aResolver(ToNSResult(rv));
   };
 
-  const auto& entryId = aRequest.entryId();
+  QM_TRY_UNWRAP(auto writeLease, mDataManager->AcquireWriteLease(), IPC_OK(),
+                reportError);
 
-  QM_TRY_INSPECT(
-      const fs::FileId& fileId,
-      mDataManager->MutableDatabaseManagerPtr()->EnsureFileId(entryId),
-      IPC_OK(), reportError);
+  QM_TRY_UNWRAP(properties,
+                GetFileProperties(aRequest.entryId(), /* aCreate */ true),
+                IPC_OK(), reportError);
+  MOZ_ASSERT(properties);
+  aResolver(std::move(*properties));
+
+  return IPC_OK();
+}
+
+Result<Maybe<fs::FileSystemFileProperties>, nsresult>
+FileSystemManagerParent::GetFileProperties(const fs::EntryId& aEntryId,
+                                           bool aCreate) {
+  AssertIsOnIOTarget();
+
+  auto* databaseManager = mDataManager->MutableDatabaseManagerPtr();
+  auto fileId = aCreate ? databaseManager->EnsureFileId(aEntryId)
+                        : databaseManager->GetFileId(aEntryId);
+  if (fileId.isErr()) {
+    const nsresult rv = ToNSResult(fileId.unwrapErr());
+    if (aCreate || rv != NS_ERROR_DOM_NOT_FOUND_ERR) {
+      return Err(rv);
+    }
+
+    QM_TRY_UNWRAP(const bool exists,
+                  databaseManager->DoesFileExist(aEntryId).mapErr(
+                      [](const auto& aRv) { return ToNSResult(aRv); }));
+    if (!exists) {
+      return Err(NS_ERROR_DOM_NOT_FOUND_ERR);
+    }
+    return Maybe<FileSystemFileProperties>();
+  }
 
   fs::ContentType type;
   fs::TimeStamp lastModifiedMilliSeconds;
   fs::Path path;
   nsCOMPtr<nsIFile> fileObject;
-  QM_TRY(MOZ_TO_RESULT(mDataManager->MutableDatabaseManagerPtr()->GetFile(
-             entryId, fileId, fs::FileMode::EXCLUSIVE, type,
-             lastModifiedMilliSeconds, path, fileObject)),
-         IPC_OK(), reportError);
+  const nsresult rv = databaseManager->GetFile(
+      aEntryId, fileId.unwrap(), fs::FileMode::EXCLUSIVE, type,
+      lastModifiedMilliSeconds, path, fileObject, aCreate);
+  if (!aCreate && rv == NS_ERROR_FILE_NOT_FOUND) {
+    return Maybe<FileSystemFileProperties>();
+  }
+  QM_TRY(MOZ_TO_RESULT(rv));
 
   if (LOG_ENABLED()) {
     nsAutoString path;
@@ -314,12 +412,10 @@ IPCResult FileSystemManagerParent::RecvGetFile(
       fileObject, path.LastElement(), NS_ConvertUTF8toUTF16(type));
 
   IPCBlob ipcBlob;
-  QM_TRY(MOZ_TO_RESULT(IPCBlobUtils::Serialize(blob, ipcBlob)), IPC_OK(),
-         reportError);
+  QM_TRY(MOZ_TO_RESULT(IPCBlobUtils::Serialize(blob, ipcBlob)));
 
-  aResolver(
+  return Some(
       FileSystemFileProperties(lastModifiedMilliSeconds, ipcBlob, type, path));
-  return IPC_OK();
 }
 
 IPCResult FileSystemManagerParent::RecvResolve(
@@ -398,10 +494,13 @@ IPCResult FileSystemManagerParent::RecvRemoveEntry(
   MOZ_ASSERT(!aRequest.handle().parentId().IsEmpty());
   MOZ_ASSERT(mDataManager);
 
-  auto reportError = [&aResolver](const QMResult& aRv) {
+  auto reportError = [&aResolver](const auto& aRv) {
     FileSystemRemoveEntryResponse response(ToNSResult(aRv));
     aResolver(response);
   };
+
+  QM_TRY_UNWRAP(auto writeLease, mDataManager->AcquireWriteLease(), IPC_OK(),
+                reportError);
 
   QM_TRY_UNWRAP(
       bool isDeleted,
@@ -435,6 +534,7 @@ IPCResult FileSystemManagerParent::RecvRemoveEntry(
 
 IPCResult FileSystemManagerParent::RecvMoveEntry(
     FileSystemMoveEntryRequest&& aRequest, MoveEntryResolver&& aResolver) {
+  AssertIsOnIOTarget();
   LOG(("MoveEntry %s to %s",
        NS_ConvertUTF16toUTF8(aRequest.handle().entryName()).get(),
        NS_ConvertUTF16toUTF8(aRequest.destHandle().childName()).get()));
@@ -442,10 +542,13 @@ IPCResult FileSystemManagerParent::RecvMoveEntry(
   MOZ_ASSERT(!aRequest.destHandle().parentId().IsEmpty());
   MOZ_ASSERT(mDataManager);
 
-  auto reportError = [&aResolver](const QMResult& aRv) {
+  auto reportError = [&aResolver](const auto& aRv) {
     FileSystemMoveEntryResponse response(ToNSResult(aRv));
     aResolver(response);
   };
+
+  QM_TRY_UNWRAP(auto writeLease, mDataManager->AcquireWriteLease(), IPC_OK(),
+                reportError);
 
   QM_TRY_INSPECT(const EntryId& newId,
                  mDataManager->MutableDatabaseManagerPtr()->MoveEntry(
@@ -454,11 +557,13 @@ IPCResult FileSystemManagerParent::RecvMoveEntry(
 
   fs::FileSystemMoveEntryResponse response(newId);
   aResolver(response);
+
   return IPC_OK();
 }
 
 IPCResult FileSystemManagerParent::RecvRenameEntry(
     FileSystemRenameEntryRequest&& aRequest, MoveEntryResolver&& aResolver) {
+  AssertIsOnIOTarget();
   // if destHandle's parentId is empty, then we're renaming in the same
   // directory
   LOG(("RenameEntry %s to %s",
@@ -467,10 +572,13 @@ IPCResult FileSystemManagerParent::RecvRenameEntry(
   MOZ_ASSERT(!aRequest.handle().entryId().IsEmpty());
   MOZ_ASSERT(mDataManager);
 
-  auto reportError = [&aResolver](const QMResult& aRv) {
+  auto reportError = [&aResolver](const auto& aRv) {
     FileSystemMoveEntryResponse response(ToNSResult(aRv));
     aResolver(response);
   };
+
+  QM_TRY_UNWRAP(auto writeLease, mDataManager->AcquireWriteLease(), IPC_OK(),
+                reportError);
 
   QM_TRY_INSPECT(const EntryId& newId,
                  mDataManager->MutableDatabaseManagerPtr()->RenameEntry(
@@ -479,6 +587,7 @@ IPCResult FileSystemManagerParent::RecvRenameEntry(
 
   fs::FileSystemMoveEntryResponse response(newId);
   aResolver(response);
+
   return IPC_OK();
 }
 

@@ -1,3 +1,7 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 package mozilla.components.tooling.detekt.naming
 
 import io.gitlab.arturbosch.detekt.test.lint
@@ -132,6 +136,39 @@ class ClassAcronymCasingRuleTest {
         val findings = ClassAcronymCasingRule().lint("fun String.sanitizeURL(): String = this")
 
         assertEquals(0, findings.size)
+    }
+
+    @Test
+    fun `Parcelable CREATOR companion object is not flagged`() {
+        val findings =
+            ClassAcronymCasingRule()
+                .lint(
+                    """
+                    class Choice {
+                        companion object CREATOR
+                    }
+                    """
+                        .trimIndent()
+                )
+
+        assertEquals(0, findings.size)
+    }
+
+    @Test
+    fun `non-companion CREATOR declarations are flagged`() {
+        val findings =
+            ClassAcronymCasingRule()
+                .lint(
+                    """
+                    class CREATOR
+                    object Holder {
+                        object CREATOR
+                    }
+                    """
+                        .trimIndent()
+                )
+
+        assertEquals(2, findings.size)
     }
 
     @Test

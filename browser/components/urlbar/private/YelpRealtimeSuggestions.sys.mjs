@@ -2,7 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { UrlbarUtils } from "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs";
+
 import { RealtimeSuggestProvider } from "moz-src:///browser/components/urlbar/private/RealtimeSuggestProvider.sys.mjs";
+
+const lazy = {};
+
+ChromeUtils.defineESModuleGetters(lazy, {
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
+});
 
 /**
  * A feature that supports Yelp realtime suggestions.
@@ -20,6 +28,36 @@ export class YelpRealtimeSuggestions extends RealtimeSuggestProvider {
 
   get merinoProvider() {
     return "yelp";
+  }
+
+  get optInIcon() {
+    return "chrome://browser/skin/illustrations/yelpRealtime-opt-in.svg";
+  }
+
+  get optInTitleL10n() {
+    return {
+      id: "urlbar-result-yelp-realtime-opt-in-title",
+    };
+  }
+
+  get optInDescriptionL10n() {
+    return {
+      id: "urlbar-result-yelp-realtime-opt-in-description",
+      parseMarkup: true,
+    };
+  }
+
+  get notInterestedCommandL10n() {
+    return {
+      id: "urlbar-result-menu-dont-show-yelp-realtime",
+    };
+  }
+
+  get ariaGroupL10n() {
+    return {
+      id: "urlbar-result-aria-group-yelp-realtime",
+      attribute: "aria-label",
+    };
   }
 
   getViewTemplateForDescriptionTop(_item, index) {
@@ -73,7 +111,7 @@ export class YelpRealtimeSuggestions extends RealtimeSuggestProvider {
     ];
   }
 
-  getViewUpdateForPayloadItem(item, index) {
+  getViewUpdateForPayloadItem(item, index, controller) {
     return {
       [`item_${index}`]: {
         attributes: {
@@ -82,7 +120,11 @@ export class YelpRealtimeSuggestions extends RealtimeSuggestProvider {
       },
       [`image_${index}`]: {
         attributes: {
-          src: item.image_url,
+          src: UrlbarUtils.getRemoteImageUrl({
+            controller,
+            url: item.image_url,
+            size: lazy.UrlbarShared.TOP_PICK_ICON_SIZE,
+          }),
         },
       },
       [`title_${index}`]: {

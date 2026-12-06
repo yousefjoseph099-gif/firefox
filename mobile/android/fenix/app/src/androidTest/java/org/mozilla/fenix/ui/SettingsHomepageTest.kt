@@ -7,10 +7,9 @@ package org.mozilla.fenix.ui
 import androidx.compose.ui.test.junit4.v2.AndroidComposeTestRule as AndroidComposeTestRuleV2
 import org.junit.Rule
 import org.junit.Test
-import org.mozilla.fenix.R
-import org.mozilla.fenix.customannotations.Converted
-import org.mozilla.fenix.customannotations.SmokeTest
+import org.mozilla.fenix.helpers.AppAndSystemHelper.isDefaultPinnedShortcutsOnHomepage
 import org.mozilla.fenix.helpers.AppAndSystemHelper.openAppFromExternalLink
+import org.mozilla.fenix.helpers.Constants.defaultPinnedShortcutTitles
 import org.mozilla.fenix.helpers.FenixTestRule
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
 import org.mozilla.fenix.helpers.RetryTestRule
@@ -18,7 +17,6 @@ import org.mozilla.fenix.helpers.RetryableComposeTestRule
 import org.mozilla.fenix.helpers.TestAssetHelper.getGenericAsset
 import org.mozilla.fenix.helpers.TestHelper.exitMenu
 import org.mozilla.fenix.helpers.TestHelper.mDevice
-import org.mozilla.fenix.helpers.TestHelper.restartApp
 import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.browserScreen
 import org.mozilla.fenix.ui.robots.homeScreen
@@ -57,17 +55,13 @@ class SettingsHomepageTest {
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1564859
     @Test
     fun verifyShortcutOptionTest() {
-        // en-US defaults
-        val defaultTopSites =
-            arrayOf(
-                "Wikipedia",
-                "Google",
-            )
         val genericURL = mockWebServer.getGenericAsset(1)
 
         homeScreen(composeTestRule) {
-                defaultTopSites.forEach { item ->
-                    verifyExistingTopSitesTabs(item)
+                if (isDefaultPinnedShortcutsOnHomepage()) {
+                    defaultPinnedShortcutTitles.forEach { item ->
+                        verifyExistingTopSitesTabs(item)
+                    }
                 }
             }
             .openThreeDotMenu {}
@@ -77,7 +71,7 @@ class SettingsHomepageTest {
             }
             .goBack {}
             .goBack(composeTestRule) {
-                defaultTopSites.forEach { item ->
+                defaultPinnedShortcutTitles.forEach { item ->
                     verifyNotExistingTopSiteItem(item)
                 }
             }
@@ -112,109 +106,6 @@ class SettingsHomepageTest {
             .goBack(composeTestRule) {
                 verifyRecentlyVisitedSectionIsDisplayed(false)
             }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1564999
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.SettingsHomepageTest#jumpBackInOptionTest"],
-        bug = 2042363,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun jumpBackInOptionTest() {
-        val genericURL = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(genericURL.url) {}
-            .goToHomescreen {
-                verifyJumpBackInSectionIsDisplayed()
-            }
-            .openThreeDotMenu {}
-            .clickSettingsButton {}
-            .openHomepageSubMenu {
-                clickJumpBackInButton()
-            }
-            .goBack {}
-            .goBack(composeTestRule) {
-                verifyJumpBackInSectionIsNotDisplayed()
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1565000
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.SettingsHomepageTest#recentBookmarksOptionTest"],
-        bug = 2042363,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun recentBookmarksOptionTest() {
-        val genericURL = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(genericURL.url) {}
-            .openThreeDotMenu {}
-            .clickBookmarkThisPageButton {}
-            .goToHomescreen {
-                verifyBookmarksSectionIsDisplayed(exists = true)
-            }
-            .openThreeDotMenu {}
-            .clickSettingsButton {}
-            .openHomepageSubMenu {
-                clickRecentBookmarksButton()
-            }
-            .goBack {}
-            .goBack(composeTestRule) {
-                verifyBookmarksSectionIsDisplayed(exists = false)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1569831
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.SettingsHomepageTest#verifyOpeningScreenOptionsTest"],
-        bug = 2058818,
-        since = "2026-07",
-    )
-    @SmokeTest
-    @Test
-    fun verifyOpeningScreenOptionsTest() {
-        val genericURL = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(genericURL.url) {}
-            .openThreeDotMenu {}
-            .clickSettingsButton {
-                verifySettingsOptionSummary("Homepage", "Open on homepage after four hours")
-            }
-            .openHomepageSubMenu {
-                verifySelectedOpeningScreenOption("Homepage after four hours of inactivity")
-                clickOpeningScreenOption("Homepage")
-                verifySelectedOpeningScreenOption("Homepage")
-            }
-
-        restartApp(composeTestRule.activityRule)
-
-        homeScreen(composeTestRule) {
-                verifyHomeScreen()
-            }
-            .openThreeDotMenu {}
-            .clickSettingsButton {
-                verifySettingsOptionSummary("Homepage", "Open on homepage")
-            }
-            .openHomepageSubMenu {
-                clickOpeningScreenOption("Last tab")
-                verifySelectedOpeningScreenOption("Last tab")
-            }
-            .goBack {
-                verifySettingsOptionSummary("Homepage", "Open on last tab")
-            }
-
-        restartApp(composeTestRule.activityRule)
-
-        browserScreen(composeTestRule) {
-            verifyUrl(genericURL.url.toString())
-        }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1569843
@@ -255,8 +146,8 @@ class SettingsHomepageTest {
             .clickWallpapersMenuOption {
                 verifyTheWallpapersSettingsPageHeader()
                 verifyClassicFirefoxSection(retryableComposeTestRule.current)
-                verifyEdgeToEdgeWallpaperIsDisplayed(retryableComposeTestRule.current)
-                verifyDefaultWallpaperIsDisplayed(retryableComposeTestRule.current)
+                verifyGradientWallpaperIsDisplayed(retryableComposeTestRule.current)
+                verifySolidWallpaperIsDisplayed(retryableComposeTestRule.current)
             }
     }
 
@@ -268,33 +159,33 @@ class SettingsHomepageTest {
             .clickSettingsButton {}
             .openHomepageSubMenu {}
             .clickWallpapersMenuOption {
-                verifyEdgeToEdgeWallpaperIsSelected(retryableComposeTestRule.current)
-                verifyDefaultWallpaperIsNotSelected(retryableComposeTestRule.current)
-                clickTheDefaultWallpaper(retryableComposeTestRule.current)
-                verifyDefaultWallpaperIsSelected(retryableComposeTestRule.current)
-                verifyEdgeToEdgeWallpaperIsNotSelected(retryableComposeTestRule.current)
+                verifyGradientWallpaperIsSelected(retryableComposeTestRule.current)
+                verifySolidWallpaperIsNotSelected(retryableComposeTestRule.current)
+                clickTheSolidWallpaper(retryableComposeTestRule.current)
+                verifySolidWallpaperIsSelected(retryableComposeTestRule.current)
+                verifyGradientWallpaperIsNotSelected(retryableComposeTestRule.current)
             }
             .goBack {}
             .goBack(retryableComposeTestRule.current) {
                 exitMenu()
-                verifyDefaultWallpaperApplied(retryableComposeTestRule.current)
+                verifySolidWallpaperApplied(retryableComposeTestRule.current)
             }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3375726
     @Test
-    fun verifyEdgeToEdgeWallpaperBackgroundAdaptation() {
+    fun verifyGradientWallpaperBackgroundAdaptation() {
         homeScreen(retryableComposeTestRule.current) {}
             .openThreeDotMenu {}
             .clickSettingsButton {}
             .openHomepageSubMenu {}
             .clickWallpapersMenuOption {
-                verifyEdgeToEdgeWallpaperIsSelected(retryableComposeTestRule.current)
+                verifyGradientWallpaperIsSelected(retryableComposeTestRule.current)
             }
             .goBack {}
             .goBack(retryableComposeTestRule.current) {
                 exitMenu()
-                verifyWindowBackgroundDrawable(retryableComposeTestRule.current, R.drawable.home_background_gradient)
+                verifyGradientWallpaperApplied(retryableComposeTestRule.current)
             }
 
         homeScreen(retryableComposeTestRule.current) {}
@@ -305,7 +196,7 @@ class SettingsHomepageTest {
             }
             .goBack {}
             .goBack(retryableComposeTestRule.current) {
-                verifyWindowBackgroundDrawable(retryableComposeTestRule.current, R.drawable.home_background_gradient)
+                verifyGradientWallpaperApplied(retryableComposeTestRule.current)
             }
             .togglePrivateBrowsingMode()
 

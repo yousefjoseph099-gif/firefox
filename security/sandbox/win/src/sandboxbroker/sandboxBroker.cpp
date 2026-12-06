@@ -9,10 +9,12 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <shlobj.h>
+#include <userenv.h>
 
 #include <string>
 
 #include "ConfigHelpers.h"
+#include "FontFileValidator.h"
 #include "GfxDriverInfo.h"
 #include "WinUtils.h"
 #include "base/win/sid.h"
@@ -33,9 +35,11 @@
 #include "mozilla/UniquePtr.h"
 #include "mozilla/WinDllServices.h"
 #include "mozilla/WindowsVersion.h"
+#include "mozilla/gfx/FontPathSet.h"
 #include "mozilla/glean/SecuritySandboxMetrics.h"
 #include "mozilla/ipc/LaunchError.h"
 #include "mozilla/ipc/UtilityProcessSandboxing.h"
+#include "mozilla/sandboxing/BrokerGeckoServices.h"
 #include "nsAppDirectoryServiceDefs.h"
 #include "nsCOMPtr.h"
 #include "nsDirectoryServiceDefs.h"
@@ -60,6 +64,12 @@
 namespace mozilla {
 
 constexpr wchar_t kLpacFirefoxInstallFiles[] = L"lpacFirefoxInstallFiles";
+constexpr wchar_t kLpacMediaFoundationCdmData[] = L"lpacMediaFoundationCdmData";
+constexpr auto kMFCDMPackagePrefix = u"fx.sb.cdm"_ns;
+
+// Relative to FOLDERID_LocalAppData.
+static constexpr auto kUserFontsDirContents =
+    u"\\Microsoft\\Windows\\Fonts\\*"_ns;
 
 sandbox::BrokerServices* sBrokerService = nullptr;
 
@@ -89,9 +99,16 @@ LazyLogModule sSandboxBrokerLog("SandboxBroker");
 #define LOG_W(...) MOZ_LOG(sSandboxBrokerLog, LogLevel::Warning, (__VA_ARGS__))
 #define LOG_D(...) MOZ_LOG(sSandboxBrokerLog, LogLevel::Debug, (__VA_ARGS__))
 
-// Used to store whether we have accumulated an error combination for this
-// session.
+// Launch failure combinations already recorded in this application lifetime.
 static StaticAutoPtr<nsTHashtable<nsCStringHashKey>> sLaunchErrors;
+
+// Whether the font file validator has been registered, which is required for
+// the font file rule to be used.
+static bool sFontFileValidatorRegistered = false;
+
+static bool UseFontFileRule() {
+  return sFontFileValidatorRegistered && gfx::FontPathSet::IsEnabled();
+}
 
 // This helper function is our version of SandboxWin::AddWin32kLockdownConfig
 // of Chromium, making sure the MITIGATION_WIN32K_DISABLE flag is set before
@@ -139,6 +156,19 @@ void SandboxBroker::Initialize(sandbox::BrokerServices* aBrokerServices,
 
   if (!aBinDir.IsEmpty()) {
     CacheAndStandardizeDir(aBinDir, sBinDir);
+  }
+
+  // This is exported by the executable, which might not export it if it is from
+  // a different version because of a broken installation.
+  auto setBrokerGeckoServices =
+      reinterpret_cast<sandboxing::SetBrokerGeckoServicesFn>(
+          ::GetProcAddress(::GetModuleHandleW(nullptr),
+                           sandboxing::kSetBrokerGeckoServicesName));
+  if (setBrokerGeckoServices) {
+    sandboxing::BrokerGeckoServices services;
+    services.validateFontFile = sandboxing::ValidateFontFile;
+    setBrokerGeckoServices(&services);
+    sFontFileValidatorRegistered = true;
   }
 
   // Clear statics on shutdown.
@@ -281,8 +311,9 @@ static void AddCachedWindowsDirRule(
 }
 
 /* static */
-void SandboxBroker::GeckoDependentInitialize() {
+void SandboxBroker::CacheGeckoDirs() {
   MOZ_ASSERT(NS_IsMainThread());
+  MOZ_ASSERT(!sProfileDir, "CacheGeckoDirs should only be called once.");
 
   // Cache directory paths for use in policy rules, because the directory
   // service must be called on the main thread.
@@ -441,6 +472,48 @@ static void EnsureAppLockerAccess(sandbox::TargetConfig* aConfig) {
   }
 }
 
+static const char* UtilitySandboxKindLabel(ipc::SandboxingKind aKind) {
+  switch (aKind) {
+    case ipc::SandboxingKind::GENERIC_UTILITY:
+      return "utility.generic";
+    case ipc::SandboxingKind::UTILITY_AUDIO_DECODING_WMF:
+      return "utility.audio_decoding_wmf";
+#ifdef MOZ_WMF_MEDIA_ENGINE
+    case ipc::SandboxingKind::MF_MEDIA_ENGINE_CDM:
+      return "utility.mf_media_engine_cdm";
+#endif
+    case ipc::SandboxingKind::WINDOWS_UTILS:
+      return "utility.windows_utils";
+    case ipc::SandboxingKind::WINDOWS_FILE_DIALOG:
+      return "utility.windows_file_dialog";
+#if !defined(MOZ_NO_SMART_CARDS)
+    case ipc::SandboxingKind::PKCS11_MODULE:
+      return "utility.pkcs11_module";
+#endif
+    case ipc::SandboxingKind::HW_INFERENCE:
+      return "utility.hw_inference";
+    case ipc::SandboxingKind::COUNT:
+      break;
+  }
+  MOZ_ASSERT_UNREACHABLE("Invalid SandboxingKind");
+  return "utility";
+}
+
+static const char* GMPSandboxKindLabel(GMPSandboxKind aKind) {
+  switch (aKind) {
+    case GMPSandboxKind::Default:
+      return "gmplugin.default";
+    case GMPSandboxKind::Widevine:
+      return "gmplugin.widevine";
+    case GMPSandboxKind::Clearkey:
+      return "gmplugin.clearkey";
+    case GMPSandboxKind::Fake:
+      return "gmplugin.fake";
+  }
+  MOZ_ASSERT_UNREACHABLE("Invalid GMPSandboxKind");
+  return "gmplugin";
+}
+
 Result<Ok, mozilla::ipc::LaunchError> SandboxBroker::LaunchApp(
     const wchar_t* aPath, const wchar_t* aArguments,
     base::EnvironmentMap& aEnvironment, GeckoProcessType aProcessType,
@@ -460,16 +533,18 @@ Result<Ok, mozilla::ipc::LaunchError> SandboxBroker::LaunchApp(
 
   auto* config = mPolicy->GetConfig();
 
-  // If we're running from a network drive then we can't block loading from
-  // remote locations. Strangely using MITIGATION_IMAGE_LOAD_NO_LOW_LABEL in
-  // this situation also means the process fails to start (bug 1423296).
-  if (sRunningFromNetworkDrive) {
+  // If we're running from a network drive or the child needs to load DLLs from
+  // one, then we can't block loading from remote locations. Strangely using
+  // MITIGATION_IMAGE_LOAD_NO_LOW_LABEL in this situation also means the process
+  // fails to start (bug 1423296).
+  if (sRunningFromNetworkDrive || mAllowRemoteImageLoads) {
     sandbox::MitigationFlags mitigations = config->GetProcessMitigations();
     mitigations &= ~(sandbox::MITIGATION_IMAGE_LOAD_NO_REMOTE |
                      sandbox::MITIGATION_IMAGE_LOAD_NO_LOW_LABEL);
-    MOZ_RELEASE_ASSERT(
-        config->SetProcessMitigations(mitigations) == sandbox::SBOX_ALL_OK,
-        "Setting the reduced set of flags should always succeed");
+    if (config->SetProcessMitigations(mitigations) != sandbox::SBOX_ALL_OK) {
+      NS_ERROR("Failed to remove the remote image load mitigations.");
+      LOG_E("Failed to remove the remote image load mitigations.");
+    }
   }
 
   sandbox::MitigationFlags delayedMitigations =
@@ -543,22 +618,29 @@ Result<Ok, mozilla::ipc::LaunchError> SandboxBroker::LaunchApp(
   // Create the sandboxed process
   PROCESS_INFORMATION targetInfo = {0};
   DWORD last_error = ERROR_SUCCESS;
+  nsDependentCString sandboxKind(mSandboxKindLabel);
+  MOZ_ASSERT(!sandboxKind.EqualsLiteral("unknown"),
+             "A SetSecurityLevelFor* call must set the sandbox kind.");
+  glean::sandbox::launch_attempts.Get(sandboxKind).Add();
   sandbox::ResultCode result =
       sBrokerService->SpawnTarget(aPath, aArguments, aEnvironment,
                                   std::move(mPolicy), &last_error, &targetInfo);
   if (sandbox::SBOX_ALL_OK != result) {
-    nsAutoCString key;
-    key.AppendASCII(XRE_GeckoProcessTypeToString(aProcessType));
-    key.AppendLiteral("/0x");
-    key.AppendInt(static_cast<uint32_t>(last_error), 16);
+    glean::sandbox::launch_failures.Get(sandboxKind).Add();
 
-    // Only accumulate for each combination once per session.
+    nsAutoCString key(sandboxKind);
+    key.AppendPrintf("/%d/0x%lx", result, last_error);
+
+    // Only record each combination once per application lifetime.
     if (!sLaunchErrors) {
       sLaunchErrors = new nsTHashtable<nsCStringHashKey>();
     }
     if (!sLaunchErrors->Contains(key)) {
-      glean::sandbox::failed_launch_keyed.Get(key).AccumulateSingleSample(
-          result);
+      glean::sandbox::LaunchFailedExtra extra;
+      extra.sandboxKind = Some(sandboxKind);
+      extra.resultCode = Some(static_cast<uint32_t>(result));
+      extra.win32Error = Some(static_cast<uint32_t>(last_error));
+      glean::sandbox::launch_failed.Record(Some(extra));
       sLaunchErrors->PutEntry(key);
     }
 
@@ -787,32 +869,31 @@ static void HexEncode(const Span<const uint8_t>& aBytes, nsACString& aEncoded) {
   }
 }
 
-// This is left as a void because we might fail to set the permission for some
-// reason and yet the LPAC permission is already granted. So returning success
-// or failure isn't really that useful.
-/* static */
-void SandboxBroker::EnsureLpacPermsissionsOnDir(const nsString& aDir) {
-  // For MSIX packages we get access through the packageContents capability and
-  // we probably won't have access to add the permission either way.
-  if (widget::WinUtils::HasPackageIdentity()) {
-    return;
+// Grants aAccess on aDir and everything created under it to processes that
+// hold the named capability. Returns false if that could not be done.
+static bool EnsureCapabilityAccessOnDir(const wchar_t* aCapability,
+                                        ACCESS_MASK aAccess,
+                                        const nsString& aDir) {
+  if (!sBrokerService) {
+    return false;
   }
 
   BYTE sidBytes[SECURITY_MAX_SID_SIZE];
-  PSID lpacFirefoxInstallFilesSid = static_cast<PSID>(sidBytes);
-  if (!sBrokerService->DeriveCapabilitySidFromName(kLpacFirefoxInstallFiles,
-                                                   lpacFirefoxInstallFilesSid,
+  PSID capabilitySid = static_cast<PSID>(sidBytes);
+  if (!sBrokerService->DeriveCapabilitySidFromName(aCapability, capabilitySid,
                                                    sizeof(sidBytes))) {
-    LOG_E("Failed to derive Firefox install files capability SID.");
-    return;
+    LOG_E("Failed to derive %S capability SID.", aCapability);
+    return false;
   }
 
-  HANDLE hDir = ::CreateFileW(aDir.get(), WRITE_DAC | READ_CONTROL, 0, NULL,
-                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  HANDLE hDir = ::CreateFileW(
+      aDir.get(), WRITE_DAC | READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (hDir == INVALID_HANDLE_VALUE) {
     LOG_W("Unable to get directory handle for %s",
           NS_ConvertUTF16toUTF8(aDir).get());
-    return;
+    return false;
   }
 
   UniquePtr<HANDLE, CloseHandleDeleter> autoHandleCloser(hDir);
@@ -823,13 +904,13 @@ void SandboxBroker::EnsureLpacPermsissionsOnDir(const nsString& aDir) {
                         nullptr, nullptr, &pBinDirAcl, nullptr, &pSD);
   if (result != ERROR_SUCCESS) {
     LOG_E("Failed to get DACL for %s", NS_ConvertUTF16toUTF8(aDir).get());
-    return;
+    return false;
   }
 
   UniquePtr<VOID, LocalFreeDeleter> autoFreeSecDesc(pSD);
   if (!pBinDirAcl) {
     LOG_E("DACL was null for %s", NS_ConvertUTF16toUTF8(aDir).get());
-    return;
+    return false;
   }
 
   for (DWORD i = 0; i < pBinDirAcl->AceCount; ++i) {
@@ -840,29 +921,28 @@ void SandboxBroker::EnsureLpacPermsissionsOnDir(const nsString& aDir) {
     }
 
     auto* pAllowedAce = static_cast<ACCESS_ALLOWED_ACE*>(pAce);
-    if ((pAllowedAce->Mask & (GENERIC_READ | GENERIC_EXECUTE)) !=
-        (GENERIC_READ | GENERIC_EXECUTE)) {
+    if ((pAllowedAce->Mask & aAccess) != aAccess) {
       continue;
     }
 
     PSID aceSID = reinterpret_cast<PSID>(&(pAllowedAce->SidStart));
-    if (::EqualSid(aceSID, lpacFirefoxInstallFilesSid)) {
-      LOG_D("Firefox install files permission found on %s",
+    if (::EqualSid(aceSID, capabilitySid)) {
+      LOG_D("%S permission found on %s", aCapability,
             NS_ConvertUTF16toUTF8(aDir).get());
-      return;
+      return true;
     }
   }
 
   EXPLICIT_ACCESS_W newAccess = {0};
   newAccess.grfAccessMode = GRANT_ACCESS;
-  newAccess.grfAccessPermissions = GENERIC_READ | GENERIC_EXECUTE;
+  newAccess.grfAccessPermissions = aAccess;
   newAccess.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-  ::BuildTrusteeWithSidW(&newAccess.Trustee, lpacFirefoxInstallFilesSid);
+  ::BuildTrusteeWithSidW(&newAccess.Trustee, capabilitySid);
   PACL newDacl = nullptr;
   if (ERROR_SUCCESS !=
       ::SetEntriesInAclW(1, &newAccess, pBinDirAcl, &newDacl)) {
-    LOG_E("Failed to create new DACL with Firefox install files SID.");
-    return;
+    LOG_E("Failed to create new DACL with %S SID.", aCapability);
+    return false;
   }
 
   UniquePtr<ACL, LocalFreeDeleter> autoFreeAcl(newDacl);
@@ -870,10 +950,97 @@ void SandboxBroker::EnsureLpacPermsissionsOnDir(const nsString& aDir) {
                                          DACL_SECURITY_INFORMATION, nullptr,
                                          nullptr, newDacl, nullptr)) {
     LOG_E("Failed to set new DACL on %s", NS_ConvertUTF16toUTF8(aDir).get());
+    return false;
   }
 
-  LOG_D("Firefox install files permission granted on %s",
+  LOG_D("%S permission granted on %s", aCapability,
         NS_ConvertUTF16toUTF8(aDir).get());
+  return true;
+}
+
+// This is left as a void because we might fail to set the permission for some
+// reason and yet the LPAC permission is already granted. So returning success
+// or failure isn't really that useful.
+/* static */
+void SandboxBroker::EnsureLpacPermsissionsOnDir(const nsString& aDir) {
+  // For MSIX packages we get access through the packageContents capability and
+  // we probably won't have access to add the permission either way.
+  if (widget::WinUtils::HasPackageIdentity()) {
+    return;
+  }
+  (void)EnsureCapabilityAccessOnDir(kLpacFirefoxInstallFiles,
+                                    GENERIC_READ | GENERIC_EXECUTE, aDir);
+}
+
+/* static */
+bool SandboxBroker::EnsureMFCDMDataPermissionsOnDir(const nsString& aDir) {
+  return EnsureCapabilityAccessOnDir(
+      kLpacMediaFoundationCdmData,
+      FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE, aDir);
+}
+
+// The part of the AppContainer package names that is unique to this
+// installation, or an empty string if it is not known.
+static const nsString& GetUniquePackageSuffix() {
+  static const nsAutoString suffix = []() {
+    // This mirrors Edge's use of the exe path for the SHA1 hash to give a
+    // machine unique name per install.
+    nsAutoString ret;
+    char exePathBuf[MAX_PATH];
+    DWORD pathSize = ::GetModuleFileNameA(nullptr, exePathBuf, MAX_PATH);
+    if (!pathSize) {
+      return ret;
+    }
+
+    SHA1Sum sha1Sum;
+    SHA1Sum::Hash sha1Hash;
+    sha1Sum.update(exePathBuf, pathSize);
+    sha1Sum.finish(sha1Hash);
+
+    nsAutoCString hexEncoded;
+    HexEncode(sha1Hash, hexEncoded);
+    ret = NS_ConvertUTF8toUTF16(hexEncoded);
+    return ret;
+  }();
+  return suffix;
+}
+
+/* static */
+bool SandboxBroker::GetMFCDMAppContainerTempDir(nsAString& aPath) {
+  const nsString& suffix = GetUniquePackageSuffix();
+  if (suffix.IsEmpty()) {
+    return false;
+  }
+  nsAutoString packageName(kMFCDMPackagePrefix + suffix);
+  UniqueSidPtr sid;
+  if (FAILED(::DeriveAppContainerSidFromAppContainerName(
+          packageName.get(), getter_Transfers(sid)))) {
+    return false;
+  }
+  std::unique_ptr<wchar_t, LocalFreeDeleter> sidString;
+  if (!::ConvertSidToStringSidW(sid.get(), getter_Transfers(sidString))) {
+    return false;
+  }
+  // Fails if no MediaFoundation CDM process of this installation ever ran.
+  std::unique_ptr<wchar_t, CoTaskMemFreeDeleter> folder;
+  if (FAILED(::GetAppContainerFolderPath(sidString.get(),
+                                         getter_Transfers(folder)))) {
+    return false;
+  }
+  aPath.Assign(folder.get());
+  aPath.AppendLiteral(u"\\Temp");
+  return true;
+}
+
+static void EnsureAppContainerSetup() {
+  [[maybe_unused]] static const bool sDone = []() {
+    // userenv.dll may not have been loaded and some of the chromium sandbox
+    // AppContainer code assumes that it is.
+    ::LoadLibraryW(L"userenv.dll");
+
+    SandboxBroker::EnsureLpacPermsissionsOnDir(*sBinDir.get());
+    return true;
+  }();
 }
 
 static bool IsLowPrivilegedAppContainerSupported() {
@@ -902,33 +1069,9 @@ static sandbox::ResultCode AddAndConfigureAppContainerProfile(
     return sandbox::SBOX_ERROR_UNSUPPORTED;
   }
 
-  static nsAutoString uniquePackageStr = []() {
-    // userenv.dll may not have been loaded and some of the chromium sandbox
-    // AppContainer code assumes that it is. Done here to load once.
-    ::LoadLibraryW(L"userenv.dll");
+  EnsureAppContainerSetup();
 
-    // Done during the package string initialization so we only do it once.
-    SandboxBroker::EnsureLpacPermsissionsOnDir(*sBinDir.get());
-
-    // This mirrors Edge's use of the exe path for the SHA1 hash to give a
-    // machine unique name per install.
-    nsAutoString ret;
-    char exePathBuf[MAX_PATH];
-    DWORD pathSize = ::GetModuleFileNameA(nullptr, exePathBuf, MAX_PATH);
-    if (!pathSize) {
-      return ret;
-    }
-
-    SHA1Sum sha1Sum;
-    SHA1Sum::Hash sha1Hash;
-    sha1Sum.update(exePathBuf, pathSize);
-    sha1Sum.finish(sha1Hash);
-
-    nsAutoCString hexEncoded;
-    HexEncode(sha1Hash, hexEncoded);
-    ret = NS_ConvertUTF8toUTF16(hexEncoded);
-    return ret;
-  }();
+  const nsString& uniquePackageStr = GetUniquePackageSuffix();
 
   if (uniquePackageStr.IsEmpty()) {
     return sandbox::SBOX_ERROR_CREATE_APPCONTAINER;
@@ -955,6 +1098,17 @@ static sandbox::ResultCode AddAndConfigureAppContainerProfile(
   }
 
   return sandbox::SBOX_ALL_OK;
+}
+#else
+/* static */
+bool SandboxBroker::EnsureMFCDMDataPermissionsOnDir(const nsString& aDir) {
+  // ASan builds do not run the MediaFoundation CDM process in an LPAC sandbox.
+  return true;
+}
+
+/* static */
+bool SandboxBroker::GetMFCDMAppContainerTempDir(nsAString& aPath) {
+  return false;
 }
 #endif
 
@@ -1015,6 +1169,8 @@ void SandboxBroker::SetSecurityLevelForContentProcess(int32_t aSandboxLevel,
                                                       bool aIsFileProcess) {
   MOZ_RELEASE_ASSERT(mPolicy, "mPolicy must be set before this call.");
 
+  mSandboxKindLabel = aIsFileProcess ? "tab.file" : "tab.default";
+
   sandbox::JobLevel jobLevel;
   sandbox::TokenLevel accessTokenLevel;
   sandbox::IntegrityLevel initialIntegrityLevel;
@@ -1025,8 +1181,6 @@ void SandboxBroker::SetSecurityLevelForContentProcess(int32_t aSandboxLevel,
   // The setting of these levels is pretty arbitrary, but they are a useful (if
   // crude) tool while we are tightening the policy. Gaps are left to try and
   // avoid changing their meaning.
-  MOZ_RELEASE_ASSERT(aSandboxLevel >= 1,
-                     "Should not be called with aSandboxLevel < 1");
   if (aSandboxLevel >= 20) {
     jobLevel = sandbox::JobLevel::kLockdown;
     accessTokenLevel = sandbox::USER_LOCKDOWN;
@@ -1047,28 +1201,13 @@ void SandboxBroker::SetSecurityLevelForContentProcess(int32_t aSandboxLevel,
     accessTokenLevel = sandbox::USER_LIMITED;
     initialIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
     delayedIntegrityLevel = sandbox::INTEGRITY_LEVEL_UNTRUSTED;
-  } else if (aSandboxLevel >= 4) {
+  } else if (aSandboxLevel >= 6) {
     jobLevel = sandbox::JobLevel::kLockdown;
     accessTokenLevel = sandbox::USER_LIMITED;
-    initialIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
-    delayedIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
-  } else if (aSandboxLevel >= 3) {
-    jobLevel = sandbox::JobLevel::kLockdown;
-    accessTokenLevel = sandbox::USER_LIMITED;
-    initialIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
-    delayedIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
-  } else if (aSandboxLevel == 2) {
-    jobLevel = sandbox::JobLevel::kInteractive;
-    accessTokenLevel = sandbox::USER_INTERACTIVE;
     initialIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
     delayedIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
   } else {
-    MOZ_ASSERT(aSandboxLevel == 1);
-
-    jobLevel = sandbox::JobLevel::kUnprotected;
-    accessTokenLevel = sandbox::USER_RESTRICTED_NON_ADMIN;
-    initialIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
-    delayedIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
+    MOZ_CRASH("Should not be called with aSandboxLevel < 6");
   }
 
   // If the process will handle file: URLs, don't allow settings that
@@ -1105,31 +1244,9 @@ void SandboxBroker::SetSecurityLevelForContentProcess(int32_t aSandboxLevel,
                      "SetIntegrityLevel should never fail, what happened?");
   config->SetDelayedIntegrityLevel(delayedIntegrityLevel);
 
-  if (aSandboxLevel > 5) {
-    config->SetLockdownDefaultDacl();
-    config->AddRestrictingRandomSid();
-  }
-
-  if (aSandboxLevel > 4) {
-    config->SetDesktop(sandbox::Desktop::kAlternateWinstation);
-  }
-
-  if (StaticPrefs::security_sandbox_content_close_ksecdd_handle()) {
-    // bug 2006941 and bug 2008739 and bug 2022584 - Trellix DLP uses these
-    // functions, so don't do this if their DLLs are loaded
-    bool isTrellixDllLoaded;
-#if defined(_M_X64)
-    isTrellixDllLoaded = !!::GetModuleHandleW(L"fcagff64.dll") ||
-                         !!::GetModuleHandleW(L"fcagff64hc.dll");
-#elif defined(_M_ARM64)
-    isTrellixDllLoaded = !!::GetModuleHandleW(L"fcagffarm64hc.dll");
-#else
-    isTrellixDllLoaded = !!::GetModuleHandleW(L"fcagff.dll");
-#endif
-    if (!isTrellixDllLoaded) {
-      config->AddKernelObjectToClose(sandbox::HandleToClose::kKsecDD);
-    }
-  }
+  config->SetLockdownDefaultDacl();
+  config->AddRestrictingRandomSid();
+  config->SetDesktop(sandbox::Desktop::kAlternateWinstation);
 
   sandbox::MitigationFlags mitigations =
       sandbox::MITIGATION_BOTTOM_UP_ASLR | sandbox::MITIGATION_HEAP_TERMINATE |
@@ -1175,7 +1292,7 @@ void SandboxBroker::SetSecurityLevelForContentProcess(int32_t aSandboxLevel,
 
   // We still have edge cases where the child at low integrity can't read some
   // files, so add a rule to allow read access to everything when required.
-  if (aSandboxLevel == 1 || aIsFileProcess) {
+  if (aIsFileProcess) {
     result =
         config->AllowFileAccess(sandbox::FileSemantics::kAllowReadonly, L"*");
     MOZ_RELEASE_ASSERT(sandbox::SBOX_ALL_OK == result,
@@ -1184,8 +1301,7 @@ void SandboxBroker::SetSecurityLevelForContentProcess(int32_t aSandboxLevel,
   } else {
     // Add rule to allow access to user specific fonts.
     AddCachedWindowsDirRule(config, sandbox::FileSemantics::kAllowReadonly,
-                            FOLDERID_LocalAppData,
-                            u"\\Microsoft\\Windows\\Fonts\\*"_ns);
+                            FOLDERID_LocalAppData, kUserFontsDirContents);
 
     // Add rule to allow read access to installation directory.
     AddCachedDirRule(config, sandbox::FileSemantics::kAllowReadonly, sBinDir,
@@ -1330,11 +1446,23 @@ void SandboxBroker::SetSecurityLevelForContentProcess(int32_t aSandboxLevel,
             result);
     }
   }
+
+  // Font file access is validated by the broker against the installed font
+  // files. This is added after the other rules here, so that paths they allow
+  // never wait for the font path set to be rebuilt. File processes already have
+  // read-only access to all files.
+  if (UseFontFileRule() && !aIsFileProcess) {
+    result = config->AllowFontFileAccess();
+    MOZ_RELEASE_ASSERT(sandbox::SBOX_ALL_OK == result,
+                       "Failed to add font file rules.");
+  }
 }
 
 void SandboxBroker::SetSecurityLevelForGPUProcess(int32_t aSandboxLevel) {
   MOZ_RELEASE_ASSERT(mPolicy, "mPolicy must be set before this call.");
   MOZ_RELEASE_ASSERT(aSandboxLevel >= 1);
+
+  mSandboxKindLabel = "gpu";
 
   sandbox::TokenLevel initialTokenLevel = sandbox::USER_RESTRICTED_SAME_ACCESS;
   sandbox::TokenLevel lockdownTokenLevel =
@@ -1344,11 +1472,15 @@ void SandboxBroker::SetSecurityLevelForGPUProcess(int32_t aSandboxLevel) {
   sandbox::IntegrityLevel initialIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
   sandbox::IntegrityLevel delayedIntegrityLevel = sandbox::INTEGRITY_LEVEL_LOW;
 
-  sandbox::JobLevel jobLevel = sandbox::JobLevel::kLimitedUser;
+  sandbox::JobLevel jobLevel = sandbox::JobLevel::kLockdown;
 
   uint32_t uiExceptions =
       JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS | JOB_OBJECT_UILIMIT_DESKTOP |
-      JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS;
+      JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
+      JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_GLOBALATOMS;
+  if (StaticPrefs::security_sandbox_gpu_disable_job_uilimits()) {
+    uiExceptions |= JOB_OBJECT_UILIMIT_ALL;
+  }
 
   sandbox::MitigationFlags initialMitigations =
       sandbox::MITIGATION_BOTTOM_UP_ASLR | sandbox::MITIGATION_HEAP_TERMINATE |
@@ -1401,23 +1533,40 @@ void SandboxBroker::SetSecurityLevelForGPUProcess(int32_t aSandboxLevel) {
   AddShaderCachesToPolicy(&trackingConfig, aSandboxLevel);
 
   if (aSandboxLevel >= 2) {
-    // We don't want to add a rule directly here but use the same retrieval and
-    // caching mechanism to get the Windows user's dirs.
-    EnsureWindowsDirCached(FOLDERID_Profile, sWindowsProfileDir,
-                           "Failed to get Windows Profile folder");
-    EnsureWindowsDirCached(FOLDERID_LocalAppData, sLocalAppDataDir,
-                           "Failed to get Windows LocalAppData folder");
-    EnsureWindowsDirCached(FOLDERID_RoamingAppData, sRoamingAppDataDir,
-                           "Failed to get Windows RoamingAppData folder");
-    if (sWindowsProfileDir && sLocalAppDataDir && sRoamingAppDataDir) {
-      sandboxing::UserFontConfigHelper configHelper(
-          LR"(Software\Microsoft\Windows NT\CurrentVersion\Fonts)",
-          *sWindowsProfileDir, *sLocalAppDataDir, *sRoamingAppDataDir);
-      if (!configHelper.AddRules(trackingConfig)) {
-        // We've run out of space for font rules, so fall back to
-        // USER_INTERACTIVE to maintain access to all user fonts.
-        SANDBOX_SUCCEED_OR_CRASH(config->SetTokenLevel(
-            initialTokenLevel, sandbox::USER_INTERACTIVE));
+    if (UseFontFileRule()) {
+      // Allow the standard per-user fonts directory directly, so that access
+      // doesn't rely on the font path set.
+      AddCachedWindowsDirRule(&trackingConfig,
+                              sandbox::FileSemantics::kAllowReadonly,
+                              FOLDERID_LocalAppData, kUserFontsDirContents);
+
+      // Font file access is validated by the broker against the installed font
+      // files. This is added after the other rules here, so that paths they
+      // allow never wait for the font path set to be rebuilt.
+      sandbox::ResultCode result = trackingConfig.AllowFontFileAccess();
+      if (result != sandbox::SBOX_ALL_OK) {
+        NS_ERROR("Failed to add font file rules.");
+        LOG_E("Failed (ResultCode %d) to add font file rules.", result);
+      }
+    } else {
+      // We don't want to add a rule directly here but use the same retrieval
+      // and caching mechanism to get the Windows user's dirs.
+      EnsureWindowsDirCached(FOLDERID_Profile, sWindowsProfileDir,
+                             "Failed to get Windows Profile folder");
+      EnsureWindowsDirCached(FOLDERID_LocalAppData, sLocalAppDataDir,
+                             "Failed to get Windows LocalAppData folder");
+      EnsureWindowsDirCached(FOLDERID_RoamingAppData, sRoamingAppDataDir,
+                             "Failed to get Windows RoamingAppData folder");
+      if (sWindowsProfileDir && sLocalAppDataDir && sRoamingAppDataDir) {
+        sandboxing::UserFontConfigHelper configHelper(
+            LR"(Software\Microsoft\Windows NT\CurrentVersion\Fonts)",
+            *sWindowsProfileDir, *sLocalAppDataDir, *sRoamingAppDataDir);
+        if (!configHelper.AddRules(trackingConfig)) {
+          // We've run out of space for font rules, so fall back to
+          // USER_INTERACTIVE to maintain access to all user fonts.
+          SANDBOX_SUCCEED_OR_CRASH(config->SetTokenLevel(
+              initialTokenLevel, sandbox::USER_INTERACTIVE));
+        }
       }
     }
   }
@@ -1433,6 +1582,8 @@ bool SandboxBroker::SetSecurityLevelForRDDProcess() {
   if (!mPolicy) {
     return false;
   }
+
+  mSandboxKindLabel = "rdd";
 
   auto* config = mPolicy->GetConfig();
 
@@ -1483,79 +1634,6 @@ bool SandboxBroker::SetSecurityLevelForRDDProcess() {
     // The RDD process depends on msmpeg2vdec.dll.
     mitigations |= DynamicCodeFlagForSystemMediaLibraries();
   }
-
-  result = config->SetDelayedProcessMitigations(mitigations);
-  SANDBOX_ENSURE_SUCCESS(result,
-                         "Invalid flags for SetDelayedProcessMitigations.");
-
-  result = AddCigToConfig(config);
-  SANDBOX_ENSURE_SUCCESS(result, "Failed to initialize signed policy rules.");
-
-  // Add the policy for the client side of the crash server pipe.
-  result = config->AllowFileAccess(sandbox::FileSemantics::kAllowAny,
-                                   L"\\??\\pipe\\gecko-crash-server-pipe.*");
-  SANDBOX_ENSURE_SUCCESS(
-      result,
-      "With these static arguments AddRule should never fail, what happened?");
-
-  return true;
-}
-
-bool SandboxBroker::SetSecurityLevelForSocketProcess() {
-  if (!mPolicy) {
-    return false;
-  }
-
-  auto* config = mPolicy->GetConfig();
-
-  auto result =
-      config->SetJobLevel(sandbox::JobLevel::kLockdown, 0 /* ui_exceptions */);
-  SANDBOX_ENSURE_SUCCESS(
-      result,
-      "SetJobLevel should never fail with these arguments, what happened?");
-
-  result = config->SetTokenLevel(sandbox::USER_RESTRICTED_SAME_ACCESS,
-                                 sandbox::USER_LIMITED);
-  SANDBOX_ENSURE_SUCCESS(
-      result,
-      "SetTokenLevel should never fail with these arguments, what happened?");
-
-  config->SetDesktop(sandbox::Desktop::kAlternateWinstation);
-
-  result = config->SetIntegrityLevel(sandbox::INTEGRITY_LEVEL_LOW);
-  SANDBOX_ENSURE_SUCCESS(result,
-                         "SetIntegrityLevel should never fail with these "
-                         "arguments, what happened?");
-
-  config->SetDelayedIntegrityLevel(sandbox::INTEGRITY_LEVEL_UNTRUSTED);
-
-  config->SetLockdownDefaultDacl();
-  config->AddRestrictingRandomSid();
-
-  sandbox::MitigationFlags mitigations =
-      sandbox::MITIGATION_BOTTOM_UP_ASLR | sandbox::MITIGATION_HEAP_TERMINATE |
-      sandbox::MITIGATION_SEHOP | sandbox::MITIGATION_EXTENSION_POINT_DISABLE |
-      sandbox::MITIGATION_DEP_NO_ATL_THUNK | sandbox::MITIGATION_DEP |
-      sandbox::MITIGATION_NONSYSTEM_FONT_DISABLE |
-      sandbox::MITIGATION_KTM_COMPONENT | sandbox::MITIGATION_FSCTL_DISABLED |
-      sandbox::MITIGATION_IMAGE_LOAD_NO_REMOTE |
-      sandbox::MITIGATION_IMAGE_LOAD_NO_LOW_LABEL;
-
-  if (StaticPrefs::security_sandbox_socket_shadow_stack_enabled()) {
-    mitigations |= sandbox::MITIGATION_CET_COMPAT_MODE;
-  }
-
-  result = config->SetProcessMitigations(mitigations);
-  SANDBOX_ENSURE_SUCCESS(result, "Invalid flags for SetProcessMitigations.");
-
-  if (StaticPrefs::security_sandbox_socket_win32k_disable()) {
-    result = AddWin32kLockdownConfig(config);
-    SANDBOX_ENSURE_SUCCESS(result, "Failed to add the win32k lockdown config");
-  }
-
-  mitigations = sandbox::MITIGATION_STRICT_HANDLE_CHECKS |
-                sandbox::MITIGATION_DLL_SEARCH_ORDER |
-                sandbox::MITIGATION_DYNAMIC_CODE_DISABLE;
 
   result = config->SetDelayedProcessMitigations(mitigations);
   SANDBOX_ENSURE_SUCCESS(result,
@@ -1650,7 +1728,7 @@ struct UtilityMfMediaEngineCdmSandboxProps : public UtilitySandboxProps {
     mDelayedIntegrityLevel = sandbox::INTEGRITY_LEVEL_LAST;
 
     if (StaticPrefs::security_sandbox_utility_wmf_cdm_lpac_enabled()) {
-      mPackagePrefix = u"fx.sb.cdm"_ns;
+      mPackagePrefix = kMFCDMPackagePrefix;
       mWellKnownCapabilites = {
           base::win::WellKnownCapability::kPrivateNetworkClientServer,
           base::win::WellKnownCapability::kInternetClient,
@@ -1667,7 +1745,7 @@ struct UtilityMfMediaEngineCdmSandboxProps : public UtilitySandboxProps {
           L"lpacCryptoServices",
           L"lpacEnterprisePolicyChangeNotifications",
           L"mediaFoundationCdmFiles",
-          L"lpacMediaFoundationCdmData",
+          kLpacMediaFoundationCdmData,
           L"registryRead",
           kLpacFirefoxInstallFiles,
           L"lpacDeviceAccess",
@@ -1850,6 +1928,8 @@ bool SandboxBroker::SetSecurityLevelForUtilityProcess(
     return false;
   }
 
+  mSandboxKindLabel = UtilitySandboxKindLabel(aSandbox);
+
   auto* config = mPolicy->GetConfig();
 
   switch (aSandbox) {
@@ -1894,6 +1974,8 @@ bool SandboxBroker::SetSecurityLevelForGMPlugin(
   if (!mPolicy) {
     return false;
   }
+
+  mSandboxKindLabel = GMPSandboxKindLabel(aGMPSandboxKind);
 
   auto* config = mPolicy->GetConfig();
 

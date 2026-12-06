@@ -36,7 +36,7 @@ class RemoteMediaDataEncoderParent final
   IPCResult RecvEncode(const EncodedInputIPDL& aData,
                        EncodeResolver&& aResolver);
   IPCResult RecvReconfigure(
-      EncoderConfigurationChangeList* aConfigurationChanges,
+      NotNull<EncoderConfigurationChangeList*> aConfigurationChanges,
       ReconfigureResolver&& aResolver);
   IPCResult RecvDrain(DrainResolver&& aResolver);
   IPCResult RecvReleaseTicket(const uint32_t& aTicketId);
@@ -55,8 +55,20 @@ class RemoteMediaDataEncoderParent final
 
   std::map<uint32_t, RefPtr<ShmemRecycleTicket>> mTickets;
   uint32_t mTicketCounter = 0;
-  bool mInitAttempted = false;
-  bool mShutdown = false;
+
+  // Construct is accepted only in Unconstructed, Init only in Constructed, and
+  // Encode, Reconfigure, Drain and SetBitrate only in Initialized. Shutdown is
+  // accepted in any state. A failed Construct or Init keeps the state, so only
+  // Shutdown is accepted after it.
+  enum class State : uint8_t {
+    Unconstructed,
+    Constructing,
+    Constructed,
+    Initializing,
+    Initialized,
+    ShutDown,
+  };
+  State mState = State::Unconstructed;
 };
 
 }  // namespace mozilla

@@ -48,19 +48,14 @@ MIDIPermissionRequest::MIDIPermissionRequest(nsPIDOMWindowInner* aWindow,
   MOZ_ASSERT(mPrincipal);
 }
 
-NS_IMETHODIMP
-MIDIPermissionRequest::GetTypes(nsIArray** aTypes) {
-  NS_ENSURE_ARG_POINTER(aTypes);
-  nsTArray<nsString> options;
-
+void MIDIPermissionRequest::GetPermissionOptions(
+    nsTArray<nsString>& options) const {
   // The previous implementation made no differences between midi and
   // midi-sysex. The check on the SitePermsAddonProvider pref should be removed
   // at the same time as the old implementation.
   if (mNeedsSysex || !StaticPrefs::dom_sitepermsaddon_provider_enabled()) {
     options.AppendElement(u"sysex"_ns);
   }
-  return nsContentPermissionUtils::CreatePermissionArray(mType, options,
-                                                         aTypes);
 }
 
 NS_IMETHODIMP
@@ -120,15 +115,6 @@ MIDIPermissionRequest::Run() {
   if (StaticPrefs::dom_webmidi_gated() &&
       !StaticPrefs::dom_sitepermsaddon_provider_enabled() &&
       !nsContentUtils::HasSitePerm(mPrincipal, permName) &&
-      !mPrincipal->GetIsLoopbackHost()) {
-    CancelWithRandomizedDelay();
-    return NS_OK;
-  }
-
-  // If sitepermsaddon provider is enabled and user denied install,
-  // auto-deny (except for localhost, where we use a regular permission flow).
-  if (StaticPrefs::dom_sitepermsaddon_provider_enabled() &&
-      nsContentUtils::IsSitePermDeny(mPrincipal, "install"_ns) &&
       !mPrincipal->GetIsLoopbackHost()) {
     CancelWithRandomizedDelay();
     return NS_OK;

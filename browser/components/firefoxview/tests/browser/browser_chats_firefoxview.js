@@ -181,7 +181,6 @@ add_setup(async function () {
       ["browser.smartwindow.enabled", true],
       ["browser.smartwindow.chatHistory.enabled", true],
       ["browser.smartwindow.firstrun.hasCompleted", true],
-      ["browser.smartwindow.endpoint", "http://localhost:0/v1"],
     ],
   });
 
@@ -433,6 +432,13 @@ add_task(async function test_chat_with_url_opens_sidebar() {
     Assert.ok(
       AIWindowUI.isSidebarOpen(newTab.documentGlobal),
       "Sidebar should be open in the new tab"
+    );
+    Assert.equal(
+      newTab.documentGlobal.document
+        .getElementById("ai-window-browser")
+        .getAttribute("data-conversation-id"),
+      chat.id,
+      "Sidebar should show the reopened chat"
     );
 
     // Clean up

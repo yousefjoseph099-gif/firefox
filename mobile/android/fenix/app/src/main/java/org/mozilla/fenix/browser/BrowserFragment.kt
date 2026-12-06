@@ -24,11 +24,13 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import mozilla.components.browser.state.selector.selectedTab
 import mozilla.components.browser.state.state.CustomTabSessionState
 import mozilla.components.browser.state.state.SessionState
 import mozilla.components.browser.state.state.TabSessionState
 import mozilla.components.browser.state.state.selectedOrDefaultSearchEngine
 import mozilla.components.browser.thumbnails.BrowserThumbnails
+import mozilla.components.browser.thumbnails.facts.BrowserThumbnailsFacts
 import mozilla.components.concept.engine.HitResult
 import mozilla.components.concept.engine.permission.SitePermissions
 import mozilla.components.concept.engine.prompt.ShareData
@@ -36,8 +38,10 @@ import mozilla.components.feature.app.links.AppLinksUseCases
 import mozilla.components.feature.contextmenu.ContextMenuCandidate
 import mozilla.components.feature.contextmenu.ContextMenuCandidate.Companion.createOpenInExternalAppCandidate
 import mozilla.components.feature.contextmenu.R as contextMenuR
+import mozilla.components.feature.listentopage.ListenAction
 import mozilla.components.feature.readerview.ReaderViewFeature
 import mozilla.components.feature.tab.collections.TabCollection
+import mozilla.components.feature.tabdata.coordinator.currentTabSettings
 import mozilla.components.feature.tabs.WindowFeature
 import mozilla.components.lib.accelerometer.sensormanager.LifecycleAwareSensorManagerAccelerometer
 import mozilla.components.lib.shake.detectShakes
@@ -46,11 +50,11 @@ import mozilla.components.support.base.feature.ViewBoundFeatureWrapper
 import mozilla.components.support.ktx.kotlin.isContentUrl
 import org.mozilla.fenix.GleanMetrics.Translations
 import org.mozilla.fenix.R
+import org.mozilla.fenix.browser.readermode.PowerSavingModeReaderViewBinding
 import org.mozilla.fenix.browser.store.BrowserScreenAction.ReaderModeStatusUpdated
 import org.mozilla.fenix.components.Components
 import org.mozilla.fenix.components.LensFeature
 import org.mozilla.fenix.components.QrScanFenixFeature
-import org.mozilla.fenix.components.TabCollectionStorage
 import org.mozilla.fenix.components.VoiceSearchFeature
 import org.mozilla.fenix.components.accounts.FenixFxAEntryPoint
 import org.mozilla.fenix.components.appstate.AppAction
@@ -60,8 +64,6 @@ import org.mozilla.fenix.components.share.isSystemShareSheetSupported
 import org.mozilla.fenix.components.toolbar.ToolbarPosition
 import org.mozilla.fenix.components.toolbar.gestures.ToolbarHorizontalGesturesHandler
 import org.mozilla.fenix.components.toolbar.gestures.ToolbarVerticalGesturesHandler
-import org.mozilla.fenix.compose.snackbar.Snackbar
-import org.mozilla.fenix.compose.snackbar.SnackbarState
 import org.mozilla.fenix.e2e.SystemInsetsPaddedFragment
 import org.mozilla.fenix.ext.application
 import org.mozilla.fenix.ext.components
@@ -73,12 +75,13 @@ import org.mozilla.fenix.ext.requireComponents
 import org.mozilla.fenix.ext.runIfFragmentIsAttached
 import org.mozilla.fenix.home.HomeFragment
 import org.mozilla.fenix.ipprotection.store.Surface as IPProtectionSurface
+import org.mozilla.fenix.ipprotection.ui.IPProtectionBottomSheetFragment
+import org.mozilla.fenix.listentopage.ListenSheetIntegration
 import org.mozilla.fenix.nimbus.FxNimbus
 import org.mozilla.fenix.onboarding.OnboardingFragmentDirections
 import org.mozilla.fenix.onboarding.OnboardingReason
 import org.mozilla.fenix.onboarding.OnboardingTelemetryRecorder
 import org.mozilla.fenix.onboarding.continuous.ContinuousOnboardingFeature
-import org.mozilla.fenix.pdf.PdfToolsIntegration
 import org.mozilla.fenix.settings.downloads.DownloadLocationManager
 import org.mozilla.fenix.summarization.SummarizationNavigator
 import org.mozilla.fenix.termsofuse.store.Surface
@@ -91,7 +94,8 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
     private val openInAppOnboardingObserver = ViewBoundFeatureWrapper<OpenInAppOnboardingObserver>()
     private val translationsBinding = ViewBoundFeatureWrapper<TranslationsBinding>()
     private val translationsBannerIntegration = ViewBoundFeatureWrapper<TranslationsBannerIntegration>()
-    private val pdfToolsIntegration = ViewBoundFeatureWrapper<PdfToolsIntegration>()
+    private val listenSheetIntegration = ViewBoundFeatureWrapper<ListenSheetIntegration>()
+    private val powerSavingModeReaderViewBinding = ViewBoundFeatureWrapper<PowerSavingModeReaderViewBinding>()
     private val continuousOnboardingFeature = ViewBoundFeatureWrapper<ContinuousOnboardingFeature>()
     private var qrScanFenixFeature: ViewBoundFeatureWrapper<QrScanFenixFeature>? =
         ViewBoundFeatureWrapper<QrScanFenixFeature>()
@@ -161,7 +165,7 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
 
         initBrowserToolbarComposableUpdates(view)
         initTranslationsUpdates(context = context, rootView = view)
-        initPdfTools(context = context, rootView = view)
+        initListenSheet(context = context, rootView = view)
         initContinuousOnboardingFeature()
 
         thumbnailsFeature.set(
@@ -202,7 +206,11 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
     }
 
     private fun setupToolbarSwipeBehavior(settings: Settings, components: Components) {
-        if (!settings.isTabStripEnabled && settings.isSwipeToolbarToSwitchTabsEnabled) {
+        if (
+            !settings.isTabStripEnabled &&
+                !settings.shouldShowTabGroupsStrip &&
+                settings.isSwipeToolbarToSwitchTabsEnabled
+        ) {
             binding.gestureLayout.addGestureListener(
                 ToolbarHorizontalGesturesHandler(
                     activity = requireActivity(),
@@ -213,7 +221,11 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
                     store = components.core.store,
                     selectTabUseCase = components.useCases.tabsUseCases.selectTab,
                     onSwipeStarted = {
-                        thumbnailsFeature.get()?.requestScreenshot()
+                        thumbnailsFeature
+                            .get()
+                            ?.requestScreenshot(
+                                trigger = BrowserThumbnailsFacts.CaptureAttemptedTriggers.SWIPE_TO_SWITCH_TABS
+                            )
                     },
                 )
             )
@@ -235,7 +247,7 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun setupShakeDetection() {
         val shouldSetupShake =
-            requireComponents.core.summarizeFeatureSettings.canShowFeature &&
+            requireComponents.core.summarizeFeatureSettings.shouldShowFeature &&
                 requireComponents.core.summarizationSettingsBinding.isGestureEnabled.value
         if (!shouldSetupShake) {
             return
@@ -279,10 +291,22 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
                         engine = context.components.core.engine,
                         store = context.components.core.store,
                         controlsView = binding.readerViewControlsBar,
-                    ) { available, active ->
-                        browserScreenStore.dispatch(ReaderModeStatusUpdated(ReaderModeStatus(available, active)))
-                    }
+                        onReaderViewStatusChange = { available, active ->
+                            browserScreenStore.dispatch(ReaderModeStatusUpdated(ReaderModeStatus(available, active)))
+                        },
+                    )
                 },
+            owner = this,
+            view = view,
+        )
+
+        powerSavingModeReaderViewBinding.set(
+            feature =
+                PowerSavingModeReaderViewBinding(
+                    browserStore = context.components.core.store,
+                    appStore = context.components.appStore,
+                    readerModeController = readerMenuController,
+                ),
             owner = this,
             view = view,
         )
@@ -322,18 +346,35 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
         }
     }
 
-    private fun initPdfTools(context: Context, rootView: View) {
+    private fun initListenSheet(context: Context, rootView: View) {
         val settings = context.components.settings
-        if (!settings.enablePdfTools) {
+        val listenSettings = context.components.listenToPage.settings
+        if (!listenSettings.available) {
             return
         }
 
-        pdfToolsIntegration.set(
+        listenSheetIntegration.set(
             feature =
-                PdfToolsIntegration(
+                ListenSheetIntegration(
                     container = binding.browserLayout,
                     browserStore = context.components.core.store,
+                    listenStore = context.components.listenToPage.store,
+                    engineView = binding.engineView,
                     isAddressBarAtBottom = settings.toolbarPosition == ToolbarPosition.BOTTOM,
+                    isEnabled = listenSettings.enabled,
+                    onListenClicked = {
+                        context.components.core.store.state.selectedTab?.let { tab ->
+                            context.components.listenToPage.store.dispatch(
+                                ListenAction.User.Session.ListenRequested(
+                                    tabId = tab.id,
+                                    url = tab.readerState.activeUrl ?: tab.content.url,
+                                )
+                            )
+                        }
+                    },
+                    onCustomizeReaderViewClicked = {
+                        context.components.appStore.dispatch(AppAction.ReaderViewAction.ReaderViewControlsShown)
+                    },
                 ),
             owner = this,
             view = rootView,
@@ -356,9 +397,12 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
                             ),
                     )
             },
-            navigateToIpProtection = {
-                findNavController()
-                    .navigate(BrowserFragmentDirections.actionGlobalIpProtectionDialog(IPProtectionSurface.BROWSER))
+            navigateToIpProtection = { promptDetails ->
+                IPProtectionBottomSheetFragment.showPrompt(
+                    fragment = this,
+                    surface = IPProtectionSurface.BROWSER,
+                    promptDetails = promptDetails,
+                )
             },
         )
     }
@@ -375,12 +419,6 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
 
     override fun onStart() {
         super.onStart()
-        val context = requireContext()
-
-        if (context.components.appStore.state.longfoxEntryPointReady) {
-            context.components.appStore.dispatch(AppAction.UpdateShowFoxPeekAnimation(false))
-        }
-
         subscribeToTabCollections()
         updateLastBrowseActivity()
 
@@ -410,11 +448,6 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
             .also { observer ->
                 requireComponents.core.tabCollectionStorage.getCollections().observe(viewLifecycleOwner, observer)
             }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        requireComponents.core.tabCollectionStorage.register(collectionStorageObserver, this)
     }
 
     override fun onBackPressed(): Boolean {
@@ -448,41 +481,6 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
         }
     }
 
-    private val collectionStorageObserver =
-        object : TabCollectionStorage.Observer {
-            override fun onCollectionCreated(
-                title: String,
-                sessions: List<TabSessionState>,
-                id: Long?,
-            ) {
-                showTabSavedToCollectionSnackbar(sessions.size, true)
-            }
-
-            override fun onTabsAdded(tabCollection: TabCollection, sessions: List<TabSessionState>) {
-                showTabSavedToCollectionSnackbar(sessions.size)
-            }
-
-            private fun showTabSavedToCollectionSnackbar(
-                tabSize: Int,
-                isNewCollection: Boolean = false,
-            ) {
-                val messageResId =
-                    when {
-                        isNewCollection -> R.string.create_collection_tabs_saved_new_collection_2
-                        tabSize == 1 -> R.string.create_collection_tab_saved_2
-                        else -> return // Don't show snackbar for multiple tabs
-                    }
-
-                view?.let {
-                    Snackbar.make(
-                            snackBarParentView = binding.dynamicSnackbarContainer,
-                            snackbarState = SnackbarState(message = getString(messageResId)),
-                        )
-                        .show()
-                }
-            }
-        }
-
     override fun getContextMenuCandidates(
         context: Context,
         view: View,
@@ -492,7 +490,7 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
                 requireContext(),
                 { true },
             )
-
+        val tabGroupCandidates = listOf(createOpenInNewTabInGroupCandidate(context))
         return if (requireComponents.settings.nativeShareSheetEnabled && isSystemShareSheetSupported) {
             NativeShareSheetContextMenuCandidate.defaultCandidates(
                 context = context,
@@ -505,39 +503,15 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
                             title = context.getString(contextMenuR.string.mozac_feature_contextmenu_share_link),
                             text = it,
                             url = it,
+                            private = getCurrentTab()?.content?.private == true,
                         )
                     )
                 },
                 snackBarParentView = view,
                 snackbarDelegate = ContextMenuSnackbarDelegate(),
-                downloadsLocation = {
-                    DownloadLocationManager(
-                            requireComponents.settings,
-                            requireContext().contentResolver,
-                        )
-                        .defaultLocation
-                },
-                navigateToShareFragment = { currentTab, hitTabUrl ->
-                    val shareData = arrayOf(ShareData(title = hitTabUrl, url = hitTabUrl))
-                    val popUpToId =
-                        if (currentTab is CustomTabSessionState) {
-                            R.id.externalAppBrowserFragment
-                        } else {
-                            R.id.browserFragment
-                        }
-
-                    findNavController()
-                        .nav(
-                            id = R.id.browserFragment,
-                            directions =
-                                BrowserFragmentDirections.actionGlobalShareFragment(
-                                    sessionId = currentTab.id,
-                                    data = shareData,
-                                    showPage = true,
-                                ),
-                            navOptions = NavOptions.Builder().setPopUpTo(popUpToId, false).build(),
-                        )
-                },
+                downloadsLocation = ::defaultDownloadsLocation,
+                navigateToShareFragment = ::navigateToShareFragment,
+                additionalTabCandidates = tabGroupCandidates,
             )
         } else {
             ContextMenuCandidate.defaultCandidates(
@@ -546,13 +520,8 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
                 contextMenuUseCases = context.components.useCases.contextMenuUseCases,
                 snackBarParentView = view,
                 snackbarDelegate = ContextMenuSnackbarDelegate(),
-                downloadsLocation = {
-                    DownloadLocationManager(
-                            requireComponents.settings,
-                            requireContext().contentResolver,
-                        )
-                        .defaultLocation
-                },
+                downloadsLocation = ::defaultDownloadsLocation,
+                additionalTabCandidates = tabGroupCandidates,
             )
         } +
             createOpenInExternalAppCandidate(
@@ -561,6 +530,52 @@ class BrowserFragment : BaseBrowserFragment(), UserInteractionHandler, SystemIns
             ) +
             createOpenWithGoogleLensCandidate(context)
     }
+
+    private fun navigateToShareFragment(
+        currentTab: SessionState,
+        hitTabUrl: String,
+    ) {
+        val shareData =
+            arrayOf(
+                ShareData(
+                    title = hitTabUrl,
+                    url = hitTabUrl,
+                    private = currentTab.content.private,
+                )
+            )
+        val popUpToId =
+            if (currentTab is CustomTabSessionState) {
+                R.id.externalAppBrowserFragment
+            } else {
+                R.id.browserFragment
+            }
+
+        findNavController()
+            .nav(
+                id = R.id.browserFragment,
+                directions =
+                    BrowserFragmentDirections.actionGlobalShareFragment(
+                        sessionId = currentTab.id,
+                        data = shareData,
+                        showPage = true,
+                    ),
+                navOptions = NavOptions.Builder().setPopUpTo(popUpToId, false).build(),
+            )
+    }
+
+    private fun defaultDownloadsLocation() =
+        DownloadLocationManager(requireComponents.settings, requireContext().contentResolver).defaultLocation
+
+    private fun createOpenInNewTabInGroupCandidate(context: Context) =
+        TabGroupContextMenuCandidate.createOpenInNewTabInGroupCandidate(
+            resources = context.resources,
+            tabGroupsEnabled = context.components.tabDataCoordinator.currentTabSettings.tabGroupsEnabled,
+            tabGroupsStripEnabled = context.components.settings.tabGroupsStripEnabled,
+            tabsUseCases = context.components.useCases.tabsUseCases,
+            tabDataCoordinator = context.components.tabDataCoordinator,
+            appStore = context.components.appStore,
+            scope = viewLifecycleOwner.lifecycleScope,
+        )
 
     private fun createOpenWithGoogleLensCandidate(context: Context) =
         ContextMenuCandidate(

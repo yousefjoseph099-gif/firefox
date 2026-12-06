@@ -9,7 +9,6 @@ add_setup(setup);
 add_task(async function testCleanFlow() {
   // Set up a passing environment and enable DoH.
   setPassingHeuristics();
-  let promise = waitForDoorhanger();
   let prefPromise = TestUtils.waitForPrefChange(prefs.BREADCRUMB_PREF);
   Services.prefs.setBoolPref(prefs.ENABLED_PREF, true);
 
@@ -27,26 +26,21 @@ add_task(async function testCleanFlow() {
   await checkTRRSelectionTelemetry();
 
   let tab = await BrowserTestUtils.openNewForegroundTab(gBrowser, EXAMPLE_URL);
-  let panel = await promise;
 
   prefPromise = TestUtils.waitForPrefChange(
     prefs.DOORHANGER_USER_DECISION_PREF
   );
-
-  // Click the doorhanger's "accept" button.
-  let button = panel.querySelector(".popup-notification-primary-button");
-  promise = BrowserTestUtils.waitForEvent(panel, "popuphidden");
-  EventUtils.synthesizeMouseAtCenter(button, {});
-  await promise;
+  simulateUserDecision(true);
 
   await ensureTRRMode(2);
+  checkOffReason(null);
   await checkHeuristicsTelemetry("enable_doh", "startup");
 
   await prefPromise;
   is(
     Services.prefs.getStringPref(prefs.DOORHANGER_USER_DECISION_PREF),
     "UIOk",
-    "Doorhanger decision saved."
+    "User decision recorded."
   );
   is(
     Services.prefs.getBoolPref(prefs.BREADCRUMB_PREF),
@@ -60,6 +54,7 @@ add_task(async function testCleanFlow() {
   setFailingHeuristics();
   simulateNetworkChange();
   await ensureTRRMode(0);
+  checkOffReason("disabled", ["zscalerCanary"]);
   await checkHeuristicsTelemetry("disable_doh", "netchange");
 
   // Trigger another network change.
@@ -78,6 +73,7 @@ add_task(async function testCleanFlow() {
   setPassingHeuristics();
   simulateNetworkChange();
   await ensureTRRMode(2);
+  checkOffReason(null);
   await checkHeuristicsTelemetry("enable_doh", "netchange");
 
   // Again, repeat and check nothing changed.

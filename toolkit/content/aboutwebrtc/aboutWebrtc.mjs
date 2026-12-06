@@ -1409,6 +1409,7 @@ function renderConfiguration(rndr, c) {
       ...cfg(c, "iceTransportPolicy"),
       ...pro(c, "peerIdentity"),
       ...cfg(c, "sdpSemantics"),
+      ...cfg(c, "iceCandidatePoolSize"),
       renderElement("br"),
       "iceServers: ",
       ...(!c.iceServers
@@ -1464,14 +1465,18 @@ function renderICEStats(rndr, report) {
       // Combine those with both; these will be the peer candidates.
       const matched = {};
 
+      const selectedPairIds = new Set(
+        report.transportStats.map(t => t.selectedCandidatePairId)
+      );
+
       for (const {
+        id,
         localCandidateId,
         remoteCandidateId,
         componentId,
         state,
         priority,
         nominated,
-        selected,
         bytesSent,
         bytesReceived,
       } of report.iceCandidatePairStats) {
@@ -1483,7 +1488,7 @@ function renderICEStats(rndr, report) {
             state,
             priority,
             nominated,
-            selected,
+            selected: selectedPairIds.has(id),
             bytesSent,
             bytesReceived,
           };
@@ -1657,6 +1662,8 @@ function candidateToString({
     candidateType = `${candidateType}-${relayProtocol}`;
   }
   proxied = type == "local-candidate" ? ` [${proxied}]` : "";
+  // Addresses that must not be exposed to content are reported as null.
+  address ??= "(redacted)";
   return `${address}:${port}/${protocol}(${candidateType})${proxied}`;
 }
 

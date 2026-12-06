@@ -1,9 +1,7 @@
-commit defaaf1571cd13b183e3f505c6a06e8db316e593
-Author: Kevin Gibbons <bakkot@gmail.com>
-Date:   Mon Jul 27 15:45:06 2026 -0700
+commit ebf6ae620a0f292b4845cd4099cb9096735e64ae
+Author: Richard Gibson <richard.gibson@gmail.com>
+Date:   Mon Nov 23 03:57:46 2026 -0500
 
-    tests for Iterator.prototype.join (#4768)
+    harness: Capture primordial String for verifyProperty et al. (#5192)
     
-    Fixes https://github.com/tc39/test262/issues/4697.
-    
-    Tested against [a polyfill](https://github.com/tc39/proposal-iterator-join/blob/c1498da49d963972b5f6bd286e17f129193485e4/polyfill.js).
+    Fixes #5191

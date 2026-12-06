@@ -5,11 +5,14 @@
 #include "FileSystemAccessHandle.h"
 
 #include "FileSystemDatabaseManager.h"
+#include "FileSystemEncryptedFileStreams.h"
 #include "FileSystemParentTypes.h"
+#include "mozilla/dom/FileSystemCipherKeyManager.h"
 #include "mozilla/dom/FileSystemDataManager.h"
 #include "mozilla/dom/FileSystemHelpers.h"
 #include "mozilla/dom/FileSystemLog.h"
 #include "mozilla/dom/quota/FileStreams.h"
+#include "mozilla/dom/quota/PersistenceType.h"
 #include "mozilla/dom/quota/QuotaCommon.h"
 #include "mozilla/dom/quota/RemoteQuotaObjectParent.h"
 #include "mozilla/dom/quota/ResultExtensions.h"
@@ -125,6 +128,8 @@ RefPtr<BoolPromise> FileSystemAccessHandle::BeginClose() {
     return BoolPromise::CreateAndResolve(true, __func__);
   }
   MOZ_ASSERT(IsOpen());
+  MOZ_DIAGNOSTIC_ASSERT(
+      mDataManager->MutableIOTaskQueuePtr()->IsOnCurrentThread());
 
   LOG(("Closing AccessHandle"));
 
@@ -143,11 +148,14 @@ RefPtr<BoolPromise> FileSystemAccessHandle::BeginClose() {
                return self->mIOTaskQueue->BeginShutdown();
              })
       ->Then(
-          GetCurrentSerialEventTarget(), __func__,
+          mDataManager->MutableIOTaskQueuePtr(), __func__,
           [self = RefPtr(this)](const ShutdownPromise::ResolveOrRejectValue&) {
             if (self->mLocked) {
               self->mDataManager->UnlockExclusive(self->mEntryId);
             }
+
+            // Unlocking has updated the usage, nothing is written anymore.
+            self->mWriteLease = quota::WriteLease();
 
             return BoolPromise::CreateAndResolve(true, __func__);
           })
@@ -169,6 +177,26 @@ bool FileSystemAccessHandle::IsInactive() const {
 
 RefPtr<FileSystemAccessHandle::InitPromise>
 FileSystemAccessHandle::BeginInit() {
+  MOZ_DIAGNOSTIC_ASSERT(
+      mDataManager->MutableIOTaskQueuePtr()->IsOnCurrentThread());
+
+  // Locking the entry starts usage tracking, which already writes to the file
+  // system database, and the child then writes to the file directly, so the
+  // origin must be marked dirty on disk before any of that.
+  auto lease = mDataManager->AcquireWriteLease();
+  if (lease.isErr()) {
+    return InitPromise::CreateAndReject(lease.unwrapErr(), __func__);
+  }
+
+  mWriteLease = lease.unwrap();
+  return FinishInit();
+}
+
+RefPtr<FileSystemAccessHandle::InitPromise>
+FileSystemAccessHandle::FinishInit() {
+  MOZ_DIAGNOSTIC_ASSERT(
+      mDataManager->MutableIOTaskQueuePtr()->IsOnCurrentThread());
+
   QM_TRY_UNWRAP(fs::FileId fileId, mDataManager->LockExclusive(mEntryId),
                 [](const auto& aRv) {
                   return InitPromise::CreateAndReject(ToNSResult(aRv),
@@ -208,20 +236,30 @@ FileSystemAccessHandle::BeginInit() {
              })
       ->Then(mIOTaskQueue.get(), __func__,
              [self = RefPtr(this), CreateAndRejectInitPromise,
-              file = std::move(file)](
+              fileId = std::move(fileId), file = std::move(file)](
                  const BoolPromise::ResolveOrRejectValue& value) {
                if (value.IsReject()) {
                  return InitPromise::CreateAndReject(value.RejectValue(),
                                                      __func__);
                }
 
-               QM_TRY_UNWRAP(nsCOMPtr<nsIRandomAccessStream> stream,
-                             CreateFileRandomAccessStream(
-                                 quota::PERSISTENCE_TYPE_DEFAULT,
-                                 self->mDataManager->OriginMetadataRef(),
-                                 quota::Client::FILESYSTEM, file, -1, -1,
-                                 nsIFileRandomAccessStream::DEFER_OPEN),
-                             CreateAndRejectInitPromise);
+               const auto& originMetadata =
+                   self->mDataManager->OriginMetadataRef();
+
+               const RefPtr<fs::FileSystemCipherKeyManager> cipherKeyManager =
+                   self->mDataManager->MaybeCipherKeyManager();
+               MOZ_ASSERT(!originMetadata.mIsPrivate || cipherKeyManager);
+
+               QM_TRY_UNWRAP(
+                   nsCOMPtr<nsIRandomAccessStream> stream,
+                   originMetadata.mIsPrivate
+                       ? fs::CreateEncryptedFileRandomAccessStream(
+                             originMetadata, *cipherKeyManager, fileId, file)
+                       : CreateFileRandomAccessStream(
+                             originMetadata.mPersistenceType, originMetadata,
+                             quota::Client::FILESYSTEM, file, -1, -1,
+                             nsIFileRandomAccessStream::DEFER_OPEN),
+                   CreateAndRejectInitPromise);
 
                mozilla::ipc::RandomAccessStreamParams streamParams =
                    mozilla::ipc::SerializeRandomAccessStream(

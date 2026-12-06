@@ -26,10 +26,8 @@
 #include "mozilla/net/DNSRequestParent.h"
 #include "mozilla/net/DocumentChannelParent.h"
 #include "mozilla/net/IPCTransportProvider.h"
-#include "mozilla/net/PSocketProcessBridgeParent.h"
 #include "mozilla/net/RemoteStreamGetter.h"
 #include "mozilla/net/RequestContextService.h"
-#include "mozilla/net/SocketProcessParent.h"
 #ifdef MOZ_WEBRTC
 #  include "mozilla/net/StunAddrsRequestParent.h"
 #  include "mozilla/net/WebrtcTCPSocketParent.h"
@@ -65,9 +63,12 @@ using mozilla::dom::TCPServerSocketParent;
 using mozilla::dom::TCPSocketParent;
 using mozilla::dom::UDPSocketParent;
 using mozilla::ipc::LoadInfoArgsToLoadInfo;
-using mozilla::ipc::PrincipalInfo;
 #ifdef MOZ_PLACES
 using mozilla::places::PageIconProtocolHandler;
+#endif
+
+#ifdef MOZ_THUNDERBIRD
+#  include "MailMessageParent.h"
 #endif
 
 namespace mozilla {
@@ -102,7 +103,7 @@ SpeculativeConnectCallbackWrapper::GetInterface(const nsIID& aIID,
 }
 }  // anonymous namespace
 
-NeckoParent::NeckoParent() : mSocketProcessBridgeInited(false) {
+NeckoParent::NeckoParent() {
   // Init HTTP protocol handler now since we need atomTable up and running very
   // early (IPDL argument handling for PHttpChannel constructor needs it) so
   // normal init (during 1st Http channel request) isn't early enough.
@@ -121,28 +122,13 @@ static PBOverrideStatus PBOverrideStatusFromLoadContext(
 }
 
 static already_AddRefed<nsIPrincipal> GetRequestingPrincipal(
-    const LoadInfoArgs& aLoadInfoArgs) {
-  const Maybe<PrincipalInfo>& optionalPrincipalInfo =
-      aLoadInfoArgs.requestingPrincipalInfo();
-
-  if (optionalPrincipalInfo.isNothing()) {
-    return nullptr;
-  }
-
-  const PrincipalInfo& principalInfo = optionalPrincipalInfo.ref();
-
-  auto principalOrErr = PrincipalInfoToPrincipal(principalInfo);
-  return principalOrErr.isOk() ? principalOrErr.unwrap().forget() : nullptr;
-}
-
-static already_AddRefed<nsIPrincipal> GetRequestingPrincipal(
     const HttpChannelCreationArgs& aArgs) {
   if (aArgs.type() != HttpChannelCreationArgs::THttpChannelOpenArgs) {
     return nullptr;
   }
 
   const HttpChannelOpenArgs& args = aArgs.get_HttpChannelOpenArgs();
-  return GetRequestingPrincipal(args.loadInfo());
+  return do_AddRef(args.loadInfo().requestingPrincipal());
 }
 
 void NeckoParent::GetValidatedOriginAttributes(
@@ -390,7 +376,7 @@ static already_AddRefed<nsIPrincipal> GetRequestingPrincipal(
 
   const GeckoViewContentChannelOpenArgs& args =
       aArgs.get_GeckoViewContentChannelOpenArgs();
-  return GetRequestingPrincipal(args.loadInfo());
+  return do_AddRef(args.loadInfo().requestingPrincipal());
 }
 
 already_AddRefed<PGeckoViewContentChannelParent>
@@ -498,8 +484,7 @@ mozilla::ipc::IPCResult NeckoParent::RecvPDNSRequestConstructor(
 
   RefPtr<DNSRequestParent> actor =
       mozilla::ipc::ActorCast<DNSRequestParent>(aActor);
-  RefPtr<DNSRequestHandler> handler =
-      actor->GetDNSRequest()->AsDNSRequestHandler();
+  RefPtr<DNSRequestHandler> handler = actor->GetDNSRequest();
   handler->DoAsyncResolve(aHost, aTrrServer, aPort, aType, aOriginAttributes,
                           aFlags);
   return IPC_OK();
@@ -534,28 +519,26 @@ mozilla::ipc::IPCResult NeckoParent::RecvSpeculativeConnect(
 }
 
 mozilla::ipc::IPCResult NeckoParent::RecvHTMLDNSPrefetch(
-    const nsAString& hostname, const bool& isHttps,
-    const OriginAttributes& aOriginAttributes,
+    const nsACString& hostname, const OriginAttributes& aOriginAttributes,
     const nsIDNSService::DNSFlags& flags) {
-  dom::HTMLDNSPrefetch::Prefetch(hostname, isHttps, aOriginAttributes, flags);
+  dom::HTMLDNSPrefetch::Prefetch(hostname, aOriginAttributes, flags);
   return IPC_OK();
 }
 
 mozilla::ipc::IPCResult NeckoParent::RecvHTMLDNSPrefetchBatch(
     nsTArray<HTMLDNSPrefetchArgs>&& aPrefetches) {
   for (const auto& entry : aPrefetches) {
-    dom::HTMLDNSPrefetch::Prefetch(entry.hostname(), entry.isHttps(),
-                                   entry.originAttributes(), entry.flags());
+    dom::HTMLDNSPrefetch::Prefetch(entry.hostname(), entry.originAttributes(),
+                                   entry.flags());
   }
   return IPC_OK();
 }
 
 mozilla::ipc::IPCResult NeckoParent::RecvCancelHTMLDNSPrefetch(
-    const nsAString& hostname, const bool& isHttps,
-    const OriginAttributes& aOriginAttributes,
+    const nsACString& hostname, const OriginAttributes& aOriginAttributes,
     const nsIDNSService::DNSFlags& flags, const nsresult& reason) {
-  dom::HTMLDNSPrefetch::CancelPrefetch(hostname, isHttps, aOriginAttributes,
-                                       flags, reason);
+  dom::HTMLDNSPrefetch::CancelPrefetch(hostname, aOriginAttributes, flags,
+                                       reason);
   return IPC_OK();
 }
 
@@ -683,63 +666,6 @@ mozilla::ipc::IPCResult NeckoParent::RecvGetExtensionFD(
   return IPC_OK();
 }
 
-mozilla::ipc::IPCResult NeckoParent::RecvInitSocketProcessBridge(
-    InitSocketProcessBridgeResolver&& aResolver) {
-  MOZ_ASSERT(NS_IsMainThread());
-
-  // Initing the socket process bridge must be async here in order to
-  // wait for the socket process launch before executing.
-  auto task = [self = RefPtr{this}, resolver = std::move(aResolver)]() {
-    // The content process might be already destroyed.
-    if (!self->CanSend()) {
-      return;
-    }
-
-    Endpoint<PSocketProcessBridgeChild> invalidEndpoint;
-    if (NS_WARN_IF(self->mSocketProcessBridgeInited)) {
-      resolver(std::move(invalidEndpoint));
-      return;
-    }
-
-    RefPtr<SocketProcessParent> parent = SocketProcessParent::GetSingleton();
-    if (NS_WARN_IF(!parent)) {
-      resolver(std::move(invalidEndpoint));
-      return;
-    }
-
-    Endpoint<PSocketProcessBridgeParent> parentEndpoint;
-    Endpoint<PSocketProcessBridgeChild> childEndpoint;
-    if (NS_WARN_IF(NS_FAILED(PSocketProcessBridge::CreateEndpoints(
-            parent->OtherEndpointProcInfo(),
-            self->Manager()->OtherEndpointProcInfo(), &parentEndpoint,
-            &childEndpoint)))) {
-      resolver(std::move(invalidEndpoint));
-      return;
-    }
-
-    if (NS_WARN_IF(!parent->SendInitSocketProcessBridgeParent(
-            self->Manager()->OtherPid(), std::move(parentEndpoint)))) {
-      resolver(std::move(invalidEndpoint));
-      return;
-    }
-
-    resolver(std::move(childEndpoint));
-    self->mSocketProcessBridgeInited = true;
-  };
-  gIOService->CallOrWaitForSocketProcess(std::move(task));
-
-  return IPC_OK();
-}
-
-mozilla::ipc::IPCResult NeckoParent::RecvResetSocketProcessBridge() {
-  // SendResetSocketProcessBridge is called from
-  // SocketProcessBridgeChild::ActorDestroy if the socket process
-  // crashes.  This is necessary in order to properly initialize the
-  // restarted socket process.
-  mSocketProcessBridgeInited = false;
-  return IPC_OK();
-}
-
 mozilla::ipc::IPCResult NeckoParent::RecvEnsureHSTSData(
     EnsureHSTSDataResolver&& aResolver) {
   auto callback = [aResolver{std::move(aResolver)}](bool aResult) {
@@ -754,20 +680,22 @@ mozilla::ipc::IPCResult NeckoParent::RecvEnsureHSTSData(
 mozilla::ipc::IPCResult NeckoParent::RecvGetPageThumbStream(
     nsIURI* aURI, const LoadInfoArgs& aLoadInfoArgs,
     GetPageThumbStreamResolver&& aResolver) {
+  const dom::RemoteType& remoteType =
+      ContentParent::Cast(Manager())->GetRemoteType();
+
   // Only the privileged about content process is allowed to access
   // things over the moz-page-thumb protocol. Any other content process
   // that tries to send this should have been blocked via the
   // ScriptSecurityManager, but if somehow the process has been tricked into
   // sending this message, we send IPC_FAIL in order to crash that
   // likely-compromised content process.
-  if (mozilla::ipc::ActorCast<ContentParent>(Manager())->GetRemoteType() !=
-      PRIVILEGEDABOUT_REMOTE_TYPE) {
+  if (!remoteType.IsPrivilegedAbout()) {
     return IPC_FAIL(this, "Wrong process type");
   }
 
   nsCOMPtr<nsILoadInfo> loadInfo;
-  nsresult rv = mozilla::ipc::LoadInfoArgsToLoadInfo(
-      aLoadInfoArgs, PRIVILEGEDABOUT_REMOTE_TYPE, getter_AddRefs(loadInfo));
+  nsresult rv = mozilla::ipc::LoadInfoArgsToLoadInfo(aLoadInfoArgs, remoteType,
+                                                     getter_AddRefs(loadInfo));
   if (NS_FAILED(rv)) {
     return IPC_FAIL(this, "moz-page-thumb request must include loadInfo");
   }
@@ -806,20 +734,22 @@ mozilla::ipc::IPCResult NeckoParent::RecvGetPageThumbStream(
 mozilla::ipc::IPCResult NeckoParent::RecvGetMozNewTabWallpaperStream(
     nsIURI* aURI, const LoadInfoArgs& aLoadInfoArgs,
     GetMozNewTabWallpaperStreamResolver&& aResolver) {
+  const dom::RemoteType& remoteType =
+      ContentParent::Cast(Manager())->GetRemoteType();
+
   // Only the privileged about content process is allowed to access
   // things over the moz-newtab-wallpaper protocol. Any other content process
   // that tries to send this should have been blocked via the
   // ScriptSecurityManager, but if somehow the process has been tricked into
   // sending this message, we send IPC_FAIL in order to crash that
   // likely-compromised content process.
-  if (mozilla::ipc::ActorCast<ContentParent>(Manager())->GetRemoteType() !=
-      PRIVILEGEDABOUT_REMOTE_TYPE) {
+  if (!remoteType.IsPrivilegedAbout()) {
     return IPC_FAIL(this, "Wrong process type");
   }
 
   nsCOMPtr<nsILoadInfo> loadInfo;
-  nsresult rv = mozilla::ipc::LoadInfoArgsToLoadInfo(
-      aLoadInfoArgs, PRIVILEGEDABOUT_REMOTE_TYPE, getter_AddRefs(loadInfo));
+  nsresult rv = mozilla::ipc::LoadInfoArgsToLoadInfo(aLoadInfoArgs, remoteType,
+                                                     getter_AddRefs(loadInfo));
   if (NS_FAILED(rv)) {
     return IPC_FAIL(this, "moz-newtab-wallpaper request must include loadInfo");
   }
@@ -856,11 +786,21 @@ mozilla::ipc::IPCResult NeckoParent::RecvGetMozNewTabWallpaperStream(
   return IPC_OK();
 }
 
+#ifdef MOZ_THUNDERBIRD
+mozilla::ipc::IPCResult NeckoParent::RecvGetMailMessageStream(
+    nsIURI* aURI, const LoadInfoArgs& aLoadInfoArgs,
+    GetMailMessageStreamResolver&& aResolve) {
+  return MailMessageParent::RecvGetMailMessageStream(
+      aURI, aLoadInfoArgs,
+      std::forward<GetMailMessageStreamResolver>(aResolve));
+}
+#endif
+
 mozilla::ipc::IPCResult NeckoParent::RecvGetPageIconStream(
     nsIURI* aURI, const LoadInfoArgs& aLoadInfoArgs,
     GetPageIconStreamResolver&& aResolver) {
 #ifdef MOZ_PLACES
-  const nsACString& remoteType =
+  const dom::RemoteType& remoteType =
       ContentParent::Cast(Manager())->GetRemoteType();
 
   // Only the privileged about content process is allowed to access
@@ -869,7 +809,7 @@ mozilla::ipc::IPCResult NeckoParent::RecvGetPageIconStream(
   // ScriptSecurityManager, but if somehow the process has been tricked into
   // sending this message, we send IPC_FAIL in order to crash that
   // likely-compromised content process.
-  if (remoteType != PRIVILEGEDABOUT_REMOTE_TYPE) {
+  if (!remoteType.IsPrivilegedAbout()) {
     return IPC_FAIL(this, "Wrong process type");
   }
 
@@ -953,7 +893,8 @@ RefPtr<RemoteStreamPromise> NeckoParent::CreateRemoteStreamForResolvedURI(
     return RemoteStreamPromise::CreateAndReject(rv, __func__);
   }
 
-  auto promiseHolder = MakeUnique<MozPromiseHolder<RemoteStreamPromise>>();
+  auto promiseHolder =
+      std::make_unique<MozPromiseHolder<RemoteStreamPromise>>();
   RefPtr<RemoteStreamPromise> promise = promiseHolder->Ensure(__func__);
 
   nsCOMPtr<nsIMIMEService> mime = do_GetService("@mozilla.org/mime;1", &rv);

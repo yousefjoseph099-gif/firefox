@@ -4,7 +4,10 @@
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const THREE_DAYS_MS = 3 * 24 * 60 * 1000;
+// StorageActivityService only keeps activity from the last TIME_MAX_SECS (a
+// day) and rejects queries reaching further back. It checks the range against
+// its own clock, read after our Date.now(), so stay just inside that limit.
+const STORAGE_ACTIVITY_LOOKBACK_MS = 23 * 60 * 60 * 1000;
 
 const lazy = {};
 
@@ -27,7 +30,7 @@ ChromeUtils.defineLazyGetter(lazy, "gClassifierFeature", () => {
 
 ChromeUtils.defineLazyGetter(lazy, "logger", () => {
   return console.createInstance({
-    prefix: "*** PurgeTrackerService:",
+    logModule: "PurgeTrackerService",
     maxLogLevelPref: "privacy.purge_trackers.logging.level",
   });
 });
@@ -302,13 +305,26 @@ PurgeTrackerService.prototype = {
       false
     );
 
+    // The Sanitizer reads the clearOnShutdown_v2 prefs once it has migrated
+    // the old clearOnShutdown prefs (see Sanitizer.maybeMigratePrefs), so
+    // follow the same prefs here. Until the migration has run, the old prefs
+    // still hold the user's choices.
+    let hasMigratedPrefs = Services.prefs.getBoolPref(
+      "privacy.sanitize.clearOnShutdown.hasMigratedToNewPrefs3",
+      false
+    );
+
     let clearHistoryOnShutdown = Services.prefs.getBoolPref(
-      "privacy.clearOnShutdown.history",
+      hasMigratedPrefs
+        ? "privacy.clearOnShutdown_v2.browsingHistoryAndDownloads"
+        : "privacy.clearOnShutdown.history",
       false
     );
 
     let clearSiteSettingsOnShutdown = Services.prefs.getBoolPref(
-      "privacy.clearOnShutdown.siteSettings",
+      hasMigratedPrefs
+        ? "privacy.clearOnShutdown_v2.siteSettings"
+        : "privacy.clearOnShutdown.siteSettings",
       false
     );
 
@@ -453,7 +469,7 @@ PurgeTrackerService.prototype = {
     // We only consider recently active storage and don't batch it,
     // so only do this in the first iteration.
     if (this._firstIteration) {
-      let startDate = Date.now() - THREE_DAYS_MS;
+      let startDate = Date.now() - STORAGE_ACTIVITY_LOOKBACK_MS;
       let storagePrincipals = lazy.gStorageActivityService.getActiveOrigins(
         startDate * 1000,
         Date.now() * 1000

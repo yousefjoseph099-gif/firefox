@@ -67,7 +67,7 @@ class PrefetchMatchWaiter final {
  private:
   PrefetchMatchWaiter(WindowGlobalParent* aWGP, nsIURI* aURI,
                       TimeDuration aTimeout);
-  ~PrefetchMatchWaiter() = default;
+  ~PrefetchMatchWaiter();
 
   // Resolves exactly once (atomic exchange guard). Cancels timer, resolves
   // promise with aMatch (nullptr on timeout), and removes self from WGP.
@@ -76,6 +76,10 @@ class PrefetchMatchWaiter final {
   RefPtr<WindowGlobalParent> mWGP;
   nsCOMPtr<nsIURI> mURI;
   nsCOMPtr<nsITimer> mTimer;
+  TimeStamp mStartTime;
+  // Set by OnTimeout before Resolve(nullptr) so Resolve can record the
+  // timed_out label instead of prefetch_unusable.
+  bool mTimedOut = false;
   MozPromiseHolder<PrefetchMatchPromise> mPromiseHolder;
   // Ensures Resolve is called at most once even if timer and state-change
   // fire concurrently.

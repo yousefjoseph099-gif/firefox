@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { SELECTION_MODES } from "moz-src:///browser/components/screenshots/ScreenshotsSelectionModes.sys.mjs";
+
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -17,6 +19,8 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
   #resizeTask;
   #scrollTask;
   #overlay;
+  #chromeEventHandler = null;
+  #overlayStarted;
   #preventableEventsAdded = false;
 
   static OVERLAY_EVENTS = [
@@ -26,6 +30,7 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
     "pointerup",
     "keyup",
     "keydown",
+    "touchend",
   ];
 
   // The following events are only listened to so we can prevent them from
@@ -40,7 +45,6 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
     "mouseleave",
     "touchstart",
     "touchmove",
-    "touchend",
     "dblclick",
     "auxclick",
     "keypress",
@@ -58,7 +62,8 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
   receiveMessage(message) {
     switch (message.name) {
       case "Screenshots:ShowOverlay":
-        return this.startScreenshotsOverlay();
+        this.#overlayStarted = this.startScreenshotsOverlay(message.data?.mode);
+        return this.#overlayStarted;
       case "Screenshots:HideOverlay":
         return this.endScreenshotsOverlay(message.data);
       case "Screenshots:isOverlayShowing":
@@ -142,6 +147,17 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
       case "Screenshots:Download":
         this.requestDownloadScreenshot(event.detail.region);
         break;
+      case "Screenshots:MiniWindow": {
+        this.sendAsyncMessage("Screenshots:MiniWindowCropSelection", {
+          region: event.detail.region,
+          viewportWidth: event.detail.viewportWidth,
+          viewportHeight: event.detail.viewportHeight,
+          innerWidth: event.detail.innerWidth,
+          innerHeight: event.detail.innerHeight,
+        });
+        this.endScreenshotsOverlay();
+        break;
+      }
       case "Screenshots:OverlaySelection": {
         let { hasSelection, overlayState } = event.detail;
         this.sendOverlaySelection({ hasSelection, overlayState });
@@ -263,7 +279,10 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
   }
 
   addOverlayEventListeners() {
-    let chromeEventHandler = this.docShell.chromeEventHandler;
+    // The chrome event handler outlives this document, so keep it to remove
+    // our listeners even if this actor is destroyed while the overlay is open.
+    let chromeEventHandler = (this.#chromeEventHandler =
+      this.docShell.chromeEventHandler);
     for (let event of ScreenshotsComponentChild.OVERLAY_EVENTS) {
       chromeEventHandler.addEventListener(event, this, true);
     }
@@ -282,10 +301,11 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
   /**
    * Wait until the document is ready and then show the screenshots overlay
    *
+   * @param {string} [mode] Which overlay mode to run; see SELECTION_MODES.
    * @returns {boolean} true when document is ready and the overlay is shown
    * otherwise false
    */
-  async startScreenshotsOverlay() {
+  async startScreenshotsOverlay(mode = SELECTION_MODES.SCREENSHOTS) {
     try {
       await this.documentIsReady();
     } catch (ex) {
@@ -295,10 +315,11 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
     await this.documentIsReady();
     let overlay =
       this.overlay ||
-      (this.#overlay = new lazy.ScreenshotsOverlay(this.document));
+      (this.#overlay = new lazy.ScreenshotsOverlay(this.document, mode));
     this.addEventListeners();
 
-    overlay.initialize();
+    // Pass mode so a reused overlay rebuilds its buttons for this session.
+    await overlay.initialize(mode);
     return true;
   }
 
@@ -310,12 +331,19 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
   }
 
   removeOverlayEventListeners() {
-    let chromeEventHandler = this.docShell.chromeEventHandler;
+    this.removeChromeEventHandlerListeners();
+    this.document.removeEventListener("selectionchange", this);
+  }
+
+  removeChromeEventHandlerListeners() {
+    let chromeEventHandler = this.#chromeEventHandler;
+    if (!chromeEventHandler) {
+      return;
+    }
+
     for (let event of ScreenshotsComponentChild.OVERLAY_EVENTS) {
       chromeEventHandler.removeEventListener(event, this, true);
     }
-
-    this.document.removeEventListener("selectionchange", this);
 
     if (this.#preventableEventsAdded) {
       for (let event of ScreenshotsComponentChild.PREVENTABLE_EVENTS) {
@@ -323,6 +351,7 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
       }
     }
 
+    this.#chromeEventHandler = null;
     this.#preventableEventsAdded = false;
   }
 
@@ -338,6 +367,7 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
   }
 
   didDestroy() {
+    this.removeChromeEventHandlerListeners();
     this.#resizeTask?.disarm();
     this.#scrollTask?.disarm();
   }
@@ -364,7 +394,9 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
    *      height (int):
    *        The scroll height of the content window.
    */
-  getFullPageBounds() {
+  async getFullPageBounds() {
+    // The window dimensions are only known once the overlay is initialized.
+    await this.#overlayStarted;
     let {
       scrollMinX,
       scrollMinY,
@@ -407,7 +439,8 @@ export class ScreenshotsComponentChild extends JSWindowActorChild {
    *      height (int):
    *        The height of the content window.
    */
-  getVisibleBounds() {
+  async getVisibleBounds() {
+    await this.#overlayStarted;
     let {
       pageScrollX,
       pageScrollY,

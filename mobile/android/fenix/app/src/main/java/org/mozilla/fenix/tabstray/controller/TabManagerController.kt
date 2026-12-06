@@ -4,9 +4,6 @@
 
 package org.mozilla.fenix.tabstray.controller
 
-import android.content.Context
-import android.net.Uri
-import androidx.annotation.ColorInt
 import androidx.annotation.VisibleForTesting
 import androidx.navigation.NavController
 import java.util.concurrent.TimeUnit
@@ -17,6 +14,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import mozilla.components.browser.state.action.DebugAction
 import mozilla.components.browser.state.action.LastAccessAction
+import mozilla.components.browser.state.selector.normalTabs
+import mozilla.components.browser.state.selector.privateTabs
 import mozilla.components.browser.state.selector.selectedTab
 import mozilla.components.browser.state.state.BrowserState
 import mozilla.components.browser.state.store.BrowserStore
@@ -26,22 +25,20 @@ import mozilla.components.concept.engine.prompt.ShareData
 import mozilla.components.concept.engine.utils.ABOUT_HOME_URL
 import mozilla.components.feature.accounts.push.CloseTabsUseCases
 import mozilla.components.feature.downloads.ui.DownloadCancelDialogFragment
+import mozilla.components.feature.tabdata.coordinator.TabDataCoordinator
+import mozilla.components.feature.tabdata.coordinator.currentTabSettings
 import mozilla.components.feature.tabs.TabsUseCases
 import mozilla.components.lib.state.DelicateAction
 import mozilla.components.service.fxa.manager.FxaAccountManager
 import mozilla.components.support.base.log.logger.Logger
 import mozilla.telemetry.glean.private.NoExtras
-import org.mozilla.fenix.GleanMetrics.Collections
 import org.mozilla.fenix.GleanMetrics.Events
 import org.mozilla.fenix.GleanMetrics.TabsTray
 import org.mozilla.fenix.GleanMetrics.TrackingProtection
 import org.mozilla.fenix.R
 import org.mozilla.fenix.browser.browsingmode.BrowsingMode
 import org.mozilla.fenix.browser.browsingmode.BrowsingModeManager
-import org.mozilla.fenix.collections.CollectionsDialog
-import org.mozilla.fenix.collections.show
 import org.mozilla.fenix.components.AppStore
-import org.mozilla.fenix.components.TabCollectionStorage
 import org.mozilla.fenix.components.accounts.FenixFxAEntryPoint
 import org.mozilla.fenix.components.appstate.AppAction
 import org.mozilla.fenix.components.bookmarks.BookmarksUseCase
@@ -53,6 +50,7 @@ import org.mozilla.fenix.ext.DEFAULT_ACTIVE_DAYS
 import org.mozilla.fenix.ext.nav
 import org.mozilla.fenix.ext.openToBrowser
 import org.mozilla.fenix.ext.potentialInactiveTabs
+import org.mozilla.fenix.ext.removeAllActiveNormalTabs
 import org.mozilla.fenix.home.HomeScreenViewModel.Companion.ALL_ACTIVE_NORMAL_TABS
 import org.mozilla.fenix.home.HomeScreenViewModel.Companion.ALL_NORMAL_TABS
 import org.mozilla.fenix.home.HomeScreenViewModel.Companion.ALL_PRIVATE_TABS
@@ -68,6 +66,7 @@ import org.mozilla.fenix.tabstray.redux.action.TabsTrayAction
 import org.mozilla.fenix.tabstray.redux.state.Page
 import org.mozilla.fenix.tabstray.redux.state.TabsTrayState
 import org.mozilla.fenix.tabstray.redux.store.TabsTrayStore
+import org.mozilla.fenix.tabstray.telemetry.TabCloseType
 import org.mozilla.fenix.tabstray.ui.TabManagementFragmentDirections
 import org.mozilla.fenix.utils.Settings
 
@@ -98,8 +97,9 @@ interface TabManagerController : SyncedTabsController, InactiveTabsController, T
      *
      * @param tab The [TabsTrayItem.Tab] to be removed from the Tab Manager.
      * @param source app feature from which the tab with [tabId] was closed.
+     * @param tabCloseType the interaction performed by user for tab deletion, either swipe, tap or unknown
      */
-    fun handleTabDeletion(tab: TabsTrayItem.Tab, source: String? = null)
+    fun handleTabDeletion(tab: TabsTrayItem.Tab, source: String? = null, tabCloseType: TabCloseType)
 
     /**
      * Deletes the [TabsTrayItem] with the specified [tabId]
@@ -115,24 +115,8 @@ interface TabManagerController : SyncedTabsController, InactiveTabsController, T
     /** Bookmarks the current set of selected tabs. */
     fun handleBookmarkSelectedTabsClicked()
 
-    /** Saves the current set of selected tabs to a collection. */
-    fun handleAddSelectedTabsToCollectionClicked()
-
     /** Shares the current set of selected tabs. */
     fun handleShareSelectedTabsClicked()
-
-    /**
-     * Shares the tabs in the given tab group.
-     *
-     * @param group The tab group to share.
-     * @param dotColor The ARGB color of the group's theme dot, forwarded for the share preview.
-     * @param thumbnailUri Optional cached thumbnail image shown in the system share sheet preview.
-     */
-    fun handleShareTabGroupClicked(
-        group: TabsTrayItem.TabGroup,
-        @ColorInt dotColor: Int,
-        thumbnailUri: Uri?,
-    )
 
     /** Navigate from the Tab Manager to Recently Closed section in the History fragment. */
     fun handleNavigateToRecentlyClosed()
@@ -194,10 +178,10 @@ interface TabManagerController : SyncedTabsController, InactiveTabsController, T
  * Default implementation of [TabManagerController].
  *
  * @param accountManager [FxaAccountManager] used to determine signed in status.
- * @param context [Context] used for showing dialogs.
  * @param appStore [AppStore] used to dispatch any [AppAction].
  * @param tabsTrayStore [TabsTrayStore] used to read/update the [TabsTrayState].
  * @param browserStore [BrowserStore] used to read/update the current [BrowserState].
+ * @param tabDataCoordinator [TabDataCoordinator] used to read the tab-related user settings.
  * @param settings [Settings] used to update any user preferences.
  * @param browsingModeManager [BrowsingModeManager] used to read/update the current [BrowsingMode].
  * @param navController [NavController] used to navigate away from the tab manager.
@@ -212,22 +196,22 @@ interface TabManagerController : SyncedTabsController, InactiveTabsController, T
  *   toolbar and menu.
  * @param ioDispatcher [CoroutineContext] used for storage operations.
  * @param mainDispatcher [CoroutineContext] used for UI operations.
- * @param collectionStorage Storage layer for interacting with collections.
  * @param showUndoSnackbarForTab Lambda used to display an undo snackbar when a normal or private tab is closed.
  * @param showUndoSnackbarForInactiveTab Lambda used to display an undo snackbar when an inactive tab is closed.
  * @param showUndoSnackbarForSyncedTab Lambda used to display an undo snackbar when a synced tab is closed.
+ * @param showUndoSnackbarForMultipleTabs Lambda used to display an undo snackbar when multiple normal or private tabs
+ *   are closed.
  * @property showCancelledDownloadWarning Lambda used to display a cancelled download warning.
  * @param showBookmarkSnackbar Lambda used to display a snackbar upon saving tabs as bookmarks.
- * @param showCollectionSnackbar Lambda used to display a snackbar upon successfully saving tabs to a collection.
  * @param currentTimeMillis provider for the current time in milliseconds, injectable for testing.
  */
 @Suppress("TooManyFunctions", "LongParameterList")
 class DefaultTabManagerController(
     private val accountManager: FxaAccountManager,
-    private val context: Context,
     private val appStore: AppStore,
     private val tabsTrayStore: TabsTrayStore,
     private val browserStore: BrowserStore,
+    private val tabDataCoordinator: TabDataCoordinator,
     private val settings: Settings,
     private val browsingModeManager: BrowsingModeManager,
     private val navController: NavController,
@@ -240,17 +224,12 @@ class DefaultTabManagerController(
     private val addBookmarkUseCase: BookmarksUseCase.AddBookmarksUseCase,
     private val ioDispatcher: CoroutineContext = Dispatchers.IO,
     private val mainDispatcher: CoroutineContext = Dispatchers.Main,
-    private val collectionStorage: TabCollectionStorage,
     private val showUndoSnackbarForTab: (Boolean) -> Unit,
     private val showUndoSnackbarForInactiveTab: (Int) -> Unit,
     private val showUndoSnackbarForSyncedTab: (CloseTabsUseCases.UndoableOperation) -> Unit,
+    private val showUndoSnackbarForMultipleTabs: (isPrivate: Boolean, count: Int) -> Unit,
     internal val showCancelledDownloadWarning: (downloadCount: Int, tabId: String?, source: String?) -> Unit,
     private val showBookmarkSnackbar: (tabSize: Int, parentFolderTitle: String?) -> Unit,
-    private val showCollectionSnackbar:
-        (
-            tabSize: Int,
-            isNewCollection: Boolean,
-        ) -> Unit,
     private val currentTimeMillis: () -> Long = { System.currentTimeMillis() },
 ) : TabManagerController {
 
@@ -321,8 +300,8 @@ class DefaultTabManagerController(
         }
     }
 
-    override fun handleTabDeletion(tab: TabsTrayItem.Tab, source: String?) {
-        deleteTab(tab, source, isConfirmed = false)
+    override fun handleTabDeletion(tab: TabsTrayItem.Tab, source: String?, tabCloseType: TabCloseType) {
+        deleteTab(tab, source, tabCloseType, isConfirmed = false)
     }
 
     override fun handleDeletePrivateTabWarningAccepted(tabId: String, source: String?) {
@@ -332,10 +311,10 @@ class DefaultTabManagerController(
             Logger.error("handleDeletePrivateTabWarningAccepted: Failed to find private tab with ID $tabId")
             return
         }
-        deleteTab(privateTab, source, isConfirmed = true)
+        deleteTab(privateTab, source, TabCloseType.UNKNOWN, isConfirmed = true)
     }
 
-    private fun deleteTab(tab: TabsTrayItem.Tab, source: String?, isConfirmed: Boolean) {
+    private fun deleteTab(tab: TabsTrayItem.Tab, source: String?, tabCloseType: TabCloseType, isConfirmed: Boolean) {
         val isPrivate = tab.private
         val isNormal = !isPrivate
 
@@ -344,24 +323,55 @@ class DefaultTabManagerController(
         val isCurrentTab = tabsTrayStore.state.selectedTabId == tab.id
 
         if (tabsRemaining || !isCurrentTab) {
-            // Using isNormal here makes it read beautifully
-            val excludedTabIds = if (isNormal) getExcludedNormalTabIds() else emptySet()
+            val excludedFallbackTabIds = if (isNormal) getExcludedFallbackNormalTabIds() else emptySet()
 
-            tabsUseCases.removeTab(excludedTabIds = excludedTabIds, tabId = tab.id)
+            tabsUseCases.removeTab(excludedFallbackTabIds = excludedFallbackTabIds, tabId = tab.id)
+            showUndoSnackbarForTab(isPrivate)
+
+            TabsTray.closedExistingTab.record(
+                TabsTray.ClosedExistingTabExtra(source ?: "unknown", type = tabCloseType.telemetryId)
+            )
+            tabsTrayStore.dispatch(TabsTrayAction.ExitSelectMode)
+        } else {
+            handleNoTabsRemainingDeleteTab(
+                isPrivate = isPrivate,
+                tab = tab,
+                source = source,
+                isConfirmed = isConfirmed,
+                tabCloseType = tabCloseType,
+            )
+        }
+    }
+
+    private fun handleNoTabsRemainingDeleteTab(
+        isPrivate: Boolean,
+        tab: TabsTrayItem.Tab,
+        source: String?,
+        tabCloseType: TabCloseType,
+        isConfirmed: Boolean,
+    ) {
+        val browserState = browserStore.state
+        val privateDownloads =
+            browserState.downloads.filter { map ->
+                map.value.private && map.value.isActiveDownload()
+            }
+        if (!isConfirmed && privateDownloads.isNotEmpty()) {
+            showCancelledDownloadWarning(privateDownloads.size, tab.id, source)
+            return
+        } else if (settings.enableHomepageAsNewTab) {
+            val excludedFallbackTabIds = if (isPrivate) emptySet() else getExcludedFallbackNormalTabIds()
+            tabsUseCases.removeTab(
+                tabId = tab.id,
+                excludedFallbackTabIds = excludedFallbackTabIds,
+            )
             showUndoSnackbarForTab(isPrivate)
         } else {
-            val privateDownloads =
-                browserStore.state.downloads.filter { map ->
-                    map.value.private && map.value.isActiveDownload()
-                }
-            if (!isConfirmed && privateDownloads.isNotEmpty()) {
-                showCancelledDownloadWarning(privateDownloads.size, tab.id, source)
-                return
-            } else {
-                dismissTabManagerAndNavigateHome(tab.id)
-            }
+            dismissTabManagerAndNavigateHome(tab.id)
         }
-        TabsTray.closedExistingTab.record(TabsTray.ClosedExistingTabExtra(source ?: "unknown"))
+
+        TabsTray.closedExistingTab.record(
+            TabsTray.ClosedExistingTabExtra(source ?: "unknown", type = tabCloseType.telemetryId)
+        )
         tabsTrayStore.dispatch(TabsTrayAction.ExitSelectMode)
     }
 
@@ -369,7 +379,7 @@ class DefaultTabManagerController(
      * Calculates the IDs of normal tabs that should be protected from being selected after other tabs are deleted. This
      * includes all inactive tabs and tabs inside open (visible) tab groups.
      */
-    private fun getExcludedNormalTabIds(): Set<String> {
+    private fun getExcludedFallbackNormalTabIds(): Set<String> {
         val state = tabsTrayStore.state
 
         val inactiveTabIds = state.inactiveTabs.tabs.map { it.id }
@@ -422,12 +432,15 @@ class DefaultTabManagerController(
         val closingTabIds = tabs.map { it.id }.toSet()
 
         if (willTabsRemainAfterDeletion(isPrivate = isPrivate, closingTabIds = closingTabIds)) {
-            val excludedTabIds = if (isNormal) getExcludedNormalTabIds() else emptySet()
+            val excludedFallbackTabIds = if (isNormal) getExcludedFallbackNormalTabIds() else emptySet()
 
-            tabsUseCases.removeTabs(excludedTabIds = excludedTabIds, ids = tabs.map { it.id })
-            showUndoSnackbarForTab(isPrivate)
+            tabsUseCases.removeTabs(excludedFallbackTabIds = excludedFallbackTabIds, ids = tabs.map { it.id })
+            showUndoSnackbarForMultipleTabs(isPrivate, tabs.size)
         } else {
-            dismissTabManagerAndNavigateHome(if (isPrivate) ALL_PRIVATE_TABS else ALL_ACTIVE_NORMAL_TABS)
+            handleRemoveAllTabs(
+                isHomepageAsNewTabEnabled = settings.enableHomepageAsNewTab,
+                sessionId = if (isPrivate) ALL_PRIVATE_TABS else ALL_ACTIVE_NORMAL_TABS,
+            )
         }
     }
 
@@ -478,58 +491,13 @@ class DefaultTabManagerController(
         tabsTrayStore.dispatch(TabsTrayAction.ExitSelectMode)
     }
 
-    override fun handleAddSelectedTabsToCollectionClicked() {
-        val tabs = tabsTrayStore.state.mode.selectedTabs
-
-        TabsTray.selectedTabsToCollection.record(TabsTray.SelectedTabsToCollectionExtra(tabCount = tabs.size))
-        TabsTray.saveToCollection.record(NoExtras())
-
-        tabsTrayStore.dispatch(TabsTrayAction.ExitSelectMode)
-
-        showCollectionsDialog(tabs)
-    }
-
-    @VisibleForTesting
-    internal fun showCollectionsDialog(tabs: Collection<TabsTrayItem.Tab>) {
-        val tabIds = tabs.map { it.id }.toSet()
-        val transformedTabs = browserStore.state.tabs.filter { it.id in tabIds }
-        CollectionsDialog(
-                storage = collectionStorage,
-                sessionList = transformedTabs,
-                onPositiveButtonClick = { id, isNewCollection ->
-
-                    // If collection is null, a new one was created.
-                    if (isNewCollection) {
-                        Collections.saved.record(
-                            Collections.SavedExtra(
-                                tabsTrayStore.state.normalTabsState.tabCount.toString(),
-                                tabs.size.toString(),
-                            )
-                        )
-                    } else {
-                        Collections.tabsAdded.record(
-                            Collections.TabsAddedExtra(
-                                tabsTrayStore.state.normalTabsState.tabCount.toString(),
-                                tabs.size.toString(),
-                            )
-                        )
-                    }
-                    id?.apply {
-                        showCollectionSnackbar(tabs.size, isNewCollection)
-                    }
-                },
-                onNegativeButtonClick = {},
-            )
-            .show(context)
-    }
-
     override fun handleShareSelectedTabsClicked() {
         val tabs = tabsTrayStore.state.mode.selectedTabs
 
         TabsTray.shareSelectedTabs.record(TabsTray.ShareSelectedTabsExtra(tabCount = tabs.size))
 
         val data = tabs.map {
-            ShareData(url = it.url, title = it.title)
+            ShareData(url = it.url, title = it.title, private = it.private)
         }
 
         shareUseCases.shareItems(
@@ -540,37 +508,6 @@ class DefaultTabManagerController(
             navigateToShareFragment = {
                 navController.navigate(
                     TabManagementFragmentDirections.actionGlobalShareFragment(data = data.toTypedArray())
-                )
-            },
-        )
-    }
-
-    override fun handleShareTabGroupClicked(
-        group: TabsTrayItem.TabGroup,
-        @ColorInt dotColor: Int,
-        thumbnailUri: Uri?,
-    ) {
-        TabsTray.shareTabGroup.record(TabsTray.ShareTabGroupExtra(tabCount = group.tabs.size))
-
-        val data =
-            group.tabs.map {
-                ShareData(url = it.url, title = it.title)
-            }
-
-        shareUseCases.shareItems(
-            items = data,
-            source = ShareSource.TABS_TRAY,
-            isPrivate = group.tabs.any { it.private },
-            subject = group.title,
-            chooserActions = ShareSheetChooserAction.tabChooserActions,
-            thumbnailUri = thumbnailUri,
-            navigateToShareFragment = {
-                navController.navigate(
-                    TabManagementFragmentDirections.actionGlobalShareFragment(
-                        data = data.toTypedArray(),
-                        shareGroupTitle = group.title,
-                        shareGroupColor = dotColor,
-                    )
                 )
             },
         )
@@ -598,7 +535,7 @@ class DefaultTabManagerController(
 
         fenixBrowserUseCases.loadUrlOrSearch(
             searchTermOrURL = tab.active().url,
-            newTab = true,
+            newTab = !(settings.enableHomepageAsNewTab && selectedTabisHome()),
         )
     }
 
@@ -660,7 +597,7 @@ class DefaultTabManagerController(
 
     override fun handleCloseInactiveTabClicked(tab: TabsTrayItem.Tab) {
         TabsTray.closeInactiveTab.add()
-        handleTabDeletion(tab, INACTIVE_TABS_FEATURE_NAME)
+        handleTabDeletion(tab, INACTIVE_TABS_FEATURE_NAME, TabCloseType.TAP)
     }
 
     override fun handleInactiveTabsHeaderClicked(expanded: Boolean) {
@@ -692,7 +629,7 @@ class DefaultTabManagerController(
         browserStore.state.potentialInactiveTabs
             .map { it.id }
             .let {
-                tabsUseCases.removeTabs(it, excludedTabIds = emptySet())
+                tabsUseCases.removeTabs(it, excludedFallbackTabIds = emptySet())
                 numTabs = it.size
             }
         showUndoSnackbarForInactiveTab(numTabs)
@@ -723,11 +660,19 @@ class DefaultTabManagerController(
     }
 
     override fun onCloseAllTabsClicked(private: Boolean) {
-        closeAllTabs(private = private, isConfirmed = false)
+        closeAllTabs(
+            private = private,
+            isConfirmed = false,
+            isHomepageAsNewTabEnabled = settings.enableHomepageAsNewTab,
+        )
     }
 
     override fun onCloseAllPrivateTabsWarningConfirmed(private: Boolean) {
-        closeAllTabs(private = private, isConfirmed = true)
+        closeAllTabs(
+            private = private,
+            isConfirmed = true,
+            isHomepageAsNewTabEnabled = settings.enableHomepageAsNewTab,
+        )
     }
 
     override fun onOpenRecentlyClosedClicked() {
@@ -758,9 +703,14 @@ class DefaultTabManagerController(
      * Close all tabs.
      *
      * @param private Whether to close all of the Private tabs or all of the Normal tabs.
-     * @param isConfirmed: whether the user has confirmed the warning message
+     * @param isConfirmed Whether the user has confirmed the warning message.
+     * @param isHomepageAsNewTabEnabled Whether homepage as new tab is enabled.
      */
-    private fun closeAllTabs(private: Boolean, isConfirmed: Boolean) {
+    private fun closeAllTabs(
+        private: Boolean,
+        isConfirmed: Boolean,
+        isHomepageAsNewTabEnabled: Boolean,
+    ) {
         val sessionsToClose =
             if (private) {
                 ALL_PRIVATE_TABS
@@ -778,6 +728,35 @@ class DefaultTabManagerController(
                 return
             }
         }
-        dismissTabManagerAndNavigateHome(sessionsToClose)
+
+        handleRemoveAllTabs(
+            isHomepageAsNewTabEnabled = isHomepageAsNewTabEnabled,
+            sessionId = sessionsToClose,
+        )
+    }
+
+    private fun handleRemoveAllTabs(
+        isHomepageAsNewTabEnabled: Boolean,
+        sessionId: String,
+    ) {
+        if (!isHomepageAsNewTabEnabled) {
+            dismissTabManagerAndNavigateHome(sessionId)
+            return
+        }
+
+        val tabsCount =
+            when (sessionId) {
+                ALL_NORMAL_TABS -> browserStore.state.normalTabs.size.also { tabsUseCases.removeNormalTabs() }
+                ALL_ACTIVE_NORMAL_TABS ->
+                    tabsUseCases.removeAllActiveNormalTabs(
+                        state = browserStore.state,
+                        inactiveTabsEnabled = tabDataCoordinator.currentTabSettings.inactiveTabsEnabled,
+                    )
+                ALL_PRIVATE_TABS -> browserStore.state.privateTabs.size.also { tabsUseCases.removePrivateTabs() }
+                else -> return
+            }
+
+        val isPrivate = sessionId == ALL_PRIVATE_TABS
+        showUndoSnackbarForMultipleTabs(isPrivate, tabsCount)
     }
 }

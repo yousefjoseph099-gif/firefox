@@ -35,11 +35,16 @@
 #include "wasm/WasmConstants.h"
 #include "wasm/WasmContext.h"
 #include "wasm/WasmFrameIter.h"
+#include "wasm/WasmInstance.h"
 #include "wasm/WasmJS.h"
 #include "wasm/WasmStubs.h"
 
 #include "jit/MacroAssembler-inl.h"
 #include "vm/JSObject-inl.h"
+
+#ifdef JS_HW_SHADOW_STACK
+#  include "util/HardwareShadowStack.h"
+#endif
 
 #ifdef XP_WIN
 // We only need the `windows.h` header, but this file can get unified built
@@ -486,6 +491,16 @@ void ContStackSize::compute() {
   headerSize = RoundUp(sizeof(ContStack), pageSize);
   totalSize = topGuardSize + ContStackRedZoneSize + jitStackSize +
               bottomGuardSize + headerSize;
+#  ifdef JS_HW_SHADOW_STACK
+  // Every call pushes a return address onto both stacks, so the hardware shadow
+  // stack never needs to be larger than the native stack.
+  // TODO: We could consider using some smaller fraction of the native stack
+  // size but for now 1:1 is a safe default.
+  // TODO: ContStackAllocator::ensureInitialized should also account for
+  // shadowStackSize when computing how many stacks and arenas fit within
+  // wasm_cont_stack_max_vmem.
+  shadowStackSize = ContStackRedZoneSize + jitStackSize;
+#  endif
 
   // Assert we can't overflow when multiplying our size by capacity. Assume
   // 32-bit integers to be conservative.
@@ -555,6 +570,44 @@ void ContStack::init(ContStackArena* arena, uintptr_t allocationBase,
   // zero initialized and we don't want it all to get committed right away.
 }
 
+bool ContStack::ensureShadowStack() {
+#  ifdef JS_HW_SHADOW_STACK
+  MOZ_ASSERT(isDead());
+  if (!IsShadowStackEnabled()) {
+    return true;
+  }
+  // Unless this stack was last switched away from at its base, its shadow
+  // stack can no longer be switched to at the initial shadow stack pointer. We
+  // simply remap a fresh shadow stack region in that case.
+  // TODO: In the future we could preserve this existing mapping and resuse it
+  // by cleaning up left over entries when we first switch on to it.
+  if (shadowStackAllocationBase_ &&
+      !CanSwitchToShadowStack(initialShadowStackPointer_)) {
+    freeShadowStack();
+  }
+  if (!shadowStackAllocationBase_) {
+    shadowStackAllocationBase_ = reinterpret_cast<uintptr_t>(
+        MapShadowStack(arena_->owner_->stackSize().shadowStackSize,
+                       &initialShadowStackPointer_));
+  }
+  return !!shadowStackAllocationBase_;
+#  else
+  return true;
+#  endif
+}
+
+void ContStack::freeShadowStack() {
+#  ifdef JS_HW_SHADOW_STACK
+  if (!shadowStackAllocationBase_) {
+    return;
+  }
+  UnmapShadowStack(reinterpret_cast<void*>(shadowStackAllocationBase_),
+                   arena_->owner_->stackSize().shadowStackSize);
+  shadowStackAllocationBase_ = 0;
+  initialShadowStackPointer_ = nullptr;
+#  endif
+}
+
 void ContStack::prepare(Handle<ContObject*> continuation,
                         Handle<JSFunction*> target, void* contBaseFrameStub,
                         const Code* creatorCode) {
@@ -564,6 +617,9 @@ void ContStack::prepare(Handle<ContObject*> continuation,
 
   initialResumeTarget_.framePointer = baseFrame();
   initialResumeTarget_.stackPointer = baseFrame();
+#  ifdef JS_HW_SHADOW_STACK
+  initialResumeTarget_.shadowStackPointer = initialShadowStackPointer_;
+#  endif
   initialResumeTarget_.resumePC = contBaseFrameStub;
   initialResumeTarget_.instance = &target->wasmInstance();
   initialResumeTarget_.stack = &target_;
@@ -601,6 +657,10 @@ void ContStack::reset() {
 
   initialResumeTarget_.framePointer = nullptr;
   initialResumeTarget_.stackPointer = nullptr;
+#  ifdef JS_HW_SHADOW_STACK
+  exitShadowStackPointer_ = nullptr;
+  initialResumeTarget_.shadowStackPointer = nullptr;
+#  endif
   initialResumeTarget_.resumePC = nullptr;
   initialResumeTarget_.instance = nullptr;
   initialResumeTarget_.stack = nullptr;
@@ -609,6 +669,7 @@ void ContStack::reset() {
   initialResumeCode_ = nullptr;
   handlers_ = nullptr;
   resumeTarget_ = nullptr;
+  baseFrame()->setCalleeInstance(nullptr);
 }
 
 void ContStack::poison() {
@@ -635,6 +696,9 @@ void ContStack::decommit() {
   void* base = reinterpret_cast<void*>(stackLimitForSystem_);
   size_t length = stackBase_ - stackLimitForSystem_;
   (void)gc::MarkPagesUnusedSoft(base, length);
+  // Eagerly free the shadow stack mapping. When this ContStack is allocated
+  // again, ensureShadowStack will create a fresh mapping.
+  freeShadowStack();
   pageState_ = PageState::Decommitted;
 }
 
@@ -683,6 +747,13 @@ void ContStack::traceFields(JSTracer* trc) {
   TraceEdge(trc, &initialResumeCallee_, "base frame callee");
   initialResumeTarget_.trace(trc);
 
+  // The base-frame stub stores the initial function's instance here once the
+  // stack starts running. A return_call may have removed every frame that
+  // otherwise refers to it.
+  if (Instance* instance = baseFrame()->calleeInstance()) {
+    TraceInstanceEdge(trc, instance, "cont base frame instance");
+  }
+
   // This will trace our parent continuation/stack, which will trace their
   // internal fields.
   if (handlers_) {
@@ -697,6 +768,9 @@ void ContStack::traceSuspended(JSTracer* trc, JSObject* src) {
       resumeTarget_->instance,
       static_cast<FrameWithInstances*>(resumeTarget_->framePointer),
       resumeTarget_->resumePC);
+
+  // Make sure we don't have a pending exitInstance.
+  MOZ_RELEASE_ASSERT(!iter.exitInstance());
 
 #  ifdef ENABLE_WASM_JSPI
   // Inferred ContObject to Debugger.Frame edges are traced only while marking;
@@ -866,6 +940,9 @@ ContStackArena::ContStackArena(ContStackAllocator* owner, void* base)
 ContStackArena::~ContStackArena() {
   MOZ_RELEASE_ASSERT(isEmpty());
   if (base_) {
+    for (uint32_t i = 0; i < capacity(); i++) {
+      stack(i)->freeShadowStack();
+    }
     gc::UnmapPages(base_, owner_->arenaSize());
   }
 }
@@ -873,7 +950,7 @@ ContStackArena::~ContStackArena() {
 /* static */
 UniqueContStackArena ContStackArena::create(ContStackAllocator* owner) {
   size_t arenaSize = owner->arenaSize();
-  void* arenaBase = gc::MapAlignedPages(arenaSize, ContStackAlignment);
+  void* arenaBase = gc::MapAlignedPagesAsStack(arenaSize, ContStackAlignment);
   if (!arenaBase) {
     return nullptr;
   }
@@ -905,6 +982,9 @@ UniqueContStack ContStackArena::allocate(Handle<ContObject*> continuation,
     return nullptr;
   }
   uint32_t freeIndex = uint32_t(std::countr_zero(currentFreeMask_));
+  if (!stack(freeIndex)->ensureShadowStack()) {
+    return nullptr;
+  }
   currentFreeMask_ &= ~(uint64_t(1) << freeIndex);
   UniqueContStack result(stack(freeIndex));
   result->prepare(continuation, target, contBaseFrameStub, creatorCode);
@@ -923,6 +1003,18 @@ ContStack* ContStackArena::findForAddress(uintptr_t address) const {
   return stack(index);
 }
 
+#  ifdef JS_HW_SHADOW_STACK
+size_t ContStackArena::shadowStackMappedBytes() const {
+  size_t count = 0;
+  for (uint32_t i = 0; i < capacity(); i++) {
+    if (stack(i)->shadowStackAllocationBase_) {
+      count++;
+    }
+  }
+  return count * owner_->stackSize().shadowStackSize;
+}
+#  endif
+
 void ContStackAllocator::ensureInitialized() {
   if (initialized_) {
     return;
@@ -931,10 +1023,25 @@ void ContStackAllocator::ensureInitialized() {
   // Compute the size used for stacks in this allocator.
   stackSize_.compute();
 
-  // Compute the capacity in each arena.
-  arenaCapacity_ =
-      uint32_t(std::clamp(size_t(JS::Prefs::wasm_cont_stack_arena_capacity()),
-                          size_t(1), size_t(ContStackArena::MaxCapacity)));
+  // The virtual memory we're allowed to map for stacks. Every arena needs guard
+  // pages around each of its stacks, and each guard page splits the arena's
+  // mapping into more kernel mappings, so an unbounded number of arenas
+  // exhausts the process' mapping count well before its address space.
+  size_t maxVmem = JS::Prefs::wasm_cont_stack_max_vmem();
+
+  // How many stacks fit within the cap. We always allow one so that a tiny cap
+  // doesn't disable the feature entirely.
+  size_t maxStacks = std::max<size_t>(maxVmem / stackSize_.totalSize, 1);
+
+  // Compute the capacity in each arena, shrinking it if a whole arena wouldn't
+  // fit within the cap.
+  size_t capacity = JS::Prefs::wasm_cont_stack_arena_capacity();
+  capacity = std::min(capacity, maxStacks);
+  capacity = std::clamp<size_t>(capacity, 1, ContStackArena::MaxCapacity);
+  arenaCapacity_ = uint32_t(capacity);
+
+  // Compute how many arenas we can map within the cap.
+  maxArenas_ = std::max<size_t>(maxVmem / arenaSize(), 1);
 
   initialized_ = true;
 }
@@ -981,7 +1088,17 @@ ContStackArena* ContStackAllocator::findOrAddArenaForAllocate(JSContext* cx) {
     }
   }
 
-  return addArena(cx);
+  if (arenas_.length() >= maxArenas_) {
+    ReportTrapError(cx, JSMSG_WASM_CONT_IMP_LIMIT);
+    return nullptr;
+  }
+
+  ContStackArena* arena = addArena(cx);
+  if (!arena) {
+    ReportOutOfMemory(cx);
+    return nullptr;
+  }
+  return arena;
 }
 
 ContStackArena* ContStackAllocator::findArenaForAddress(
@@ -1005,19 +1122,20 @@ UniqueContStack ContStackAllocator::allocate(JSContext* cx,
                                              const Code* creatorCode) {
   ensureInitialized();
 
+  // Adding an arena may fail due to an OOM or the virtual memory cap.
   ContStackArena* arena = findOrAddArenaForAllocate(cx);
-
-  // Adding an arena may fail due to an OOM.
   if (!arena) {
-    ReportOutOfMemory(cx);
     return nullptr;
   }
 
   UniqueContStack stack =
       arena->allocate(continuation, target, contBaseFrameStub, creatorCode);
-
-  // This arena should have capacity, so allocation should be infallible.
-  MOZ_ASSERT(stack);
+  // This arena has capacity, but allocation can still fail if we are unable to
+  // map hardware shadow stack memory.
+  if (!stack) {
+    ReportOutOfMemory(cx);
+    return nullptr;
+  }
 
   return stack;
 }
@@ -1062,7 +1180,13 @@ size_t ContStackAllocator::sizeOfNonHeap() const {
   if (!initialized_) {
     return 0;
   }
-  return arenas_.length() * arenaSize();
+  size_t size = arenas_.length() * arenaSize();
+#  ifdef JS_HW_SHADOW_STACK
+  for (const auto& arena : arenas_) {
+    size += arena->shadowStackMappedBytes();
+  }
+#  endif
+  return size;
 }
 
 /* static */
@@ -1229,7 +1353,7 @@ void EmitSwitchStack(MacroAssembler& masm, Register switchTarget,
   // Switch to the destination instance from the switch target.
   masm.loadPtr(Address(switchTarget, offsetof(wasm::SwitchTarget, instance)),
                InstanceReg);
-  masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+  masm.loadWasmPinnedRegsFromInstance();
 #  ifdef WASM_HAS_HEAPREG
   MOZ_ASSERT(HeapReg != scratch1 && HeapReg != scratch2 && HeapReg != scratch3);
 #  endif
@@ -1257,6 +1381,14 @@ void EmitSwitchStack(MacroAssembler& masm, Register switchTarget,
     masm.Mov(vixl::sp, PseudoStackPointer64);
   }
 #  endif
+
+#  ifdef JS_HW_SHADOW_STACK
+  // Switch SSP to the switch target when shadow stack is enabled.
+  masm.loadPtr(
+      Address(switchTarget, offsetof(wasm::SwitchTarget, shadowStackPointer)),
+      scratch1);
+  masm.switchToShadowStackPtr(scratch1);
+#  endif
   masm.loadPtr(
       Address(switchTarget, offsetof(wasm::SwitchTarget, framePointer)),
       FramePointer);
@@ -1274,6 +1406,11 @@ void EmitClearSwitchTarget(MacroAssembler& masm, Register switchTarget) {
                                                            framePointer)));
   masm.storePtr(ImmWord(0), Address(switchTarget, offsetof(wasm::SwitchTarget,
                                                            stackPointer)));
+#  ifdef JS_HW_SHADOW_STACK
+  masm.storePtr(
+      ImmWord(0),
+      Address(switchTarget, offsetof(wasm::SwitchTarget, shadowStackPointer)));
+#  endif
   masm.storePtr(ImmWord(0),
                 Address(switchTarget, offsetof(wasm::SwitchTarget, resumePC)));
   masm.storePtr(ImmWord(0), Address(switchTarget,
@@ -1331,7 +1468,7 @@ void EmitFindHandler(MacroAssembler& masm, Register instance, Register tag,
 
   Label isNotNull1;
   masm.branchTestPtr(Assembler::NonZero, scratch1, scratch1, &isNotNull1);
-  masm.breakpoint();
+  masm.crash();
   masm.bind(&isNotNull1);
 
   // Linear search over linked-list of wasm::Handlers to find the matching
@@ -1411,6 +1548,14 @@ static void EmitBuildSwitchTarget(MacroAssembler& masm,
       Address(FramePointer, -static_cast<int32_t>(switchTargetFramePushed) +
                                 static_cast<int32_t>(offsetof(
                                     wasm::SwitchTarget, stackPointer))));
+#  ifdef JS_HW_SHADOW_STACK
+  masm.moveShadowStackPtrTo(scratch);
+  masm.storePtr(
+      scratch,
+      Address(FramePointer, -static_cast<int32_t>(switchTargetFramePushed) +
+                                static_cast<int32_t>(offsetof(
+                                    wasm::SwitchTarget, shadowStackPointer))));
+#  endif
   masm.storePtr(
       resumePC,
       Address(FramePointer, -static_cast<int32_t>(switchTargetFramePushed) +
@@ -1562,7 +1707,7 @@ void EmitSuspend(jit::MacroAssembler& masm, jit::Register instance,
   MOZ_ASSERT(*suspendFramePushed == masm.framePushed());
 
   masm.wasmTrapInstruction();
-  masm.bind(&resumeLabel);
+  masm.bindIndirectTarget(&resumeLabel, TargetKind::Jump);
   *suspendCodeOffset = *resumeLabel.target();
   masm.addCodeLabel(resumeLabel);
   masm.append(callSiteDesc, *resumeLabel.target());
@@ -2018,7 +2163,7 @@ void EmitResume(MacroAssembler& masm, Register instance, Register cont,
   MOZ_ASSERT(*resumeFramePushed == handlersFramePushed);
 
   for (uint32_t i = 0; i < numHandlers; i++) {
-    masm.bind(&handlerCodeLabels[i]);
+    masm.bindIndirectTarget(&handlerCodeLabels[i], TargetKind::Jump);
     masm.addCodeLabel(handlerCodeLabels[i]);
     // All registers are dead here, except for InstanceReg. Jump to our final
     // handler's label.
@@ -2026,7 +2171,7 @@ void EmitResume(MacroAssembler& masm, Register instance, Register cont,
   }
 
   masm.wasmTrapInstruction();
-  masm.bind(&returnLabel);
+  masm.bindIndirectTarget(&returnLabel, TargetKind::Jump);
   masm.addCodeLabel(returnLabel);
 
   *resumeCodeOffset = *returnLabel.target();

@@ -1,0 +1,9 @@
+[DEFAULT]
+support-files = [
+  "head.js",
+  "!/browser/components/aiwindow/ui/test/browser/head.js",
+]
+
+["browser_get_page_content_errors.js"]
+
+["browser_get_page_content_metadata.js"]

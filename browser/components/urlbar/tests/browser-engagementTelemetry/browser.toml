@@ -65,6 +65,8 @@ skip-if = [
 
 ["browser_glean_telemetry_engagement_interaction_persisted_search_terms_enabled.js"]
 
+["browser_glean_telemetry_engagement_modifiers.js"]
+
 ["browser_glean_telemetry_engagement_n_chars_n_words.js"]
 
 ["browser_glean_telemetry_engagement_sap.js"]
@@ -77,9 +79,6 @@ skip-if = [
 
 ["browser_glean_telemetry_engagement_selected_result.js"]
 support-files = ["../../../search/test/browser/trendingSuggestionEngine.sjs"]
-skip-if = [
-  "verify", # Bug 1852375 - MerinoTestUtils.initWeather() doesn't play well with pushPrefEnv()
-]
 
 ["browser_glean_telemetry_engagement_selected_result_action.js"]
 

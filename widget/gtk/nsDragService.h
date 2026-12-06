@@ -140,7 +140,7 @@ class nsDragSession : public nsBaseDragSession {
              const mozilla::LayoutDeviceIntPoint& aWindowPoint =
                  mozilla::LayoutDeviceIntPoint(),
              guint aTime = 0);
-    virtual ~DragTask() = default;
+    virtual ~DragTask();
 
     virtual void Reset() = 0;
     virtual uintptr_t GetContextID() = 0;
@@ -157,6 +157,11 @@ class nsDragSession : public nsBaseDragSession {
   // Recent drag task, always present.
   // If empty it's mType = eDragTaskNone.
   mozilla::UniquePtr<DragTask> mRecentTask;
+
+  // Whether the drag is currently over the window it was started from. Starts
+  // true because that is where a drag starts, so a compositor that reports no
+  // drag motion at all leaves it true.
+  bool mDragIsOverSourceWindow = true;
 
   gboolean Schedule(mozilla::UniquePtr<DragTask> aTask);
 
@@ -200,6 +205,10 @@ class nsDragSession : public nsBaseDragSession {
   virtual void UpdateDragAction() = 0;
 
   bool mDragTaskSourceFinished = false;
+
+  // GTK is ending our source drag on its own: set once we answered a drop on
+  // our window with DropFinish().
+  bool mGtkSourceEnding = false;
 
   // Where the drag begins. We need to keep it open on Wayland.
   RefPtr<nsWindow> mSourceWindow;

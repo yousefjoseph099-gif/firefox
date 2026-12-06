@@ -9,7 +9,7 @@ use std::thread;
 
 use arrayvec::ArrayVec;
 use ash::{ext, khr, vk};
-use parking_lot::RwLock;
+use wgpu_sync::RwLock;
 
 /// Name of the `VK_OHOS_surface` extension. Used with [`super::Instance::create_surface_ohos`].
 #[cfg(target_env = "ohos")]
@@ -80,6 +80,22 @@ unsafe extern "system" fn debug_utils_messenger_callback(
     // https://github.com/gfx-rs/wgpu/issues/7696
     const VUID_STANDALONESPIRV_NONE_10684: i32 = 0xb210f7c2_u32 as i32;
     if cd.message_id_number == VUID_STANDALONESPIRV_NONE_10684 {
+        return vk::FALSE;
+    }
+
+    // The validation layers deliver the output of a shader's `debugPrintf` through the
+    // regular debug messenger callback, rather than through a dedicated channel.
+    //the layers tag them with this magic `messageIdNumber`, which they document precisely so that
+    // callbacks like this one can pick them out.
+    // See https://github.com/KhronosGroup/Vulkan-ValidationLayers/blob/main/docs/debug_printf.md
+    const DEBUG_PRINTF_MESSAGE_ID: i32 = 0x4fe1fef9;
+    if cd.message_id_number == DEBUG_PRINTF_MESSAGE_ID {
+        // SAFETY: Vulkan keeps the null-terminated message valid for this callback.
+        let message =
+            unsafe { cd.message_as_c_str() }.map_or(Cow::Borrowed(""), CStr::to_string_lossy);
+
+        log::info!("[shader debugPrintf] {}", message);
+
         return vk::FALSE;
     }
 
@@ -162,10 +178,17 @@ unsafe extern "system" fn debug_utils_messenger_callback(
         crate::VALIDATION_CANARY.add(message.to_string());
     }
 
-    #[cfg(all(debug_assertions, feature = "internal_error_panic"))]
+    // We disable this on Apple because there are numerous issues, some of
+    // which raise generic errors that we can't match by VUID. See
+    // <https://github.com/gfx-rs/wgpu/issues/9184> and
+    // <https://github.com/gfx-rs/wgpu/issues/9187>.
+    #[cfg(all(
+        debug_assertions,
+        feature = "internal_error_panic",
+        not(target_vendor = "apple")
+    ))]
     if level == log::Level::Error
         && message_type.contains(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION)
-        && !error_is_waived(cd.message_id_number)
         && !cts_error_is_waived(cd.message_id_number)
     {
         use alloc::string::ToString as _;
@@ -175,32 +198,19 @@ unsafe extern "system" fn debug_utils_messenger_callback(
     vk::FALSE
 }
 
-/// Validation errors known to fire, not just in the CTS.
-///
-/// These never panic.
-#[cfg(feature = "internal_error_panic")]
-fn error_is_waived(message_id_number: i32) -> bool {
-    const WAIVED_MESSAGE_IDS: &[i32] = &[
-        // SYNC-HAZARD-WRITE-AFTER-WRITE
-        // e.g. webgpu:api,operation,memory_sync,texture,readonly_depth_stencil:sampling_while_testing:*
-        // https://github.com/gfx-rs/wgpu/issues/5231
-        // https://github.com/gfx-rs/wgpu/issues/8705
-        0x5c0ec5d6_u32 as i32,
-    ];
-
-    WAIVED_MESSAGE_IDS.contains(&message_id_number)
-}
-
 /// Validation errors known to fire when running the CTS.
 ///
 /// These waivers are keyed off the `WGPU_CTS_XTASK` environment variable, which
 /// is set in `xtask/src/cts.rs`.
-#[cfg(feature = "internal_error_panic")]
+#[cfg(all(
+    debug_assertions,
+    feature = "internal_error_panic",
+    not(target_vendor = "apple")
+))]
 fn cts_error_is_waived(message_id_number: i32) -> bool {
-    use std::sync::LazyLock;
+    use wgpu_sync::Lazy;
 
-    static WGPU_CTS_XTASK: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("WGPU_CTS_XTASK").is_some());
+    static WGPU_CTS_XTASK: Lazy<bool> = Lazy::new(|| std::env::var_os("WGPU_CTS_XTASK").is_some());
 
     if !*WGPU_CTS_XTASK {
         return false;
@@ -352,7 +362,7 @@ impl super::Instance {
             extensions.push(khr::get_display_properties2::NAME);
         }
 
-        if flags.contains(wgt::InstanceFlags::DEBUG) {
+        if flags.intersects(wgt::InstanceFlags::DEBUG | wgt::InstanceFlags::DEBUG_PRINTF) {
             // VK_EXT_debug_utils
             extensions.push(ext::debug_utils::NAME);
         }
@@ -404,6 +414,8 @@ impl super::Instance {
         flags: wgt::InstanceFlags,
         memory_budget_thresholds: wgt::MemoryBudgetThresholds,
         has_nv_optimus: bool,
+        swapchain_kind: wgt::VulkanSwapchainKind,
+        #[cfg_attr(not(windows), allow(unused))] agility_sdk: Option<wgt::Dx12AgilitySDK>,
         drop_callback: Option<crate::DropCallback>,
     ) -> Result<Self, crate::InstanceError> {
         log::debug!("Instance version: 0x{instance_api_version:x}");
@@ -447,6 +459,22 @@ impl super::Instance {
 
         let drop_guard = crate::DropGuard::from_option(drop_callback);
 
+        // Resolve the swapchain kind: DXGI kinds are Windows-only, and even there fall back to
+        // `Native` when DXGI is unavailable (see `init_dxgi_instance`).
+        #[cfg(windows)]
+        let (swapchain_kind, dxgi_instance) =
+            super::swapchain::init_dxgi_instance(swapchain_kind, agility_sdk.as_ref(), flags);
+        #[cfg(not(windows))]
+        let swapchain_kind = if swapchain_kind == wgt::VulkanSwapchainKind::Native {
+            swapchain_kind
+        } else {
+            log::warn!(
+                "VulkanSwapchainKind::{swapchain_kind:?} is only supported on Windows; \
+                 using the native Vulkan swapchain"
+            );
+            wgt::VulkanSwapchainKind::Native
+        };
+
         Ok(Self {
             shared: Arc::new(super::InstanceShared {
                 raw: raw_instance,
@@ -460,6 +488,9 @@ impl super::Instance {
                 has_nv_optimus,
                 instance_api_version,
                 android_sdk_version,
+                swapchain_kind,
+                #[cfg(windows)]
+                dxgi_instance,
             }),
         })
     }
@@ -674,6 +705,35 @@ impl super::Instance {
         hinstance: vk::HINSTANCE,
         hwnd: vk::HWND,
     ) -> Result<super::Surface, crate::InstanceError> {
+        // A DXGI swapchain kind routes HWND surfaces to the DXGI interop surface instead of
+        // `VK_KHR_win32_surface`.
+        #[cfg(windows)]
+        match self.shared.swapchain_kind {
+            wgt::VulkanSwapchainKind::Native => {}
+            kind @ (wgt::VulkanSwapchainKind::DxgiFromHwnd
+            | wgt::VulkanSwapchainKind::DxgiFromVisual) => {
+                use windows::Win32::Foundation::HWND;
+                let hwnd = HWND(hwnd as _);
+                let target = match kind {
+                    wgt::VulkanSwapchainKind::DxgiFromHwnd => {
+                        crate::auxil::dxgi::swapchain::SurfaceTarget::WndHandle(hwnd)
+                    }
+                    _ => crate::auxil::dxgi::swapchain::SurfaceTarget::VisualFromWndHandle {
+                        handle: hwnd,
+                        dcomp_state: wgpu_sync::Mutex::new(Default::default()),
+                    },
+                };
+                return Ok(super::Surface {
+                    swapchain: RwLock::new(None),
+                    inner: Box::new(super::swapchain::DxgiSurface::new(
+                        Arc::clone(&self.shared),
+                        target,
+                        crate::auxil::dxgi::hdr::DxgiHdrSource::new(hwnd),
+                    )),
+                });
+            }
+        }
+
         if !self.shared.extensions.contains(&khr::win32_surface::NAME) {
             return Err(crate::InstanceError::new(String::from(
                 "Vulkan driver does not support VK_KHR_win32_surface",
@@ -867,6 +927,20 @@ impl super::Instance {
             .intersects(wgt::InstanceFlags::GPU_BASED_VALIDATION)
             && validation_features_are_enabled;
 
+        // Debug printf is implemented on top of the same shader instrumentation as
+        // GPU-assisted validation, so it needs the validation layers to be present. Older
+        // validation layers refused to run the two at once; current ones don't, so we ask
+        // for both if both were requested and let the layers sort it out.
+        let should_enable_debug_printf = desc.flags.intersects(wgt::InstanceFlags::DEBUG_PRINTF)
+            && validation_features_are_enabled;
+
+        if desc.flags.intersects(wgt::InstanceFlags::DEBUG_PRINTF) && !should_enable_debug_printf {
+            log::warn!(
+                "InstanceFlags::DEBUG_PRINTF was requested, but shader debug printf output will \
+                 not be captured: it requires the validation layers, which are not available."
+            );
+        }
+
         let has_nv_optimus = find_layer(&instance_layers, c"VK_LAYER_NV_optimus").is_some();
 
         let has_obs_layer = find_layer(&instance_layers, c"VK_LAYER_OBS_HOOK").is_some();
@@ -995,7 +1069,7 @@ impl super::Instance {
 
             // Enable explicit validation features if available
             let mut validation_features;
-            let mut validation_feature_list: ArrayVec<_, 3>;
+            let mut validation_feature_list: ArrayVec<_, 4>;
             if validation_features_are_enabled {
                 validation_feature_list = ArrayVec::new();
 
@@ -1008,6 +1082,11 @@ impl super::Instance {
                     validation_feature_list.push(vk::ValidationFeatureEnableEXT::GPU_ASSISTED);
                     validation_feature_list
                         .push(vk::ValidationFeatureEnableEXT::GPU_ASSISTED_RESERVE_BINDING_SLOT);
+                }
+
+                // Only capture shader `debugPrintf` output if requested.
+                if should_enable_debug_printf {
+                    validation_feature_list.push(vk::ValidationFeatureEnableEXT::DEBUG_PRINTF);
                 }
 
                 validation_features = vk::ValidationFeaturesEXT::default()
@@ -1027,6 +1106,9 @@ impl super::Instance {
             })?
         };
 
+        let swapchain_kind = desc.backend_options.vulkan.swapchain_kind;
+        let agility_sdk = desc.backend_options.vulkan.agility_sdk.clone();
+
         unsafe {
             Self::from_raw(
                 entry,
@@ -1038,6 +1120,8 @@ impl super::Instance {
                 desc.flags,
                 desc.memory_budget_thresholds,
                 has_nv_optimus,
+                swapchain_kind,
+                agility_sdk,
                 None,
             )
         }
@@ -1177,6 +1261,42 @@ impl crate::Instance for super::Instance {
                             exposed.adapter.private_caps.can_present = false;
                         }
                     }
+                }
+            }
+        }
+
+        // When a DXGI swapchain is selected, an adapter that lacks the interop prerequisites
+        // (a valid LUID, timeline semaphores, both external-memory/semaphore win32 extensions, and
+        // D3D12 fence import) cannot present through the DXGI path, and there is no per-surface
+        // native fallback. Back buffer formats are checked per surface.
+        #[cfg(windows)]
+        if self.shared.swapchain_kind != wgt::VulkanSwapchainKind::Native {
+            for exposed in exposed_adapters.iter_mut() {
+                let interop_capable = exposed.adapter.private_caps.device_luid.is_some()
+                    && exposed.adapter.private_caps.timeline_semaphores
+                    && exposed
+                        .adapter
+                        .phd_capabilities
+                        .supports_extension(khr::external_memory_win32::NAME)
+                    && exposed
+                        .adapter
+                        .phd_capabilities
+                        .supports_extension(khr::external_semaphore_win32::NAME)
+                    && self.shared.instance_api_version >= vk::API_VERSION_1_1
+                    && super::swapchain::supports_d3d12_fence_import(
+                        &self.shared.raw,
+                        exposed.adapter.raw,
+                    );
+                if !interop_capable {
+                    log::warn!(
+                        "Presentation is disabled on adapter '{}' because it lacks a DXGI \
+                         swapchain requirement (LUID, timeline semaphores, \
+                         VK_KHR_external_memory_win32, VK_KHR_external_semaphore_win32, Vulkan \
+                         1.1 or D3D12 fence import); to present, {}",
+                        exposed.info.name,
+                        super::swapchain::USE_NATIVE_HINT
+                    );
+                    exposed.adapter.private_caps.can_present = false;
                 }
             }
         }

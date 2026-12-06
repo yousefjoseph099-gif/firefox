@@ -9,13 +9,20 @@
 
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 import { IPProtectionActivator } from "moz-src:///toolkit/components/ipprotection/IPProtectionActivator.sys.mjs";
+import { IPPNetErrorUtils } from "moz-src:///toolkit/components/ipprotection/IPPNetErrorUtils.sys.mjs";
 
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  IPPExceptionsManager:
-    "moz-src:///toolkit/components/ipprotection/IPPExceptionsManager.sys.mjs",
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
+  IPPAutoActivation:
+    "moz-src:///toolkit/components/ipprotection/IPPAutoActivation.sys.mjs",
   IPProtection:
+    "moz-src:///browser/components/ipprotection/IPProtection.sys.mjs",
+  IPProtectionPanel:
+    "moz-src:///browser/components/ipprotection/IPProtectionPanel.sys.mjs",
+  IPProtectionWidget:
     "moz-src:///browser/components/ipprotection/IPProtection.sys.mjs",
   IPProtectionService:
     "moz-src:///toolkit/components/ipprotection/IPProtectionService.sys.mjs",
@@ -61,7 +68,6 @@ class UIHelper {
       this.handleEvent
     );
     lazy.IPProtection.uninit();
-    lazy.IPPExceptionsManager.uninit();
   }
 
   #handleEvent(_event) {
@@ -73,7 +79,15 @@ class UIHelper {
       state !== lazy.IPProtectionStates.UNAVAILABLE
     ) {
       lazy.IPProtection.init();
-      lazy.IPPExceptionsManager.init();
+    }
+
+    if (
+      !lazy.IPProtection.isInitialized &&
+      state === lazy.IPProtectionStates.UNAVAILABLE
+    ) {
+      lazy.CustomizableUI.markWidgetUnavailable(
+        lazy.IPProtectionWidget.WIDGET_ID
+      );
     }
 
     if (
@@ -82,7 +96,6 @@ class UIHelper {
         state === lazy.IPProtectionStates.UNAVAILABLE)
     ) {
       lazy.IPProtection.uninit();
-      lazy.IPPExceptionsManager.uninit();
     }
   }
 }
@@ -108,5 +121,14 @@ IPProtectionActivator.addHelpers([
 ]);
 
 IPProtectionActivator.setAuthProvider(authProvider);
+
+if (!AppConstants.MOZ_ENTERPRISE) {
+  lazy.IPPAutoActivation.isPremium = () => lazy.IPProtectionPanel.isPremium();
+}
+
+IPPNetErrorUtils.onReconnect = (browsingContext, reconnect) =>
+  lazy.IPProtection.getPanel(browsingContext.topChromeWindow)?.showReconnect(
+    reconnect
+  ) ?? reconnect();
 
 export { IPProtectionActivator };

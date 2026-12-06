@@ -5,15 +5,19 @@
 
 #include "js/ContextOptions.h"
 #include "js/loader/ModuleLoadRequest.h"
+#include "jsfriendapi.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/StaticPrefs_javascript.h"
 #include "mozilla/TaskQueue.h"
 #include "mozilla/dom/Document.h"
-#include "mozilla/dom/Fetch.h"
+#include "mozilla/dom/FetchDriver.h"
+#include "mozilla/dom/InternalHeaders.h"
+#include "mozilla/dom/InternalRequest.h"
+#include "mozilla/dom/InternalResponse.h"
+#include "mozilla/dom/MimeType.h"
 #include "mozilla/dom/Request.h"
 #include "mozilla/dom/RequestBinding.h"
-#include "mozilla/dom/Response.h"
 #include "mozilla/dom/RootedDictionary.h"
 #include "mozilla/dom/ScriptLoadHandler.h"  // ScriptDecoder
 #include "mozilla/dom/ScriptLoader.h"
@@ -23,7 +27,9 @@
 #include "mozilla/dom/WorkletImpl.h"
 #include "mozilla/dom/WorkletThread.h"
 #include "mozilla/dom/worklet/WorkletModuleLoader.h"
+#include "nsIContentPolicy.h"
 #include "nsIInputStreamPump.h"
+#include "nsIScriptError.h"
 #include "nsIThreadRetargetableRequest.h"
 #include "xpcpublic.h"
 
@@ -53,6 +59,11 @@ class StartModuleLoadRunnable final : public Runnable {
     MOZ_ASSERT(NS_IsMainThread());
     MOZ_ASSERT(mParentRuntime);
     xpc::SetPrefableContextOptions(mContextOptions);
+    if (aWorkletImpl->ContentPolicyType() ==
+        nsIContentPolicy::TYPE_INTERNAL_AUDIOWORKLET) {
+      // AudioWorklets disable denormals in wasm code for performance reasons.
+      mContextOptions.setWasmDisablesDenormals();
+    }
   }
 
   ~StartModuleLoadRunnable() = default;
@@ -113,7 +124,7 @@ NS_IMETHODIMP StartModuleLoadRunnable::RunOnWorkletThread() {
 
   // Part of Step 2. This sets the Top-level flag to true
   RefPtr<ModuleLoadRequest> request = new ModuleLoadRequest(
-      JS::ModuleType::JavaScript, SRIMetadata(), mReferrer, loadContext,
+      JS::ModuleType::JavaScriptOrWasm, SRIMetadata(), mReferrer, loadContext,
       ModuleLoadRequest::Kind::TopLevel, moduleLoader, nullptr);
 
   request->mURL = mURI->GetSpecOrDefault();
@@ -124,11 +135,12 @@ NS_IMETHODIMP StartModuleLoadRunnable::RunOnWorkletThread() {
 
 StartFetchRunnable::StartFetchRunnable(
     const nsMainThreadPtrHandle<WorkletFetchHandler>& aHandlerRef, nsIURI* aURI,
-    nsIURI* aReferrer)
+    nsIURI* aReferrer, JS::ModuleType aModuleType)
     : Runnable("Worklet::StartFetchRunnable"),
       mHandlerRef(aHandlerRef),
       mURI(aURI),
-      mReferrer(aReferrer) {
+      mReferrer(aReferrer),
+      mModuleType(aModuleType) {
   MOZ_ASSERT(!NS_IsMainThread());
 }
 
@@ -146,9 +158,9 @@ StartFetchRunnable::Run() {
   }
 
   JSContext* cx = jsapi.cx();
-  nsresult rv = mHandlerRef->StartFetch(cx, mURI, mReferrer);
+  nsresult rv = mHandlerRef->StartFetch(cx, mURI, mReferrer, mModuleType);
   if (NS_FAILED(rv)) {
-    mHandlerRef->HandleFetchFailed(mURI);
+    mHandlerRef->HandleFetchFailed(mURI, mModuleType);
     return NS_ERROR_FAILURE;
   }
 
@@ -159,7 +171,7 @@ StartFetchRunnable::Run() {
 class FetchCompleteRunnable final : public Runnable {
  public:
   FetchCompleteRunnable(WorkletImpl* aWorkletImpl, nsIURI* aURI,
-                        nsresult aResult,
+                        JS::ModuleType aModuleType, nsresult aResult,
 #ifdef NIGHTLY_BUILD
                         bool aHasWasmMimeTypeEssence,
 #endif
@@ -168,6 +180,7 @@ class FetchCompleteRunnable final : public Runnable {
       : Runnable("Worklet::FetchCompleteRunnable"),
         mWorkletImpl(aWorkletImpl),
         mURI(aURI),
+        mModuleType(aModuleType),
         mResult(aResult),
 #ifdef NIGHTLY_BUILD
         mHasWasmMimeTypeEssence(aHasWasmMimeTypeEssence),
@@ -186,6 +199,7 @@ class FetchCompleteRunnable final : public Runnable {
 
   RefPtr<WorkletImpl> mWorkletImpl;
   nsCOMPtr<nsIURI> mURI;
+  JS::ModuleType mModuleType;
   nsresult mResult;
 #ifdef NIGHTLY_BUILD
   bool mHasWasmMimeTypeEssence;
@@ -210,8 +224,9 @@ NS_IMETHODIMP FetchCompleteRunnable::RunOnWorkletThread() {
       static_cast<WorkletModuleLoader*>(globalScope->GetModuleLoader());
   MOZ_ASSERT(moduleLoader);
   MOZ_ASSERT(mURI);
-  ModuleLoadRequest* request = moduleLoader->GetRequest(mURI);
+  ModuleLoadRequest* request = moduleLoader->GetRequest(mURI, mModuleType);
   MOZ_ASSERT(request);
+  request->SetBaseURL(mURI);
 
 #ifdef NIGHTLY_BUILD
   // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
@@ -220,9 +235,12 @@ NS_IMETHODIMP FetchCompleteRunnable::RunOnWorkletThread() {
   if (mHasWasmMimeTypeEssence) {
     request->SetHasWasmMimeTypeEssence();
     request->SetWasmBytes();
-    request->SetBaseURL(mURI);
+    if (mScriptBuffer &&
+        !request->WasmBytes().append(mScriptBuffer.get(), mScriptLength)) {
+      mResult = NS_ERROR_OUT_OF_MEMORY;
+    }
     request->OnFetchComplete(mResult);
-    moduleLoader->RemoveRequest(mURI);
+    moduleLoader->RemoveRequest(mURI, mModuleType);
     return NS_OK;
   }
 #endif
@@ -230,20 +248,40 @@ NS_IMETHODIMP FetchCompleteRunnable::RunOnWorkletThread() {
   // Set the Source type to "text" for decoding.
   request->SetTextSource(request->mLoadContext.get());
 
-  nsresult rv;
   if (mScriptBuffer) {
-    UniquePtr<ScriptDecoder> decoder = MakeUnique<ScriptDecoder>(
+    auto decoder = std::make_unique<ScriptDecoder>(
         UTF_8_ENCODING, ScriptDecoder::BOMHandling::Remove);
-    rv = decoder->DecodeRawData(request, mScriptBuffer.get(), mScriptLength,
-                                true);
-    NS_ENSURE_SUCCESS(rv, rv);
+    mResult = decoder->DecodeRawData(request, mScriptBuffer.get(),
+                                     mScriptLength, true);
   }
-
-  request->SetBaseURL(mURI);
   request->OnFetchComplete(mResult);
-  moduleLoader->RemoveRequest(mURI);
+  moduleLoader->RemoveRequest(mURI, mModuleType);
   return NS_OK;
 }
+
+class WorkletFetchObserver final : public FetchDriverObserver {
+ public:
+  WorkletFetchObserver(WorkletScriptHandler* aHandler,
+                       nsILoadGroup* aLoadGroup);
+
+  void OnResponseEnd(EndReason aReason,
+                     JS::Handle<JS::Value> aReasonDetails) override;
+
+  bool NeedOnDataAvailable() override { return false; }
+
+  void OnDataAvailable() override {}
+
+ private:
+  ~WorkletFetchObserver() = default;
+
+  void OnResponseAvailableInternal(
+      SafeRefPtr<InternalResponse> aResponse) override;
+
+  void FlushConsoleReport() override;
+
+  RefPtr<WorkletScriptHandler> mHandler;
+  nsCOMPtr<nsILoadGroup> mLoadGroup;
+};
 
 //////////////////////////////////////////////////////////////
 // WorkletFetchHandler
@@ -461,7 +499,8 @@ void WorkletFetchHandler::ResolvePromises() {
 }
 
 nsresult WorkletFetchHandler::StartFetch(JSContext* aCx, nsIURI* aURI,
-                                         nsIURI* aReferrer) {
+                                         nsIURI* aReferrer,
+                                         JS::ModuleType aModuleType) {
   RequestOrUTF8String requestInput;
   nsresult res = aURI->GetSpec(requestInput.SetAsUTF8String());
   if (NS_WARN_IF(NS_FAILED(res))) {
@@ -482,8 +521,9 @@ nsresult WorkletFetchHandler::StartFetch(JSContext* aCx, nsIURI* aURI,
     }
   }
 
-  nsCOMPtr<nsIGlobalObject> global =
-      do_QueryInterface(mWorklet->GetParentObject());
+  nsCOMPtr<nsPIDOMWindowInner> window = mWorklet->GetParentObject();
+  MOZ_ASSERT(window);
+  nsCOMPtr<nsIGlobalObject> global = window->AsGlobal();
   MOZ_ASSERT(global);
 
   // Note: added to infer a default credentials mode in the Request setup,
@@ -502,28 +542,48 @@ nsresult WorkletFetchHandler::StartFetch(JSContext* aCx, nsIURI* aURI,
 
   request->OverrideContentPolicyType(mWorklet->Impl()->ContentPolicyType());
 
-  RequestOrUTF8String finalRequestInput;
-  finalRequestInput.SetAsRequest() = request.unsafeGetRawPtr();
+  SafeRefPtr<InternalRequest> internalRequest = request->GetInternalRequest();
 
-  RefPtr<Promise> fetchPromise = FetchRequest(
-      global, finalRequestInput, requestInit, CallerType::System, rv);
-  if (NS_WARN_IF(rv.Failed())) {
+  JS::Realm* realm = JS::GetCurrentRealmOrNull(aCx);
+  if (realm && JS::GetDebuggerObservesWasm(realm)) {
+    internalRequest->SetSkipWasmCaching();
+  }
+
+  RefPtr<Document> doc = window->GetExtantDoc();
+  if (!doc) {
     return NS_ERROR_FAILURE;
   }
 
+  nsCOMPtr<nsILoadGroup> loadGroup = doc->GetDocumentLoadGroup();
+  if (!loadGroup) {
+    res = NS_NewLoadGroup(getter_AddRefs(loadGroup), doc->NodePrincipal());
+    if (NS_WARN_IF(NS_FAILED(res))) {
+      return res;
+    }
+  }
+
   RefPtr<WorkletScriptHandler> scriptHandler =
-      new WorkletScriptHandler(mWorklet, aURI);
-  fetchPromise->AppendNativeHandler(scriptHandler);
-  return NS_OK;
+      new WorkletScriptHandler(mWorklet, aURI, aModuleType);
+  RefPtr<WorkletFetchObserver> observer =
+      new WorkletFetchObserver(scriptHandler, loadGroup);
+
+  RefPtr<FetchDriver> fetch = new FetchDriver(
+      std::move(internalRequest), doc->NodePrincipal(), loadGroup,
+      global->SerialEventTarget(), doc->CookieJarSettings(),
+      nullptr,  // PerformanceStorage
+      doc->GetScriptTrackingFlags());
+  fetch->SetDocument(doc);
+  return fetch->Fetch(nullptr, observer);
 }
 
-void WorkletFetchHandler::HandleFetchFailed(nsIURI* aURI) {
-  nsCOMPtr<nsIRunnable> runnable =
-      new FetchCompleteRunnable(mWorklet->mImpl, aURI, NS_ERROR_FAILURE,
+void WorkletFetchHandler::HandleFetchFailed(nsIURI* aURI,
+                                            JS::ModuleType aModuleType) {
+  nsCOMPtr<nsIRunnable> runnable = new FetchCompleteRunnable(
+      mWorklet->mImpl, aURI, aModuleType, NS_ERROR_FAILURE,
 #ifdef NIGHTLY_BUILD
-                                false,
+      false,
 #endif
-                                nullptr, 0);
+      nullptr, 0);
 
   if (NS_WARN_IF(
           NS_FAILED(mWorklet->mImpl->SendControlMessage(runnable.forget())))) {
@@ -532,52 +592,113 @@ void WorkletFetchHandler::HandleFetchFailed(nsIURI* aURI) {
 }
 
 //////////////////////////////////////////////////////////////
+// WorkletFetchObserver
+//////////////////////////////////////////////////////////////
+WorkletFetchObserver::WorkletFetchObserver(WorkletScriptHandler* aHandler,
+                                           nsILoadGroup* aLoadGroup)
+    : mHandler(aHandler), mLoadGroup(aLoadGroup) {
+  MOZ_ASSERT(NS_IsMainThread());
+  MOZ_ASSERT(aHandler);
+}
+
+void WorkletFetchObserver::OnResponseAvailableInternal(
+    SafeRefPtr<InternalResponse> aResponse) {
+  MOZ_ASSERT(NS_IsMainThread());
+  mHandler->OnResponseAvailable(std::move(aResponse));
+}
+
+void WorkletFetchObserver::OnResponseEnd(EndReason aReason,
+                                         JS::Handle<JS::Value> aReasonDetails) {
+  FlushConsoleReport();
+}
+
+void WorkletFetchObserver::FlushConsoleReport() {
+  mReporter->FlushConsoleReports(mLoadGroup);
+}
+
+//////////////////////////////////////////////////////////////
 // WorkletScriptHandler
 //////////////////////////////////////////////////////////////
 NS_IMPL_ISUPPORTS(WorkletScriptHandler, nsIStreamLoaderObserver)
 
-WorkletScriptHandler::WorkletScriptHandler(Worklet* aWorklet, nsIURI* aURI)
-    : mWorklet(aWorklet), mURI(aURI) {}
+WorkletScriptHandler::WorkletScriptHandler(Worklet* aWorklet, nsIURI* aURI,
+                                           JS::ModuleType aModuleType)
+    : mWorklet(aWorklet), mURI(aURI), mModuleType(aModuleType) {}
 
-void WorkletScriptHandler::ResolvedCallback(JSContext* aCx,
-                                            JS::Handle<JS::Value> aValue,
-                                            ErrorResult& aRv) {
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+// Steps 13.6 and 13.7: any other combination of MIME type and module type
+// results in a null module script.
+static bool IsMimeTypeAllowedForModuleType(const nsAString& aEssence,
+                                           JS::ModuleType aModuleType) {
+  switch (aModuleType) {
+    case JS::ModuleType::JavaScriptOrWasm:
+      // Step 13.7.3: any JavaScript MIME type.
+      if (nsContentUtils::IsJavascriptMIMEType(aEssence)) {
+        return true;
+      }
+#ifdef NIGHTLY_BUILD
+      // Step 13.6: application/wasm.
+      if (StaticPrefs::javascript_options_experimental_wasm_esm_integration()) {
+        return nsContentUtils::HasWasmMimeTypeEssence(aEssence);
+      }
+#endif
+      return false;
+    case JS::ModuleType::JSON:
+      // Step 13.7.5: any JSON MIME type.
+      return nsContentUtils::IsJsonMimeType(aEssence);
+    case JS::ModuleType::Text:
+      // Step 13.7.2: text modules are created whatever the MIME type.
+      return true;
+    case JS::ModuleType::Unknown:
+    case JS::ModuleType::CSS:
+    case JS::ModuleType::Bytes:
+      // Step 3: WorkletModuleLoader::IsModuleTypeAllowed() rejected these
+      // before the fetch started, so no response can arrive for them.
+      MOZ_CRASH("Unexpected module type");
+  }
+  MOZ_CRASH("Unhandled module type");
+}
+
+void WorkletScriptHandler::OnResponseAvailable(
+    SafeRefPtr<InternalResponse> aResponse) {
   MOZ_ASSERT(NS_IsMainThread());
-
-  if (!aValue.isObject()) {
-    HandleFailure(NS_ERROR_FAILURE);
-    return;
-  }
-
-  RefPtr<Response> response;
-  nsresult rv = UNWRAP_OBJECT(Response, &aValue.toObject(), response);
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    HandleFailure(NS_ERROR_FAILURE);
-    return;
-  }
 
   // https://html.spec.whatwg.org/multipage/worklets.html#dom-worklet-addmodule
   // Step 6.4.1. If script is null, then:
   //   Step 1.1.2. Reject promise with an "AbortError" DOMException.
-  if (!response->Ok()) {
+  if (!aResponse->IsOK()) {
+    HandleFailure(NS_ERROR_DOM_ABORT_ERR);
+    return;
+  }
+
+  nsAutoCString contentType, essence, charset;
+  if (aResponse->Headers()) {
+    IgnoredErrorResult result;
+    aResponse->Headers()->Get("Content-Type"_ns, contentType, result);
+  }
+  (void)CMimeType::Parse(contentType, essence, charset);
+  NS_ConvertUTF8toUTF16 essence16(essence);
+  if (!IsMimeTypeAllowedForModuleType(essence16, mModuleType)) {
+    AutoTArray<nsString, 2> params = {
+        NS_ConvertUTF8toUTF16(mURI->GetSpecOrDefault()),
+        NS_ConvertUTF8toUTF16(contentType)};
+    nsContentUtils::ReportToConsole(nsIScriptError::errorFlag,
+                                    "MIMEMISMATCH"_ns,
+                                    mWorklet->GetParentObject()->GetExtantDoc(),
+                                    PropertiesFile::SECURITY_PROPERTIES,
+                                    "BlockModuleWithWrongMimeType", params);
     HandleFailure(NS_ERROR_DOM_ABORT_ERR);
     return;
   }
 
 #ifdef NIGHTLY_BUILD
-  nsAutoCString contentType;
-  ErrorResult result;
-  if (response->GetInternalHeaders()) {
-    response->GetInternalHeaders()->Get("Content-Type"_ns, contentType, result);
-    if (!result.Failed()) {
-      mHasWasmMimeTypeEssence = nsContentUtils::HasWasmMimeTypeEssence(
-          NS_ConvertUTF8toUTF16(contentType));
-    }
-  }
+  mHasWasmMimeTypeEssence = mModuleType == JS::ModuleType::JavaScriptOrWasm &&
+                            nsContentUtils::HasWasmMimeTypeEssence(essence16);
 #endif
 
+  nsresult rv;
   nsCOMPtr<nsIInputStream> inputStream;
-  response->GetBody(getter_AddRefs(inputStream));
+  aResponse->GetBody(getter_AddRefs(inputStream));
   if (!inputStream) {
     HandleFailure(NS_ERROR_DOM_NETWORK_ERR);
     return;
@@ -630,11 +751,11 @@ NS_IMETHODIMP WorkletScriptHandler::OnStreamComplete(nsIStreamLoader* aLoader,
 
   // Copy the buffer and decode it on worklet thread, as we can only access
   // ModuleLoadRequest on worklet thread.
-  UniquePtr<uint8_t[]> scriptTextBuf = MakeUnique<uint8_t[]>(aStringLen);
+  auto scriptTextBuf = std::make_unique<uint8_t[]>(aStringLen);
   memcpy(scriptTextBuf.get(), aString, aStringLen);
 
   nsCOMPtr<nsIRunnable> runnable =
-      new FetchCompleteRunnable(mWorklet->mImpl, mURI, NS_OK,
+      new FetchCompleteRunnable(mWorklet->mImpl, mURI, mModuleType, NS_OK,
 #ifdef NIGHTLY_BUILD
                                 mHasWasmMimeTypeEssence,
 #endif
@@ -647,24 +768,13 @@ NS_IMETHODIMP WorkletScriptHandler::OnStreamComplete(nsIStreamLoader* aLoader,
   return NS_OK;
 }
 
-void WorkletScriptHandler::RejectedCallback(JSContext* aCx,
-                                            JS::Handle<JS::Value> aValue,
-                                            ErrorResult& aRv) {
-  MOZ_ASSERT(NS_IsMainThread());
-
-  // https://html.spec.whatwg.org/multipage/worklets.html#dom-worklet-addmodule
-  // Step 6.4.1. If script is null, then:
-  //   Step 1.1.2. Reject promise with an "AbortError" DOMException.
-  HandleFailure(NS_ERROR_DOM_ABORT_ERR);
-}
-
 void WorkletScriptHandler::HandleFailure(nsresult aResult) {
   DispatchFetchCompleteToWorklet(aResult);
 }
 
 void WorkletScriptHandler::DispatchFetchCompleteToWorklet(nsresult aRv) {
   nsCOMPtr<nsIRunnable> runnable =
-      new FetchCompleteRunnable(mWorklet->mImpl, mURI, aRv,
+      new FetchCompleteRunnable(mWorklet->mImpl, mURI, mModuleType, aRv,
 #ifdef NIGHTLY_BUILD
                                 mHasWasmMimeTypeEssence,
 #endif

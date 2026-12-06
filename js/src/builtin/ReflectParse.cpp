@@ -1166,6 +1166,8 @@ static const char* ImportPhaseName(ImportPhase phase) {
       return "evaluation";
     case ImportPhase::Source:
       return "source";
+    case ImportPhase::Deferred:
+      return "defer";
     case ImportPhase::Limit:
       break;
   }
@@ -3866,7 +3868,9 @@ static bool reflect_parse(JSContext* cx, uint32_t argc, Value* vp) {
   CompileOptions options(cx);
   options.setFileAndLine(filename.get(), lineno);
   options.setForceFullParse();
-  options.allowHTMLComments = target == ParseGoal::Script;
+  if (target == ParseGoal::Module) {
+    options.setModule();
+  }
   mozilla::Range<const char16_t> chars = linearChars.twoByteRange();
 
   Rooted<CompilationInput> input(cx, CompilationInput(options));

@@ -23,6 +23,10 @@ pub enum InlineBaseDirection {
     RightToLeft,
 }
 
+fn sideways_enabled(_: &crate::parser::ParserContext) -> bool {
+    crate::pref!("layout.css.writing-mode.sideways.enabled", gecko = true)
+}
+
 /// The writing-mode property (different from the WritingMode enum).
 /// https://drafts.csswg.org/css-writing-modes/#block-flow
 /// Aliases come from https://drafts.csswg.org/css-writing-modes-4/#svg-writing-mode
@@ -50,9 +54,9 @@ pub enum WritingModeProperty {
     #[parse(aliases = "tb,tb-rl")]
     VerticalRl,
     VerticalLr,
-    #[cfg(feature = "gecko")]
+    #[parse(condition = "sideways_enabled")]
     SidewaysRl,
-    #[cfg(feature = "gecko")]
+    #[parse(condition = "sideways_enabled")]
     SidewaysLr,
 }
 
@@ -132,11 +136,12 @@ impl WritingMode {
     /// Return a WritingMode bitflags from the relevant CSS properties.
     pub fn new(inheritedbox_style: &style_structs::InheritedBox) -> Self {
         use crate::properties::longhands::direction::computed_value::T as Direction;
+        use crate::properties::longhands::text_orientation::computed_value::T as TextOrientation;
 
         let mut flags = WritingMode::empty();
 
-        let direction = inheritedbox_style.clone_direction();
-        let writing_mode = inheritedbox_style.clone_writing_mode();
+        let direction = *inheritedbox_style.get_direction();
+        let writing_mode = *inheritedbox_style.get_writing_mode();
 
         match direction {
             Direction::Ltr => {},
@@ -163,14 +168,12 @@ impl WritingMode {
                     flags.insert(WritingMode::INLINE_REVERSED);
                 }
             },
-            #[cfg(feature = "gecko")]
             WritingModeProperty::SidewaysRl => {
                 flags.insert(WritingMode::WRITING_MODE_SIDEWAYS_RL);
                 if direction == Direction::Rtl {
                     flags.insert(WritingMode::INLINE_REVERSED);
                 }
             },
-            #[cfg(feature = "gecko")]
             WritingModeProperty::SidewaysLr => {
                 flags.insert(WritingMode::WRITING_MODE_SIDEWAYS_LR);
                 if direction == Direction::Ltr {
@@ -179,35 +182,30 @@ impl WritingMode {
             },
         }
 
-        #[cfg(feature = "gecko")]
-        {
-            use crate::properties::longhands::text_orientation::computed_value::T as TextOrientation;
+        // text-orientation only has an effect for vertical-rl and
+        // vertical-lr values of writing-mode.
+        match writing_mode {
+            WritingModeProperty::VerticalRl | WritingModeProperty::VerticalLr => {
+                match *inheritedbox_style.get_text_orientation() {
+                    TextOrientation::Mixed => {},
+                    TextOrientation::Upright => {
+                        flags.insert(WritingMode::UPRIGHT);
 
-            // text-orientation only has an effect for vertical-rl and
-            // vertical-lr values of writing-mode.
-            match writing_mode {
-                WritingModeProperty::VerticalRl | WritingModeProperty::VerticalLr => {
-                    match inheritedbox_style.clone_text_orientation() {
-                        TextOrientation::Mixed => {},
-                        TextOrientation::Upright => {
-                            flags.insert(WritingMode::UPRIGHT);
-
-                            // https://drafts.csswg.org/css-writing-modes-3/#valdef-text-orientation-upright:
-                            //
-                            // > This value causes the used value of direction
-                            // > to be ltr, and for the purposes of bidi
-                            // > reordering, causes all characters to be treated
-                            // > as strong LTR.
-                            flags.remove(WritingMode::RTL);
-                            flags.remove(WritingMode::INLINE_REVERSED);
-                        },
-                        TextOrientation::Sideways => {
-                            flags.insert(WritingMode::TEXT_SIDEWAYS);
-                        },
-                    }
-                },
-                _ => {},
-            }
+                        // https://drafts.csswg.org/css-writing-modes-3/#valdef-text-orientation-upright:
+                        //
+                        // > This value causes the used value of direction
+                        // > to be ltr, and for the purposes of bidi
+                        // > reordering, causes all characters to be treated
+                        // > as strong LTR.
+                        flags.remove(WritingMode::RTL);
+                        flags.remove(WritingMode::INLINE_REVERSED);
+                    },
+                    TextOrientation::Sideways => {
+                        flags.insert(WritingMode::TEXT_SIDEWAYS);
+                    },
+                }
+            },
+            _ => {},
         }
 
         flags
@@ -475,13 +473,6 @@ impl Debug for DebugWritingMode {
     }
 }
 
-// Used to specify the logical direction.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub enum Direction {
-    Inline,
-    Block,
-}
-
 /// A 2D size in flow-relative dimensions
 #[derive(Clone, Copy, Eq, PartialEq, Serialize)]
 pub struct LogicalSize<T> {
@@ -516,8 +507,8 @@ impl<T> LogicalSize<T> {
     #[inline]
     pub fn new(mode: WritingMode, inline: T, block: T) -> LogicalSize<T> {
         LogicalSize {
-            inline: inline,
-            block: block,
+            inline,
+            block,
             debug_writing_mode: DebugWritingMode::new(mode),
         }
     }
@@ -660,8 +651,8 @@ impl<T: Copy> LogicalPoint<T> {
     #[inline]
     pub fn new(mode: WritingMode, i: T, b: T) -> LogicalPoint<T> {
         LogicalPoint {
-            i: i,
-            b: b,
+            i,
+            b,
             debug_writing_mode: DebugWritingMode::new(mode),
         }
     }
@@ -710,12 +701,10 @@ impl<T: Copy + Sub<T, Output = T>> LogicalPoint<T> {
             } else {
                 container_size.width - self.b
             }
+        } else if mode.is_bidi_ltr() {
+            self.i
         } else {
-            if mode.is_bidi_ltr() {
-                self.i
-            } else {
-                container_size.width - self.i
-            }
+            container_size.width - self.i
         }
     }
 
@@ -1001,12 +990,10 @@ impl<T: Clone> LogicalMargin<T> {
             } else {
                 self.block_start.clone()
             }
+        } else if mode.is_bidi_ltr() {
+            self.inline_end.clone()
         } else {
-            if mode.is_bidi_ltr() {
-                self.inline_end.clone()
-            } else {
-                self.inline_start.clone()
-            }
+            self.inline_start.clone()
         }
     }
 
@@ -1019,12 +1006,10 @@ impl<T: Clone> LogicalMargin<T> {
             } else {
                 self.block_start = right
             }
+        } else if mode.is_bidi_ltr() {
+            self.inline_end = right
         } else {
-            if mode.is_bidi_ltr() {
-                self.inline_end = right
-            } else {
-                self.inline_start = right
-            }
+            self.inline_start = right
         }
     }
 
@@ -1065,12 +1050,10 @@ impl<T: Clone> LogicalMargin<T> {
             } else {
                 self.block_end.clone()
             }
+        } else if mode.is_bidi_ltr() {
+            self.inline_start.clone()
         } else {
-            if mode.is_bidi_ltr() {
-                self.inline_start.clone()
-            } else {
-                self.inline_end.clone()
-            }
+            self.inline_end.clone()
         }
     }
 
@@ -1083,12 +1066,10 @@ impl<T: Clone> LogicalMargin<T> {
             } else {
                 self.block_end = left
             }
+        } else if mode.is_bidi_ltr() {
+            self.inline_start = left
         } else {
-            if mode.is_bidi_ltr() {
-                self.inline_start = left
-            } else {
-                self.inline_end = left
-            }
+            self.inline_end = left
         }
     }
 
@@ -1161,10 +1142,10 @@ impl<T: Copy + Add<T, Output = T>> LogicalMargin<T> {
     }
 
     #[inline]
-    pub fn start_end(&self, direction: Direction) -> T {
-        match direction {
-            Direction::Inline => self.inline_start + self.inline_end,
-            Direction::Block => self.block_start + self.block_end,
+    pub fn start_end(&self, axis: LogicalAxis) -> T {
+        match axis {
+            LogicalAxis::Inline => self.inline_start + self.inline_end,
+            LogicalAxis::Block => self.block_start + self.block_end,
         }
     }
 
@@ -1283,8 +1264,8 @@ impl<T: Copy> LogicalRect<T> {
         start.debug_writing_mode.check(mode);
         size.debug_writing_mode.check(mode);
         LogicalRect {
-            start: start,
-            size: size,
+            start,
+            size,
             debug_writing_mode: DebugWritingMode::new(mode),
         }
     }

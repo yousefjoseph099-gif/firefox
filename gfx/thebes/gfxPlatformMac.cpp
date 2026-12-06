@@ -7,9 +7,7 @@
 #include "AppleUtils.h"
 #include "CFTypeRefPtr.h"
 #include "gfxConfig.h"
-#include "gfxCoreTextShaper.h"
 #include "gfxMacFont.h"
-#include "gfxQuartzSurface.h"
 #include "gfxTextRun.h"
 #include "gfxUserFontSet.h"
 #include "mozilla/DataMutex.h"
@@ -113,8 +111,6 @@ gfxPlatformMac::gfxPlatformMac() {
   InitBackendPrefs(GetBackendPrefs());
 }
 
-gfxPlatformMac::~gfxPlatformMac() { gfxCoreTextShaper::Shutdown(); }
-
 BackendPrefsData gfxPlatformMac::GetBackendPrefs() const {
   BackendPrefsData data;
 
@@ -132,16 +128,6 @@ bool gfxPlatformMac::CreatePlatformFontList() {
 
 void gfxPlatformMac::ReadSystemFontList(SystemFontList* aFontList) {
   PlatformFontListClass::PlatformFontList()->ReadSystemFontList(aFontList);
-}
-
-already_AddRefed<gfxASurface> gfxPlatformMac::CreateOffscreenSurface(
-    const IntSize& aSize, gfxImageFormat aFormat) {
-  if (!Factory::AllowedSurfaceSize(aSize)) {
-    return nullptr;
-  }
-
-  RefPtr<gfxASurface> newSurface = new gfxQuartzSurface(aSize, aFormat);
-  return newSurface.forget();
 }
 
 void gfxPlatformMac::GetCommonFallbackFonts(uint32_t aCh, Script aRunScript,
@@ -1079,3 +1065,13 @@ nsTArray<uint8_t> gfxPlatformMac::GetPlatformCMSOutputProfileData() {
 }
 
 bool gfxPlatformMac::CheckVariationFontSupport() { return true; }
+
+bool gfxPlatformMac::CheckAvar2Support() {
+  // Core Text applies avar v2 since macOS 13.
+#ifdef MOZ_WIDGET_COCOA
+  return nsCocoaFeatures::IsAtLeastVersion(13, 0);
+#else
+  // Support on iOS is unverified.
+  return false;
+#endif
+}

@@ -334,7 +334,7 @@ nsresult CacheFileMetadata::WriteMetadata(
   UniquePtr<char[]> scratch;
   char* content;
   if (encrypted) {
-    scratch = MakeUnique<char[]>(contentLen);
+    scratch = std::make_unique<char[]>(contentLen);
     content = scratch.get();
   } else {
     content = mWriteBuf;
@@ -552,12 +552,18 @@ nsresult CacheFileMetadata::SetElement(const char* aKey, const char* aValue) {
 
   mLock->Lock().AssertCurrentThreadOwns();
 
-  MarkDirty();
-
   nsresult rv;
 
   const uint32_t keySize = strlen(aKey) + 1;
   char* pos = const_cast<char*>(GetElement(aKey));
+
+  // Storing the value an element already has (or removing one that isn't there)
+  // changes nothing, so it must not dirty the metadata.
+  if (!aValue ? !pos : (pos && strcmp(pos, aValue) == 0)) {
+    return NS_OK;
+  }
+
+  MarkDirty();
 
   if (!aValue) {
     // No value means remove the key/value pair completely, if existing
@@ -823,6 +829,18 @@ nsresult CacheFileMetadata::OnDataRead(CacheFileHandle* aHandle, char* aBuf,
 
   int64_t size = mHandle->FileSize();
   MOZ_ASSERT(size != -1);
+
+  if (size < int64_t(mBufSize)) {
+    LOG(
+        ("CacheFileMetadata::OnDataRead() - File shrank during metadata read, "
+         "creating empty metadata. [this=%p, bufSize=%u, size=%" PRId64 "]",
+         this, mBufSize, size));
+
+    InitEmptyMetadata();
+
+    mListener.swap(listener);
+    return NS_OK;
+  }
 
   if (realOffset >= size) {
     LOG(
@@ -1197,7 +1215,11 @@ nsresult CacheFileMetadata::ParseMetadata(uint32_t aLogicalDataSize,
     memcpy(mHashArray, mBuf + hashesOffset, mHashArraySize);
   }
 
-  MarkDirty();
+  // Parsing doesn't change the entry, only the header version upgraded above,
+  // which needs writing out but isn't a content change (so no mLastModified).
+  if (version != kCacheEntryVersion) {
+    MarkDirty(false);
+  }
 
   mElementsSize = metaposOffset - elementsOffset;
   memmove(mBuf, mBuf + elementsOffset, mElementsSize);

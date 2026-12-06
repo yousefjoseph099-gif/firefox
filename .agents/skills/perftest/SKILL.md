@@ -2,13 +2,16 @@
 name: perftest
 description: >
   Run Firefox performance tests locally or in CI. Use when the user asks how to run a
-  perf test, wants to reproduce a performance alert or regression locally, needs the
-  mach invocation for Raptor, Talos, MozPerftest, AWSY, or browsertime, wants to push
-  perf tests to try, or mentions `mach try perf`, `mach perftest`, `mach raptor`,
-  `mach talos-test`, an alert summary ID, PerfCompare, or Compare View. Covers picking
-  the right harness, finding a test's name, and the local-vs-CI tradeoff.
-  Not for analyzing an existing Firefox profile (use profiler-analysis) or for
-  SpiderMonkey/JS engine benchmarking (use js-perf-investigation).
+  perf test, needs the mach invocation for Raptor, Talos, MozPerftest, AWSY, or
+  browsertime, wants to push perf tests to try, wants to run the tests belonging to an
+  alert summary (`mach try perf --alert <id>`), or mentions `mach try perf`,
+  `mach perftest`, `mach raptor`, or `mach talos-test`. Covers picking the right
+  harness, finding a test's name, and the local-vs-CI tradeoff.
+  Not for triaging or root-causing a Perfherder regression bug — confirming whether a
+  regression is real, identifying the culprit patch, interpreting a PerfCompare result,
+  or deciding backout vs fix-forward (use perf-regression-triage). Not for analyzing an
+  existing Firefox profile (use profiler-analysis) or SpiderMonkey/JS engine
+  benchmarking (use js-perf-investigation).
 allowed-tools:
   - Bash(./mach perftest --help:*)
   - Bash(./mach raptor --help:*)
@@ -157,6 +160,14 @@ tasks rather than raw task names, so you don't need to know platform strings.
 ./mach try perf --no-push          # print the selected tasks, push nothing
 ```
 
+Without a non-empty `-q`, an `fzf` picker opens and waits, even with `-t` or
+`--no-push`. Only `--alert` skips it. Each `-q` is a fuzzy filter that selects
+every category it matches, so check the result with `--no-push` first:
+
+```
+./mach try perf --no-push --platforms linux --apps firefox -q speedometer3 -q jetstream3
+```
+
 It creates **two** pushes: one with your patches, and one on the base revision
 they sit on. It prints a PerfCompare link that compares them once both finish.
 
@@ -168,7 +179,8 @@ Flags worth knowing:
 - `--variants fission live-sites profiling ...` — expand the category list
 - `--platforms` / `--apps` — narrow what the selector offers
 - `--chrome`, `--safari`, `--custom-car` — include other browsers (off by default)
-- `-t/--tests amazon speedometer3` — select every task running these tests
+- `-t/--tests amazon -q amazon` — replace the built-in categories with one per
+  named test, useful for tests with no category of their own; still needs `-q`
 - `--rebuild N` — run each selected task N times
 - `--extra-args post-startup-delay=1` — cut 30s per browser cycle
 

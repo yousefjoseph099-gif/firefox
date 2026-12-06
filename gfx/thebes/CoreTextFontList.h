@@ -43,7 +43,7 @@ class CTFontEntry final : public gfxFontEntry {
   gfxFontEntry* Clone() const override;
 
 #if MOZ_FONTATIONS
-  void InitSkrifaFontFace() override;
+  void InitSkrifaFontFace() override MOZ_REQUIRES(mLock);
 #endif
 
   // Return a non-owning reference to our CGFont; caller must not release it.
@@ -119,7 +119,8 @@ class CTFontEntry final : public gfxFontEntry {
 
   nsTHashtable<nsUint32HashKey> mAvailableTables MOZ_GUARDED_BY(mLock);
 
-  mozilla::ThreadSafeWeakPtr<mozilla::gfx::UnscaledFontMac> mUnscaledFont;
+  mozilla::ThreadSafeWeakPtr<mozilla::gfx::UnscaledFontMac> mUnscaledFont
+      MOZ_GUARDED_BY(mLock);
 };
 
 class CTFontFamily : public gfxFontFamily {

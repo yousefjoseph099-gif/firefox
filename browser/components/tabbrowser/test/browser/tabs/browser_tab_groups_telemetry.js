@@ -10,6 +10,10 @@ const { UrlbarTestUtils } = ChromeUtils.importESModule(
   "resource://testing-common/UrlbarTestUtils.sys.mjs"
 );
 
+const { CustomizableUITestUtils } = ChromeUtils.importESModule(
+  "resource://testing-common/CustomizableUITestUtils.sys.mjs"
+);
+
 let resetTelemetry = async () => {
   // Ensure the tab movements deferred task has an idle moment to fire.
   await new Promise(resolve => ChromeUtils.idleDispatch(resolve));
@@ -20,17 +24,25 @@ let resetTelemetry = async () => {
 /** @type {Window} */
 let win;
 
+/** @type {CustomizableUITestUtils} */
+let gCUITestUtils;
+
+const TOOLBAR_BUTTON_ID = "tab-groups-button";
+const TOOLBAR_VIEW_ID = "toolbar-tabGroupsListView";
+
 add_setup(async () => {
   await SpecialPowers.pushPrefEnv({
     set: [
-      ["test.wait300msAfterTabSwitch", true],
       ["browser.tabs.groups.enabled", true],
       ["browser.urlbar.scotchBonnet.enableOverride", true],
     ],
   });
   win = await BrowserTestUtils.openNewBrowserWindow();
   win.gTabsPanel.init();
+  gCUITestUtils = new CustomizableUITestUtils(win);
+  CustomizableUI.addWidgetToArea(TOOLBAR_BUTTON_ID, CustomizableUI.AREA_NAVBAR);
   registerCleanupFunction(async () => {
+    CustomizableUI.reset();
     await BrowserTestUtils.closeWindow(win);
     await SpecialPowers.popPrefEnv();
   });
@@ -495,6 +507,64 @@ async function closeTabsMenu() {
 }
 
 /**
+ * @returns {Promise<PanelView>}
+ */
+async function openAppMenuTabGroupsList() {
+  await gCUITestUtils.openMainMenu();
+  let subView = win.PanelMultiView.getViewNode(
+    win.document,
+    "appMenu-tabGroupsListView"
+  );
+  let viewShown = BrowserTestUtils.waitForEvent(subView, "ViewShown");
+  win.PanelMultiView.getViewNode(
+    win.document,
+    "appMenu-tab-groups-button"
+  ).click();
+  await viewShown;
+  await subView.querySelector("tab-groups-list").updateComplete;
+  return subView;
+}
+
+/**
+ * @returns {Promise<void>}
+ */
+async function closeAppMenu() {
+  let panel = win.PanelUI.panel;
+  if (panel.state == "closed") {
+    return;
+  }
+  await gCUITestUtils.hideMainMenu();
+}
+
+/**
+ * @returns {Promise<PanelView>}
+ */
+async function openToolbarTabGroupsList() {
+  let view = win.PanelMultiView.getViewNode(win.document, TOOLBAR_VIEW_ID);
+  let viewShown = BrowserTestUtils.waitForEvent(view, "ViewShown");
+  win.document.getElementById(TOOLBAR_BUTTON_ID).click();
+  await viewShown;
+  await view.querySelector("tab-groups-list").updateComplete;
+  return view;
+}
+
+/**
+ * @returns {Promise<void>}
+ */
+async function closeToolbarTabGroupsList() {
+  let panel = win.PanelMultiView.getViewNode(
+    win.document,
+    TOOLBAR_VIEW_ID
+  ).closest("panel");
+  if (!panel || panel.state == "closed") {
+    return;
+  }
+  let hidden = BrowserTestUtils.waitForPopupEvent(panel, "hidden");
+  panel.hidePopup();
+  await hidden;
+}
+
+/**
  * Returns a new basic, unnamed tab group that is fully loaded in the browser
  * and in session state.
  *
@@ -574,6 +644,110 @@ add_task(async function test_tabOverflowContextMenu_deleteOpenTabGroup() {
   await resetTelemetry();
 });
 
+add_task(
+  async function test_appMenuTabGroupsListContextMenu_deleteOpenTabGroup() {
+    await SpecialPowers.pushPrefEnv({
+      set: [["browser.tabs.groups.alternateMenu", true]],
+    });
+    await resetTelemetry();
+
+    info("set up an open tab group to be deleted");
+    let openGroup = await makeTabGroup();
+    let openGroupId = openGroup.id;
+
+    info("delete the open tab group");
+    let subView = await openAppMenuTabGroupsList();
+    let tabGroupButton = subView.querySelector(
+      `[data-tab-group-id="${openGroupId}"]`
+    );
+
+    let menu = await getContextMenu(
+      tabGroupButton,
+      "open-tab-group-context-menu"
+    );
+
+    let tabGroupRemoved = BrowserTestUtils.waitForEvent(
+      openGroup,
+      "TabGroupRemoved"
+    );
+    menu.querySelector("#open-tab-group-context-menu_delete").click();
+    await closeContextMenu(menu);
+    await tabGroupRemoved;
+
+    let tabGroupDeleteEvents = Glean.tabgroup.delete.testGetValue();
+    Assert.equal(
+      tabGroupDeleteEvents.length,
+      1,
+      "should have recorded one tabgroup.delete event"
+    );
+
+    let [openTabGroupDeleteEvent] = tabGroupDeleteEvents;
+
+    Assert.deepEqual(
+      openTabGroupDeleteEvent.extra,
+      {
+        source: "appmenu_group_list",
+        id: openGroupId,
+      },
+      "should have recorded the correct source and ID for the open tab group"
+    );
+
+    await closeAppMenu();
+    await resetTelemetry();
+    await SpecialPowers.popPrefEnv();
+  }
+);
+
+add_task(
+  async function test_toolbarTabGroupsListContextMenu_deleteOpenTabGroup() {
+    await resetTelemetry();
+
+    info("set up an open tab group to be deleted");
+    let openGroup = await makeTabGroup();
+    let openGroupId = openGroup.id;
+
+    info("delete the open tab group");
+    let view = await openToolbarTabGroupsList();
+    let tabGroupButton = view.querySelector(
+      `[data-tab-group-id="${openGroupId}"]`
+    );
+
+    let menu = await getContextMenu(
+      tabGroupButton,
+      "open-tab-group-context-menu"
+    );
+
+    let tabGroupRemoved = BrowserTestUtils.waitForEvent(
+      openGroup,
+      "TabGroupRemoved"
+    );
+    menu.querySelector("#open-tab-group-context-menu_delete").click();
+    await closeContextMenu(menu);
+    await tabGroupRemoved;
+
+    let tabGroupDeleteEvents = Glean.tabgroup.delete.testGetValue();
+    Assert.equal(
+      tabGroupDeleteEvents.length,
+      1,
+      "should have recorded one tabgroup.delete event"
+    );
+
+    let [openTabGroupDeleteEvent] = tabGroupDeleteEvents;
+
+    Assert.deepEqual(
+      openTabGroupDeleteEvent.extra,
+      {
+        source: "toolbar_group_list",
+        id: openGroupId,
+      },
+      "should have recorded the correct source and ID for the open tab group"
+    );
+
+    await closeToolbarTabGroupsList();
+    await resetTelemetry();
+  }
+);
+
 async function waitForReopenRecord() {
   return TestUtils.waitForCondition(() => {
     let tabGroupReopenTelemetry = Glean.tabgroup.reopen.testGetValue();
@@ -647,9 +821,92 @@ async function doReopenTests(useVerticalTabs) {
   await resetTelemetry();
   await saveAndCloseGroup(win.gBrowser.getTabGroupById(groupId));
 
+  info("Restoring from app menu tab groups list");
+  await waitForNoActiveGroups();
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.tabs.groups.alternateMenu", true]],
+  });
+  let subView = await openAppMenuTabGroupsList();
+  let appMenuGroupButton = subView.querySelector(
+    `[data-tab-group-id="${groupId}"]`
+  );
+  appMenuGroupButton.click();
+  await waitForReopenRecord();
+  assertReopenEvent({
+    id: groupId,
+    source: "appmenu_group_list",
+    layout: expectedLayout,
+    type: "saved",
+  });
+  await resetTelemetry();
+  await saveAndCloseGroup(win.gBrowser.getTabGroupById(groupId));
+
+  info("Restoring from app menu tab groups list context menu");
+  await waitForNoActiveGroups();
+  let appMenuSubView = await openAppMenuTabGroupsList();
+  let appMenuContextGroupButton = appMenuSubView.querySelector(
+    `[data-tab-group-id="${groupId}"]`
+  );
+  let savedGroupContextMenu = await getContextMenu(
+    appMenuContextGroupButton,
+    "saved-tab-group-context-menu"
+  );
+  savedGroupContextMenu
+    .querySelector("#saved-tab-group-context-menu_openInThisWindow")
+    .click();
+  await closeContextMenu(savedGroupContextMenu);
+  await waitForReopenRecord();
+  assertReopenEvent({
+    id: groupId,
+    source: "appmenu_group_list",
+    layout: expectedLayout,
+    type: "saved",
+  });
+  await resetTelemetry();
+  await closeAppMenu();
+  await SpecialPowers.popPrefEnv();
+  await saveAndCloseGroup(win.gBrowser.getTabGroupById(groupId));
+
+  info("Restoring from toolbar tab groups list");
+  await waitForNoActiveGroups();
+  let toolbarView = await openToolbarTabGroupsList();
+  toolbarView.querySelector(`[data-tab-group-id="${groupId}"]`).click();
+  await waitForReopenRecord();
+  assertReopenEvent({
+    id: groupId,
+    source: "toolbar_group_list",
+    layout: expectedLayout,
+    type: "saved",
+  });
+  await resetTelemetry();
+  await closeToolbarTabGroupsList();
+  await saveAndCloseGroup(win.gBrowser.getTabGroupById(groupId));
+
+  info("Restoring from toolbar tab groups list context menu");
+  await waitForNoActiveGroups();
+  toolbarView = await openToolbarTabGroupsList();
+  let toolbarContextMenu = await getContextMenu(
+    toolbarView.querySelector(`[data-tab-group-id="${groupId}"]`),
+    "saved-tab-group-context-menu"
+  );
+  toolbarContextMenu
+    .querySelector("#saved-tab-group-context-menu_openInThisWindow")
+    .click();
+  await closeContextMenu(toolbarContextMenu);
+  await waitForReopenRecord();
+  assertReopenEvent({
+    id: groupId,
+    source: "toolbar_group_list",
+    layout: expectedLayout,
+    type: "saved",
+  });
+  await resetTelemetry();
+  await closeToolbarTabGroupsList();
+  await saveAndCloseGroup(win.gBrowser.getTabGroupById(groupId));
+
   info("restoring saved group via undoClosetab");
   await waitForNoActiveGroups();
-  SessionWindowUI.undoCloseTab(win, undefined, win.__SSi);
+  SessionWindowUI.undoCloseTab(win, undefined, SessionStore.getWindowId(win));
   await waitForReopenRecord();
   assertReopenEvent({
     id: groupId,
@@ -710,6 +967,183 @@ add_task(async function test_reopenSavedGroupTelemetry() {
   await doReopenTests(false);
   info("Perform reopen tests in vertical tabs mode");
   await doReopenTests(true);
+});
+
+add_task(
+  async function test_tabOverflowContextMenu_reopenSavedGroupInNewWindow() {
+    await resetTelemetry();
+
+    let group = await makeTabGroup("tab-overflow-reopen-new-window-test");
+    let groupId = await saveAndCloseGroup(group);
+
+    info("reopen the saved group into a new window from the overflow menu");
+    let allTabsMenu = await openTabsMenu();
+    let groupButton = allTabsMenu.querySelector(
+      `#allTabsMenu-groupsView [data-tab-group-id="${groupId}"]`
+    );
+    let menu = await getContextMenu(
+      groupButton,
+      "saved-tab-group-context-menu"
+    );
+    let newWindowPromise = BrowserTestUtils.waitForNewWindow();
+    menu.querySelector("#saved-tab-group-context-menu_openInNewWindow").click();
+    await closeContextMenu(menu);
+    await closeTabsMenu();
+    let newWindow = await newWindowPromise;
+
+    await waitForReopenRecord();
+    assertReopenEvent({
+      id: groupId,
+      source: "tab_overflow",
+      layout: win.gBrowser.tabContainer.verticalMode
+        ? "vertical"
+        : "horizontal",
+      type: "saved",
+    });
+
+    await removeTabGroup(newWindow.gBrowser.getTabGroupById(groupId));
+    await BrowserTestUtils.closeWindow(newWindow);
+    await resetTelemetry();
+  }
+);
+
+add_task(
+  async function test_appMenuTabGroupsListContextMenu_reopenSavedGroupInNewWindow() {
+    await SpecialPowers.pushPrefEnv({
+      set: [["browser.tabs.groups.alternateMenu", true]],
+    });
+    await resetTelemetry();
+
+    let group = await makeTabGroup("appmenu-reopen-new-window-test");
+    let groupId = await saveAndCloseGroup(group);
+
+    info("reopen the saved group into a new window from the app menu list");
+    let subView = await openAppMenuTabGroupsList();
+    let groupButton = subView.querySelector(`[data-tab-group-id="${groupId}"]`);
+    let menu = await getContextMenu(
+      groupButton,
+      "saved-tab-group-context-menu"
+    );
+    let newWindowPromise = BrowserTestUtils.waitForNewWindow();
+    menu.querySelector("#saved-tab-group-context-menu_openInNewWindow").click();
+    await closeContextMenu(menu);
+    let newWindow = await newWindowPromise;
+
+    await waitForReopenRecord();
+    assertReopenEvent({
+      id: groupId,
+      source: "appmenu_group_list",
+      layout: win.gBrowser.tabContainer.verticalMode
+        ? "vertical"
+        : "horizontal",
+      type: "saved",
+    });
+
+    await closeAppMenu();
+    await removeTabGroup(newWindow.gBrowser.getTabGroupById(groupId));
+    await BrowserTestUtils.closeWindow(newWindow);
+    await resetTelemetry();
+    await SpecialPowers.popPrefEnv();
+  }
+);
+
+add_task(
+  async function test_toolbarTabGroupsListContextMenu_reopenSavedGroupInNewWindow() {
+    await resetTelemetry();
+
+    let group = await makeTabGroup("toolbar-reopen-new-window-test");
+    let groupId = await saveAndCloseGroup(group);
+
+    info("reopen the saved group into a new window from the toolbar list");
+    let view = await openToolbarTabGroupsList();
+    let groupButton = view.querySelector(`[data-tab-group-id="${groupId}"]`);
+    let menu = await getContextMenu(
+      groupButton,
+      "saved-tab-group-context-menu"
+    );
+    let newWindowPromise = BrowserTestUtils.waitForNewWindow();
+    menu.querySelector("#saved-tab-group-context-menu_openInNewWindow").click();
+    await closeContextMenu(menu);
+    let newWindow = await newWindowPromise;
+
+    await waitForReopenRecord();
+    assertReopenEvent({
+      id: groupId,
+      source: "toolbar_group_list",
+      layout: win.gBrowser.tabContainer.verticalMode
+        ? "vertical"
+        : "horizontal",
+      type: "saved",
+    });
+
+    await closeToolbarTabGroupsList();
+    await removeTabGroup(newWindow.gBrowser.getTabGroupById(groupId));
+    await BrowserTestUtils.closeWindow(newWindow);
+    await resetTelemetry();
+  }
+);
+
+/**
+ * @param {Function} openList
+ *   Opens a tab groups list and resolves with its panelview.
+ * @param {string} expectedSource
+ */
+async function assertCreateGroupFromList(openList, expectedSource) {
+  let existingGroup = await makeTabGroup();
+  await resetTelemetry();
+
+  let view = await openList();
+  let panelHidden = BrowserTestUtils.waitForPopupEvent(
+    view.closest("panel"),
+    "hidden"
+  );
+  let tabGroupCreateByUser = BrowserTestUtils.waitForEvent(
+    win.gBrowser.tabContainer,
+    "TabGroupCreateByUser"
+  );
+  view.querySelector("#tab-groups-list-create-group").click();
+  let { target: newGroup } = await tabGroupCreateByUser;
+  win.gBrowser.tabGroupMenu.close();
+  await panelHidden;
+
+  await TestUtils.waitForCondition(
+    () => Glean.tabgroup.createGroup.testGetValue()?.length == 1,
+    "Wait for createGroup event to be recorded"
+  );
+  Assert.deepEqual(
+    Glean.tabgroup.createGroup.testGetValue()[0].extra,
+    {
+      id: newGroup.id,
+      layout: win.gBrowser.tabContainer.verticalMode
+        ? "vertical"
+        : "horizontal",
+      source: expectedSource,
+      tabs: "1",
+    },
+    `createGroup should report ${expectedSource} as the source`
+  );
+
+  await removeTabGroup(newGroup);
+  await removeTabGroup(existingGroup);
+  await resetTelemetry();
+}
+
+add_task(async function test_appMenuTabGroupsList_createGroup() {
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.tabs.groups.alternateMenu", true]],
+  });
+  await assertCreateGroupFromList(
+    openAppMenuTabGroupsList,
+    "appmenu_group_list"
+  );
+  await SpecialPowers.popPrefEnv();
+});
+
+add_task(async function test_toolbarTabGroupsList_createGroup() {
+  await assertCreateGroupFromList(
+    openToolbarTabGroupsList,
+    "toolbar_group_list"
+  );
 });
 
 add_task(async function test_tabContextMenu_addTabsToGroup() {
@@ -909,12 +1343,29 @@ add_task(async function test_groupInteractions() {
   );
   info("opening tab group context menu and changing tab group color");
   tabGroupContextMenu = await openTabGroupContextMenu(group);
-  win.document.getElementById("tab-group-editor-swatch-green").click();
+  EventUtils.synthesizeMouseAtCenter(
+    win.document.getElementById("tab-group-editor-swatch-green"),
+    {},
+    win
+  );
   await closeContextMenu(tabGroupContextMenu);
   Assert.equal(
     Glean.tabgroup.groupInteractions.change_color.testGetValue(),
     1,
     "tab group change_color count should have increased because the color changed"
+  );
+  info("clicking the already-selected color should not count as a change");
+  tabGroupContextMenu = await openTabGroupContextMenu(group);
+  EventUtils.synthesizeMouseAtCenter(
+    win.document.getElementById("tab-group-editor-swatch-green"),
+    {},
+    win
+  );
+  await closeContextMenu(tabGroupContextMenu);
+  Assert.equal(
+    Glean.tabgroup.groupInteractions.change_color.testGetValue(),
+    1,
+    "tab group change_color count should not increase when the color is unchanged"
   );
 
   Assert.equal(
@@ -978,6 +1429,30 @@ add_task(async function test_groupInteractions() {
     Glean.tabgroup.groupInteractions.open_tabmenu.testGetValue(),
     1,
     "`open_tabmenu` metric should increment"
+  );
+
+  info("reopen saved tab group virtually from the app menu group list");
+  await saveAndCloseGroup(group);
+  group = SessionStore.openSavedTabGroup(groupId, win, {
+    source: "appmenu_group_list",
+  });
+  groupTabs = group.tabs;
+  Assert.equal(
+    Glean.tabgroup.groupInteractions.open_appmenu_list.testGetValue(),
+    1,
+    "`open_appmenu_list` metric should increment"
+  );
+
+  info("reopen saved tab group virtually from the toolbar group list");
+  await saveAndCloseGroup(group);
+  group = SessionStore.openSavedTabGroup(groupId, win, {
+    source: "toolbar_group_list",
+  });
+  groupTabs = group.tabs;
+  Assert.equal(
+    Glean.tabgroup.groupInteractions.open_toolbar_list.testGetValue(),
+    1,
+    "`open_toolbar_list` metric should increment"
   );
 
   Assert.equal(

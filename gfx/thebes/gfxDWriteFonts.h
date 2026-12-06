@@ -37,6 +37,9 @@ class gfxDWriteFont final : public gfxFont {
 
   static void SystemTextQualityChanged();
 
+  bool InitMetricsFromPlatform() override;
+  void FinishInitFontMetrics() override;
+
   gfxFont* CopyWithAntialiasOption(AntialiasOption anAAOption) const override;
 
   bool AllowSubpixelAA() const override { return mAllowManualShowGlyphs; }
@@ -68,16 +71,16 @@ class gfxDWriteFont final : public gfxFont {
   already_AddRefed<mozilla::gfx::ScaledFont> GetScaledFont(
       const TextRunDrawParams& aRunParams) override;
 
-  bool ShouldRoundXOffset(cairo_t* aCairo) const override;
+  bool ShouldRoundXOffset() const override;
 
  protected:
   ~gfxDWriteFont() override;
 
-  const Metrics& GetHorizontalMetrics() const override { return mMetrics; }
-
   bool GetFakeMetricsForArialBlack(DWRITE_FONT_METRICS* aFontMetrics);
 
-  void ComputeMetrics(AntialiasOption anAAOption);
+  // Marks the font entry as unusable after DirectWrite raised an exception
+  // while using the font face for aOperation.
+  void HandleFontFaceException(const char* aOperation);
 
   bool HasBitmapStrikeForSize(uint32_t aSize);
 
@@ -90,8 +93,6 @@ class gfxDWriteFont final : public gfxFont {
 
   RefPtr<IDWriteFontFace> mFontFace;
   RefPtr<IDWriteFontFace1> mFontFace1;  // may be unavailable on older DWrite
-
-  Metrics mMetrics;
 
   // cache of glyph widths in 16.16 fixed-point pixels
   mozilla::UniquePtr<nsTHashMap<nsUint32HashKey, int32_t>> mGlyphWidths;

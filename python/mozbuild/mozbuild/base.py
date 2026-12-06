@@ -60,12 +60,12 @@ def split_job_flags(make_flags):
             except ValueError:
                 pass
 
-        if flag == "-j":
+        if flag in ("-j", "--jobs"):
             num_jobs = 0
             expect_job_count = True
-        elif flag.startswith("-j"):
+        elif flag.startswith(("-j", "--jobs=")):
             try:
-                num_jobs = int(flag[2:])
+                num_jobs = int(flag.removeprefix("--jobs=").removeprefix("-j"))
             except ValueError:
                 pass
         else:
@@ -731,18 +731,11 @@ class MozbuildObject(ProcessExecutionMixin):
             )
 
     def _ensure_objdir_exists(self):
-        if os.path.isdir(self.statedir):
-            return
-
-        os.makedirs(self.statedir)
+        os.makedirs(self.statedir, exist_ok=True)
 
     def _ensure_state_subdir_exists(self, subdir):
         path = os.path.join(self.statedir, subdir)
-
-        if os.path.isdir(path):
-            return
-
-        os.makedirs(path)
+        os.makedirs(path, exist_ok=True)
 
     def _get_state_filename(self, filename, subdir=None):
         path = self.statedir
@@ -882,8 +875,9 @@ class MozbuildObject(ProcessExecutionMixin):
         _, extra_flags = split_job_flags(self.mozconfig["make_flags"])
         args.extend(extra_flags)
 
-        num_jobs = self.resolve_num_jobs(num_jobs, job_size)
-        args.append("-j%d" % num_jobs)
+        if "MAKEFLAGS" not in (append_env or {}):
+            num_jobs = self.resolve_num_jobs(num_jobs, job_size)
+            args.append(f"-j{num_jobs}")
 
         if ignore_errors:
             args.append("-k")
@@ -1056,17 +1050,19 @@ class MachCommandBase(MozbuildObject):
 
         # Keep a per-command log in logs/{command}/, and track the latest command
         # in latest-command. Don't do that for mach invocations from scripts
-        # (especially not the ones done by the build system itself).
+        # (especially not the ones done by the build system itself). Agents pipe
+        # stdout, and bug 2009215 quiets their output, so always log for them.
         try:
             fileno = getattr(sys.stdout, "fileno", lambda: None)()
         except io.UnsupportedOperation:
             fileno = None
         handler = getattr(context, "handler", None)
-        if fileno and os.isatty(fileno) and not no_auto_log and handler:
+        use_text_log = is_running_under_coding_agent()
+        interactive = bool(fileno) and os.isatty(fileno)
+        if (use_text_log or interactive) and not no_auto_log and handler:
             command_name = handler.name
             subdir = os.path.join("logs", command_name)
             self._ensure_state_subdir_exists(subdir)
-            use_text_log = is_running_under_coding_agent()
             suffix = ".log" if use_text_log else ".json"
             self.logfile = self._get_state_filename(
                 construct_log_filename(command_name, suffix=suffix), subdir=subdir

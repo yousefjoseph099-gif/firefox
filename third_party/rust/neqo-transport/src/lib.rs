@@ -6,9 +6,9 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-use neqo_common::qwarn;
-use nss::Error as CryptoError;
+use nss::{Error as CryptoError, TLS_ALERT_ECH_REQUIRED};
 use thiserror::Error;
+use tracing::debug;
 
 mod ackrate;
 #[cfg(fuzzing)]
@@ -19,6 +19,7 @@ mod cc;
 mod cid;
 mod connection;
 mod crypto;
+mod datagram_queue;
 pub mod ecn;
 mod events;
 mod fc;
@@ -65,9 +66,11 @@ pub use self::{
         Connection, Output, OutputBatch, State, ZeroRttState,
         params::{
             ConnectionParameters, INITIAL_LOCAL_MAX_DATA, INITIAL_LOCAL_MAX_STREAM_DATA,
-            MAX_DATAGRAM_FRAME_SIZE, MAX_LOCAL_MAX_STREAM_DATA,
+            MAX_DATAGRAM_FRAME_SIZE, MAX_LOCAL_MAX_STREAM_DATA, StreamDataLimit,
         },
     },
+    crypto::ResumptionTokenFields,
+    datagram_queue::{DatagramId, DatagramQueueCapacity, DatagramQueueOutcome, DroppedDatagrams},
     events::{ConnectionEvent, ConnectionEvents},
     frame::CloseError,
     packet::MIN_INITIAL_PACKET_SIZE,
@@ -76,8 +79,8 @@ pub use self::{
     rtt::DEFAULT_INITIAL_RTT,
     sni::find_sni,
     stateless_reset::Token,
-    stats::{SlowStartExitReason, Stats},
-    stream_id::{StreamId, StreamType},
+    stats::{PtoStopReason, SlowStartExitReason, Stats},
+    stream_id::{MAX_STREAMS_LIMIT, StreamId, StreamType},
     version::Version,
 };
 #[cfg(feature = "bench")]
@@ -89,9 +92,41 @@ pub use self::{
 };
 
 pub type TransportError = u64;
-const ERROR_APPLICATION_CLOSE: TransportError = 12;
-const ERROR_CRYPTO_BUFFER_EXCEEDED: TransportError = 13;
-const ERROR_AEAD_LIMIT_REACHED: TransportError = 15;
+
+#[repr(u64)]
+enum TransportErrorCode {
+    NoError = 0x00,
+    InternalError = 0x01,
+    ConnectionRefused = 0x02,
+    FlowControlError = 0x03,
+    StreamLimitError = 0x04,
+    StreamStateError = 0x05,
+    FinalSizeError = 0x06,
+    FrameEncodingError = 0x07,
+    TransportParameterError = 0x08,
+    ConnectionIdLimitError = 0x09,
+    ProtocolViolation = 0x0a,
+    InvalidToken = 0x0b,
+    ApplicationError = 0x0c,
+    CryptoBufferExceeded = 0x0d,
+    AeadLimitReached = 0x0f,
+    NoViablePath = 0x10,
+    VersionNegotiationError = 0x11,
+}
+
+impl TransportErrorCode {
+    const fn code(self) -> TransportError {
+        self as TransportError
+    }
+}
+
+const ERROR_APPLICATION_CLOSE: TransportError = TransportErrorCode::ApplicationError.code();
+const ERROR_CRYPTO_BUFFER_EXCEEDED: TransportError =
+    TransportErrorCode::CryptoBufferExceeded.code();
+const ERROR_AEAD_LIMIT_REACHED: TransportError = TransportErrorCode::AeadLimitReached.code();
+const ERROR_VERSION_NEGOTIATION: TransportError =
+    TransportErrorCode::VersionNegotiationError.code();
+const ERROR_CRYPTO_BASE: TransportError = 0x100;
 
 #[derive(Clone, Debug, PartialEq, PartialOrd, Ord, Eq, Error)]
 pub enum Error {
@@ -188,6 +223,11 @@ pub enum Error {
     Peer(TransportError),
     #[error("stateless reset")]
     StatelessReset,
+    /// Too many consecutive PTOs went unacknowledged, so the path is assumed to be
+    /// a black hole. A distinct variant so the application can tell this apart, but
+    /// reported on the wire as `NO_VIABLE_PATH` (there is no dedicated code).
+    #[error("too many PTOs without acknowledgement; connection assumed broken")]
+    TooManyPtos,
     #[error("too much data")]
     TooMuchData,
     #[error("unexpected message")]
@@ -208,34 +248,41 @@ impl Error {
     #[must_use]
     pub fn code(&self) -> TransportError {
         match self {
-            Self::None | Self::IdleTimeout | Self::Peer(_) | Self::PeerApplication(_) => 0,
-            Self::ConnectionRefused => 2,
-            Self::FlowControl => 3,
-            Self::StreamLimit => 4,
-            Self::StreamState => 5,
-            Self::FinalSize => 6,
-            Self::FrameEncoding => 7,
-            Self::TransportParameter => 8,
-            Self::ProtocolViolation => 10,
-            Self::InvalidToken => 11,
+            Self::None | Self::IdleTimeout | Self::Peer(_) | Self::PeerApplication(_) => {
+                TransportErrorCode::NoError.code()
+            }
+            Self::ConnectionRefused => TransportErrorCode::ConnectionRefused.code(),
+            Self::FlowControl => TransportErrorCode::FlowControlError.code(),
+            Self::StreamLimit => TransportErrorCode::StreamLimitError.code(),
+            Self::StreamState => TransportErrorCode::StreamStateError.code(),
+            Self::FinalSize => TransportErrorCode::FinalSizeError.code(),
+            Self::FrameEncoding | Self::UnknownFrameType => {
+                TransportErrorCode::FrameEncodingError.code()
+            }
+            Self::TransportParameter => TransportErrorCode::TransportParameterError.code(),
+            Self::ConnectionIdLimitExceeded => TransportErrorCode::ConnectionIdLimitError.code(),
+            Self::ProtocolViolation | Self::AckedUnsentPacket => {
+                TransportErrorCode::ProtocolViolation.code()
+            }
+            Self::InvalidToken => TransportErrorCode::InvalidToken.code(),
             Self::KeysExhausted => ERROR_AEAD_LIMIT_REACHED,
             Self::Application => ERROR_APPLICATION_CLOSE,
-            Self::NoAvailablePath => 16,
+            Self::NoAvailablePath | Self::TooManyPtos => TransportErrorCode::NoViablePath.code(),
             Self::CryptoBufferExceeded => ERROR_CRYPTO_BUFFER_EXCEEDED,
-            Self::CryptoAlert(a) => 0x100 + u64::from(*a),
+            Self::CryptoAlert(a) => ERROR_CRYPTO_BASE + u64::from(*a),
             // As we have a special error code for ECH fallbacks, we lose the alert.
             // Send the server "ech_required" directly.
-            Self::EchRetry(_) => 0x100 + 121,
-            Self::VersionNegotiation => 0x53f8,
+            Self::EchRetry(_) => Self::CryptoAlert(TLS_ALERT_ECH_REQUIRED).code(),
+            Self::VersionNegotiation => ERROR_VERSION_NEGOTIATION,
             // All the rest are internal errors.
-            _ => 1,
+            _ => TransportErrorCode::InternalError.code(),
         }
     }
 }
 
 impl From<CryptoError> for Error {
     fn from(err: CryptoError) -> Self {
-        qwarn!("Crypto operation failed {err:?}");
+        debug!("Crypto operation failed {err:?}");
         match err {
             CryptoError::EchRetry(config) => Self::EchRetry(config),
             _ => Self::Crypto(err),
@@ -250,9 +297,6 @@ impl From<std::num::TryFromIntError> for Error {
 }
 
 pub type AppError = u64;
-
-#[deprecated(note = "use `CloseReason` instead")]
-pub type ConnectionError = CloseReason;
 
 /// Reason why a connection closed.
 #[derive(Clone, Debug, PartialEq, PartialOrd, Ord, Eq)]
@@ -290,8 +334,11 @@ mod tests {
             (Error::StreamState, 5),
             (Error::FinalSize, 6),
             (Error::FrameEncoding, 7),
+            (Error::UnknownFrameType, 7),
             (Error::TransportParameter, 8),
+            (Error::ConnectionIdLimitExceeded, 9),
             (Error::ProtocolViolation, 10),
+            (Error::AckedUnsentPacket, 10),
             (Error::InvalidToken, 11),
             (Error::KeysExhausted, 15),
             (Error::Application, 12),
@@ -299,8 +346,9 @@ mod tests {
             (Error::CryptoBufferExceeded, 13),
             (Error::CryptoAlert(0x2a), 0x12a),
             (Error::EchRetry(vec![]), 0x179),
-            (Error::VersionNegotiation, 0x53f8),
+            (Error::VersionNegotiation, 17),
             (Error::Internal, 1),
+            (Error::TooManyPtos, 16),
         ] {
             assert_eq!(err.code(), code);
         }

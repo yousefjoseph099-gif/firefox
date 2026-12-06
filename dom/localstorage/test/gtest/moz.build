@@ -4,6 +4,8 @@
 
 UNIFIED_SOURCES = [
     "TestLocalStorage.cpp",
+    "TestLSQuotaAccounting.cpp",
+    "TestLSWriteOptimizer.cpp",
 ]
 
 include("/ipc/chromium/chromium-config.mozbuild")

@@ -20,6 +20,8 @@ export class SidebarTabList extends FxviewTabListBase {
     // Panel is open, assume we always want to react to updates.
     this.updatesPaused = false;
     this.multiSelect = true;
+    this.inTree = false;
+    this.level = 1;
   }
 
   static queries = {
@@ -30,12 +32,15 @@ export class SidebarTabList extends FxviewTabListBase {
   };
 
   static properties = {
+    inTree: { type: Boolean },
+    level: { type: Number },
     mediumView: { type: Boolean, reflect: true, attribute: "medium-view" },
     inactiveWindow: {
       type: Boolean,
       reflect: true,
       attribute: "inactive-window",
     },
+    rowsDraggable: { type: Boolean },
   };
 
   /**
@@ -85,6 +90,9 @@ export class SidebarTabList extends FxviewTabListBase {
         item.guid ??= Services.uuid.generateUUID().toString();
       }
     }
+    this.hasContainerTab = !!this.tabItems?.some(
+      tabItem => tabItem.containerObj
+    );
   }
 
   handleFocusElementInRow(e) {
@@ -128,17 +136,23 @@ export class SidebarTabList extends FxviewTabListBase {
         .currentActiveElementId=${this.currentActiveElementId}
         .closeRequested=${tabItem.closeRequested}
         .containerObj=${tabItem.containerObj}
+        .containerName=${tabItem.containerName}
         .dateTimeFormat=${this.dateTimeFormat}
+        draggable=${!!this.rowsDraggable}
         .fxaDeviceId=${ifDefined(tabItem.fxaDeviceId)}
         .favicon=${tabItem.icon}
         .guid=${tabItem.guid}
+        .hasContainerTab=${this.hasContainerTab}
         .hasPopup=${this.hasPopup}
         .indicators=${tabItem.indicators}
         .mediumView=${this.mediumView}
         .inactiveWindow=${this.inactiveWindow}
-        .primaryL10nArgs=${ifDefined(tabItem.primaryL10nArgs)}
-        .primaryL10nId=${tabItem.primaryL10nId}
-        role="listitem"
+        role=${this.inTree ? "treeitem" : "listitem"}
+        aria-level=${ifDefined(this.inTree ? this.level : undefined)}
+        aria-posinset=${ifDefined(this.inTree ? i + 1 : undefined)}
+        aria-setsize=${ifDefined(
+          this.inTree ? this.tabItems.length : undefined
+        )}
         .searchQuery=${ifDefined(this.searchQuery)}
         .secondaryActionClass=${ifDefined(
           this.secondaryActionClass ?? tabItem.secondaryActionClass
@@ -154,6 +168,7 @@ export class SidebarTabList extends FxviewTabListBase {
         .timeMsPref=${this.timeMsPref}
         .title=${tabItem.title}
         .url=${tabItem.url}
+        .userContextId=${tabItem.userContextId}
         @keydown=${e => e.currentTarget.primaryActionHandler(e)}
       ></sidebar-tab-row>
     `;
@@ -171,6 +186,29 @@ export class SidebarTabList extends FxviewTabListBase {
         href="chrome://browser/content/sidebar/sidebar-tab-list.css"
       />`,
     ];
+  }
+
+  render() {
+    if (!this.inTree || (this.searchQuery && !this.tabItems.length)) {
+      return super.render();
+    }
+    return html`
+      ${this.stylesheets()}
+      <div
+        id="fxview-tab-list"
+        class="fxview-tab-list"
+        role=${this.level > 1 ? "group" : "tree"}
+        @keydown=${this.handleFocusElementInRow}
+      >
+        <virtual-list
+          .activeIndex=${this.activeIndex}
+          .items=${this.tabItems}
+          .template=${this.itemTemplate}
+          .getItemHeight=${this.getItemHeight}
+        ></virtual-list>
+      </div>
+      <slot name="menu"></slot>
+    `;
   }
 }
 customElements.define("sidebar-tab-list", SidebarTabList);
@@ -192,6 +230,7 @@ export class SidebarTabRow extends FxviewTabRowBase {
   static properties = {
     containerObj: { type: Object },
     guid: { type: String, reflect: true, attribute: "data-guid" },
+    hasContainerTab: { type: Boolean },
     selected: { type: Boolean, reflect: true },
     current: { type: Boolean, reflect: true },
     indicators: { type: Array },
@@ -238,7 +277,13 @@ export class SidebarTabRow extends FxviewTabRowBase {
   }
 
   get tooltipText() {
-    return !this.primaryL10nId ? this.url : null;
+    if (!this.url) {
+      return null;
+    }
+    if (!this.title || this.title == this.url) {
+      return this.url;
+    }
+    return `${this.title}\n${this.url}`;
   }
 
   /**
@@ -249,23 +294,11 @@ export class SidebarTabRow extends FxviewTabRowBase {
     HTMLElement.prototype.focus.call(this, options);
   }
 
-  #getContainerClasses() {
-    let containerClasses = ["fxview-tab-row-container-indicator", "icon"];
-    if (this.containerObj) {
-      let { icon, color } = this.containerObj;
-      containerClasses.push(`identity-icon-${icon}`);
-      containerClasses.push(`identity-color-${color}`);
-    }
-    return containerClasses;
-  }
-
   #containerIndicatorTemplate() {
-    let tabList = this.getRootNode().host;
-    let tabsToCheck = tabList.tabItems;
-    return html`${when(
-      tabsToCheck.some(tab => tab.containerObj),
-      () => html`<span class=${this.#getContainerClasses().join(" ")}></span>`
-    )}`;
+    if (!this.hasContainerTab) {
+      return null;
+    }
+    return this.containerIndicatorTemplate();
   }
 
   #getDomain() {
@@ -338,8 +371,6 @@ export class SidebarTabRow extends FxviewTabRowBase {
           ),
         })}
         ?disabled=${this.closeRequested}
-        data-l10n-args=${ifDefined(this.primaryL10nArgs)}
-        data-l10n-id=${ifDefined(this.primaryL10nId)}
         href=${ifDefined(this.url)}
         id="fxview-tab-row-main"
         tabindex="-1"

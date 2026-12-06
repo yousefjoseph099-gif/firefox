@@ -21,6 +21,7 @@
 #include "mozilla/Attributes.h"
 #include "mozilla/FontPropertyTypes.h"
 #include "mozilla/HashTable.h"
+#include "mozilla/Maybe.h"
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/RWLock.h"
 #include "mozilla/RefPtr.h"
@@ -28,7 +29,6 @@
 #include "mozilla/TypedEnumBits.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/gfx/2D.h"
-#include "mozilla/gfx/FontPaletteCache.h"
 #include "mozilla/gfx/MatrixFwd.h"
 #include "mozilla/gfx/Point.h"
 #include "mozilla/intl/UnicodeScriptCodes.h"
@@ -73,9 +73,6 @@ class TextDrawTarget;
 }
 }  // namespace mozilla
 
-typedef struct _cairo cairo_t;
-typedef struct _cairo_scaled_font cairo_scaled_font_t;
-
 #define FONT_MAX_SIZE 2000.0
 
 #define SMALL_CAPS_SCALE_FACTOR 0.8
@@ -112,7 +109,7 @@ struct gfxFontStyle {
   // (3) are guaranteed to be mutually exclusive
 
   // custom opentype feature settings
-  CopyableTArray<gfxFontFeature> featureSettings;
+  mozilla::StyleFontFeatureSettings featureSettings;
 
   // Some font-variant property values require font-specific settings
   // defined via @font-feature-values rules.  These are resolved after
@@ -125,7 +122,7 @@ struct gfxFontStyle {
   RefPtr<gfxFontFeatureValueSet> featureValueLookup;
 
   // opentype variation settings
-  CopyableTArray<gfxFontVariation> variationSettings;
+  mozilla::StyleFontVariationSettings variationSettings;
 
   // The logical size of the font, in pixels
   gfxFloat size;
@@ -175,10 +172,10 @@ struct gfxFontStyle {
   // 7 bytes of padding at the end of the struct.
 
   // caps variant (small-caps, petite-caps, etc.)
-  uint8_t variantCaps : 3;  // uses range 0..6
+  mozilla::StyleFontVariantCaps variantCaps : 3;  // uses range 0..6
 
   // sub/superscript variant
-  uint8_t variantSubSuper : 2;  // uses range 0..2
+  mozilla::StyleFontVariantPosition variantSubSuper : 2;  // uses range 0..2
 
   // font metric used as basis of font-size-adjust
   uint8_t sizeAdjustBasis : 3;  // uses range 0..4
@@ -682,21 +679,32 @@ class gfxFontShaper {
 
   enum class RoundingFlags : uint8_t { kRoundX = 0x01, kRoundY = 0x02 };
 
+  // Per-run parameters that are passed unchanged through the shaping calls.
+  // mLanguage may be null, indicating no lang-specific shaping.
+  struct ShapingParams {
+    nsAtom* mLanguage;
+    Script mScript;
+    bool mVertical;
+    RoundingFlags mRounding;
+  };
+
   explicit gfxFontShaper(gfxFont* aFont) : mFont(aFont) {
     NS_ASSERTION(aFont, "shaper requires a valid font!");
   }
 
   virtual ~gfxFontShaper() = default;
 
+  // The encoding of text passed to ShapeText: char16_t UTF-16 code units, or
+  // uint8_t Latin-1 characters.
+  enum class TextEncoding : uint8_t { Utf16, Latin1 };
+
   // Shape a piece of text and store the resulting glyph data into
   // aShapedText. Parameters aOffset/aLength indicate the range of
-  // aShapedText to be updated; aLength is also the length of aText.
-  virtual bool ShapeText(const char16_t* aText, uint32_t aOffset,
-                         uint32_t aLength, Script aScript,
-                         nsAtom* aLanguage,  // may be null, indicating no
-                                             // lang-specific shaping to be
-                                             // applied
-                         bool aVertical, RoundingFlags aRounding,
+  // aShapedText to be updated; aLength is also the length of aText, which
+  // points to code units of the given encoding.
+  virtual bool ShapeText(const void* aText, TextEncoding aEncoding,
+                         uint32_t aOffset, uint32_t aLength,
+                         const ShapingParams& aParams,
                          gfxShapedText* aShapedText) = 0;
 
   gfxFont* GetFont() const { return mFont; }
@@ -1165,7 +1173,22 @@ class gfxShapedText {
 
   uint32_t GetLength() const { return mLength; }
 
-  bool FilterIfIgnorable(uint32_t aIndex, uint32_t aCh);
+  // If aCh, the Unicode scalar value at aIndex (occupying two UTF-16 code
+  // units if it is outside the BMP), is an ignorable character that should
+  // not be rendered, clear its glyph data and return true.
+  // aGlyphID and aAdvance describe the single glyph the shaper produced for
+  // it, so that a Format character the font renders is not filtered out.
+  bool FilterIfIgnorable(uint32_t aIndex, uint32_t aCh, uint32_t aGlyphID,
+                         float aAdvance);
+
+  // Latin-1 version of FilterIfIgnorable. The only default-ignorable Latin-1
+  // character is U+00AD (ZWNJ and ZWJ are outside Latin-1), so this avoids
+  // the Unicode property lookup for everything else.
+  bool FilterIfIgnorable(uint32_t aIndex, uint8_t aCh, uint32_t aGlyphID,
+                         float aAdvance) {
+    return aCh == 0x00AD &&
+           FilterIfIgnorable(aIndex, uint32_t(aCh), aGlyphID, aAdvance);
+  }
 
   // Erase glyph data from the gfxShapedText, while retaining line-break and
   // cluster flags.
@@ -1508,6 +1531,7 @@ class gfxFont {
   using SVGContextPaint = mozilla::SVGContextPaint;
 
   using RoundingFlags = gfxFontShaper::RoundingFlags;
+  using ShapingParams = gfxFontShaper::ShapingParams;
   using ShapedTextFlags = mozilla::gfx::ShapedTextFlags;
   using imgDrawingParams = mozilla::image::imgDrawingParams;
 
@@ -1517,6 +1541,10 @@ class gfxFont {
 
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING_WITH_DESTROY(gfxFont, MaybeDestroy())
   int32_t GetRefCount() { return int32_t(mRefCnt); }
+
+  // Call immediately after creating an instance of a gfxFont subclass.
+  // Caller must then check IsValid() to confirm if the instance is usable.
+  void InitMetrics();
 
   // options to specify the kind of AA to be used when creating a font
   typedef enum : uint8_t {
@@ -1549,7 +1577,9 @@ class gfxFont {
     delete this;
   }
 
-  bool Valid() const { return mIsValid; }
+  // Whether the font initialized successfully, and its font entry hasn't been
+  // found to be unusable since.
+  bool Valid() const { return mIsValid && !mFontEntry->IsUnusable(); }
 
   // options for the kind of bounding box to return from measurement
   typedef enum {
@@ -1622,7 +1652,8 @@ class gfxFont {
 
   // whether the font supports "real" small caps, petite caps etc.
   // aFallbackToSmallCaps true when petite caps should fallback to small caps
-  bool SupportsVariantCaps(Script aScript, uint32_t aVariantCaps,
+  bool SupportsVariantCaps(Script aScript,
+                           mozilla::StyleFontVariantCaps aVariantCaps,
                            bool& aFallbackToSmallCaps,
                            bool& aSyntheticLowerToSmallCaps,
                            bool& aSyntheticUpperToSmallCaps);
@@ -1630,11 +1661,13 @@ class gfxFont {
   // whether the font supports subscript/superscript feature
   // for fallback, need to verify that all characters in the run
   // have variant substitutions
-  bool SupportsSubSuperscript(uint32_t aSubSuperscript, const uint8_t* aString,
-                              uint32_t aLength, Script aRunScript);
+  bool SupportsSubSuperscript(mozilla::StyleFontVariantPosition aSubSuperscript,
+                              const uint8_t* aString, uint32_t aLength,
+                              Script aRunScript);
 
-  bool SupportsSubSuperscript(uint32_t aSubSuperscript, const char16_t* aString,
-                              uint32_t aLength, Script aRunScript);
+  bool SupportsSubSuperscript(mozilla::StyleFontVariantPosition aSubSuperscript,
+                              const char16_t* aString, uint32_t aLength,
+                              Script aRunScript);
 
   // whether the specified feature will apply to the given character
   bool FeatureWillHandleChar(Script aRunScript, uint32_t aFeature,
@@ -1659,12 +1692,12 @@ class gfxFont {
 
   gfxFloat SynthesizeSpaceWidth(uint32_t aCh);
 
-  // Work out whether cairo will snap inter-glyph spacing to pixels
+  // Work out whether we should snap inter-glyph spacing to pixels
   // when rendering to the given drawTarget.
   RoundingFlags GetRoundOffsetsToPixels(DrawTarget* aDrawTarget);
 
   virtual bool ShouldHintMetrics() const { return true; }
-  virtual bool ShouldRoundXOffset(cairo_t* aCairo) const { return true; }
+  virtual bool ShouldRoundXOffset() const { return true; }
 
   // Return the font's owned harfbuzz shaper, creating and initializing it if
   // necessary; returns null if shaper initialization has failed.
@@ -1905,7 +1938,7 @@ class gfxFont {
 
   gfxFontEntry* GetFontEntry() const { return mFontEntry.get(); }
   bool HasCharacter(uint32_t ch) const {
-    if (!mIsValid || (mUnicodeRangeMap && !mUnicodeRangeMap->test(ch))) {
+    if (!Valid() || (mUnicodeRangeMap && !mUnicodeRangeMap->test(ch))) {
       return false;
     }
     return mFontEntry->HasCharacter(ch);
@@ -1920,7 +1953,7 @@ class gfxFont {
   }
 
   uint16_t GetUVSGlyph(uint32_t aCh, uint32_t aVS) const {
-    if (!mIsValid) {
+    if (!Valid()) {
       return 0;
     }
     return mFontEntry->GetUVSGlyph(aCh, aVS);
@@ -1983,7 +2016,6 @@ class gfxFont {
     FONT_TYPE_FT2,
     FONT_TYPE_MAC,
     FONT_TYPE_OS2,
-    FONT_TYPE_CAIRO,
     FONT_TYPE_FONTCONFIG
   } FontType;
 
@@ -2058,9 +2090,10 @@ class gfxFont {
       int32_t aAppUnitsPerDevPixel) const;
 
   bool HasColorGlyphFor(uint32_t aCh, uint32_t aNextCh);
+  bool HasMetricsOverride() const { return mHasMetricsOverride; }
 
  protected:
-  virtual const Metrics& GetHorizontalMetrics() const = 0;
+  const Metrics& GetHorizontalMetrics() const { return mMetrics; }
 
   void CreateVerticalMetrics();
   void CreateVerticalBaselines();
@@ -2160,25 +2193,17 @@ class gfxFont {
   // performs safe actions independent of the value returned.
   tainted_boolean_hint SpaceMayParticipateInShaping(Script aRunScript) const;
 
-  // For 8-bit text, expand to 16-bit and then call the following method.
-  bool ShapeText(const uint8_t* aText,
+  // Call the appropriate shaper to generate glyphs for aText (UTF-16 or
+  // Latin-1, as given by aEncoding) and store them into aShapedText.
+  bool ShapeText(const void* aText, gfxFontShaper::TextEncoding aEncoding,
                  uint32_t aOffset,  // dest offset in gfxShapedText
-                 uint32_t aLength, Script aScript, nsAtom* aLanguage,
-                 bool aVertical, RoundingFlags aRounding,
+                 uint32_t aLength, const ShapingParams& aParams,
                  gfxShapedText* aShapedText);  // where to store the result
-
-  // Call the appropriate shaper to generate glyphs for aText and store
-  // them into aShapedText.
-  virtual bool ShapeText(const char16_t* aText, uint32_t aOffset,
-                         uint32_t aLength, Script aScript, nsAtom* aLanguage,
-                         bool aVertical, RoundingFlags aRounding,
-                         gfxShapedText* aShapedText);
 
   // Helper to adjust for synthetic bold and set character-type flags
   // in the shaped text; implementations of ShapeText should call this
   // after glyph shaping has been completed.
-  void PostShapingFixup(const char16_t* aText,
-                        uint32_t aOffset,  // position within aShapedText
+  void PostShapingFixup(uint32_t aOffset,  // position within aShapedText
                         uint32_t aLength, bool aVertical,
                         gfxShapedText* aShapedText);
 
@@ -2191,9 +2216,8 @@ class gfxFont {
   // text.
   template <typename T>
   bool ShapeTextWithoutWordCache(const T* aText, uint32_t aOffset,
-                                 uint32_t aLength, Script aScript,
-                                 nsAtom* aLanguage, bool aVertical,
-                                 RoundingFlags aRounding, gfxTextRun* aTextRun);
+                                 uint32_t aLength, const ShapingParams& aParams,
+                                 gfxTextRun* aTextRun);
 
   // Shape a fragment of text (a run that is known to contain only
   // "valid" characters, no newlines/tabs/other control chars).
@@ -2202,9 +2226,8 @@ class gfxFont {
   // platform shapers.
   template <typename T>
   bool ShapeFragmentWithoutWordCache(const T* aText, uint32_t aOffset,
-                                     uint32_t aLength, Script aScript,
-                                     nsAtom* aLanguage, bool aVertical,
-                                     RoundingFlags aRounding,
+                                     uint32_t aLength,
+                                     const ShapingParams& aParams,
                                      gfxTextRun* aTextRun);
 
   void CheckForFeaturesInvolvingSpace() const;
@@ -2213,11 +2236,9 @@ class gfxFont {
   // for use in setting up a gfxTextRun.
   template <typename T, typename Func>
   bool ProcessShapedWordInternal(const T* aText, uint8_t aLength,
-                                 uint32_t aHash, Script aRunScript,
-                                 nsAtom* aLanguage, bool aVertical,
+                                 uint32_t aHash, const ShapingParams& aParams,
                                  uint16_t aAppUnitsPerDevUnit,
                                  mozilla::gfx::ShapedTextFlags aFlags,
-                                 RoundingFlags aRounding,
                                  gfxTextPerfMetrics* aTextPerf, Func aCallback);
 
   // whether a given feature is included in feature settings from both the
@@ -2227,6 +2248,8 @@ class gfxFont {
   // used when analyzing whether a font has space contextual lookups
   static mozilla::Atomic<nsTHashMap<nsUint32HashKey, Script>*> sScriptTagToCode;
   static mozilla::Atomic<nsTHashSet<uint32_t>*> sDefaultFeatures;
+
+  Metrics mMetrics;
 
   RefPtr<gfxFontEntry> mFontEntry;
   mutable mozilla::RWLock mLock;
@@ -2391,31 +2414,39 @@ class gfxFont {
   bool mKerningSet;      // kerning explicitly set?
   bool mKerningEnabled;  // if set, on or off?
 
+  bool mHasMetricsOverride = false;  // ascent/descent/line-gap override used
+
   mozilla::Atomic<bool> mMathInitialized;  // TryGetMathTable() called?
+
+  // Must be implemented by platform subclasses: initialize mMetrics if not
+  // being done via Skrifa.
+  virtual bool InitMetricsFromPlatform() = 0;
+
+  // Optional: allow subclass to do any necessary finalization after metrics
+  // have been set up.
+  virtual void FinishInitFontMetrics() {}
 
   // Helper for subclasses that want to initialize standard metrics from the
   // tables of sfnt (TrueType/OpenType) fonts.
   // This will use mFUnitsConvFactor if it is already set, else compute it
   // from mAdjustedSize and the unitsPerEm in the font's 'head' table.
-  // Returns TRUE and sets mIsValid=TRUE if successful;
-  // Returns TRUE but leaves mIsValid=FALSE if the font seems to be broken.
   // Returns FALSE if the font does not appear to be an sfnt at all,
   // and should be handled (if possible) using other APIs.
-  bool InitMetricsFromSfntTables(Metrics& aMetrics);
+  bool InitMetricsFromSfntTables();
 
 #if MOZ_FONTATIONS
   // Initialize metrics using the font entry's Skrifa font reference.
   // Returns false if unsuccessful (e.g. the entry has no Skrifa font).
-  bool InitMetricsFromSkrifa(Metrics& aMetrics);
+  bool InitMetricsFromSkrifa();
 #endif
 
   // Helper to calculate various derived metrics from the results of
   // InitMetricsFromSfntTables or equivalent platform code
-  void CalculateDerivedMetrics(Metrics& aMetrics);
+  void CalculateDerivedMetrics();
 
   // some fonts have bad metrics, this method sanitize them.
   // if this font has bad underline offset, aIsBadUnderlineFont should be true.
-  void SanitizeMetrics(Metrics* aMetrics, bool aIsBadUnderlineFont);
+  void SanitizeMetrics(bool aIsBadUnderlineFont);
 
   bool RenderSVGGlyph(gfxContext* aContext,
                       mozilla::layout::TextDrawTarget* aTextDrawer,
@@ -2440,13 +2471,55 @@ class gfxFont {
     ColorGlyphCache() = default;
     ~ColorGlyphCache() = default;
 
-    void SetColors(mozilla::gfx::sRGBColor aCurrentColor,
-                   mozilla::gfx::FontPalette* aPalette);
+    // Discards cached renderings if the palette has changed.
+    void SetPalette(mozilla::gfx::FontPalette* aPalette);
 
-    mozilla::HashMap<uint32_t, RefPtr<mozilla::gfx::SourceSurface>> mCache;
+    already_AddRefed<mozilla::gfx::SourceSurface> Lookup(
+        uint32_t aGlyphId, mozilla::gfx::sRGBColor aCurrentColor);
+
+    // Must only be called after Lookup() has failed for the same glyph and
+    // color. aCurrentColor is the text color if the rendering depends on it,
+    // and Nothing() otherwise.
+    void Put(uint32_t aGlyphId,
+             mozilla::Maybe<mozilla::gfx::sRGBColor> aCurrentColor,
+             mozilla::gfx::SourceSurface* aSurface);
 
    private:
-    mozilla::gfx::sRGBColor mCurrentColor;
+    // Only glyphs that reference the text color (the "foreground" palette
+    // index) are keyed by it, so that other glyphs share one entry across
+    // text colors. COLR glyph IDs are 16-bit, which leaves the top bit free.
+    static constexpr uint64_t kUsesCurrentColor = uint64_t(1) << 63;
+    static uint64_t Key(uint32_t aGlyphId) { return uint64_t(aGlyphId) << 32; }
+    static uint64_t Key(uint32_t aGlyphId,
+                        mozilla::gfx::sRGBColor aCurrentColor) {
+      return kUsesCurrentColor | Key(aGlyphId) | aCurrentColor.ToABGR();
+    }
+
+    // Entries live in two generations, each limited to this many bytes of
+    // surface data: when the current one fills it becomes the old one, and a
+    // hit in the old one moves the entry back. A working set that fits in one
+    // generation is therefore never evicted, unlike with a single map that is
+    // cleared. A surface that does not fit in a generation is not cached.
+    static constexpr size_t kMaxBytes = 16 * 1024 * 1024;
+
+    // DefaultHasher<uint64_t> drops the upper 32 bits, which hold the glyph ID.
+    struct KeyHasher : mozilla::DefaultHasher<uint64_t> {
+      static mozilla::HashNumber hash(uint64_t aKey) {
+        return mozilla::HashGeneric(aKey);
+      }
+    };
+    using Map = mozilla::HashMap<uint64_t, RefPtr<mozilla::gfx::SourceSurface>,
+                                 KeyHasher>;
+
+    already_AddRefed<mozilla::gfx::SourceSurface> LookupKey(uint64_t aKey);
+    // aPtr must come from mCache.lookupForAdd(aKey) with no mutation since.
+    void PutKey(Map::AddPtr& aPtr, uint64_t aKey,
+                mozilla::gfx::SourceSurface* aSurface);
+
+    Map mCache;
+    Map mOldCache;
+    // Bytes of surface data in mCache.
+    size_t mCacheBytes = 0;
     RefPtr<mozilla::gfx::FontPalette> mPalette;
   };
   mozilla::UniquePtr<ColorGlyphCache> mColorGlyphCache;
@@ -2474,10 +2547,10 @@ class gfxFont {
 // are dependent on the specific font, so they are set per GlyphRun.
 
 struct MOZ_STACK_CLASS TextRunDrawParams {
-  explicit TextRunDrawParams(mozilla::gfx::PaletteCache& aPaletteCache)
-      : paletteCache(aPaletteCache) {}
+  explicit TextRunDrawParams(
+      mozilla::gfx::FontPaletteValueSet* aPaletteValueSet)
+      : paletteValueSet(aPaletteValueSet) {}
 
-  mozilla::gfx::PaletteCache& paletteCache;
   RefPtr<mozilla::gfx::DrawTarget> dt;
   gfxContext* context = nullptr;
   gfxFont::Spacing* spacing = nullptr;
@@ -2489,16 +2562,35 @@ struct MOZ_STACK_CLASS TextRunDrawParams {
   nscoord letterSpacing = 0;
   double devPerApp = 1.0;
   nscolor textStrokeColor = 0;
+  mozilla::Maybe<mozilla::gfx::sRGBColor> foregroundColor;
   gfxPattern* textStrokePattern = nullptr;
   const mozilla::gfx::StrokeOptions* strokeOpts = nullptr;
   const mozilla::gfx::DrawOptions* drawOpts = nullptr;
   nsAtom* fontPalette = nullptr;
+  mozilla::gfx::FontPaletteValueSet* paletteValueSet = nullptr;
+  // The source text, as provided by
+  // gfxTextRun::PropertyProvider::GetSourceText, converted to UTF-8.
+  // GetSourceText may be called with a narrower range than the one passed to
+  // gfxFont::Draw, if a ligature spans multiple PropertyProviders; see
+  // sourceCharToByte. Only set if needsSourceText is true and the provider
+  // returned the text.
+  const nsACString* sourceText = nullptr;
+  // The byte offset in sourceText for each character in the range passed to
+  // gfxFont::Draw, which may be wider than the range sourceText itself covers.
+  // Characters outside sourceText's own range map to the byte offset at its
+  // nearest edge. The final element should be the length of sourceText. This
+  // must only be set if sourceText is also set.
+  const uint32_t* sourceCharToByte = nullptr;
   DrawMode drawMode = DrawMode::GLYPH_FILL;
   bool isVerticalRun = false;
   bool isRTL = false;
   bool paintSVGGlyphs = true;
   bool allowGDI = true;
   bool hasTextShadow = false;
+  // Whether the target of this draw might want per-glyph source text for
+  // ToUnicode/ActualText purposes. See gfx::GlyphBuffer and
+  // DrawTarget::SupportsGlyphSourceText.
+  bool needsSourceText = false;
 };
 
 struct MOZ_STACK_CLASS FontDrawParams {
@@ -2520,10 +2612,10 @@ struct MOZ_STACK_CLASS FontDrawParams {
 
 struct MOZ_STACK_CLASS EmphasisMarkDrawParams {
   EmphasisMarkDrawParams(gfxContext* aContext,
-                         mozilla::gfx::PaletteCache& aPaletteCache)
-      : context(aContext), paletteCache(aPaletteCache) {}
+                         mozilla::gfx::FontPaletteValueSet* aPaletteValueSet)
+      : context(aContext), paletteValueSet(aPaletteValueSet) {}
   gfxContext* context;
-  mozilla::gfx::PaletteCache& paletteCache;
+  mozilla::gfx::FontPaletteValueSet* paletteValueSet;
   gfxFont::Spacing* spacing;
   gfxTextRun* mark;
   gfxFloat advance;

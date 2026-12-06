@@ -4,16 +4,11 @@
 
 // Import globals from the files imported by the .xul files.
 /* import-globals-from main.js */
-/* import-globals-from home.js */
-/* import-globals-from search.js */
-/* import-globals-from privacy.js */
-/* import-globals-from sync.js */
-/* import-globals-from moreFromMozilla.js */
 /* import-globals-from findInPage.js */
 /* import-globals-from /browser/base/content/utilityOverlay.js */
 /* import-globals-from /toolkit/content/preferencesBindings.js */
 
-/** @import MozButton from "chrome://global/content/elements/moz-button.mjs" */
+/** @import { MozButton } from "chrome://global/content/elements/moz-button.mjs" */
 /** @import {SettingConfig, SettingEmitChange} from "chrome://global/content/preferences/Setting.mjs" */
 /** @import {SettingControlConfig, SettingOptionConfig} from "chrome://browser/content/preferences/widgets/setting-control.mjs" */
 /** @import {SettingGroup} from "chrome://browser/content/preferences/widgets/setting-group.mjs" */
@@ -95,7 +90,6 @@ if (Cc["@mozilla.org/gio-service;1"]) {
 }
 
 ChromeUtils.defineESModuleGetters(this, {
-  BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
   ContextualIdentityService:
     "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
   DownloadUtils: "resource://gre/modules/DownloadUtils.sys.mjs",
@@ -111,7 +105,6 @@ ChromeUtils.defineESModuleGetters(this, {
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   OSKeyStore: "resource://gre/modules/OSKeyStore.sys.mjs",
-  Region: "resource://gre/modules/Region.sys.mjs",
   SelectionChangedMenulist:
     "resource:///modules/SelectionChangedMenulist.sys.mjs",
   ShortcutUtils: "resource://gre/modules/ShortcutUtils.sys.mjs",
@@ -184,6 +177,20 @@ function srdSectionEnabled(section) {
   return srdSectionPrefs.all || srdSectionPrefs[section];
 }
 
+/**
+ * Gate for the in-progress Notifications sub-page. Deliberately not part of
+ * srdSectionPrefs, whose sections are all on once the redesign is enabled.
+ *
+ * @type {Record<string, boolean>}
+ */
+const notificationsSection = {};
+XPCOMUtils.defineLazyPreferenceGetter(
+  notificationsSection,
+  "enabled",
+  "browser.preferences.notifications-section.enabled",
+  false
+);
+
 var { SettingPaneManager, friendlyPrefCategoryNameToInternalName } =
   ChromeUtils.importESModule(
     "chrome://browser/content/preferences/config/SettingPaneManager.mjs",
@@ -244,7 +251,7 @@ const CONFIG_PANES = Object.freeze({
   about: {
     l10nId: "about-firefox-header",
     iconSrc: "chrome://browser/skin/sidebar/firefox.svg",
-    groupIds: ["updates", "support"],
+    groupIds: ["updates", "support", "newsletter"],
     module: "chrome://browser/content/preferences/config/about-firefox.mjs",
     visible: () => srdSectionPrefs.all,
   },
@@ -300,25 +307,21 @@ const CONFIG_PANES = Object.freeze({
       "browsingProtection",
       "certificates",
     ],
-    replaces: "privacy",
   },
   dnsOverHttps: {
     parent: "privacy",
     l10nId: "preferences-doh-header2",
     groupIds: ["dnsOverHttpsAdvanced"],
-    replaces: "privacy",
   },
   etp: {
     parent: "privacy",
     l10nId: "preferences-etp-header",
     groupIds: ["etpBanner", "etpAdvanced"],
-    replaces: "privacy",
   },
   etpCustomize: {
     parent: "etp",
     l10nId: "preferences-etp-customize-header",
     groupIds: ["etpCustomize", "etpReset"],
-    replaces: "privacy",
   },
   experimental: {
     l10nId: "settings-pane-labs-header",
@@ -335,14 +338,12 @@ const CONFIG_PANES = Object.freeze({
     parent: "privacy",
     l10nId: "history-header2",
     groupIds: ["historyAdvanced"],
-    replaces: "privacy",
   },
   home: {
     l10nId: "home-section",
     iconSrc: "chrome://browser/skin/home.svg",
     groupIds: ["defaultBrowserHome", "startupHome", "homepage", "home"],
     module: "chrome://browser/content/preferences/config/home-startup.mjs",
-    replaces: "home",
   },
   languages: {
     l10nId: "preferences-languages-header3",
@@ -378,6 +379,8 @@ const CONFIG_PANES = Object.freeze({
     groupIds: ["manageMemories"],
     module: "chrome://browser/content/preferences/config/aiFeatures.mjs",
     supportPage: "smart-window-memories",
+    visible: () =>
+      Services.prefs.getBoolPref("browser.smartwindow.enabled", false),
   },
   managePayments: {
     parent: "passwordsAutofill",
@@ -395,17 +398,38 @@ const CONFIG_PANES = Object.freeze({
   permissionsData: {
     l10nId: "permissions-data-section",
     iconSrc: "chrome://browser/skin/permissions.svg",
-    groupIds: ["permissions", "dataCollection"],
+    groupIds: ["notificationsEntry", "permissions", "dataCollection"],
     module: "chrome://browser/content/preferences/config/permissions-data.mjs",
     visible: () => srdSectionEnabled("permissionsData"),
+  },
+  notifications: {
+    parent: "permissionsData",
+    l10nId: "notifications-section-header",
+    // The gate has to be the group list rather than `visible`, which
+    // SettingPane.handleVisibility only honors for top-level panes. With no
+    // groups, registerPane creates neither the pane nor its category button,
+    // so about:preferences#notifications falls back to the default pane. The
+    // parent is checked too, or the pane would render orphaned without it.
+    groupIds:
+      notificationsSection.enabled && srdSectionEnabled("permissionsData")
+        ? ["websiteNotifications"]
+        : [],
+    module: "chrome://browser/content/preferences/config/notifications.mjs",
   },
   personalizeSmartWindow: {
     parent: "ai",
     l10nId: "ai-window-personalize-header",
     iconSrc: "chrome://browser/skin/smart-window-mono-32.svg",
     badge: "beta",
-    groupIds: ["assistantDefaultGroup", "assistantModelGroup", "memoriesGroup"],
+    groupIds: Services.prefs.getBoolPref(
+      "browser.smartwindow.firstrun.singlePageWithAutoModel",
+      false
+    )
+      ? ["assistantDefaultGroup", "memoriesGroup", "assistantModelGroup"]
+      : ["assistantDefaultGroup", "assistantModelGroup", "memoriesGroup"],
     module: "chrome://browser/content/preferences/config/aiFeatures.mjs",
+    visible: () =>
+      Services.prefs.getBoolPref("browser.smartwindow.enabled", false),
   },
   passwordsAutofill: {
     l10nId: "preferences-passwords-autofill-header",
@@ -423,14 +447,13 @@ const CONFIG_PANES = Object.freeze({
       "securityPrivacyWarnings",
       "etpStatus",
       "ipprotection",
-      "cookiesAndSiteData2",
-      "history2",
-      "nonTechnicalPrivacy2",
+      "cookiesAndSiteData",
+      "history",
+      "nonTechnicalPrivacy",
       "dnsOverHttps",
       "connectionLink",
     ],
     module: "chrome://browser/content/preferences/config/privacy.mjs",
-    replaces: "privacy",
   },
   search: {
     l10nId: "search-section",
@@ -439,10 +462,10 @@ const CONFIG_PANES = Object.freeze({
       "searchShortcuts",
       "searchSuggestions",
       "firefoxSuggest",
+      "addressBarNavigation",
     ],
     iconSrc: "chrome://browser/skin/preferences/category-search.svg",
     module: "chrome://browser/content/preferences/config/search.mjs",
-    replaces: "search",
   },
   sync: {
     l10nId: "account-sync-section",
@@ -458,7 +481,6 @@ const CONFIG_PANES = Object.freeze({
       "referrals",
     ],
     module: "chrome://browser/content/preferences/config/account-sync.mjs",
-    replaces: "sync",
   },
   moreFromMozilla: {
     l10nId: "more-from-moz-page-header",
@@ -493,6 +515,11 @@ const CONFIG_PANES = Object.freeze({
     iconSrc: "chrome://browser/skin/translations.svg",
     module: "chrome://browser/content/preferences/config/translations.mjs",
     visible: () => srdSectionEnabled("translations"),
+  },
+  vpnSiteRules: {
+    parent: "privacy",
+    l10nId: "ip-protection-site-rules-header-1",
+    groupIds: ["vpnSiteRules"],
   },
   containers: {
     parent: srdSectionEnabled("tabsBrowsing") ? "tabsBrowsing" : "general",
@@ -559,9 +586,6 @@ function init_all() {
     document.getElementById("category-general").hidden = false;
     document.getElementById("nav-separator").hidden = true;
   }
-  register_module("paneHome", gHomePane);
-  register_module("paneSearch", gSearchPane);
-  register_module("panePrivacy", gPrivacyPane);
 
   // Restore the cached Firefox Labs nav button visibility so it shows
   // immediately when recipes are expected to be available, before
@@ -575,21 +599,6 @@ function init_all() {
       );
   }
 
-  // The Sync category needs to be the last of the "real" categories
-  // registered and initialized since many tests wait for the
-  // "sync-pane-loaded" observer notification before starting the test.
-  let accountsEnabled = Services.prefs.getBoolPref(
-    "identity.fxaccounts.enabled"
-  );
-  let categorySync = document.getElementById("category-sync");
-  if (redesignEnabled) {
-    categorySync.setAttribute("data-l10n-id", "pane-account-sync-title2");
-    categorySync.iconSrc = "chrome://browser/skin/fxa/avatar-empty.svg";
-    categorySync.hidden = false;
-  } else if (accountsEnabled) {
-    categorySync.hidden = false;
-    register_module("paneSync", gSyncPane);
-  }
   register_module("paneSearchResults", gSearchResultsPane);
   for (let [id, config] of Object.entries(CONFIG_PANES)) {
     if (!redesignEnabled && config.replaces) {
@@ -599,16 +608,14 @@ function init_all() {
     SettingPaneManager.registerPane(id, config);
   }
 
-  // customHomepage is registered separately because its groups are set up by
-  // AboutPreferences.observe(), which only fires in the redesign path.
-  if (redesignEnabled) {
-    SettingPaneManager.registerPane("customHomepage", {
-      parent: "home",
-      l10nId: "home-custom-homepage-subpage",
-      groupIds: ["customHomepage"],
-      module: "chrome://browser/content/preferences/config/home-startup.mjs",
-    });
+  SettingPaneManager.registerPane("customHomepage", {
+    parent: "home",
+    l10nId: "home-custom-homepage-subpage",
+    groupIds: ["customHomepage"],
+    module: "chrome://browser/content/preferences/config/home-startup.mjs",
+  });
 
+  if (redesignEnabled) {
     if (
       AppConstants.platform == "win" &&
       Services.prefs.getBoolPref("browser.shell.customIcon.enabled", false) &&
@@ -622,18 +629,9 @@ function init_all() {
         module: "chrome://browser/content/preferences/config/browser-icon.mjs",
       });
     }
-  } else {
-    NimbusFeatures.moreFromMozilla.recordExposureEvent({ once: true });
-    if (NimbusFeatures.moreFromMozilla.getVariable("enabled")) {
-      document.getElementById("category-more-from-mozilla").hidden = false;
-      gMoreFromMozillaPane.option =
-        NimbusFeatures.moreFromMozilla.getVariable("template");
-      register_module("paneMoreFromMozilla", gMoreFromMozillaPane);
-    }
   }
 
   gSearchResultsPane.init();
-  gMainPane.preInit();
 
   let categories = document.getElementById("categories");
   categories.addEventListener("change-view", event => {
@@ -641,6 +639,7 @@ function init_all() {
   });
 
   maybeDisplayPoliciesNotice();
+  maybeDisplayTLSKeyLoggingNotice();
 
   window.addEventListener("hashchange", onHashChange);
   window.addEventListener("beforeunload", onBeforeunload);
@@ -798,7 +797,13 @@ async function gotoPref(
         'moz-page-nav-button[view="' + CSS.escape(category) + '"]'
       )
     );
-    if (!item || item.hidden) {
+    if (
+      !item ||
+      item.hidden ||
+      !SettingPaneManager.isVisible(
+        internalPrefCategoryNameToFriendlyName(category)
+      )
+    ) {
       unknownCategory = true;
       category = kDefaultCategoryInternalName;
       item = categories.querySelector(
@@ -850,6 +855,11 @@ async function gotoPref(
    * so the sub-pane drill-down check can compare names.
    */
   let prevCategory = gLastCategory.category;
+
+  // Close any open sub dialogs if navigating away
+  if (prevCategory && prevCategory !== category) {
+    gSubDialog.abortDialogs();
+  }
 
   // Save the previous entry's scroll offset and focused element before
   // switching, so that returning to it later restores the user's place.
@@ -1137,15 +1147,7 @@ async function confirmRestartPrompt(
   // If we have the second confirmation dialog for restart, see if the user
   // cancels out at that point.
   if (buttonIndex == CONFIRM_RESTART_PROMPT_RESTART_NOW) {
-    let cancelQuit = Cc["@mozilla.org/supports-PRBool;1"].createInstance(
-      Ci.nsISupportsPRBool
-    );
-    Services.obs.notifyObservers(
-      cancelQuit,
-      "quit-application-requested",
-      "restart"
-    );
-    if (cancelQuit.data) {
+    if (!Services.startup.canQuit("restart")) {
       buttonIndex = CONFIRM_RESTART_PROMPT_CANCEL;
     }
   }
@@ -1167,6 +1169,14 @@ function maybeDisplayPoliciesNotice() {
   if (Services.policies.status == Services.policies.ACTIVE) {
     document
       .getElementById("policies-container-content")
+      .removeAttribute("hidden");
+  }
+}
+
+function maybeDisplayTLSKeyLoggingNotice() {
+  if (Services.env.exists("SSLKEYLOGFILE")) {
+    document
+      .getElementById("tls-key-logging-container-content")
       .removeAttribute("hidden");
   }
 }

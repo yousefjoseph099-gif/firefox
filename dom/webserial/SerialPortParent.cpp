@@ -18,6 +18,28 @@
 
 namespace mozilla::dom {
 
+namespace {
+
+// NS_AsyncCopy completion callback for the read pump. aClosure is a strong
+// reference to the DataPipeSender, transferred from StartReadPump.
+void OnReadCopyComplete(void* aClosure, nsresult aStatus) {
+  RefPtr<mozilla::ipc::DataPipeSender> sender =
+      dont_AddRef(static_cast<mozilla::ipc::DataPipeSender*>(aClosure));
+  // The device stream never ends on its own while the port is usable, so
+  // anything other than a cancellation or a parity error means the device
+  // was lost. Closing with NS_OK would surface as {done: true} in content.
+  if (aStatus != NS_BASE_STREAM_CLOSED &&
+      aStatus != NS_ERROR_DOM_SERIAL_PARITY_ERROR) {
+    aStatus = NS_ERROR_DOM_NETWORK_ERR;
+  }
+  MOZ_LOG(gWebSerialLog, LogLevel::Debug,
+          ("OnReadCopyComplete closing read pipe with 0x%08x",
+           static_cast<uint32_t>(aStatus)));
+  sender->CloseWithStatus(aStatus);
+}
+
+}  // namespace
+
 SerialPortParent::SerialPortParent(const nsString& aPortId, uint64_t aBrowserId,
                                    SerialDeviceChangeProxy* aProxy)
     : mPortId(aPortId), mBrowserId(aBrowserId), mDeviceChangeProxy(aProxy) {
@@ -104,6 +126,7 @@ mozilla::ipc::IPCResult SerialPortParent::RecvOpen(
            NS_ConvertUTF16toUTF8(mPortId).get()));
 
   mIsOpen = true;
+  NotifySharingStateChanged();
   mPipeCapacity = std::max(aOptions.bufferSize(), kMinSerialPortPumpSize);
   mDetectParityErrors = aOptions.parity() != ParityType::None;
 
@@ -144,17 +167,20 @@ mozilla::ipc::IPCResult SerialPortParent::RecvClose(CloseResolver&& aResolver) {
          NS_ConvertUTF16toUTF8(mPortId).get(), static_cast<uint32_t>(rv)));
   }
   mIsOpen = false;
+  NotifySharingStateChanged();
 
   aResolver(rv);
   return IPC_OK();
 }
 
-void SerialPortParent::StopReadPump() {
+void SerialPortParent::StopReadPump(nsresult aReason) {
   if (mReadCopierCtx) {
     MOZ_LOG(gWebSerialLog, LogLevel::Debug,
-            ("SerialPortParent[%p]::StopReadPump cancelling copy for port '%s'",
-             this, NS_ConvertUTF16toUTF8(mPortId).get()));
-    NS_CancelAsyncCopy(mReadCopierCtx, NS_BASE_STREAM_CLOSED);
+            ("SerialPortParent[%p]::StopReadPump cancelling copy for port '%s' "
+             "(reason=0x%08x)",
+             this, NS_ConvertUTF16toUTF8(mPortId).get(),
+             static_cast<uint32_t>(aReason)));
+    NS_CancelAsyncCopy(mReadCopierCtx, aReason);
     mReadCopierCtx = nullptr;
   }
   // mPlatformInputStream is kept alive: on Windows, IOCP associates the kernel
@@ -208,7 +234,9 @@ void SerialPortParent::StartReadPump(
                "port '%s': 0x%08x",
                this, NS_ConvertUTF16toUTF8(mPortId).get(),
                static_cast<uint32_t>(rv)));
-      mReadPipeSender->CloseWithStatus(NS_FAILED(rv) ? rv : NS_ERROR_FAILURE);
+      // The port is open, so failing to read from it means the device was
+      // lost, e.g. it was unplugged before this pipe was attached.
+      mReadPipeSender->CloseWithStatus(NS_ERROR_DOM_NETWORK_ERR);
       mReadPipeSender = nullptr;
       return;
     }
@@ -217,12 +245,18 @@ void SerialPortParent::StartReadPump(
   // aCloseSource=false: PlatformPipeReader must outlive the copy because its
   // IOCP registration is permanent per file object on Windows, so we reuse
   // it across flush/reattach cycles.
+  // aCloseSink=false: OnReadCopyComplete closes the sink so that it can map
+  // the copy's completion status to the error content should see.
+  RefPtr<mozilla::ipc::DataPipeSender> closureSender = mReadPipeSender;
   nsresult rv =
       NS_AsyncCopy(mPlatformInputStream, mReadPipeSender, service->IOThread(),
-                   NS_ASYNCCOPY_VIA_READSEGMENTS, 4096, nullptr, nullptr,
-                   /* aCloseSource = */ false, /* aCloseSink = */ true,
-                   getter_AddRefs(mReadCopierCtx));
-  if (NS_FAILED(rv)) {
+                   NS_ASYNCCOPY_VIA_READSEGMENTS, 4096, OnReadCopyComplete,
+                   closureSender.get(), /* aCloseSource = */ false,
+                   /* aCloseSink = */ false, getter_AddRefs(mReadCopierCtx));
+  if (NS_SUCCEEDED(rv)) {
+    // Ownership is transferred to OnReadCopyComplete.
+    (void)closureSender.forget().take();
+  } else {
     MOZ_LOG(gWebSerialLog, LogLevel::Error,
             ("SerialPortParent[%p]::StartReadPump NS_AsyncCopy failed for "
              "port '%s': 0x%08x",
@@ -254,8 +288,10 @@ mozilla::ipc::IPCResult SerialPortParent::RecvAttachReadPipe(
     MOZ_LOG(gWebSerialLog, LogLevel::Warning,
             ("SerialPortParent[%p]::RecvAttachReadPipe: port '%s' not open",
              this, NS_ConvertUTF16toUTF8(mPortId).get()));
+    // Content only attaches a read pipe while the port is open, so the port
+    // closing in the meantime means the device was disconnected.
     if (aReadPipeSender) {
-      aReadPipeSender->CloseWithStatus(NS_ERROR_NOT_AVAILABLE);
+      aReadPipeSender->CloseWithStatus(NS_ERROR_DOM_NETWORK_ERR);
     }
     return IPC_OK();
   }
@@ -409,12 +445,10 @@ mozilla::ipc::IPCResult SerialPortParent::RecvFlush(bool aReceive,
   return IPC_OK();
 }
 
-void SerialPortParent::NotifySharingStateChanged(bool aConnected) {
-  mSharingConnected = aConnected;
-
+void SerialPortParent::NotifySharingStateChanged() {
   NS_DispatchToMainThread(NS_NewRunnableFunction(
       "SerialPortParent::NotifySharingStateChanged",
-      [browserId = mBrowserId, aConnected]() {
+      [browserId = mBrowserId, connected = mIsOpen]() {
         nsCOMPtr<nsIObserverService> obs =
             mozilla::services::GetObserverService();
         if (!obs) {
@@ -423,24 +457,11 @@ void SerialPortParent::NotifySharingStateChanged(bool aConnected) {
 
         auto props = MakeRefPtr<nsHashPropertyBag>();
         props->SetPropertyAsUint64(u"browserId"_ns, browserId);
-        props->SetPropertyAsBool(u"connected"_ns, aConnected);
+        props->SetPropertyAsBool(u"connected"_ns, connected);
 
         obs->NotifyObservers(static_cast<nsIPropertyBag2*>(props),
                              "serial-device-state-changed", nullptr);
       }));
-}
-
-mozilla::ipc::IPCResult SerialPortParent::RecvUpdateSharingState(
-    bool aConnected) {
-  if (aConnected != mSharingConnected) {
-    NotifySharingStateChanged(aConnected);
-  } else {
-    MOZ_LOG(gWebSerialLog, LogLevel::Warning,
-            ("SerialPortParent[%p]::RecvUpdateSharingState got same state of "
-             "%d for port '%s'",
-             this, aConnected ? 1 : 0, NS_ConvertUTF16toUTF8(mPortId).get()));
-  }
-  return IPC_OK();
 }
 
 mozilla::ipc::IPCResult SerialPortParent::RecvClone(
@@ -476,8 +497,10 @@ void SerialPortParent::NotifyDisconnected() {
            NS_ConvertUTF16toUTF8(mPortId).get()));
 
   if (mIsOpen) {
+    StopReadPump(NS_ERROR_DOM_NETWORK_ERR);
     StopPumpsBeforeClose();
     mIsOpen = false;
+    NotifySharingStateChanged();
     RefPtr<SerialPlatformService> service =
         SerialPlatformService::GetInstance();
     if (service) {
@@ -526,12 +549,10 @@ void SerialPortParent::ActorDestroy(ActorDestroyReason aWhy) {
     mIsOpen = false;
   }
 
-  // If the child sent connected=true but never sent connected=false (e.g.
-  // content process crash or iframe navigation), send the disconnect
-  // notification so the browser sharing indicator count stays in sync.
-  if (mSharingConnected) {
-    NotifySharingStateChanged(false);
-  }
+  // Covers the case where the port was still open when the actor went away
+  // (e.g. content process crash or iframe navigation) so the browser sharing
+  // indicator count stays in sync.
+  NotifySharingStateChanged();
 
   nsTArray<RefPtr<SerialPortParent>> clones = std::move(mClones);
   for (const auto& clone : clones) {

@@ -200,10 +200,14 @@ void OverrideStreamSettings(
   for (size_t i = 0; i < layers.size(); ++i) {
     const VideoStream& overrides = encoder_config.simulcast_layers[i];
     VideoStream& layer = layers[i];
+    // Zero is a configured value meaning "do not send this layer"; only a
+    // negative value means unset.
+    const bool max_bitrate_configured = overrides.max_bitrate_bps >= 0;
     layer.active = overrides.active;
     layer.scalability_mode = overrides.scalability_mode;
     layer.scale_resolution_down_to = overrides.scale_resolution_down_to;
     layer.scale_resolution_down_by = overrides.scale_resolution_down_by;
+    layer.encoding_complexity = overrides.encoding_complexity;
     // Update with configured num temporal layers if supported by codec.
     if (overrides.num_temporal_layers > 0 && temporal_layers_supported) {
       layer.num_temporal_layers = *overrides.num_temporal_layers;
@@ -215,13 +219,13 @@ void OverrideStreamSettings(
     if (overrides.min_bitrate_bps > 0) {
       layer.min_bitrate_bps = overrides.min_bitrate_bps;
     }
-    if (overrides.max_bitrate_bps > 0) {
+    if (max_bitrate_configured) {
       layer.max_bitrate_bps = overrides.max_bitrate_bps;
     }
     if (overrides.target_bitrate_bps > 0) {
       layer.target_bitrate_bps = overrides.target_bitrate_bps;
     }
-    if (overrides.min_bitrate_bps > 0 && overrides.max_bitrate_bps > 0) {
+    if (overrides.min_bitrate_bps > 0 && max_bitrate_configured) {
       // Min and max bitrate are configured.
       // Set target to 3/4 of the max bitrate (or to max if below min).
       if (overrides.target_bitrate_bps <= 0)
@@ -234,7 +238,7 @@ void OverrideStreamSettings(
           std::max(layer.target_bitrate_bps, layer.min_bitrate_bps);
       layer.max_bitrate_bps =
           std::max(layer.max_bitrate_bps, layer.min_bitrate_bps);
-    } else if (overrides.max_bitrate_bps > 0) {
+    } else if (max_bitrate_configured) {
       // Only max bitrate is configured, make sure min/target are below max.
       // Keep target bitrate if it is set explicitly in encoding config.
       // Otherwise set target bitrate to 3/4 of the max bitrate
@@ -260,7 +264,7 @@ void OverrideStreamSettings(
   }
 
   bool is_highest_layer_max_bitrate_configured =
-      encoder_config.simulcast_layers[layers.size() - 1].max_bitrate_bps > 0;
+      encoder_config.simulcast_layers[layers.size() - 1].max_bitrate_bps >= 0;
   bool is_screencast =
       encoder_config.content_type == VideoEncoderConfig::ContentType::kScreen;
   if (!is_screencast && !is_highest_layer_max_bitrate_configured &&
@@ -367,9 +371,16 @@ std::vector<VideoStream> EncoderStreamFactory::CreateDefaultVideoStreams(
   //   RtpEncodingParamters, which is the encoding of this stream.
   // - `encoder_config.max_bitrate_bps` comes from SDP; "b=AS" or conditionally
   //   "x-google-max-bitrate".
-  // If `api_max_bitrate_bps` has a value then it is positive.
+  // If `api_max_bitrate_bps` has a value then it is non-negative.
+  //
+  // A configured max bitrate of zero is a valid value that means "do not
+  // allocate bitrate to this encoding"; only a negative value means unset.
+  // Treating zero as unset would silently uncap the encoding instead, see
+  // https://w3c.github.io/webrtc-pc/#dom-rtcrtpencodingparameters-maxbitrate
+  const bool encoding_max_bitrate_configured =
+      encoder_config.simulcast_layers[0].max_bitrate_bps >= 0;
   std::optional<int> api_max_bitrate_bps;
-  if (encoder_config.simulcast_layers[0].max_bitrate_bps > 0) {
+  if (encoding_max_bitrate_configured) {
     api_max_bitrate_bps = encoder_config.simulcast_layers[0].max_bitrate_bps;
   }
   if (encoder_config.max_bitrate_bps > 0) {
@@ -459,12 +470,14 @@ std::vector<VideoStream> EncoderStreamFactory::CreateDefaultVideoStreams(
       RTC_DCHECK_GE(sum_max_bitrates_kbps, 0);
       if (!api_max_bitrate_bps.has_value()) {
         max_bitrate_bps = sum_max_bitrates_kbps * 1000;
-      } else if (encoder_config.simulcast_layers[0].max_bitrate_bps <= 0) {
+      } else if (!encoding_max_bitrate_configured) {
         // Encoding max bitrate is kept if configured.
         max_bitrate_bps =
             std::min(max_bitrate_bps, sum_max_bitrates_kbps * 1000);
       }
-      max_bitrate_bps = std::max(min_bitrate_bps, max_bitrate_bps);
+      if (max_bitrate_bps > 0) {
+        max_bitrate_bps = std::max(min_bitrate_bps, max_bitrate_bps);
+      }
     }
   }
 
@@ -494,6 +507,8 @@ std::vector<VideoStream> EncoderStreamFactory::CreateDefaultVideoStreams(
     }
   }
   layer.scalability_mode = encoder_config.simulcast_layers[0].scalability_mode;
+  layer.encoding_complexity =
+      encoder_config.simulcast_layers[0].encoding_complexity;
   return {layer};
 }
 
@@ -590,37 +605,47 @@ std::vector<Resolution> EncoderStreamFactory::GetStreamResolutions(
     RTC_DCHECK_LE(max_num_layers, encoder_config.number_of_streams);
 
     // When the `scale_resolution_down_to` API is used, disable upper layers
-    // that are bigger than what adaptation restrictions allow. For example if
+    // that are bigger than what adaptation restrictions allow, or trailing
+    // inactive layers that are bigger than the input resolution. For example if
     // restrictions are 540p, simulcast 180p:360p:720p becomes 180p:360p:- as
     // opposed to 180p:360p:540p. This makes CPU adaptation consistent with BW
     // adaptation (bitrate allocator disabling layers rather than downscaling)
     // and means we don't have to break power of two optimization paths (i.e.
-    // S-modes based simulcast). Note that the lowest layer is never disabled.
-    if (has_scale_resolution_down_to && restrictions_.has_value() &&
-        restrictions_->max_pixels_per_frame().has_value()) {
-      int max_pixels =
-          dchecked_cast<int>(restrictions_->max_pixels_per_frame().value());
-      int prev_pixel_count =
+    // S-modes based simulcast). Note that the lowest active layer is never
+    // disabled.
+    if (has_scale_resolution_down_to) {
+      std::optional<int> max_pixels;
+      if (restrictions_.has_value() &&
+          restrictions_->max_pixels_per_frame().has_value()) {
+        max_pixels =
+            dchecked_cast<int>(restrictions_->max_pixels_per_frame().value());
+      }
+      const int input_pixels = width * height;
+      int prev_layer_pixels =
           encoder_config.simulcast_layers[0]
               .scale_resolution_down_to.value_or(Resolution())
               .PixelCount();
-      std::optional<size_t> restricted_num_layers;
+      size_t num_layers = 1;
       for (size_t i = 1; i < max_num_layers; ++i) {
-        int pixel_count = encoder_config.simulcast_layers[i]
-                              .scale_resolution_down_to.value_or(Resolution())
-                              .PixelCount();
-        if (!restricted_num_layers.has_value() && max_pixels < pixel_count) {
-          // Current layer is the highest layer allowed by restrictions.
-          restricted_num_layers = i;
-        }
-        if (pixel_count < prev_pixel_count) {
+        int layer_pixels = encoder_config.simulcast_layers[i]
+                               .scale_resolution_down_to.value_or(Resolution())
+                               .PixelCount();
+        if (layer_pixels < prev_layer_pixels) {
           // Cannot limit layers because config is not lower-to-higher.
-          restricted_num_layers = std::nullopt;
+          num_layers = max_num_layers;
           break;
         }
-        prev_pixel_count = pixel_count;
+        const bool exceeds_restrictions =
+            max_pixels.has_value() && *max_pixels < layer_pixels;
+        const bool inactive_above_input =
+            !encoder_config.simulcast_layers[i].active &&
+            input_pixels < layer_pixels;
+        if (!exceeds_restrictions && !inactive_above_input) {
+          num_layers = i + 1;
+        }
+        prev_layer_pixels = layer_pixels;
       }
-      max_num_layers = restricted_num_layers.value_or(max_num_layers);
+      max_num_layers = std::max(min_num_layers, num_layers);
     }
 
     Resolution norm_resolution =
@@ -635,7 +660,7 @@ std::vector<Resolution> EncoderStreamFactory::GetStreamResolutions(
       if (encoder_config.simulcast_layers[i]
               .scale_resolution_down_to.has_value()) {
         resolutions[i] = GetLayerResolutionFromScaleResolutionDownTo(
-            norm_resolution.width, norm_resolution.height,
+            width, height,
             *encoder_config.simulcast_layers[i].scale_resolution_down_to);
       } else if (has_scale_resolution_down_by) {
         const double scale_resolution_down_by = std::max(

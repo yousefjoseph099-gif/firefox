@@ -4,6 +4,7 @@
 
 with Files("**"):
     BUG_COMPONENT = ("Core", "Widget: Gtk")
+    SCHEDULES.exclusive = ["linux"]
 
 with Files("*CompositorWidget*"):
     BUG_COMPONENT = ("Core", "Graphics")
@@ -15,6 +16,15 @@ with Files("*IMContextWrapper*"):
     BUG_COMPONENT = ("Core", "DOM: UI Events & Focus Handling")
 
 with Files("*nsGtkKeyUtils*"):
+    BUG_COMPONENT = ("Core", "DOM: UI Events & Focus Handling")
+
+with Files("*GtkIMContextProxy*"):
+    BUG_COMPONENT = ("Core", "DOM: UI Events & Focus Handling")
+
+with Files("*PangoAttrProxy*"):
+    BUG_COMPONENT = ("Core", "DOM: UI Events & Focus Handling")
+
+with Files("*GtkIMETester*"):
     BUG_COMPONENT = ("Core", "DOM: UI Events & Focus Handling")
 
 DIRS += [
@@ -45,6 +55,7 @@ EXPORTS.mozilla += [
 ]
 
 EXPORTS.mozilla.widget += [
+    "BufferSurface.h",
     "CompositorWidgetChild.h",
     "CompositorWidgetParent.h",
     "DMABufDevice.h",
@@ -54,6 +65,7 @@ EXPORTS.mozilla.widget += [
     "GtkCompositorWidget.h",
     "InProcessGtkCompositorWidget.h",
     "nsGtkHtmlUtils.h",
+    "SHMBufSurface.h",
     "va_drmcommon.h",
     "WaylandSurfaceLock.h",
     "WindowSurface.h",
@@ -62,6 +74,7 @@ EXPORTS.mozilla.widget += [
 
 UNIFIED_SOURCES += [
     "AsyncClipboardRequest.cpp",
+    "BufferSurface.cpp",
     "CompositorWidgetChild.cpp",
     "CompositorWidgetParent.cpp",
     "DMABufDevice.cpp",
@@ -70,6 +83,7 @@ UNIFIED_SOURCES += [
     "GfxInfo.cpp",
     "GSettings.cpp",
     "GtkCompositorWidget.cpp",
+    "GtkIMContextProxy.cpp",
     "GtkWidgets.cpp",
     "IMContextWrapper.cpp",
     "InProcessGtkCompositorWidget.cpp",
@@ -83,6 +97,7 @@ UNIFIED_SOURCES += [
     "nsBidiKeyboard.cpp",
     "nsClipboard.cpp",
     "nsColorPicker.cpp",
+    "nsDeviceContextSpecG.cpp",
     "nsDragService.cpp",
     "nsDragServiceGtk.cpp",
     "nsDragSessionSource.cpp",
@@ -91,11 +106,16 @@ UNIFIED_SOURCES += [
     "nsGtkKeyUtils.cpp",
     "nsImageToPixbuf.cpp",
     "nsLookAndFeel.cpp",
+    "nsPrintDialogGTK.cpp",
+    "nsPrintSettingsGTK.cpp",
+    "nsPrintSettingsServiceGTK.cpp",
     "nsSound.cpp",
     "nsToolkit.cpp",
     "nsUserIdleServiceGTK.cpp",
     "nsWidgetFactory.cpp",
+    "PangoAttrProxy.cpp",
     "ScreenHelperGTK.cpp",
+    "SHMBufSurface.cpp",
     "TaskbarProgress.cpp",
     "WakeLockListener.cpp",
     "WaylandSurfaceLock.cpp",
@@ -123,7 +143,18 @@ if CONFIG["MOZ_WAYLAND"]:
     ]
     SOURCES += [
         "nsWindowWayland.cpp",  # conflicts with X11 headers
+        "nsWindowWaylandGtk.cpp",  # conflicts with X11 headers
         "WaylandVsyncSource.cpp",  # conflicts with X11 headers
+    ]
+    SOURCE_HEADERS += [
+        "nsDragServiceWayland.h",
+        "nsWindowWayland.h",
+        "nsWindowWaylandGtk.h",
+        "RetrievalContextGtk.h",
+        "RetrievalContextWayland.h",
+        "WaylandVsyncSource.h",
+        "WindowSurfaceCairo.h",
+        "WindowSurfaceWaylandMultiBuffer.h",
     ]
     EXPORTS.mozilla.widget += [
         "MozContainerWayland.h",
@@ -138,19 +169,19 @@ if CONFIG["MOZ_X11"]:
         "nsShmImage.cpp",
         "RetrievalContextX11.cpp",
         "WindowSurfaceX11.cpp",
-        "WindowSurfaceX11Image.cpp",
         "WindowSurfaceX11SHM.cpp",
     ]
     SOURCES += [
         "nsWindowX11.cpp",  # conflicts with X11 headers
+        "WindowSurfaceX11Image.cpp",  # conflicts with X11 headers
     ]
-
-if CONFIG["NS_PRINTING"]:
-    UNIFIED_SOURCES += [
-        "nsDeviceContextSpecG.cpp",
-        "nsPrintDialogGTK.cpp",
-        "nsPrintSettingsGTK.cpp",
-        "nsPrintSettingsServiceGTK.cpp",
+    SOURCE_HEADERS += [
+        "nsShmImage.h",
+        "nsWindowX11.h",
+        "RetrievalContextX11.h",
+        "WindowSurfaceX11.h",
+        "WindowSurfaceX11Image.h",
+        "WindowSurfaceX11SHM.h",
     ]
 
 XPCOM_MANIFESTS += [
@@ -190,8 +221,6 @@ if not CONFIG["MOZ_SYSTEM_LIBDRM"]:
         "/third_party/drm/drm/include/libdrm",
     ]
 
-DEFINES["CAIRO_GFX"] = True
-
 DEFINES["MOZ_APP_NAME"] = '"%s"' % CONFIG["MOZ_APP_NAME"]
 
 CFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
@@ -210,11 +239,54 @@ if CONFIG["MOZ_ENABLE_DBUS"]:
         "DBusMenu.cpp",
         "DBusService.cpp",
     ]
+    SOURCE_HEADERS += [
+        "DBusMenu.h",
+        "DBusService.h",
+    ]
     CXXFLAGS += CONFIG["MOZ_DBUS_CFLAGS"]
 
 if CONFIG["MOZ_WAYLAND"] and CONFIG["MOZ_ENABLE_DBUS"]:
     UNIFIED_SOURCES += [
         "FileTransferPortal.cpp",
     ]
+    SOURCE_HEADERS += [
+        "FileTransferPortal.h",
+    ]
 
 COMPILE_FLAGS["WARNINGS_CXXFLAGS"] += ["-Werror=switch"]
+
+SOURCE_HEADERS += [
+    "AsyncClipboardRequest.h",
+    "GtkIMContextProxy.h",
+    "GtkIMETester.h",
+    "GtkWidgets.h",
+    "IMContextWrapper.h",
+    "MPRISInterfaceDescription.h",
+    "MPRISServiceHandler.h",
+    "NativeKeyBindings.h",
+    "NativeMenuGtk.h",
+    "nsApplicationChooser.h",
+    "nsBidiKeyboard.h",
+    "nsClipboard.h",
+    "nsColorPicker.h",
+    "nsDeviceContextSpecG.h",
+    "nsDragService.h",
+    "nsDragServiceGtk.h",
+    "nsDragSessionSource.h",
+    "nsFilePicker.h",
+    "nsGtkCursors.h",
+    "nsGtkKeyUtils.h",
+    "nsLookAndFeel.h",
+    "nsNativeThemeGTK.h",
+    "nsPrintDialogGTK.h",
+    "nsPrintSettingsGTK.h",
+    "nsPrintSettingsServiceGTK.h",
+    "nsSound.h",
+    "nsUserIdleServiceGTK.h",
+    "nsWidgetFactory.h",
+    "nsWindow.h",
+    "PangoAttrProxy.h",
+    "ScreenHelperGTK.h",
+    "TaskbarProgress.h",
+    "WakeLockListener.h",
+]

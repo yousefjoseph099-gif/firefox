@@ -39,6 +39,20 @@ def enable_artifact_build_symbols(value, automation, target):
 
 set_config("MOZ_ARTIFACT_BUILD_SYMBOLS", enable_artifact_build_symbols)
 
+option(
+    "--with-artifact-job",
+    nargs=1,
+    when=artifact_builds,
+    help="Build job for artifacts, e.g. linux64-gcc-opt, "
+    "defaults to the build target's job",
+)
+
+
+set_config(
+    "MOZ_ARTIFACT_JOB",
+    depends_if("--with-artifact-job", when=artifact_builds)(lambda v: v[0]),
+)
+
 
 @depends("--enable-artifact-builds", build_project)
 def imply_disable_compile_environment(value, build_project):
@@ -99,16 +113,6 @@ def enable_tests(value):
 
 set_config("ENABLE_TESTS", enable_tests)
 set_define("ENABLE_TESTS", enable_tests)
-
-
-option(
-    "--disable-legacy-l10n",
-    env="MOZ_USE_LEGACY_L10N",
-    help="Disable the legacy (recursive-make) l10n driver",
-)
-
-
-set_config("MOZ_USE_LEGACY_L10N", True, when="--enable-legacy-l10n")
 
 
 @depends(enable_tests)
@@ -198,6 +202,23 @@ option(env="MOZ_PGO", help="Build with profile guided optimizations")
 set_config("MOZ_PGO", depends("MOZ_PGO")(lambda x: bool(x)))  # noqa: PLW0108
 
 
+# Off by default: the document describes the whole tree, so it is regenerated
+# on every build, and only the shippable builds upload one. Which LICENSES
+# declarations are reachable depends on the configuration, so this has to be
+# a build rather than a source-test task.
+option(
+    env="MOZ_GENERATE_SBOM",
+    help="Generate a CycloneDX software bill of materials",
+)
+
+set_config(
+    "MOZ_GENERATE_SBOM",
+    depends("MOZ_GENERATE_SBOM", compile_environment)(
+        lambda sbom, compile_env: bool(sbom and compile_env)
+    ),
+)
+
+
 # Imply --enable-release when MOZILLA_OFFICIAL is set rather than adjusting the
 # default so that we can't have both MOZILLA_OFFICIAL and --disable-release set.
 imply_option("--enable-release", mozilla_official)
@@ -243,6 +264,22 @@ include("build/moz.configure/bootstrap.configure")
 def check_prog(*args, **kwargs):
     kwargs["bootstrap_search_path"] = bootstrap_search_path
     return check_prog(*args, **kwargs)
+
+
+# Wine
+# ==============================================================
+@depends(target, host, build_project)
+def want_wine(target, host, build_project):
+    return build_project != "js" and target.kernel == "WINNT" and host.kernel != "WINNT"
+
+
+wine = check_prog(
+    "WINE",
+    ["wine64", "wine"],
+    allow_missing=True,
+    when=want_wine,
+    bootstrap="wine/bin",
+)
 
 
 include("build/moz.configure/toolchain.configure", when="--enable-compile-environment")
@@ -516,6 +553,45 @@ def nsis_flags(host):
 set_config("MAKENSISU_FLAGS", nsis_flags)
 
 
+# Determine whether to build the gtest xul. This happens in automation
+# on Android and Desktop platforms with the exception of:
+#  - Windows PGO, where linking xul-gtest.dll takes too long;
+#  - Android other than x86_64, where gtest is not required.
+@depends(
+    build_project,
+    target,
+    moz_automation,
+    enable_tests,
+    when="--enable-compile-environment",
+)
+def build_gtest(build_project, target, automation, enable_tests):
+    return bool(
+        enable_tests
+        and automation
+        and build_project in ("browser", "comm/mail", "mobile/android")
+        and not (target.os == "Android" and target.cpu != "x86_64")
+    )
+
+
+option(
+    "--enable-gtest-in-build",
+    default=build_gtest,
+    help="{Enable|Force disable} building the gtest libxul during the build",
+    when="--enable-compile-environment",
+)
+
+
+@depends(
+    "--enable-gtest-in-build",
+    when="--enable-compile-environment",
+)
+def gtest_in_build(value):
+    return value
+
+
+set_config("LINK_GTEST_DURING_COMPILE", True, when="--enable-gtest-in-build")
+
+
 include(include_project_configure)
 
 
@@ -583,9 +659,7 @@ imply_option("--build-backends", build_backend)
     "--disable-compile-environment",
     "--enable-project",
     "--enable-application",
-    "--help",
 )
-@imports("sys")
 def build_backend_defaults(
     host,
     target,
@@ -593,7 +667,6 @@ def build_backend_defaults(
     compile_environment,
     project,
     application,
-    _,
 ):
     if application:
         project = application[0]
@@ -632,35 +705,6 @@ def build_backends(backends):
 
 set_config("BUILD_BACKENDS", build_backends)
 
-
-# Determine whether to build the gtest xul. This happens in automation
-# on Android and Desktop platforms with the exception of:
-#  - Windows PGO, where linking xul-gtest.dll takes too long;
-#  - Android other than x86_64, where gtest is not required.
-@depends(
-    build_project,
-    target,
-    moz_automation,
-    enable_tests,
-    when="--enable-compile-environment",
-)
-def build_gtest(build_project, target, automation, enable_tests):
-    return bool(
-        enable_tests
-        and automation
-        and build_project in ("browser", "comm/mail", "mobile/android")
-        and not (target.os == "Android" and target.cpu != "x86_64")
-    )
-
-
-option(
-    "--enable-gtest-in-build",
-    default=build_gtest,
-    help="{Enable|Force disable} building the gtest libxul during the build",
-    when="--enable-compile-environment",
-)
-
-set_config("LINK_GTEST_DURING_COMPILE", True, when="--enable-gtest-in-build")
 
 # Localization
 # ==============================================================
@@ -768,7 +812,6 @@ set_config("WATCHMAN", watchman.path)
 
 @depends_all(hg_version, hg_config, watchman)
 @checking("for watchman Mercurial integration")
-@imports("os")
 def watchman_hg(hg_version, hg_config, watchman):
     if hg_version < Version("3.8"):
         return "no (Mercurial 3.8+ required)"
@@ -819,7 +862,12 @@ def need_upx(target):
     return target.os == "WINNT" and target.cpu != "aarch64"
 
 
-check_prog("UPX", ("upx",), allow_missing=True, bootstrap="upx/bin", when=need_upx)
+upx = check_prog(
+    "UPX", ("upx",), allow_missing=True, bootstrap="upx/bin", when=need_upx
+)
+
+
+set_config("NSIS_USE_UPX", True, when=need_upx & (upx | moz_automation))
 
 
 check_prog(

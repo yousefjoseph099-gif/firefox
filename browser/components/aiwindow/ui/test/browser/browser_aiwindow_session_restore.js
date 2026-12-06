@@ -331,7 +331,7 @@ describe("AI Window session restore", () => {
         await BrowserTestUtils.removeTab(reopenedTab);
         reopenedTab = null;
       }
-      mockEngineManager.cleanupMocks();
+      await mockEngineManager.cleanupMocks();
     });
 
     async function getSidebarBrowser() {

@@ -15,6 +15,8 @@ pub use glean::{
 #[macro_use]
 mod metric_getter;
 
+pub mod table;
+
 mod boolean;
 mod counter;
 mod custom_distribution;
@@ -121,7 +123,7 @@ impl ChildMetricMeta {
         }
     }
 
-    pub fn get_identifiers<'a>(&'a self) -> (&'a str, &'a str, Option<&'a str>) {
+    pub fn get_identifiers<'a>(&'a self) -> (&'a str, &'a str, Option<String>) {
         (&self.category, &self.name, None)
     }
 }

@@ -20,7 +20,7 @@ case, the fallback behavior will choose the right tag anyway.
 usage: ./gen-tag-table.py [--rust] languagetags language-subtag-registry
 
 Input files:
-* https://docs.microsoft.com/en-us/typography/opentype/spec/languagetags
+* https://learn.microsoft.com/en-us/typography/opentype/spec/languagetags
 * https://www.iana.org/assignments/language-subtag-registry/language-subtag-registry
 """
 
@@ -774,6 +774,8 @@ ot.ranks['FNE'] = ot.ranks['TNE'] + 1
 ot.add_language ('und-fonipa', 'IPPH')
 
 ot.add_language ('und-fonnapa', 'APPH')
+
+ot.add_language ('und-fonupa', 'UPPH')
 
 ot.add_language ('ga-Latg', 'IRT')
 

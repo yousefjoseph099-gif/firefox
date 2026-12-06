@@ -12,23 +12,30 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    env,
-    error::Error,
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     process::Command,
 };
 
-use bindgen::Builder;
-use semver::{Version, VersionReq};
+use bindgen::{
+    Builder,
+    callbacks::{IntKind, ParseCallbacks},
+};
 use serde_derive::Deserialize;
-
-#[path = "src/min_version.rs"]
-mod min_version;
-use min_version::MINIMUM_NSS_VERSION;
 
 const BINDINGS_DIR: &str = "bindings";
 const BINDINGS_CONFIG: &str = "bindings.toml";
+
+// The minimum version of NSS that this version of nss-rs requires.
+fn min_nss_version() -> String {
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let manifest = fs::read_to_string(Path::new(&manifest_dir).join("Cargo.toml")).unwrap();
+    let manifest: ::toml::Value = ::toml::from_str(&manifest).unwrap();
+    manifest["package"]["metadata"]["nss"]["min-version"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
 
 // This is the format of a single section of the configuration file.
 #[derive(Deserialize)]
@@ -60,6 +67,27 @@ struct Bindings {
     /// Whether the file is to be interpreted as C++
     #[serde(default)]
     cplusplus: bool,
+}
+
+impl Bindings {
+    fn check_sorted(&self, name: &str) {
+        for (field, values) in [
+            ("types", &self.types),
+            ("functions", &self.functions),
+            ("variables", &self.variables),
+            ("opaque", &self.opaque),
+            ("enums", &self.enums),
+            ("exclude", &self.exclude),
+        ] {
+            if let Some((a, b)) = values
+                .iter()
+                .zip(values.iter().skip(1))
+                .find(|(a, b)| a >= b)
+            {
+                panic!("{name}.{field} is not sorted (or has duplicates): {a:?} >= {b:?}");
+            }
+        }
+    }
 }
 
 // bindgen needs access to libclang.
@@ -212,16 +240,55 @@ fn build_nss(dir: PathBuf) {
     assert!(status.success(), "NSS build failed");
 }
 
-fn dynamic_link() {
+/// A library name without the `lib` prefix or any extension, so that the names we link and
+/// the files on disk can be compared: `nss3` for `nss3`, `libnss3.so.3` and `nss3.dll`.
+fn lib_stem(name: &str) -> &str {
+    let name = name.strip_prefix("lib").unwrap_or(name);
+    name.split_once('.').map_or(name, |(stem, _)| stem)
+}
+
+/// Re-run the build script when any of `libs` found in `dir` changes or goes away.
+///
+/// Naming the library files rather than `dir` keeps Cargo from scanning a shared system
+/// library directory recursively on every freshness check.  Only files that are present are
+/// named, because a path that is already absent makes Cargo treat the script as dirty on
+/// every later build.
+fn rerun_if_libs_changed<S: AsRef<str>>(dir: &Path, libs: &[S]) {
+    let wanted: HashSet<&str> = libs.iter().map(|l| lib_stem(l.as_ref())).collect();
+    let Ok(entries) = fs::read_dir(dir) else {
+        println!(
+            "cargo:warning=can't read {}, so NSS changes there won't trigger a rebuild",
+            dir.display()
+        );
+        return;
+    };
+    for entry in entries.flatten() {
+        let (name, path) = (entry.file_name(), entry.path());
+        let (Some(name), Some(path)) = (name.to_str(), path.to_str()) else {
+            continue;
+        };
+        if !path.contains('\n') && wanted.contains(lib_stem(name)) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+}
+
+/// Emit the link search path for `dir`, and watch the `libs` found there.
+fn link_search<S: AsRef<str>>(dir: &Path, libs: &[S]) {
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    rerun_if_libs_changed(dir, libs);
+}
+
+fn dynamic_link() -> Vec<String> {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let dynamic_libs = if target_os == "windows" {
         [
             "nssutil3.dll",
             "nss3.dll",
             "ssl3.dll",
-            "libplds4.dll",
-            "libplc4.dll",
-            "libnspr4.dll",
+            "plds4.dll",
+            "plc4.dll",
+            "nspr4.dll",
         ]
     } else {
         ["nssutil3", "nss3", "ssl3", "plds4", "plc4", "nspr4"]
@@ -229,83 +296,215 @@ fn dynamic_link() {
     for lib in dynamic_libs {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
-    maybe_link_freebl3();
+    dynamic_libs
+        .into_iter()
+        .chain(maybe_link_freebl3())
+        .map(String::from)
+        .collect()
 }
 
-fn maybe_link_freebl3() {
+fn maybe_link_freebl3() -> Option<&'static str> {
     if env::var("CARGO_FEATURE_BLAPI").is_ok() {
         println!("cargo:rustc-link-lib=dylib=freebl3");
+        return Some("freebl3");
     }
+    None
 }
 
-fn static_link() {
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    let mut static_libs = vec![
-        "certdb",
-        "certhi",
-        "cryptohi",
-        "freebl_static",
-        if target_os == "windows" {
-            "libnspr4"
-        } else {
-            "nspr4"
-        },
-        "gcm",
-        "nss_static",
-        "nssb",
-        "nssdev",
-        "nsspki",
-        "nssutil",
-        "pk11wrap_static",
-        if target_os == "windows" {
-            "libplc4"
-        } else {
-            "plc4"
-        },
-        if target_os == "windows" {
-            "libplds4"
-        } else {
-            "plds4"
-        },
-        "softokn_static",
-        "ssl",
-    ];
-    // macOS always dynamically links against the system sqlite library.
+/// The archives in `lib_dir`, by link name: `nss_static` for `libnss_static.a` or `nss_static.lib`.
+///
+/// On Windows this includes NSPR's import library, `nspr4.lib`, which is the one to link: even a
+/// `--static` NSS uses NSPR as a DLL there.
+fn installed_archives(lib_dir: &Path) -> HashSet<String> {
+    let Ok(entries) = fs::read_dir(lib_dir) else {
+        return HashSet::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|file| {
+            // MSVC has no `lib` prefix convention.
+            if let Some(name) = file.strip_suffix(".lib") {
+                return Some(name.to_owned());
+            }
+            let name = file.strip_suffix(".a")?;
+            Some(name.strip_prefix("lib").unwrap_or(name).to_owned())
+        })
+        .collect()
+}
+
+/// The `-l` names that the system's pkg-config gives for `module`; its `-L` paths are added.
+///
+/// For `build.sh --system-nspr`, which writes `Requires: nspr` but installs no `nspr.pc`.
+fn system_pkg_config_libs(module: &str) -> Option<Vec<String>> {
+    // The crate, unlike the binary, honours `PKG_CONFIG*` and won't use the host's when cross
+    // compiling.
+    let library = pkg_config::Config::new()
+        .statik(true)
+        .cargo_metadata(false)
+        .env_metadata(true)
+        .probe(module)
+        .ok()?;
+    for dir in &library.link_paths {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    Some(library.libs)
+}
+
+/// The module names in a `Requires:` field, without version constraints.
+fn required_modules(field: &str) -> impl Iterator<Item = String> {
+    field.split(',').flat_map(|entry| {
+        entry
+            .split_once(['<', '>', '=', '!'])
+            .map_or(entry, |(names, _version)| names)
+            .split_whitespace()
+            .map(String::from)
+    })
+}
+
+/// The `-l` names in `<module>.pc`, then those of the modules it requires.
+///
+/// Parses just `Libs` and `Requires` (and `.private`), without expanding variables, which is
+/// enough for NSS's and NSPR's files; Windows and Android builds have no pkg-config to run.
+fn pkg_config_libs(pc_dir: &Path, module: &str, seen: &mut HashSet<String>) -> Option<Vec<String>> {
+    if !seen.insert(module.to_owned()) {
+        return Some(Vec::new());
+    }
+    let path = pc_dir.join(format!("{module}.pc"));
+    let text = fs::read_to_string(&path).ok()?;
+    println!("cargo:rerun-if-changed={}", path.display());
+
+    let mut libs = Vec::new();
+    let mut requires = Vec::new();
+    for line in text.lines() {
+        // `Name: value`; variable definitions match no field below.
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "libs" | "libs.private" => libs.extend(
+                value
+                    .split_whitespace()
+                    .filter_map(|flag| flag.strip_prefix("-l"))
+                    .map(String::from),
+            ),
+            "requires" | "requires.private" => requires.extend(required_modules(value)),
+            _ => {}
+        }
+    }
+    // Requirements link after the module that needs them.
+    for required in requires {
+        let Some(required_libs) =
+            pkg_config_libs(pc_dir, &required, seen).or_else(|| system_pkg_config_libs(&required))
+        else {
+            // The linker may still find it, e.g. a system NSPR.
+            println!(
+                "cargo:warning=no {}, required by {module}.pc, and pkg-config \
+                 could not supply it; linking without it",
+                pc_dir.join(format!("{required}.pc")).display()
+            );
+            continue;
+        };
+        libs.extend(required_libs);
+    }
+    Some(libs)
+}
+
+/// The libraries to link, in order, from the `nss-static.pc` that `build.sh --static` writes.
+fn pkg_config_static_libs(lib_dir: &Path) -> Option<Vec<String>> {
+    pkg_config_libs(
+        &lib_dir.join("pkgconfig"),
+        "nss-static",
+        &mut HashSet::new(),
+    )
+}
+
+fn static_link(lib_dir: &Path) -> Vec<String> {
+    let mut named = pkg_config_static_libs(lib_dir)
+        // An empty list is as useless as a missing file.
+        .filter(|libs| !libs.is_empty())
+        .unwrap_or_else(|| {
+            panic!(
+                "no libraries to link from {}; build NSS with `build.sh --static`, which writes it",
+                lib_dir.join("pkgconfig").join("nss-static.pc").display()
+            )
+        });
+    let archives = installed_archives(lib_dir);
+    // macOS uses the system's sqlite, which the .pc doesn't name.
     // See https://github.com/nss-dev/nss/blob/a8c22d8fc0458db3e261acc5e19b436ab573a961/coreconf/Darwin.mk#L130-L135
-    if target_os == "macos" {
-        println!("cargo:rustc-link-lib=dylib=sqlite3");
-    } else {
-        static_libs.push("sqlite");
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
+        named.push(String::from("sqlite3"));
     }
-    // Hardware specific libs.
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    if target_arch == "arm" || target_arch == "aarch64" {
-        static_libs.push("armv8_c_lib");
+    for name in &named {
+        // Anything NSS didn't build comes from the system.
+        let kind = if archives.contains(name) {
+            "static"
+        } else {
+            "dylib"
+        };
+        println!("cargo:rustc-link-lib={kind}={name}");
     }
-    if target_arch == "arm" {
-        static_libs.push("ghash-aes-arm32-neon_c_lib");
-    }
-    if target_arch == "aarch64" {
-        static_libs.push("ghash-aes-aarch64_c_lib");
-    }
-    if target_arch == "x86_64" || target_arch == "x86" {
-        static_libs.push("ghash-aes-x86_c_lib");
-        static_libs.push("sha-x86_c_lib");
-    }
-    if target_arch == "x86_64" {
-        static_libs.push("hw-acc-crypto-avx");
-        static_libs.push("hw-acc-crypto-avx2");
-        static_libs.push("intel-gcm-wrap_c_lib");
-    }
-    for lib in static_libs {
-        println!("cargo:rustc-link-lib=static={lib}");
-    }
+    named
 }
 
 fn get_includes(nsstarget: &Path, nssdist: &Path) -> Vec<PathBuf> {
     let nsprinclude = nsstarget.join("include").join("nspr");
     let nssinclude = nssdist.join("public").join("nss");
     vec![nsprinclude, nssinclude]
+}
+
+fn include_flags(includes: &[PathBuf]) -> Vec<String> {
+    includes
+        .iter()
+        .map(|i| format!("-I{}", i.to_str().unwrap()))
+        .collect()
+}
+
+/// Type PKCS#11 `#define`s as the `CK_*` typedefs they belong to. Bindgen otherwise picks the
+/// smallest integer that fits the value, which needs a conversion at every use.
+#[derive(Debug)]
+struct Pkcs11Types;
+
+impl ParseCallbacks for Pkcs11Types {
+    fn int_macro(&self, name: &str, _: i64) -> Option<IntKind> {
+        // `CKD_*` gets CK_ULONG because CK_EC_KDF_TYPE isn't among the generated types, and
+        // that is what PK11_PubDeriveWithKDF's `kdf` parameter is declared as anyway.
+        let name = match name {
+            "CK_INVALID_HANDLE" => "CK_OBJECT_HANDLE",
+            n if n.starts_with("CKA_") => "CK_ATTRIBUTE_TYPE",
+            n if n.starts_with("CKF_") => "CK_FLAGS",
+            n if n.starts_with("CKG_") => "CK_GENERATOR_FUNCTION",
+            n if n.starts_with("CKM_") => "CK_MECHANISM_TYPE",
+            n if n.starts_with("CKD_") || n.starts_with("CK_") => "CK_ULONG",
+            _ => return None,
+        };
+        Some(IntKind::Custom {
+            name,
+            is_signed: false,
+        })
+    }
+}
+
+/// The versioned `--target=` (e.g. `aarch64-linux-android23`) from the target's C flags.
+///
+/// NDK r30's headers reject the unversioned triple that bindgen derives from the Rust target, and
+/// cargo-ndk only passes the versioned one in the C flags.
+fn android_clang_target() -> Option<String> {
+    let target = env::var("TARGET").ok()?;
+    let vars = [
+        format!("CFLAGS_{target}"),
+        format!("CFLAGS_{}", target.replace('-', "_")),
+        String::from("TARGET_CFLAGS"),
+        String::from("CFLAGS"),
+    ];
+    vars.iter().find_map(|var| {
+        println!("cargo:rerun-if-env-changed={var}");
+        env::var(var)
+            .ok()?
+            .split_whitespace()
+            .find(|flag| flag.starts_with("--target="))
+            .map(String::from)
+    })
 }
 
 fn build_bindings(base: &str, bindings: &Bindings, flags: &[String], gecko: bool) {
@@ -319,6 +518,9 @@ fn build_bindings(base: &str, bindings: &Bindings, flags: &[String], gecko: bool
     let mut builder = Builder::default().header(header);
     builder = builder.generate_comments(false);
     builder = builder.size_t_is_usize(true);
+    if base == "nss_p11" {
+        builder = builder.parse_callbacks(Box::new(Pkcs11Types));
+    }
 
     builder = builder.clang_arg("-v");
 
@@ -334,9 +536,13 @@ fn build_bindings(base: &str, bindings: &Bindings, flags: &[String], gecko: bool
         } else if target_os == "android" {
             builder = builder.clang_arg("-DLINUX");
             builder = builder.clang_arg("-DANDROID");
+            // bindgen adds its own --target only if none is given.
+            if let Some(clang_target) = android_clang_target() {
+                builder = builder.clang_arg(clang_target);
+            }
         }
         if bindings.cplusplus {
-            builder = builder.clang_args(&["-x", "c++", "-std=c++14"]);
+            builder = builder.clang_args(["-x", "c++", "-std=c++14"]);
         }
     }
 
@@ -368,84 +574,66 @@ fn build_bindings(base: &str, bindings: &Bindings, flags: &[String], gecko: bool
         .expect("couldn't write bindings");
 }
 
-fn pkg_config() -> Result<Vec<String>, Box<dyn Error>> {
-    let modversion = Command::new("pkg-config")
-        .args(["--modversion", "nss"])
-        .output()?
-        .stdout;
-
-    let modversion = String::from_utf8(modversion)?;
-
-    let modversion = modversion.trim();
-
-    // The NSS version number does not follow semver numbering, because it omits the patch version
-    // when that's 0. Deal with that.
-    let modversion_for_cmp = if modversion.chars().filter(|c| *c == '.').count() == 1 {
-        modversion.to_owned() + ".0"
-    } else {
-        modversion.to_owned()
+fn setup_pkg_config(min_version: &str) -> Option<Vec<String>> {
+    // `print_system_libs` is on by default, so a -L is reported even for default library
+    // paths like /usr/lib64 on RHEL/Fedora.  Its cflags counterpart is on by default too,
+    // but turned off here, because -I/usr/include would shadow clang's own headers.
+    // `env_metadata` covers the target-suffixed PKG_CONFIG_* variables.
+    let library = match pkg_config::Config::new()
+        .atleast_version(min_version)
+        .print_system_cflags(false)
+        .env_metadata(true)
+        .statik(false)
+        .probe("nss")
+    {
+        Ok(library) => library,
+        Err(e) => {
+            // Absent and too old fail alike; only the former should build NSS from source.
+            if let Ok(found) = pkg_config::Config::new()
+                .cargo_metadata(false)
+                .env_metadata(false)
+                .probe("nss")
+            {
+                panic!(
+                    "nss-rs has NSS version requirement >={min_version}, found {}; \
+                     set NSS_DIR to a newer checkout, or NSS_NO_PKG_CONFIG=1 to build NSS from source",
+                    found.version
+                );
+            }
+            let detail = e
+                .to_string()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("cargo:warning=pkg-config found no usable NSS: {detail}");
+            return None;
+        }
     };
 
-    let modversion_for_cmp = Version::parse(&modversion_for_cmp)?;
-
-    let version_req = VersionReq::parse(&format!(">={}", MINIMUM_NSS_VERSION.trim()))?;
-
-    assert!(
-        version_req.matches(&modversion_for_cmp),
-        "nss-rs has NSS version requirement {version_req}, found {modversion}",
-    );
-
-    let cfg = Command::new("pkg-config")
-        .args(["--cflags", "--libs", "nss"])
-        .output()?
-        .stdout;
-
-    let cfg_str = String::from_utf8(cfg)?;
-
-    let mut flags: Vec<String> = Vec::new();
-    let mut lib_dirs: Vec<PathBuf> = Vec::new();
-
-    for f in cfg_str.split_whitespace() {
-        if f.starts_with("-I") {
-            flags.push(String::from(f));
-        } else if let Some(path) = f.strip_prefix("-L") {
-            println!("cargo:rustc-link-search=native={path}");
-            lib_dirs.push(PathBuf::from(path));
-        } else if let Some(lib) = f.strip_prefix("-l") {
-            println!("cargo:rustc-link-lib=dylib={lib}");
-        } else {
-            println!("cargo:warning=Unknown flag from pkg-config: {f}");
-        }
+    let libs = library
+        .libs
+        .iter()
+        .map(String::as_str)
+        .chain(maybe_link_freebl3())
+        .collect::<Vec<_>>();
+    for dir in &library.link_paths {
+        rerun_if_libs_changed(dir, &libs);
     }
 
-    if env::var("CARGO_FEATURE_BLAPI").is_ok() {
-        // pkg-config omits -L for default system library paths (e.g., /usr/lib64 on
-        // RHEL/Fedora), so also include the libdir from the .pc file.
-        if let Ok(output) = Command::new("pkg-config")
-            .args(["--variable=libdir", "nss"])
-            .output()
-            && output.status.success()
-            && let Ok(s) = String::from_utf8(output.stdout)
-        {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                let dir = PathBuf::from(trimmed);
-                if !lib_dirs.contains(&dir) {
-                    println!("cargo:rustc-link-search=native={}", dir.display());
-                    lib_dirs.push(dir);
-                }
-            }
-        }
-    }
-    maybe_link_freebl3();
+    let mut flags = include_flags(&library.include_paths);
+    let mut defines = library.defines.iter().collect::<Vec<_>>();
+    defines.sort();
+    flags.extend(defines.into_iter().map(|(name, value)| {
+        value
+            .as_ref()
+            .map_or_else(|| format!("-D{name}"), |value| format!("-D{name}={value}"))
+    }));
 
-    Ok(flags)
+    Some(flags)
 }
 
 fn setup_standalone(nss_dir: String) -> Vec<String> {
     let nss = PathBuf::from(nss_dir);
-    println!("cargo:rerun-if-env-changed=NSS_DIR");
-    println!("cargo:rerun-if-env-changed=NSS_PREBUILT");
 
     // $NSS_DIR/../dist/
     let nssdist = nss.parent().unwrap().join("dist");
@@ -461,26 +649,18 @@ fn setup_standalone(nss_dir: String) -> Vec<String> {
     let includes = get_includes(&nsstarget, &nssdist);
 
     let nsslibdir = nsstarget.join("lib");
-    println!(
-        "cargo:rustc-link-search=native={}",
-        nsslibdir.to_str().unwrap()
-    );
-    if env::var("CARGO_CFG_FUZZING").is_ok()
+    let libs = if env::var("CARGO_CFG_FUZZING").is_ok()
         || env::var("PROFILE").unwrap_or_default() == "debug"
         // FIXME: NSPR doesn't build proper dynamic libraries on Windows.
         || env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows"
     {
-        static_link();
+        static_link(&nsslibdir)
     } else {
-        dynamic_link();
-    }
+        dynamic_link()
+    };
+    link_search(&nsslibdir, &libs);
 
-    let mut flags: Vec<String> = Vec::new();
-    for i in includes {
-        flags.push(String::from("-I") + i.to_str().unwrap());
-    }
-
-    flags
+    include_flags(&includes)
 }
 
 #[cfg(feature = "gecko")]
@@ -501,34 +681,23 @@ fn setup_for_gecko() -> Vec<String> {
         println!("cargo:rustc-link-lib=dylib={}", lib);
     }
 
-    if fold_libs {
-        println!(
-            "cargo:rustc-link-search=native={}",
-            TOPOBJDIR.join("security").display()
-        );
+    let lib_dirs = if fold_libs {
+        vec![TOPOBJDIR.join("security")]
     } else {
-        println!(
-            "cargo:rustc-link-search=native={}",
-            TOPOBJDIR.join("dist").join("bin").display()
-        );
         let nsslib_path = TOPOBJDIR.join("security").join("nss").join("lib");
-        println!(
-            "cargo:rustc-link-search=native={}",
-            nsslib_path.join("nss").join("nss_nss3").display()
-        );
-        println!(
-            "cargo:rustc-link-search=native={}",
-            nsslib_path.join("ssl").join("ssl_ssl3").display()
-        );
-        println!(
-            "cargo:rustc-link-search=native={}",
+        vec![
+            TOPOBJDIR.join("dist").join("bin"),
+            nsslib_path.join("nss").join("nss_nss3"),
+            nsslib_path.join("ssl").join("ssl_ssl3"),
             TOPOBJDIR
                 .join("config")
                 .join("external")
                 .join("nspr")
-                .join("pr")
-                .display()
-        );
+                .join("pr"),
+        ]
+    };
+    for dir in &lib_dirs {
+        link_search(dir, &libs);
     }
 
     let mut flags = BINDGEN_SYSTEM_FLAGS
@@ -557,60 +726,75 @@ fn setup_for_gecko() -> Vec<String> {
 }
 
 fn process_config(config: &mut HashMap<String, Bindings>) {
-    let mut excludes = HashMap::new();
-    for header in config.keys().cloned() {
+    for (n, b) in config.iter() {
+        b.check_sorted(n);
+    }
+
+    let names = config.keys().cloned().collect::<Vec<_>>();
+    for name in names {
         // Collect the list of types, functions, and variables configured
         // for generation in any other configured header, and add it to the list
         // of items excluded from generation in this header. This ensures that
         // each item only appears in one bindings module, which prevents some
         // type conflicts. (However, it does mean that appropriate `use`
         // declarations must be added for the generated modules.)
-        excludes.insert(
-            header.clone(),
-            config
-                .iter()
-                .flat_map(|(h, b)| {
-                    if *h == header {
-                        vec![]
-                    } else {
-                        vec![&b.types, &b.functions, &b.variables]
-                    }
-                    .into_iter()
-                    .flat_map(|v| v.iter())
-                    .cloned()
-                })
-                .collect::<HashSet<String>>(),
-        );
+        let excl = config
+            .iter()
+            .filter(|(n, _)| **n != name)
+            .flat_map(|(_, b)| [&b.types, &b.functions, &b.variables])
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+
+        config
+            .get_mut(&name)
+            .expect("key disappeared from config?") // impossible
+            .exclude
+            .extend(excl);
     }
 
-    for (header, excludes) in excludes {
-        config
-            .get_mut(&header)
-            .expect("key disappeared from config?")
-            .exclude
-            .extend(excludes);
+    for b in config.values_mut() {
+        b.exclude.sort_unstable();
+        b.exclude.dedup();
     }
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/min_version.rs");
-    println!("cargo:rerun-if-changed=min_version.txt");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rustc-check-cfg=cfg(nss_nodb)");
-    setup_clang();
-
-    let flags = if cfg!(feature = "gecko") {
-        setup_for_gecko()
-    } else if let Ok(nss_dir) = env::var("NSS_DIR") {
-        setup_standalone(nss_dir.trim().to_string())
-    } else {
-        pkg_config().unwrap_or_else(|_| setup_standalone(nss_dir()))
-    };
 
     let config_file = PathBuf::from(BINDINGS_DIR).join(BINDINGS_CONFIG);
     println!("cargo:rerun-if-changed={}", config_file.to_str().unwrap());
     let config = fs::read_to_string(config_file).expect("unable to read binding configuration");
     let mut config: HashMap<String, Bindings> = ::toml::from_str(&config).unwrap();
     process_config(&mut config);
+
+    setup_clang();
+
+    let min_version = min_nss_version();
+    println!("cargo:rustc-env=NSS_MIN_VERSION={min_version}");
+
+    for var in [
+        "NSS_DIR",
+        "NSS_PREBUILT",
+        "PKG_CONFIG",
+        "PKG_CONFIG_ALLOW_CROSS",
+        "PKG_CONFIG_PATH",
+        "PKG_CONFIG_LIBDIR",
+        "PKG_CONFIG_SYSROOT_DIR",
+        "PKG_CONFIG_SYSTEM_INCLUDE_PATH",
+        "PKG_CONFIG_ALLOW_SYSTEM_CFLAGS",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+
+    let flags = if cfg!(feature = "gecko") {
+        setup_for_gecko()
+    } else if let Ok(nss_dir) = env::var("NSS_DIR") {
+        setup_standalone(nss_dir.trim().to_string())
+    } else {
+        setup_pkg_config(&min_version).unwrap_or_else(|| setup_standalone(nss_dir()))
+    };
 
     for (k, v) in &config {
         build_bindings(k, v, &flags[..], cfg!(feature = "gecko"));

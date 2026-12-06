@@ -246,10 +246,12 @@
 #include "jit/ExecutableAllocator.h"
 #include "jit/JitCode.h"
 #include "jit/JitRuntime.h"
+#include "jit/JSJitFrameIter.h"
 #include "jit/ProcessExecutableMemory.h"
 #include "js/HeapAPI.h"  // JS::GCCellPtr
 #include "js/Printer.h"
 #include "js/SliceBudget.h"
+#include "util/Denormals.h"
 #include "util/DifferentialTesting.h"
 #include "vm/BigIntType.h"
 #include "vm/EnvironmentObject.h"
@@ -511,7 +513,7 @@ GCRuntime::GCRuntime(JSRuntime* rt)
       incrementalGCEnabled(TuningDefaults::IncrementalGCEnabled),
       perZoneGCEnabled(TuningDefaults::PerZoneGCEnabled),
       numActiveZoneIters(0),
-      grayBitsValid(true),
+      grayBitsInvalid(0),
       majorGCTriggerReason(JS::GCReason::NO_REASON),
       minorGCNumber(0),
       majorGCNumber(0),
@@ -619,13 +621,13 @@ static bool ParseTimeDuration(const CharRange& text,
   const char* str = text.begin().get();
   char* end;
   long millis = strtol(str, &end, 10);
-  *durationOut = TimeDuration::FromMilliseconds(double(millis));
+  *durationOut = TimeDuration::FromMilliseconds(millis);
   return str != end && end == text.end().get();
 }
 
 static void PrintProfileHelpAndExit(const char* envName, const char* helpText) {
-  fprintf(stderr, "%s=N[,(main|all)]\n", envName);
-  fprintf(stderr, "%s", helpText);
+  printf_stderr("%s=N[,(main|all)]\n", envName);
+  printf_stderr("%s", helpText);
   exit(0);
 }
 
@@ -885,16 +887,15 @@ static bool ParseZealModeNumericParam(const CharRange& text,
 }
 
 static bool PrintZealHelpAndFail() {
-  fprintf(stderr, "Format: JS_GC_ZEAL=mode[;mode2;mode3...][,frequency]\n");
-  fprintf(stderr, "  Examples: JS_GC_ZEAL=2 (mode 2 with default frequency)\n");
-  fprintf(
-      stderr,
+  printf_stderr("Format: JS_GC_ZEAL=mode[;mode2;mode3...][,frequency]\n");
+  printf_stderr("  Examples: JS_GC_ZEAL=2 (mode 2 with default frequency)\n");
+  printf_stderr(
       "            JS_GC_ZEAL=2;7 (modes 2 and 7 with default frequency)\n");
-  fprintf(stderr, "            JS_GC_ZEAL=2,100 (mode 2 with frequency 100)\n");
-  fprintf(stderr,
-          "            JS_GC_ZEAL=2;7,100 (modes 2 and 7, both with frequency "
-          "100)\n");
-  fputs(ZealModeHelpText, stderr);
+  printf_stderr("            JS_GC_ZEAL=2,100 (mode 2 with frequency 100)\n");
+  printf_stderr(
+      "            JS_GC_ZEAL=2;7,100 (modes 2 and 7, both with frequency "
+      "100)\n");
+  printf_stderr("%s", ZealModeHelpText);
   return false;
 }
 
@@ -1004,15 +1005,15 @@ void GCRuntime::clearZealMode(ZealMode mode) {
 }
 
 void js::gc::DumpArenaInfo() {
-  fprintf(stderr, "Arena header size: %zu\n\n", ArenaHeaderSize);
+  printf_stderr("Arena header size: %zu\n\n", ArenaHeaderSize);
 
-  fprintf(stderr, "GC thing kinds:\n");
-  fprintf(stderr, "%25s %8s %8s %8s\n",
-          "AllocKind:", "Size:", "Count:", "Padding:");
+  printf_stderr("GC thing kinds:\n");
+  printf_stderr("%25s %8s %8s %8s\n",
+                "AllocKind:", "Size:", "Count:", "Padding:");
   for (auto kind : AllAllocKinds()) {
-    fprintf(stderr, "%25s %8zu %8zu %8zu\n", AllocKindName(kind),
-            Arena::thingSize(kind), Arena::thingsPerArena(kind),
-            Arena::firstThingOffset(kind) - ArenaHeaderSize);
+    printf_stderr("%25s %8zu %8zu %8zu\n", AllocKindName(kind),
+                  Arena::thingSize(kind), Arena::thingsPerArena(kind),
+                  Arena::firstThingOffset(kind) - ArenaHeaderSize);
   }
 }
 
@@ -1264,7 +1265,7 @@ bool GCRuntime::setParameter(JSContext* cx, JSGCParamKey key, uint32_t value) {
   return setParameter(key, value, lock);
 }
 
-static bool IsGCThreadParameter(JSGCParamKey key) {
+bool js::IsGCThreadParameter(JSGCParamKey key) {
   return key == JSGC_HELPER_THREAD_RATIO || key == JSGC_MAX_HELPER_THREADS ||
          key == JSGC_MAX_MARKING_THREADS;
 }
@@ -1629,6 +1630,7 @@ size_t GCRuntime::markingWorkerCount() const {
 }
 
 #ifdef DEBUG
+
 void GCRuntime::assertNoMarkingWork() const {
   for (const auto& marker : markers) {
     MOZ_ASSERT(marker->isDrained());
@@ -1636,6 +1638,21 @@ void GCRuntime::assertNoMarkingWork() const {
   MOZ_ASSERT(!hasDelayedMarking());
   MOZ_ASSERT(!hasAnyDeferredWeakMaps());
 }
+
+void GCRuntime::assertNoMarkingWorkInSweepingZones() const {
+  for (const auto& marker : markers) {
+    marker->forEachMarkStackCell([](Cell* cell) {
+      Zone* zone = cell->asTenured().zone();
+      MOZ_ASSERT(zone->isGCMarking());
+    });
+  }
+  for (Arena* arena = delayedMarkingList; arena;
+       arena = arena->getNextDelayedMarking()) {
+    MOZ_ASSERT(arena->zone()->isGCMarking());
+  }
+  MOZ_ASSERT(!hasAnyDeferredWeakMaps());
+}
+
 #endif
 
 bool GCRuntime::setParallelMarkingEnabled(bool enabled) {
@@ -2001,10 +2018,11 @@ bool js::gc::IsCurrentlyAnimating(const TimeStamp& lastAnimationTime,
          currentTime < (lastAnimationTime + oneSecond);
 }
 
-static bool DiscardedCodeRecently(Zone* zone, const TimeStamp& currentTime) {
+static bool DiscardedCodeRecently(Realm* realm, const TimeStamp& currentTime) {
+  TimeStamp lastDiscarded = realm->jitRealm().lastDiscardedCodeTime();
   static const auto thirtySeconds = TimeDuration::FromSeconds(30);
-  return !zone->lastDiscardedCodeTime().IsNull() &&
-         currentTime < (zone->lastDiscardedCodeTime() + thirtySeconds);
+  return !lastDiscarded.IsNull() &&
+         currentTime < (lastDiscarded + thirtySeconds);
 }
 
 bool GCRuntime::shouldCompact() {
@@ -2539,9 +2557,13 @@ void GCRuntime::queueBuffersForFreeAfterMinorGC(
 
 void Realm::destroy(JS::GCContext* gcx) {
   GCRuntime* gc = gcx->gcRuntime();
+  JSContext* cx = gc->rt->mainContextFromOwnThread();
+
+  MOZ_RELEASE_ASSERT(cx->realm() != this);
+
   gc->callDestroyRealmCallback(gcx, this);
   if (principals()) {
-    JS_DropPrincipals(gc->rt->mainContextFromOwnThread(), principals());
+    JS_DropPrincipals(cx, principals());
   }
   // Bug 1560019: Malloc memory associated with a zone but not with a specific
   // GC thing is not currently tracked.
@@ -2714,39 +2736,16 @@ void GCRuntime::purgeRuntime() {
 
   rt->caches().purge();
 
-  if (rt->isMainRuntime()) {
-    SharedImmutableStringsCache::getSingleton().purge();
-  }
-
   MOZ_ASSERT(marker().unmarkGrayStack.empty());
   marker().unmarkGrayStack.clearAndFree();
 }
 
-bool GCRuntime::shouldPreserveJITCode(Realm* realm,
-                                      const TimeStamp& currentTime,
-                                      bool canAllocateMoreCode,
-                                      bool isActiveCompartment) {
-  // During shutdown, we must clean everything up, for the sake of leak
-  // detection.
-  if (isShutdownGC()) {
+bool GCRuntime::shouldRealmPreserveJitCode(Realm* realm,
+                                           const TimeStamp& currentTime) {
+  // If the embedder hinted that this realm is dying, don't preserve its JIT
+  // code.
+  if (realm->isDyingHint()) {
     return false;
-  }
-
-  // A shrinking GC is trying to clear out as much as it can, and so we should
-  // not preserve JIT code here!
-  if (isShrinkingGC()) {
-    return false;
-  }
-
-  // We are close to our allocatable code limit, so let's try to clean it out.
-  if (!canAllocateMoreCode) {
-    return false;
-  }
-
-  // The topmost frame of JIT code is in this compartment, and so we should
-  // try to preserve this zone's code.
-  if (isActiveCompartment) {
-    return true;
   }
 
   // The gcPreserveJitCode testing function was used.
@@ -2763,7 +2762,7 @@ bool GCRuntime::shouldPreserveJITCode(Realm* realm,
   // we can preserve jit code; however we shouldn't hold onto JIT code forever
   // during animation.
   if (IsCurrentlyAnimating(realm->lastAnimationTime, currentTime) &&
-      DiscardedCodeRecently(realm->zone(), currentTime)) {
+      DiscardedCodeRecently(realm, currentTime)) {
     return true;
   }
 
@@ -2958,31 +2957,103 @@ bool GCRuntime::prepareZonesForCollection(bool* isFullOut) {
   return any;
 }
 
+void GCRuntime::setRealmPreserveJitCodeFlags(Zone* zone,
+                                             const TimeStamp& currentTime,
+                                             bool canAllocateMoreCode) {
+  MOZ_ASSERT(!zone->isAnyRealmPreservingCode());
+
+  // During shutdown, we must clean everything up, for the sake of leak
+  // detection.
+  if (isShutdownGC()) {
+    return;
+  }
+
+  // A shrinking GC is trying to clear out as much as it can, and so we should
+  // not preserve JIT code here!
+  if (isShrinkingGC()) {
+    return;
+  }
+
+  // We are close to our allocatable code limit, so let's try to clean it out.
+  if (!canAllocateMoreCode) {
+    return;
+  }
+
+  // If any realm in this zone should preserve its JIT code, we preserve JIT
+  // code for all non-dying realms in the zone.
+  bool preserveCode = false;
+  for (RealmsInZoneIter r(zone); !r.done(); r.next()) {
+    if (shouldRealmPreserveJitCode(r, currentTime)) {
+      preserveCode = true;
+      break;
+    }
+  }
+
+  // Also preserve JIT code if there's a JIT activation for this zone on the
+  // stack.
+  if (!preserveCode) {
+    JSContext* cx = rt->mainContextFromOwnThread();
+    for (jit::JitActivationIterator iter(cx); !iter.done(); ++iter) {
+      if (iter->compartment()->zone() == zone) {
+        preserveCode = true;
+        break;
+      }
+    }
+  }
+
+  if (!preserveCode) {
+    return;
+  }
+
+  for (RealmsInZoneIter r(zone); !r.done(); r.next()) {
+    if (!r->isDyingHint()) {
+      r->jitRealm().setPreservingCode(true);
+    }
+  }
+}
+
+void GCRuntime::clearRealmPreserveJitCodeFlags(Zone* zone) {
+  for (RealmsInZoneIter r(zone); !r.done(); r.next()) {
+    r->jitRealm().setPreservingCode(false);
+  }
+}
+
 // Update JIT Code state for GC: A few different actions are combined here to
 // minimize the number of iterations over zones & scripts that required.
 void GCRuntime::maybeDiscardJitCodeForGC() {
   size_t nurserySiteResetCount = 0;
   size_t pretenuredSiteResetCount = 0;
 
+  // Discard JIT code more aggressively if the process is approaching its
+  // executable code limit.
+  bool canAllocateMoreCode = jit::CanLikelyAllocateMoreExecutableMemory();
+  TimeStamp currentTime = TimeStamp::Now();
+
   js::CancelOffThreadCompile(rt, JS::Zone::Prepare);
   for (GCZonesIter zone(this); !zone.done(); zone.next()) {
     gcstats::AutoPhase ap(stats(), gcstats::PhaseKind::MARK_DISCARD_CODE);
+
+    // Set the preserve-code flag for each realm that should preserve JIT code.
+    // Code outside this scope assumes these flags are cleared.
+    setRealmPreserveJitCodeFlags(zone, currentTime, canAllocateMoreCode);
+    auto clearFlags =
+        MakeScopeExit([&] { clearRealmPreserveJitCodeFlags(zone); });
 
     // We may need to reset allocation sites and discard JIT code to recover if
     // we find object lifetimes have changed.
     PretenuringZone& pz = zone->pretenuring;
     bool resetNurserySites = pz.shouldResetNurseryAllocSites();
-    bool resetPretenuredSites = pz.shouldResetPretenuredAllocSites();
+    bool resetPretenuredSites =
+        pz.shouldResetPretenuredAllocSites(JS::TraceKind::Object);
 
-    if (!zone->isPreservingCode()) {
-      Zone::JitDiscardOptions options;
-      options.discardJitScripts = true;
-      options.resetNurseryAllocSites = resetNurserySites;
-      options.resetPretenuredAllocSites = resetPretenuredSites;
-      zone->forceDiscardJitCode(rt->gcContext(), options);
-    } else if (resetNurserySites || resetPretenuredSites) {
-      zone->resetAllocSitesAndInvalidate(resetNurserySites,
-                                         resetPretenuredSites);
+    Zone::JitDiscardOptions options;
+    options.discardJitScripts = true;
+    options.resetNurseryAllocSites = resetNurserySites;
+    options.resetPretenuredAllocSites = resetPretenuredSites;
+    zone->discardJitCode(rt->gcContext(), options);
+
+    if (resetPretenuredSites) {
+      zone->resetPretenuredWasmAllocSites();
     }
 
     if (resetNurserySites) {
@@ -3185,20 +3256,7 @@ void BackgroundUnmarkTask::unmark() {
 void GCRuntime::endPreparePhase() {
   MOZ_ASSERT(unmarkTask.isIdle());
 
-  for (GCZonesIter zone(this); !zone.done(); zone.next()) {
-    zone->setPreservingCode(false);
-  }
-
-  // Discard JIT code more aggressively if the process is approaching its
-  // executable code limit.
-  bool canAllocateMoreCode = jit::CanLikelyAllocateMoreExecutableMemory();
-  auto currentTime = TimeStamp::Now();
-
-  Compartment* activeCompartment = nullptr;
-  jit::JitActivationIterator activation(rt->mainContextFromOwnThread());
-  if (!activation.done()) {
-    activeCompartment = activation->compartment();
-  }
+  AutoSetThreadIsPreparing threadIsPreparing;
 
   for (CompartmentsIter c(rt); !c.done(); c.next()) {
     c->gcState.scheduledForDestruction = false;
@@ -3207,14 +3265,9 @@ void GCRuntime::endPreparePhase() {
     if (c->invisibleToDebugger()) {
       c->gcState.maybeAlive = true;  // Presumed to be a system compartment.
     }
-    bool isActiveCompartment = c == activeCompartment;
     for (RealmsInCompartmentIter r(c); !r.done(); r.next()) {
       if (r->shouldTraceGlobal() || !r->zone()->isGCScheduled()) {
         c->gcState.maybeAlive = true;
-      }
-      if (shouldPreserveJITCode(r, currentTime, canAllocateMoreCode,
-                                isActiveCompartment)) {
-        r->zone()->setPreservingCode(true);
       }
       if (r->hasBeenEnteredIgnoringJit()) {
         c->gcState.hasEnteredRealm = true;
@@ -3887,6 +3940,7 @@ void GCRuntime::checkGCStateNotInUse() {
   MOZ_ASSERT(!hasDelayedMarking());
   MOZ_ASSERT(!hasAnyDeferredWeakMaps());
   MOZ_ASSERT(!didYieldAtEndOfMarkPhase);
+  MOZ_ASSERT(!(grayBitsInvalid & GrayBitsInvalidatedInCurrentGC));
 
   MOZ_ASSERT(!disableBarriersForSweeping);
   MOZ_ASSERT(foregroundFinalizedArenas.ref().isNothing());
@@ -3929,33 +3983,40 @@ void GCRuntime::maybeStopPretenuring() {
   size_t zonesWhereBigIntsEnabled = 0;
 
   for (GCZonesIter zone(this); !zone.done(); zone.next()) {
-    if (zone->nurseryStringsDisabled || zone->nurseryBigIntsDisabled) {
-      // We may need to reset allocation sites and discard JIT code to recover
-      // if we find object lifetimes have changed.
-      if (zone->pretenuring.shouldResetPretenuredAllocSites()) {
+    // We may need to reset allocation sites and discard JIT code to recover if
+    // we find object lifetimes have changed.
+    bool allocReenabled = false;
+    if (zone->pretenuring.shouldResetPretenuredAllocSites(
+            JS::TraceKind::String)) {
+      if (zone->nurseryStringsDisabled) {
         zone->unknownAllocSite(JS::TraceKind::String)->maybeResetState();
-        zone->unknownAllocSite(JS::TraceKind::BigInt)->maybeResetState();
-        if (zone->nurseryStringsDisabled) {
-          zone->nurseryStringsDisabled = false;
-          zonesWhereStringsEnabled++;
-        }
-        if (zone->nurseryBigIntsDisabled) {
-          zone->nurseryBigIntsDisabled = false;
-          zonesWhereBigIntsEnabled++;
-        }
-        nursery().updateAllocFlagsForZone(zone);
+        zone->nurseryStringsDisabled = false;
+        zonesWhereStringsEnabled++;
+        allocReenabled = true;
       }
+    }
+    if (zone->pretenuring.shouldResetPretenuredAllocSites(
+            JS::TraceKind::BigInt)) {
+      if (zone->nurseryBigIntsDisabled) {
+        zone->unknownAllocSite(JS::TraceKind::BigInt)->maybeResetState();
+        zone->nurseryBigIntsDisabled = false;
+        zonesWhereBigIntsEnabled++;
+        allocReenabled = true;
+      }
+    }
+    if (allocReenabled) {
+      nursery().updateAllocFlagsForZone(zone);
     }
   }
 
   if (nursery().reportPretenuring()) {
     if (zonesWhereStringsEnabled) {
-      fprintf(stderr, "GC re-enabled nursery string allocation in %zu zones\n",
-              zonesWhereStringsEnabled);
+      printf_stderr("GC re-enabled nursery string allocation in %zu zones\n",
+                    zonesWhereStringsEnabled);
     }
     if (zonesWhereBigIntsEnabled) {
-      fprintf(stderr, "GC re-enabled nursery big int allocation in %zu zones\n",
-              zonesWhereBigIntsEnabled);
+      printf_stderr("GC re-enabled nursery big int allocation in %zu zones\n",
+                    zonesWhereBigIntsEnabled);
     }
   }
 }
@@ -4119,11 +4180,12 @@ GCRuntime::IncrementalResult GCRuntime::resetIncrementalGC(
         zone->arenas.mergeArenasFromCollectingLists();
       }
 
+      incrementalState = State::NotActive;
+
       // The gray marking state may not be valid. We don't do gray unmarking
       // when zones are in the Prepare state.
-      setGrayBitsInvalid();
+      setGrayBitsInvalidForReset();
 
-      incrementalState = State::NotActive;
       checkGCStateNotInUse();
       break;
 
@@ -4149,11 +4211,6 @@ GCRuntime::IncrementalResult GCRuntime::resetIncrementalGC(
       for (GCCompartmentsIter c(rt); !c.done(); c.next()) {
         resetGrayList(c);
       }
-
-      // The gray marking state may not be valid. We depend on the mark stack to
-      // do gray unmarking in zones that are being marked by the GC and we've
-      // just cancelled that part way through.
-      setGrayBitsInvalid();
 
       // Wait for sweeping of nursery owned sized allocations to finish.
       nursery().joinSweepTask();
@@ -4183,6 +4240,11 @@ GCRuntime::IncrementalResult GCRuntime::resetIncrementalGC(
       didYieldAtEndOfMarkPhase = false;
       incrementalState = State::Finish;
 
+      // The gray marking state may not be valid. We depend on the mark stack to
+      // do gray unmarking in zones that are being marked by the GC and we've
+      // just cancelled that part way through.
+      setGrayBitsInvalidForReset();
+
 #ifdef DEBUG
       for (auto& marker : markers) {
         MOZ_ASSERT(!marker->shouldCheckCompartments());
@@ -4200,6 +4262,10 @@ GCRuntime::IncrementalResult GCRuntime::resetIncrementalGC(
 
       abortSweepAfterCurrentGroup = true;
       isCompacting = false;
+
+      // The gray marking state may not be valid. Marking (in particular gray
+      // marking) happens during the sweep phase.
+      setGrayBitsInvalid();
 
       break;
     }
@@ -4231,10 +4297,20 @@ GCRuntime::IncrementalResult GCRuntime::resetIncrementalGC(
   return IncrementalResult::Reset;
 }
 
+void GCRuntime::setGrayBitsInvalidForReset() {
+  MOZ_ASSERT(state() < State::MarkRoots || state() > State::Sweep);
+  // Clear the GrayBitsInvalidatedInCurrentGC flag because we will skip
+  // GCRuntime::endSweepPhase.
+  grayBitsInvalid = GrayBitsInvalid;
+}
+
 void GCRuntime::setGrayBitsInvalid() {
-  waitBackgroundSweepEnd();
-  grayBitsValid = false;
-  atomReferences.unmarkAllGrayReferences(this);
+  uint32_t bitsToSet = GrayBitsInvalid;
+  if (state() >= State::MarkRoots && state() <= State::Sweep) {
+    // This is cleared in GCRuntime::endSweepPhase.
+    bitsToSet |= GrayBitsInvalidatedInCurrentGC;
+  }
+  grayBitsInvalid |= bitsToSet;
 }
 
 void GCRuntime::disableIncrementalBarriers() {
@@ -4726,14 +4802,14 @@ inline void GCRuntime::checkZoneIsScheduled(Zone* zone, JS::GCReason reason,
     return;
   }
 
-  fprintf(stderr,
-          "checkZoneIsScheduled: Zone %p not scheduled as expected in %s GC "
-          "for %s trigger\n",
-          zone, JS::ExplainGCReason(reason), trigger);
+  printf_stderr(
+      "checkZoneIsScheduled: Zone %p not scheduled as expected in %s GC "
+      "for %s trigger\n",
+      zone, JS::ExplainGCReason(reason), trigger);
   for (ZonesIter zone(this, WithAtoms); !zone.done(); zone.next()) {
-    fprintf(stderr, "  Zone %p:%s%s\n", zone.get(),
-            zone->isAtomsZone() ? " atoms" : "",
-            zone->isGCScheduled() ? " scheduled" : "");
+    printf_stderr("  Zone %p:%s%s\n", zone.get(),
+                  zone->isAtomsZone() ? " atoms" : "",
+                  zone->isGCScheduled() ? " scheduled" : "");
   }
   fflush(stderr);
   MOZ_CRASH("Zone not scheduled");
@@ -5030,6 +5106,9 @@ MOZ_NEVER_INLINE GCRuntime::IncrementalResult GCRuntime::gcCycle(
   // This reason is used internally. See below.
   MOZ_ASSERT(reason != JS::GCReason::RESET);
 
+  // We should be running with denormals enabled.
+  MOZ_ASSERT(!DenormalsDisabled());
+
   // Background finalization and decommit are finished by definition before we
   // can start a new major GC.  Background allocation may still be running, but
   // that's OK because chunk pools are protected by the GC lock.
@@ -5279,6 +5358,8 @@ void GCRuntime::collect(bool nonincrementalByAPI, const SliceBudget& budget,
     return;
   }
 
+  jit::AssertCurrentRealmIsOnStack(rt->mainContextFromOwnThread());
+
   JS_LOG(gc, Info, "begin slice for reason %s in state %s",
          ExplainGCReason(reason), StateName(incrementalState));
 
@@ -5516,6 +5597,8 @@ void GCRuntime::minorGC(JS::GCReason reason, gcstats::PhaseKind phase) {
     return;
   }
 
+  jit::AssertCurrentRealmIsOnStack(rt->mainContextFromOwnThread());
+
   incGcNumber();
 
   collectNursery(JS::GCOptions::Normal, reason, phase);
@@ -5664,6 +5747,10 @@ MOZ_COLD bool GCRuntime::waitForBackgroundTasksOnAllocFailure() {
   }
 
   if (nursery().joinDecommitTask()) {
+    waited = true;
+  }
+
+  if (unmarkTask.join()) {
     waited = true;
   }
 
@@ -5924,6 +6011,7 @@ void GCRuntime::checkHashTablesAfterMovingGC() {
   for (CompartmentsIter c(this); !c.done(); c.next()) {
     for (RealmsInCompartmentIter r(c); !r.done(); r.next()) {
       r->dtoaCache.checkCacheAfterMovingGC();
+      r->checkModuleScriptSourcesAfterMovingGC();
       if (r->debugEnvs()) {
         r->debugEnvs()->checkHashTablesAfterMovingGC();
       }

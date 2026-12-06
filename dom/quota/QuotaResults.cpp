@@ -6,6 +6,7 @@
 
 #include "ErrorList.h"
 #include "mozilla/Assertions.h"
+#include "mozilla/dom/quota/Assertions.h"
 #include "nscore.h"
 
 namespace mozilla::dom::quota {
@@ -89,6 +90,14 @@ FullOriginMetadataResult::GetPersisted(bool* aPersisted) {
 }
 
 NS_IMETHODIMP
+FullOriginMetadataResult::GetDirty(bool* aDirty) {
+  MOZ_ASSERT(aDirty);
+
+  *aDirty = mFullOriginMetadata.mDirty;
+  return NS_OK;
+}
+
+NS_IMETHODIMP
 FullOriginMetadataResult::GetClientUsages(nsACString& aClientUsages) {
   mFullOriginMetadata.mClientUsages.Serialize(aClientUsages);
   return NS_OK;
@@ -98,7 +107,7 @@ NS_IMETHODIMP
 FullOriginMetadataResult::GetOriginUsage(uint64_t* aOriginUsage) {
   MOZ_ASSERT(aOriginUsage);
 
-  *aOriginUsage = mFullOriginMetadata.mOriginUsage;
+  *aOriginUsage = QM_CLAMP_TO_ZERO(mFullOriginMetadata.mOriginUsage);
   return NS_OK;
 }
 

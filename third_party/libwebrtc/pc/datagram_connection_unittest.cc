@@ -23,7 +23,9 @@
 #include "api/make_ref_counted.h"
 #include "api/scoped_refptr.h"
 #include "api/test/mock_datagram_connection_observer.h"
+#include "api/transport/ecn_marking.h"
 #include "api/transport/enums.h"
+#include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "modules/rtp_rtcp/source/rtp_packet.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
@@ -32,8 +34,10 @@
 #include "p2p/base/p2p_constants.h"
 #include "p2p/test/fake_ice_transport.h"
 #include "pc/datagram_connection_internal.h"
+#include "pc/dtls_packet_processor.h"
 #include "pc/test/fake_rtc_certificate_generator.h"
 #include "rtc_base/copy_on_write_buffer.h"
+#include "rtc_base/fake_clock.h"
 #include "rtc_base/network/sent_packet.h"
 #include "rtc_base/rtc_certificate.h"
 #include "rtc_base/socket_address.h"
@@ -50,7 +54,6 @@ namespace {
 using ::testing::_;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
-using ::testing::Invoke;
 using ::testing::NiceMock;
 using ::testing::Return;
 
@@ -187,6 +190,7 @@ TEST_F(DatagramConnectionTest, ObserverCalledOnReceivedRtpPacket) {
   RtpPacketReceived packet;
   packet.Parse(packet_data);
   packet.set_arrival_time(Timestamp::Seconds(1234));
+  packet.set_ecn(EcnMarking::kCe);
 
   bool callback_called = false;
   EXPECT_CALL(*observer1_ptr_, OnPacketReceived(_, _))
@@ -197,11 +201,38 @@ TEST_F(DatagramConnectionTest, ObserverCalledOnReceivedRtpPacket) {
             EXPECT_EQ(
                 memcmp(data.data(), packet_data.data(), packet_data.size()), 0);
             EXPECT_EQ(metadata.receive_time, packet.arrival_time());
+            EXPECT_EQ(metadata.ecn, packet.ecn());
             callback_called = true;
             loop_.Quit();
           });
 
   conn1_->OnRtpPacket(packet);
+
+  loop_.Run();
+  EXPECT_TRUE(callback_called);
+}
+
+TEST_F(DatagramConnectionTest, DtlsWithFeedbackPacketReportsEcnMarking) {
+  CreateConnections(WireProtocol::kDtlsWithFeedback);
+
+  const std::vector<uint8_t> payload = {1, 2, 3, 4, 5};
+  DtlsPacketProcessor sender(env_, [](CopyOnWriteBuffer) {});
+  CopyOnWriteBuffer wire =
+      sender.ProcessOutgoingPacket(payload, Timestamp::Millis(1));
+
+  bool callback_called = false;
+  EXPECT_CALL(*observer1_ptr_, OnPacketReceived)
+      .WillOnce(
+          [&](std::span<const uint8_t> data,
+              const DatagramConnection::Observer::PacketMetadata& metadata) {
+            EXPECT_THAT(data, ElementsAreArray(payload));
+            EXPECT_EQ(metadata.receive_time, Timestamp::Millis(2));
+            EXPECT_EQ(metadata.ecn, EcnMarking::kCe);
+            callback_called = true;
+            loop_.Quit();
+          });
+
+  conn1_->OnDtlsPacket(wire, Timestamp::Millis(2), EcnMarking::kCe);
 
   loop_.Run();
   EXPECT_TRUE(callback_called);
@@ -542,6 +573,98 @@ TEST_F(DatagramConnectionTest, SingleBytePacketsAreSent) {
   EXPECT_GT(ice1_->last_sent_packet().size(), data.size());
   loop_.Run();
   EXPECT_TRUE(callback_called);
+}
+
+TEST_F(DatagramConnectionTest, DtlsWithFeedbackPacketsAreReceived) {
+  CreateConnections(WireProtocol::kDtlsWithFeedback);
+  Connect();
+
+  ASSERT_TRUE(
+      WaitUntil([&]() { return conn1_->Writable() && conn2_->Writable(); }));
+
+  std::vector<uint8_t> data = {1, 2, 3, 4, 5};
+  struct Callbacks {
+    bool packet_received = false;
+    bool send_outcome = false;
+  } callbacks;
+
+  auto check_done = [&] {
+    if (callbacks.packet_received && callbacks.send_outcome)
+      loop_.Quit();
+  };
+
+  // The app payload must be delivered intact, i.e. with the transport header
+  // stripped off by the DtlsPacketProcessor.
+  EXPECT_CALL(*observer2_ptr_, OnPacketReceived(_, _))
+      .WillOnce(
+          [&](std::span<const uint8_t> received_data,
+              const DatagramConnection::Observer::PacketMetadata& metadata) {
+            ASSERT_EQ(received_data.size(), data.size());
+            EXPECT_EQ(memcmp(received_data.data(), data.data(), data.size()),
+                      0);
+            callbacks.packet_received = true;
+            check_done();
+          });
+
+  EXPECT_CALL(*observer1_ptr_, OnSendOutcome(_))
+      .WillOnce([&](const SendOutcome& outcome) {
+        EXPECT_EQ(outcome.id, 1u);
+        EXPECT_EQ(outcome.status, SendOutcome::Status::kSuccess);
+        callbacks.send_outcome = true;
+        check_done();
+      });
+
+  std::vector<PacketSendParameters> packets = {
+      PacketSendParameters{.id = 1, .payload = data}};
+  conn1_->SendPackets(packets);
+  // The framed packet carries a transport header, so more than the payload is
+  // put on the wire (plus DTLS overhead).
+  EXPECT_GT(ice1_->last_sent_packet().size(), data.size());
+  loop_.Run();
+  EXPECT_TRUE(callbacks.packet_received);
+  EXPECT_TRUE(callbacks.send_outcome);
+}
+
+TEST_F(DatagramConnectionTest, DtlsWithFeedbackSendFailsWhenNotWritable) {
+  CreateConnections(WireProtocol::kDtlsWithFeedback);
+  Connect();
+  ASSERT_TRUE(
+      WaitUntil([&]() { return conn1_->Writable() && conn2_->Writable(); }));
+  // DTLS stays connected, so the transport could still send.
+  ice1_->SetWritable(false);
+  ASSERT_FALSE(conn1_->Writable());
+
+  EXPECT_CALL(*observer1_ptr_, OnSendOutcome(_))
+      .WillOnce([&](const SendOutcome& outcome) {
+        EXPECT_EQ(outcome.id, 1u);
+        EXPECT_EQ(outcome.status, SendOutcome::Status::kNotSent);
+      });
+  std::vector<uint8_t> data = {1, 2, 3, 4, 5};
+  std::vector<PacketSendParameters> packets = {
+      PacketSendParameters{.id = 1, .payload = data}};
+  conn1_->SendPackets(packets);
+}
+
+TEST_F(DatagramConnectionTest, DtlsWithFeedbackStopsFeedbackOnConnectionError) {
+  ScopedFakeClock clock;
+  CreateConnections(WireProtocol::kDtlsWithFeedback);
+  Connect();
+  ASSERT_TRUE(
+      WaitUntil([&]() { return conn1_->Writable() && conn2_->Writable(); },
+                {.clock = &clock}));
+  CopyOnWriteBuffer last_sent_packet = ice1_->last_sent_packet();
+  auto packet_sent = [&] {
+    return ice1_->last_sent_packet() != last_sent_packet;
+  };
+  // Feedback is sent periodically while writable.
+  ASSERT_TRUE(WaitUntil(packet_sent, {.clock = &clock}));
+
+  // The fake ICE transport stays writable.
+  ice1_->SetTransportState(IceTransportState::kFailed,
+                           IceTransportStateInternal::STATE_FAILED);
+  last_sent_packet = ice1_->last_sent_packet();
+  EXPECT_FALSE(WaitUntil(packet_sent,
+                         {.timeout = TimeDelta::Seconds(1), .clock = &clock}));
 }
 
 TEST_F(DatagramConnectionTest, InternalSentPacketsAreIgnored) {

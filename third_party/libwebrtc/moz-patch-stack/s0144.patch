@@ -1,38 +1,72 @@
-From: Jan Grulich <jgrulich@redhat.com>
-Date: Wed, 5 Aug 2026 13:39:00 +0000
-Subject: Bug 2054625 - WebRTC backport: Video capture: validate PipeWire
- camera frame size to prevent OOB read r=pehrsons
+From: Michael Froman <mfroman@mozilla.com>
+Date: Tue, 15 Sep 2026 16:49:00 +0000
+Subject: Bug 1996020 - Cleanup remaining usages of
+ VideoFrameBuffer::CropAndScale that should check for nullptr. r=bwc
 
-Check spa_chunk::size is not larger than mmap'ed buffer, which would
-lead to an out-of-bounds read when the frame is copied. Validate that
-chunk offset + size does not exceed maxsize before processing.
+Note that while RTCNativeI420Buffer.mm's cropAndScaleWith: uses
+CropAndScale, cropAndScaleWith: is only used in upstream unittests
+and objc_frame_buffer.mm which Mozilla doesn't build.  Since all of
+the crashes we see in Bug 1996020 are Windows related, the point is
+probably moot for objective-c.
 
-This is a simple backport of an WebRTC upstream change.
-
-Upstream commit: 612430e8266881eaff478b0000cacc90fb71c918
-
-Differential Revision: https://phabricator.services.mozilla.com/D316000
-Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/104591ff24beecaf118826e216e5a0dee17f98a2
+Differential Revision: https://phabricator.services.mozilla.com/D326238
+Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/7fc0f681f70e21f6f4ccbb4460141b1f226cc0b7
 ---
- modules/video_capture/linux/video_capture_pipewire.cc | 8 ++++++++
- 1 file changed, 8 insertions(+)
+ modules/video_coding/codecs/av1/libaom_av1_encoder.cc | 6 ++++++
+ modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc | 7 +++++++
+ modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc | 7 +++++++
+ 3 files changed, 20 insertions(+)
 
-diff --git a/modules/video_capture/linux/video_capture_pipewire.cc b/modules/video_capture/linux/video_capture_pipewire.cc
-index c83867e2a2..e8ef843b8e 100644
---- a/modules/video_capture/linux/video_capture_pipewire.cc
-+++ b/modules/video_capture/linux/video_capture_pipewire.cc
-@@ -477,6 +477,14 @@ void VideoCaptureModulePipeWire::ProcessBuffers() {
-       continue;
-     }
- 
-+    if (static_cast<uint64_t>(spaBuffer->datas[0].chunk->offset) +
-+            spaBuffer->datas[0].chunk->size >
-+        spaBuffer->datas[0].maxsize) {
-+      RTC_LOG(LS_ERROR) << "Dropping frame with invalid size";
-+      pw_stream_queue_buffer(stream_, buffer);
-+      continue;
+diff --git a/modules/video_coding/codecs/av1/libaom_av1_encoder.cc b/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
+index f8f61d518f..9bdef894c4 100644
+--- a/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
++++ b/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
+@@ -913,6 +913,12 @@ int32_t LibaomAv1Encoder::Encode(
+     scaled_image = buffer->Scale(
+         encoder_settings_.spatialLayers[last_active_layer_].width,
+         encoder_settings_.spatialLayers[last_active_layer_].height);
++    if (!scaled_image) {
++      RTC_LOG(LS_ERROR) << "Failed to scale "
++                        << VideoFrameBufferTypeToString(buffer->type())
++                        << " image. Can't encode frame.";
++      return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
 +    }
-+
-     if (spaBuffer->datas[0].type == SPA_DATA_DmaBuf ||
-         spaBuffer->datas[0].type == SPA_DATA_MemFd) {
-       ScopedBuf frame;
+   }
+ 
+   scoped_refptr<VideoFrameBuffer> mapped_buffer;
+diff --git a/modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc b/modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc
+index d0c4658d60..77b7e129d2 100644
+--- a/modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc
++++ b/modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc
+@@ -1570,6 +1570,13 @@ std::vector<scoped_refptr<VideoFrameBuffer>> LibvpxVp8Encoder::PrepareBuffers(
+ 
+     auto scaled_buffer =
+         buffer_to_scale->Scale(raw_images_[i].d_w, raw_images_[i].d_h);
++    if (!scaled_buffer) {
++      RTC_LOG(LS_ERROR) << "Failed to scale "
++                        << VideoFrameBufferTypeToString(
++                               buffer_to_scale->type())
++                        << " image. Can't encode frame.";
++      return {};
++    }
+     if (scaled_buffer->type() == VideoFrameBuffer::Type::kNative) {
+       auto mapped_scaled_buffer =
+           scaled_buffer->GetMappedFrameBuffer(mapped_type);
+diff --git a/modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc b/modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc
+index 26862c0d3c..0a98d6fa52 100644
+--- a/modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc
++++ b/modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc
+@@ -1234,6 +1234,13 @@ int LibvpxVp9Encoder::Encode(const VideoFrame& input_image,
+     scaled_image = input_image.video_frame_buffer()->Scale(
+         codec_.spatialLayers[num_active_spatial_layers_ - 1].width,
+         codec_.spatialLayers[num_active_spatial_layers_ - 1].height);
++    if (!scaled_image) {
++      RTC_LOG(LS_ERROR) << "Failed to scale "
++                        << VideoFrameBufferTypeToString(
++                               input_image.video_frame_buffer()->type())
++                        << " image. Can't encode frame.";
++      return WEBRTC_VIDEO_CODEC_ERROR;
++    }
+   }
+ 
+   RTC_DCHECK_EQ(scaled_image->width(), config_->g_w);

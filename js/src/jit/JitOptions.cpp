@@ -95,9 +95,6 @@ DefaultJitOptions::DefaultJitOptions() {
   // Toggles whether the iterator indices optimization is globally disabled.
   SET_DEFAULT(disableIteratorIndices, false);
 
-  // Toggles whether instruction reordering is globally disabled.
-  SET_DEFAULT(disableInstructionReordering, false);
-
   // Toggles whether atomizing loads used as property keys is globally disabled.
   SET_DEFAULT(disableMarkLoadsUsedAsPropertyKeys, false);
 
@@ -135,7 +132,7 @@ DefaultJitOptions::DefaultJitOptions() {
   SET_DEFAULT(disableObjectKeysScalarReplacement, false);
 
   // Toggles whether CanonicalizeNaN pass is globally disabled.
-  SET_DEFAULT(disableCanonicalizeNaNAtUses, true);
+  SET_DEFAULT(disableCanonicalizeNaNAtUses, false);
 
 #ifdef ENABLE_PORTABLE_BASELINE_INTERP
   // Whether the Portable Baseline Interpreter is enabled.
@@ -147,15 +144,15 @@ DefaultJitOptions::DefaultJitOptions() {
   SET_DEFAULT(portableBaselineInterpreterWarmUpThreshold, 0);
 #endif
 
-  // emitInterpreterEntryTrampoline and enableICFramePointers are used in
+  // emitInterpreterEntryTrampoline and enableStubFramePointers are used in
   // combination with perf jitdump profiling.  The first will enable
   // trampolines for interpreter and baseline interpreter frames to
   // identify which function is being executed, and the latter enables
-  // frame pointers for IC stubs.  They are both enabled by default
-  // when the |IONPERF| environment variable is set.
+  // frame pointers for IC stubs and other trampolines. They are both
+  // enabled by default when the |IONPERF| environment variable is set.
   bool perfEnabled = !!getenv("IONPERF");
   SET_DEFAULT(emitInterpreterEntryTrampoline, perfEnabled);
-  SET_DEFAULT(enableICFramePointers, perfEnabled);
+  SET_DEFAULT(enableStubFramePointers, perfEnabled);
 
   // Whether the Baseline JIT is enabled.
   SET_DEFAULT(baselineJit, true);
@@ -393,12 +390,9 @@ DefaultJitOptions::DefaultJitOptions() {
 
   // ***** Irregexp shim flags *****
 
-  // Whether the stage 3 regexp modifiers proposal is enabled.
-  SET_DEFAULT(js_regexp_modifiers, true);
-  // Whether the stage 3 duplicate named capture groups proposal is enabled.
-  SET_DEFAULT(js_regexp_duplicate_named_groups, true);
   // Whether the regexp buffer boundaries proposal (\A, \z, \Z assertions) is
-  // enabled. See Bug 2047702.
+  // enabled. See Bug 2047702. Controlled by the
+  // javascript.options.experimental.regexp_buffer_boundaries pref.
   SET_DEFAULT(js_regexp_buffer_boundaries, false);
   // V8 uses this for differential fuzzing to handle stack overflows.
   // We address the same problem in StackLimitCheck::HasOverflowed.
@@ -419,6 +413,7 @@ DefaultJitOptions::DefaultJitOptions() {
   // V8 uses them for fuzzing (similar to --ion-gvn=off.)
   SET_DEFAULT(regexp_quick_check, true);
   SET_DEFAULT(regexp_unroll, true);
+  SET_DEFAULT(regexp_atomic_loop, true);
   // V8 has an experimental bytecode analysis. It doesn't do anything yet.
   SET_DEFAULT(regexp_bytecode_analysis, false);
   SET_DEFAULT(trace_regexp_bytecode_analysis, false);

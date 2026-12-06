@@ -5,6 +5,10 @@
 
 requestLongerTimeout(2);
 
+const { sinon } = ChromeUtils.importESModule(
+  "resource://testing-common/Sinon.sys.mjs"
+);
+
 add_setup(async function () {
   await SpecialPowers.pushPrefEnv({
     set: [
@@ -124,6 +128,30 @@ describe("settings AI Controls - Smart Window", () => {
     });
   });
 
+  it("launches Smart Window with the settings trigger from the activate link", async () => {
+    const launchStub = sinon.stub(AIWindow, "launchWindow").resolves(true);
+
+    try {
+      await withPrefsPane("ai", async doc => {
+        const activateLink = doc.getElementById("activateSmartWindowLink");
+        synthesizeClick(activateLink);
+
+        await TestUtils.waitForCondition(
+          () => launchStub.callCount > 0,
+          "Wait for launchWindow to be called"
+        );
+
+        Assert.deepEqual(
+          launchStub.firstCall.args.slice(1),
+          [true, "settings"],
+          "launchWindow opens a new window with the settings trigger"
+        );
+      });
+    } finally {
+      launchStub.restore();
+    }
+  });
+
   it("shows correct options based on consent state", async () => {
     await withPrefsPane("ai", async doc => {
       const control = doc.getElementById("aiControlSmartWindowSelect");
@@ -150,6 +178,42 @@ describe("settings AI Controls - Smart Window", () => {
         "enabled",
         "control shows enabled when consented"
       );
+      await SpecialPowers.popPrefEnv();
+    });
+  });
+});
+
+describe("settings Smart Window sub-panes", () => {
+  for (let pane of ["personalizeSmartWindow", "manageMemories"]) {
+    it(`does not open #${pane} when Smart Window is disabled`, async () => {
+      await SpecialPowers.pushPrefEnv({
+        set: [["browser.smartwindow.enabled", false]],
+      });
+      await withPrefsPane(pane, async doc => {
+        Assert.notEqual(
+          doc.documentGlobal.gLastCategory.category,
+          `pane${pane[0].toUpperCase()}${pane.slice(1)}`,
+          `#${pane} falls back to another pane`
+        );
+      });
+      await SpecialPowers.popPrefEnv();
+    });
+  }
+
+  it("does not open sub-panes after Smart Window is disabled", async () => {
+    await withPrefsPane("ai", async doc => {
+      const win = doc.documentGlobal;
+      await SpecialPowers.pushPrefEnv({
+        set: [["browser.smartwindow.enabled", false]],
+      });
+      for (let pane of ["personalizeSmartWindow", "manageMemories"]) {
+        await win.gotoPref(pane);
+        Assert.notEqual(
+          win.gLastCategory.category,
+          `pane${pane[0].toUpperCase()}${pane.slice(1)}`,
+          `${pane} falls back to another pane`
+        );
+      }
       await SpecialPowers.popPrefEnv();
     });
   });

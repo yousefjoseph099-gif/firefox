@@ -5,6 +5,9 @@
 use crate::display_item as di;
 use crate::units::*;
 
+/// The furthest a linear gradient's end points can be placed from its start
+/// point, in layout pixels.
+const MAX_GRADIENT_LINE_LENGTH: f32 = 1.0e7;
 
 /// Construct a gradient to be used in display lists.
 ///
@@ -44,17 +47,34 @@ impl GradientBuilder {
     /// Produce a linear gradient, normalize the stops.
     pub fn gradient(
         &mut self,
-        start_point: LayoutPoint,
-        end_point: LayoutPoint,
+        start_point: LayoutVector2D,
+        end_point: LayoutVector2D,
         extend_mode: di::ExtendMode,
+        alpha_mode: di::AlphaMode,
     ) -> di::Gradient {
-        let (start_offset, end_offset) = self.normalize(extend_mode);
         let start_to_end = end_point - start_point;
 
+        // Stops can be placed arbitrarily far along the gradient line (CSS
+        // clamps an infinite position to the largest finite length), which
+        // would push the line's end points to infinity. Clamp them to a length
+        // far beyond anything visible instead.
+        let length = start_to_end.length();
+        if length > 0.0 {
+            let max_offset = MAX_GRADIENT_LINE_LENGTH / length;
+            for stop in &mut self.stops {
+                if !stop.offset.is_nan() {
+                    stop.offset = stop.offset.max(-max_offset).min(max_offset);
+                }
+            }
+        }
+
+        let (start_offset, end_offset) = self.normalize(extend_mode);
+
         di::Gradient {
-            start_point: start_point + start_to_end * start_offset,
-            end_point: start_point + start_to_end * end_offset,
+            start: start_point + start_to_end * start_offset,
+            end: start_point + start_to_end * end_offset,
             extend_mode,
+            alpha_mode,
         }
     }
 
@@ -64,9 +84,10 @@ impl GradientBuilder {
     /// if the radius negative.
     pub fn radial_gradient(
         &mut self,
-        center: LayoutPoint,
+        center: LayoutVector2D,
         radius: LayoutSize,
         extend_mode: di::ExtendMode,
+        alpha_mode: di::AlphaMode,
     ) -> di::RadialGradient {
         if radius.width <= 0.0 || radius.height <= 0.0 {
             // The shader cannot handle a non positive radius. So
@@ -84,6 +105,7 @@ impl GradientBuilder {
                 start_offset: 0.0,
                 end_offset: 1.0,
                 extend_mode,
+                alpha_mode,
             };
         }
 
@@ -96,15 +118,17 @@ impl GradientBuilder {
             start_offset,
             end_offset,
             extend_mode,
+            alpha_mode,
         }
     }
 
     /// Produce a conic gradient, normalize the stops.
     pub fn conic_gradient(
         &mut self,
-        center: LayoutPoint,
+        center: LayoutVector2D,
         angle: f32,
         extend_mode: di::ExtendMode,
+        alpha_mode: di::AlphaMode,
     ) -> di::ConicGradient {
         let (start_offset, end_offset) =
             self.normalize(extend_mode);
@@ -115,6 +139,7 @@ impl GradientBuilder {
             start_offset,
             end_offset,
             extend_mode,
+            alpha_mode,
         }
     }
 

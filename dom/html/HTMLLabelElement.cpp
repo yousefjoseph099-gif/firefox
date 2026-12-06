@@ -61,6 +61,17 @@ nsGenericHTMLElement* HTMLLabelElement::GetControlForBindings() const {
   return static_cast<nsGenericHTMLElement*>(element);
 }
 
+nsChangeHint HTMLLabelElement::GetAttributeChangeHint(
+    const nsAtom* aAttribute, AttrModType aModType) const {
+  nsChangeHint retval =
+      nsGenericHTMLElement::GetAttributeChangeHint(aAttribute, aModType);
+  if (OwnerDoc()->ChromeRulesEnabled() &&
+      (aAttribute == nsGkAtoms::crop || aAttribute == nsGkAtoms::value)) {
+    retval |= nsChangeHint_ReconstructFrame;
+  }
+  return retval;
+}
+
 void HTMLLabelElement::Focus(const FocusOptions& aOptions,
                              const CallerType aCallerType,
                              ErrorResult& aError) {
@@ -76,7 +87,24 @@ void HTMLLabelElement::Focus(const FocusOptions& aOptions,
   }
 }
 
+static bool WantsPostHandleEvent(EventChainVisitor& aVisitor) {
+  switch (aVisitor.mEvent->mMessage) {
+    case ePointerClick:
+    case eMouseDown:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void HTMLLabelElement::GetEventTargetParent(EventChainPreVisitor& aVisitor) {
+  aVisitor.mWantsPostHandleEvent = WantsPostHandleEvent(aVisitor);
+  nsGenericHTMLElement::GetEventTargetParent(aVisitor);
+}
+
 nsresult HTMLLabelElement::PostHandleEvent(EventChainPostVisitor& aVisitor) {
+  MOZ_ASSERT(WantsPostHandleEvent(aVisitor));
+
   WidgetMouseEvent* mouseEvent = aVisitor.mEvent->AsMouseEvent();
   if (mHandlingEvent ||
       (!(mouseEvent && mouseEvent->IsLeftClickEvent()) &&

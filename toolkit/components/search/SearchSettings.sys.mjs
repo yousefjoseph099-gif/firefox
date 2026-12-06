@@ -15,7 +15,7 @@ const lazy = XPCOMUtils.declareLazy({
   SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
   logConsole: () =>
     console.createInstance({
-      prefix: "SearchSettings",
+      logModule: "SearchSettings",
       maxLogLevel: lazy.SearchUtils.loggingEnabled ? "Debug" : "Warn",
     }),
 });
@@ -229,7 +229,7 @@ export class SearchSettings {
     if (corrupt) {
       this.lastGetCorrupt = true;
       Services.prefs.setIntPref(
-        lazy.SearchUtils.BROWSER_SEARCH_PREF + "lastSettingsCorruptTime",
+        "browser.search.lastSettingsCorruptTime",
         Date.now() / 1000
       );
       try {
@@ -506,6 +506,29 @@ export class SearchSettings {
   }
 
   /**
+   * Sets an attribute in the saved _metaData of a config engine. This also
+   * works for config engines that are not currently loaded, as their saved
+   * settings are persisted.
+   *
+   * @param {string} engineId
+   *   The id of the engine.
+   * @param {string} property
+   *   The name of the attribute to set.
+   * @param {*} value
+   *   The value to set.
+   */
+  setSavedConfigEngineMetaDataAttribute(engineId, property, value) {
+    let engine = this.#settings.engines?.find(
+      e => e._isConfigEngine && e.id == engineId
+    );
+    if (engine) {
+      engine._metaData ??= {};
+      engine._metaData[property] = value;
+      this._delayedWrite();
+    }
+  }
+
+  /**
    * Gets an attribute from #settings.engines._metaData
    *
    * @param {string} engineName
@@ -750,7 +773,7 @@ export class SearchSettings {
       this.#settings.version < 6 ||
       !("useSavedOrder" in this.#settings.metaData)
     ) {
-      const prefName = lazy.SearchUtils.BROWSER_SEARCH_PREF + "useDBForOrder";
+      const prefName = "browser.search.useDBForOrder";
       let useSavedOrder = Services.prefs.getBoolPref(prefName, false);
 
       this.setMetaDataAttribute("useSavedOrder", useSavedOrder);

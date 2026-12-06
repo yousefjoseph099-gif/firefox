@@ -144,7 +144,7 @@ function setPrefDefaults() {
 window.addEventListener(
   "load",
   async function () {
-    gShortcuts = new KeyShortcuts({ window });
+    gShortcuts = new KeyShortcuts(window);
     gShortcuts.on("CmdOrCtrl+W", onCloseCommand);
     gShortcuts.on("CmdOrCtrl+Alt+Shift+I", onDebugBrowserToolbox);
     gShortcuts.on("CmdOrCtrl+Alt+R", onReloadBrowser);
@@ -316,13 +316,7 @@ function onUnload() {
 }
 
 function quitApp() {
-  const quit = Cc["@mozilla.org/supports-PRBool;1"].createInstance(
-    Ci.nsISupportsPRBool
-  );
-  Services.obs.notifyObservers(quit, "quit-application-requested");
-
-  const shouldProceed = !quit.data;
-  if (shouldProceed) {
+  if (Services.startup.canQuit()) {
     Services.startup.quit(Ci.nsIAppStartup.eForceQuit);
   }
 }

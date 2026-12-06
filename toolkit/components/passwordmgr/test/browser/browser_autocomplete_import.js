@@ -1,5 +1,5 @@
 const { ChromeMigrationUtils } = ChromeUtils.importESModule(
-  "resource:///modules/ChromeMigrationUtils.sys.mjs"
+  "moz-src:///browser/components/migration/ChromeMigrationUtils.sys.mjs"
 );
 const { ExperimentAPI } = ChromeUtils.importESModule(
   "resource://nimbus/ExperimentAPI.sys.mjs"
@@ -99,8 +99,9 @@ add_task(async function import_suggestion_wizard() {
       );
       Assert.ok(importableItem, "Got importable suggestion richlistitem");
 
+      await new Promise(requestAnimationFrame);
       await TestUtils.waitForCondition(
-        () => !importableItem.collapsed,
+        () => !importableItem.collapsed && !EventUtils.isHidden(importableItem),
         "Wait for importable suggestion to show"
       );
 
@@ -214,10 +215,16 @@ add_task(async function import_suggestion_migrate() {
 
       let importedItem;
       await new Promise(requestAnimationFrame);
+      // The popup reopens with the imported login, which can be laid out while
+      // the popup is still showing and not yet interactive.
       await TestUtils.waitForCondition(() => {
         importedItem = popup.querySelector(`[originaltype="loginWithOrigin"]`);
-        return importedItem && !EventUtils.isHidden(importedItem);
-      }, "Wait for imported login to show");
+        return (
+          popup.state == "open" &&
+          importedItem &&
+          !EventUtils.isHidden(importedItem)
+        );
+      }, "Wait for the reopened popup to show the imported login");
       EventUtils.synthesizeMouseAtCenter(importedItem, {});
 
       // Filling happens in the content process, so the value doesn't land

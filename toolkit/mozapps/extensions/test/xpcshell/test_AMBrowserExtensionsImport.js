@@ -91,8 +91,6 @@ const XPIS = {};
 // Populated in `setup()`.
 const ADDON_SEARCH_RESULTS = {};
 
-AddonTestUtils.init(this);
-AddonTestUtils.overrideCertDB();
 AddonTestUtils.createAppInfo(
   "xpcshell@tests.mozilla.org",
   "XPCShell",
@@ -107,9 +105,10 @@ add_setup(async function setup() {
 
     ADDON_SEARCH_RESULTS[name] = {
       id: data.manifest.browser_specific_settings.gecko.id,
-      name: data.name,
-      version: data.version,
+      name: data.manifest.name,
+      version: data.manifest.version,
       sourceURI: Services.io.newURI(`http://example.com/addons/${name}.xpi`),
+      type: "extension",
       icons: {},
     };
   }
@@ -217,6 +216,34 @@ add_task(async function test_stage_and_cancel_installs() {
   const result = await AMBrowserExtensionsImport.stageInstalls(
     browserID,
     extensionIDs
+  );
+  await promiseTopic;
+  assertStageInstallsResult(result, importedAddonIDs);
+
+  await cancelInstalls(importedAddonIDs);
+});
+
+add_task(async function test_stageInstalls_with_mapped_addons() {
+  AMBrowserExtensionsImport._addonRepository = {
+    async getMappedAddons() {
+      Assert.ok(false, "getMappedAddons should not be called");
+    },
+  };
+  const importedAddonIDs = ["ff@ext-1", "ff@ext-2"];
+
+  const promiseTopic = TestUtils.topicObserved(
+    "webextension-imported-addons-pending"
+  );
+  const result = await AMBrowserExtensionsImport.stageInstalls(
+    "some-browser-id",
+    ["ext-1", "ext-2"],
+    {
+      mappedAddons: {
+        addons: Object.values(ADDON_SEARCH_RESULTS),
+        matchedIDs: ["ext-1", "ext-2"],
+        unmatchedIDs: [],
+      },
+    }
   );
   await promiseTopic;
   assertStageInstallsResult(result, importedAddonIDs);
@@ -444,6 +471,73 @@ add_task(async function test_stage_installs_with_download_aborted() {
 
   // Let's cancel the pending installs.
   await cancelInstalls(importedAddonIDs);
+});
+
+add_task(async function test_stage_installs_validate_addon_details() {
+  const testCases = [
+    [
+      { sourceURI: ADDON_SEARCH_RESULTS.ext2.sourceURI },
+      AddonManager.ERROR_INCORRECT_ID,
+      "Importing extension with incorrect ID",
+    ],
+    [
+      { type: "theme" },
+      AddonManager.ERROR_UNEXPECTED_ADDON_TYPE,
+      "Importing extension with incorrect type",
+    ],
+    [
+      { version: "999.0" },
+      AddonManager.ERROR_UNEXPECTED_ADDON_VERSION,
+      "Importing extension with incorrect version",
+    ],
+    [{}, 0, "Importing valid extension"],
+  ];
+
+  for (const [wrongAddonDetails, expectedError, description] of testCases) {
+    const descriptionPrefix = `[${description}]: `;
+    AMBrowserExtensionsImport._addonRepository = mockAddonRepository({
+      addons: [
+        {
+          ...ADDON_SEARCH_RESULTS.ext1,
+          ...wrongAddonDetails,
+        },
+      ],
+    });
+
+    const newInstall = AddonTestUtils.promiseInstallEvent("onNewInstall");
+    const installEnded = AddonTestUtils.promiseInstallEvent("onInstallEnded");
+    const result = await AMBrowserExtensionsImport.stageInstalls(
+      "some-browser-id",
+      ["ext-1"]
+    );
+    const [install] = await newInstall;
+
+    if (!expectedError) {
+      await Promise.all([
+        installEnded,
+        AMBrowserExtensionsImport.completeInstalls(),
+      ]);
+    }
+
+    Assert.equal(
+      install.error,
+      expectedError,
+      descriptionPrefix + "Expected error (if any) given"
+    );
+    Assert.deepEqual(
+      result,
+      { importedAddonIDs: expectedError ? [] : ["ff@ext-1"] },
+      descriptionPrefix + "Correct add-on IDs imported"
+    );
+
+    const addon = await AddonManager.getAddonByID("ff@ext-1");
+    Assert.equal(
+      !!addon?.isActive,
+      !expectedError,
+      descriptionPrefix + "Extension is/isn't installed and enabled"
+    );
+    await addon?.uninstall();
+  }
 });
 
 add_task(async function test_stageInstalls_then_restart_addonManager() {

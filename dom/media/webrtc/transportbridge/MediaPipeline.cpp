@@ -28,12 +28,14 @@
 #include "VideoStreamTrack.h"
 #include "VideoUtils.h"
 #include "common_video/include/video_frame_buffer.h"
+#include "gfxUtils.h"
 #include "jsapi/MediaTransportHandler.h"
 #include "jsapi/PeerConnectionImpl.h"
 #include "libwebrtcglue/MediaConduitInterface.h"
 #include "libwebrtcglue/WebrtcImageBuffer.h"
 #include "modules/rtp_rtcp/include/rtp_header_extension_map.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
+#include "mozilla/AbstractThread.h"
 #include "mozilla/Logging.h"
 #include "mozilla/NullPrincipal.h"
 #include "mozilla/PeerIdentity.h"
@@ -64,6 +66,129 @@ using namespace mozilla::gfx;
 using namespace mozilla::layers;
 
 mozilla::LazyLogModule gMediaPipelineLog("MediaPipeline");
+
+// The CICP code points (Rec. ITU-T H.273) of the color space a frame
+// libwebrtc decoded itself declares, for gfxUtils to map as it does for the
+// platform decoders. Every value is listed, so that one added to the enums
+// does not go unnoticed.
+static gfx::CICP::ColourPrimaries ToCicp(
+    webrtc::ColorSpace::PrimaryID aPrimaries) {
+  switch (aPrimaries) {
+    case webrtc::ColorSpace::PrimaryID::kBT709:
+      return gfx::CICP::CP_BT709;
+    case webrtc::ColorSpace::PrimaryID::kUnspecified:
+      return gfx::CICP::CP_UNSPECIFIED;
+    case webrtc::ColorSpace::PrimaryID::kBT470M:
+      return gfx::CICP::CP_BT470M;
+    case webrtc::ColorSpace::PrimaryID::kBT470BG:
+      return gfx::CICP::CP_BT470BG;
+    case webrtc::ColorSpace::PrimaryID::kSMPTE170M:
+      return gfx::CICP::CP_BT601;
+    case webrtc::ColorSpace::PrimaryID::kSMPTE240M:
+      return gfx::CICP::CP_SMPTE240;
+    case webrtc::ColorSpace::PrimaryID::kFILM:
+      return gfx::CICP::CP_GENERIC_FILM;
+    case webrtc::ColorSpace::PrimaryID::kBT2020:
+      return gfx::CICP::CP_BT2020;
+    case webrtc::ColorSpace::PrimaryID::kSMPTEST428:
+      return gfx::CICP::CP_XYZ;
+    case webrtc::ColorSpace::PrimaryID::kSMPTEST431:
+      return gfx::CICP::CP_SMPTE431;
+    case webrtc::ColorSpace::PrimaryID::kSMPTEST432:
+      return gfx::CICP::CP_SMPTE432;
+    case webrtc::ColorSpace::PrimaryID::kJEDECP22:
+      return gfx::CICP::CP_EBU3213;
+  }
+  return gfx::CICP::CP_UNSPECIFIED;
+}
+
+static gfx::CICP::TransferCharacteristics ToCicp(
+    webrtc::ColorSpace::TransferID aTransfer) {
+  switch (aTransfer) {
+    case webrtc::ColorSpace::TransferID::kBT709:
+      return gfx::CICP::TC_BT709;
+    case webrtc::ColorSpace::TransferID::kUnspecified:
+      return gfx::CICP::TC_UNSPECIFIED;
+    case webrtc::ColorSpace::TransferID::kGAMMA22:
+      return gfx::CICP::TC_BT470M;
+    case webrtc::ColorSpace::TransferID::kGAMMA28:
+      return gfx::CICP::TC_BT470BG;
+    case webrtc::ColorSpace::TransferID::kSMPTE170M:
+      return gfx::CICP::TC_BT601;
+    case webrtc::ColorSpace::TransferID::kSMPTE240M:
+      return gfx::CICP::TC_SMPTE240;
+    case webrtc::ColorSpace::TransferID::kLINEAR:
+      return gfx::CICP::TC_LINEAR;
+    case webrtc::ColorSpace::TransferID::kLOG:
+      return gfx::CICP::TC_LOG_100;
+    case webrtc::ColorSpace::TransferID::kLOG_SQRT:
+      return gfx::CICP::TC_LOG_100_SQRT10;
+    case webrtc::ColorSpace::TransferID::kIEC61966_2_4:
+      return gfx::CICP::TC_IEC61966;
+    case webrtc::ColorSpace::TransferID::kBT1361_ECG:
+      return gfx::CICP::TC_BT_1361;
+    case webrtc::ColorSpace::TransferID::kIEC61966_2_1:
+      return gfx::CICP::TC_SRGB;
+    case webrtc::ColorSpace::TransferID::kBT2020_10:
+      return gfx::CICP::TC_BT2020_10BIT;
+    case webrtc::ColorSpace::TransferID::kBT2020_12:
+      return gfx::CICP::TC_BT2020_12BIT;
+    case webrtc::ColorSpace::TransferID::kSMPTEST2084:
+      return gfx::CICP::TC_SMPTE2084;
+    case webrtc::ColorSpace::TransferID::kSMPTEST428:
+      return gfx::CICP::TC_SMPTE428;
+    case webrtc::ColorSpace::TransferID::kARIB_STD_B67:
+      return gfx::CICP::TC_HLG;
+  }
+  return gfx::CICP::TC_UNSPECIFIED;
+}
+
+static gfx::CICP::MatrixCoefficients ToCicp(
+    webrtc::ColorSpace::MatrixID aMatrix) {
+  switch (aMatrix) {
+    case webrtc::ColorSpace::MatrixID::kRGB:
+      return gfx::CICP::MC_IDENTITY;
+    case webrtc::ColorSpace::MatrixID::kBT709:
+      return gfx::CICP::MC_BT709;
+    case webrtc::ColorSpace::MatrixID::kUnspecified:
+      return gfx::CICP::MC_UNSPECIFIED;
+    case webrtc::ColorSpace::MatrixID::kFCC:
+      return gfx::CICP::MC_FCC;
+    case webrtc::ColorSpace::MatrixID::kBT470BG:
+      return gfx::CICP::MC_BT470BG;
+    case webrtc::ColorSpace::MatrixID::kSMPTE170M:
+      return gfx::CICP::MC_BT601;
+    case webrtc::ColorSpace::MatrixID::kSMPTE240M:
+      return gfx::CICP::MC_SMPTE240;
+    case webrtc::ColorSpace::MatrixID::kYCOCG:
+      return gfx::CICP::MC_YCGCO;
+    case webrtc::ColorSpace::MatrixID::kBT2020_NCL:
+      return gfx::CICP::MC_BT2020_NCL;
+    case webrtc::ColorSpace::MatrixID::kBT2020_CL:
+      return gfx::CICP::MC_BT2020_CL;
+    case webrtc::ColorSpace::MatrixID::kSMPTE2085:
+      return gfx::CICP::MC_SMPTE2085;
+    case webrtc::ColorSpace::MatrixID::kCDNCLS:
+      return gfx::CICP::MC_CHROMAT_NCL;
+    case webrtc::ColorSpace::MatrixID::kCDCLS:
+      return gfx::CICP::MC_CHROMAT_CL;
+    case webrtc::ColorSpace::MatrixID::kBT2100_ICTCP:
+      return gfx::CICP::MC_ICTCP;
+  }
+  return gfx::CICP::MC_UNSPECIFIED;
+}
+
+static gfx::ColorRange ToColorRange(webrtc::ColorSpace::RangeID aRange) {
+  switch (aRange) {
+    case webrtc::ColorSpace::RangeID::kFull:
+      return gfx::ColorRange::FULL;
+    case webrtc::ColorSpace::RangeID::kInvalid:
+    case webrtc::ColorSpace::RangeID::kLimited:
+    case webrtc::ColorSpace::RangeID::kDerived:
+      break;
+  }
+  return gfx::ColorRange::LIMITED;
+}
 
 namespace mozilla {
 
@@ -158,7 +283,8 @@ class AudioProxyThread {
     // Resample to an acceptable sample-rate for the sending side
     if (!mAudioConverter || mAudioConverter->InputConfig() != inputConfig ||
         mAudioConverter->OutputConfig() != outputConfig) {
-      mAudioConverter = MakeUnique<AudioConverter>(inputConfig, outputConfig);
+      mAudioConverter =
+          std::make_unique<AudioConverter>(inputConfig, outputConfig);
     }
 
     int16_t* processedAudio = nullptr;
@@ -194,9 +320,9 @@ class AudioProxyThread {
       // It's the right thing to drop the bit of audio still in the packetizer:
       // we don't want to send to the conduit audio that has two different
       // rates while telling it that it has a constante rate.
-      mPacketizer =
-          MakeUnique<AudioPacketizer<int16_t, int16_t>>(audio_10ms, aChannels);
-      mPacket = MakeUnique<int16_t[]>(audio_10ms * aChannels);
+      mPacketizer = std::make_unique<AudioPacketizer<int16_t, int16_t>>(
+          audio_10ms, aChannels);
+      mPacket = std::make_unique<int16_t[]>(audio_10ms * aChannels);
     }
 
     // aFrameCount is one graph iteration's worth and the packetizer is drained
@@ -263,7 +389,7 @@ MediaPipeline::MediaPipeline(const std::string& aPc,
       mRtpBytesSent(0),
       mRtpBytesReceived(0),
       mPc(aPc),
-      mRtpHeaderExtensionMap(MakeUnique<webrtc::RtpHeaderExtensionMap>()),
+      mRtpHeaderExtensionMap(std::make_unique<webrtc::RtpHeaderExtensionMap>()),
       mPacketDumper(PacketDumper::GetPacketDumper(mPc)) {
   if (mDirection == DirectionType::TRANSMIT) {
     mRtpSendEventListener = mConduit->SenderRtpSendEvent().Connect(
@@ -570,7 +696,7 @@ void MediaPipeline::RtpPacketReceived(std::string& aTransportId,
   // a buffer. Conceivably, we could avoid the copy by using CopyOnWriteBuffer
   // inside MediaPacket, but that would let libwebrtc stuff leak into all parts
   // of our codebase.
-  webrtc::CopyOnWriteBuffer packet_buffer(packet.data(), packet.len());
+  webrtc::CopyOnWriteBuffer packet_buffer({packet.data(), packet.len()});
   webrtc::RtpPacketReceived parsedPacket(mRtpHeaderExtensionMap.get());
   if (!parsedPacket.Parse(packet_buffer)) {
     return;
@@ -660,7 +786,7 @@ void MediaPipeline::RtcpPacketReceived(std::string& aTransportId,
   // CopyOnWriteBuffer cannot take ownership of an existing buffer. Sadface.
   // But, this is RTCP, so the packets are relatively small and infrequent.
   mRtcpReceiveEvent.Notify(
-      webrtc::CopyOnWriteBuffer(packet.data(), packet.len()));
+      webrtc::CopyOnWriteBuffer({packet.data(), packet.len()}));
 }
 
 void MediaPipeline::AlpnNegotiated(const std::string& aAlpn,
@@ -770,7 +896,7 @@ MediaPipelineTransmit::MediaPipelineTransmit(
       mWatchManager(this, AbstractThread::MainThread()),
       mIsVideo(aIsVideo),
       mListener(MakeRefPtr<PipelineListener>(mConduit)),
-      mDomTrack(nullptr, "MediaPipelineTransmit::mDomTrack"),
+      mIntendedDomTrack(nullptr, "MediaPipelineTransmit::mIntendedDomTrack"),
       mSendTrackOverride(nullptr, "MediaPipelineTransmit::mSendTrackOverride") {
   if (!IsVideo()) {
     mAudioProcessing =
@@ -780,7 +906,8 @@ MediaPipelineTransmit::MediaPipelineTransmit(
 
   mWatchManager.Watch(mActive, &MediaPipeline::UpdateActive);
   mWatchManager.Watch(mActive, &MediaPipelineTransmit::UpdateSendState);
-  mWatchManager.Watch(mDomTrack, &MediaPipelineTransmit::UpdateSendState);
+  mWatchManager.Watch(mIntendedDomTrack,
+                      &MediaPipelineTransmit::UpdateSendState);
   mWatchManager.Watch(mSendTrackOverride,
                       &MediaPipelineTransmit::UpdateSendState);
 
@@ -819,7 +946,7 @@ MediaPipelineTransmit::~MediaPipelineTransmit() {
   mFrameListener.DisconnectIfExists();
 
   MOZ_ASSERT(!mTransmitting);
-  MOZ_ASSERT(!mDomTrack.Ref());
+  MOZ_ASSERT(!mDomTrack);
 }
 
 void MediaPipelineTransmit::InitControl(
@@ -830,10 +957,11 @@ void MediaPipelineTransmit::InitControl(
 void MediaPipelineTransmit::Shutdown() {
   MediaPipeline::Shutdown();
   mWatchManager.Shutdown();
-  if (mDomTrack.Ref()) {
-    mDomTrack.Ref()->RemovePrincipalChangeObserver(this);
+  if (mDomTrack) {
+    mDomTrack->RemovePrincipalChangeObserver(this);
     mDomTrack = nullptr;
   }
+  mIntendedDomTrack = nullptr;
   mUnsettingSendTrack = false;
   UpdateSendState();
   MOZ_ASSERT(!mTransmitting);
@@ -851,9 +979,9 @@ std::string MediaPipelineTransmit::GenerateDescription() const {
   description << mPc << "| ";
   description << (mIsVideo ? "Transmit video[" : "Transmit audio[");
 
-  if (mDomTrack.Ref()) {
+  if (mIntendedDomTrack.Ref()) {
     nsString nsTrackId;
-    mDomTrack.Ref()->GetId(nsTrackId);
+    mIntendedDomTrack.Ref()->GetId(nsTrackId);
     description << NS_ConvertUTF16toUTF8(nsTrackId).get();
   } else if (mSendTrackOverride.Ref()) {
     description << "override " << mSendTrackOverride.Ref().get();
@@ -877,17 +1005,18 @@ void MediaPipeline::UpdateActive() {
 void MediaPipelineTransmit::UpdateSendState() {
   MOZ_ASSERT(NS_IsMainThread());
 
-  // This runs because either mActive, mDomTrack or mSendTrackOverride changed,
-  // or because mSendTrack was unset async. Based on these inputs this method
-  // is responsible for hooking up mSendTrack to mListener in order to feed data
-  // to the conduit.
+  // This runs because either mActive, mIntendedDomTrack or mSendTrackOverride
+  // changed, or because mSendTrack was unset async. Based on these inputs this
+  // method is responsible for hooking up mSendTrack to mListener in order to
+  // feed data to the conduit.
   //
   // If we are inactive, or if the send track does not match what we want to
-  // send (mDomTrack or mSendTrackOverride), we must stop feeding data to the
-  // conduit. NB that removing the listener from mSendTrack is async, and we
-  // must wait for it to resolve before adding mListener to another track.
+  // send (mIntendedDomTrack or mSendTrackOverride), we must stop feeding data
+  // to the conduit. NB that removing the listener from mSendTrack is async, and
+  // we must wait for it to resolve before adding mListener to another track.
   // mUnsettingSendTrack gates us until the listener has been removed from
-  // mSendTrack.
+  // mSendTrack. Only then is mDomTrack assigned from mIntendedDomTrack, right
+  // before mListener is added to a new send track.
   //
   // If we are active and the send track does match what we want to send, we
   // make sure mListener is added to the send track. Either now, or if we're
@@ -903,32 +1032,45 @@ void MediaPipelineTransmit::UpdateSendState() {
   const bool wasTransmitting = mTransmitting;
 
   const bool haveLiveSendTrack = mSendTrack && !mSendTrack->IsDestroyed();
-  const bool haveLiveDomTrack = mDomTrack.Ref() && !mDomTrack.Ref()->Ended();
+  const bool haveLiveIntendedDomTrack =
+      mIntendedDomTrack.Ref() && !mIntendedDomTrack.Ref()->Ended();
   const bool haveLiveOverrideTrack =
       mSendTrackOverride.Ref() && !mSendTrackOverride.Ref()->IsDestroyed();
   const bool mustRemoveSendTrack =
       haveLiveSendTrack && !mSendTrackOverride.Ref() &&
-      (!haveLiveDomTrack || mDomTrack.Ref()->GetTrack() != mSendPortSource);
+      (!haveLiveIntendedDomTrack || mDomTrack != mIntendedDomTrack.Ref());
 
-  mTransmitting = mActive && (haveLiveDomTrack || haveLiveOverrideTrack) &&
+  mTransmitting = mActive &&
+                  (haveLiveIntendedDomTrack || haveLiveOverrideTrack) &&
                   !mustRemoveSendTrack;
 
   MOZ_LOG_FMT(gMediaPipelineLog, LogLevel::Debug,
               "MediaPipeline {} UpdateSendState wasTransmitting={}, active={}, "
-              "sendTrack={} ({}), domTrack={} ({}), "
+              "sendTrack={} ({}), domTrack={}, intendedDomTrack={} ({}), "
               "sendTrackOverride={} ({}), mustRemove={}, mTransmitting={}",
               fmt::ptr(this), wasTransmitting, mActive.Ref(),
               fmt::ptr(mSendTrack.get()), haveLiveSendTrack ? "live" : "ended",
-              fmt::ptr(mDomTrack.Ref().get()),
-              haveLiveDomTrack ? "live" : "ended",
+              fmt::ptr(mDomTrack.get()),
+              fmt::ptr(mIntendedDomTrack.Ref().get()),
+              haveLiveIntendedDomTrack ? "live" : "ended",
               fmt::ptr(mSendTrackOverride.Ref().get()),
               haveLiveOverrideTrack ? "live" : "ended", mustRemoveSendTrack,
               mTransmitting);
 
   if (!wasTransmitting && mTransmitting) {
+    if (mDomTrack != mIntendedDomTrack.Ref()) {
+      if (mDomTrack) {
+        mDomTrack->RemovePrincipalChangeObserver(this);
+      }
+      mDomTrack = mIntendedDomTrack.Ref();
+      if (mDomTrack) {
+        mDomTrack->AddPrincipalChangeObserver(this);
+        PrincipalChanged(mDomTrack);
+      }
+    }
     MOZ_LOG_FMT(gMediaPipelineLog, LogLevel::Debug,
                 "Attaching pipeline {} to track {} conduit type={}",
-                fmt::ptr(this), fmt::ptr(mDomTrack.Ref().get()),
+                fmt::ptr(this), fmt::ptr(mDomTrack.get()),
                 mIsVideo ? "video" : "audio");
     if (mDescriptionInvalidated) {
       // Only update the description when we attach to a track, as detaching is
@@ -946,13 +1088,12 @@ void MediaPipelineTransmit::UpdateSendState() {
       // manually calling SetSendTrack.
       mSendTrack = mSendTrackOverride.Ref();
     } else {
-      mSendTrack = mDomTrack.Ref()->Graph()->CreateForwardedInputTrack(
-          mDomTrack.Ref()->GetTrack()->mType);
-      mSendPortSource = mDomTrack.Ref()->GetTrack();
-      mSendPort = mSendTrack->AllocateInputPort(mSendPortSource.get());
+      mSendTrack = mDomTrack->Graph()->CreateForwardedInputTrack(
+          mDomTrack->GetTrack()->mType);
+      mSendPort = mSendTrack->AllocateInputPort(mDomTrack->GetTrack());
     }
-    if (mIsVideo) {
-      mConverter->SetTrackingId(mDomTrack.Ref()->GetSource().mTrackingId);
+    if (mIsVideo && mDomTrack) {
+      mConverter->SetTrackingId(mDomTrack->GetSource().mTrackingId);
     }
     mSendTrack->QueueSetAutoend(false);
     if (mIsVideo) {
@@ -964,14 +1105,14 @@ void MediaPipelineTransmit::UpdateSendState() {
   if (wasTransmitting && !mTransmitting) {
     MOZ_LOG_FMT(gMediaPipelineLog, LogLevel::Debug,
                 "Detaching pipeline {} from track {} conduit type={}",
-                fmt::ptr(this), fmt::ptr(mDomTrack.Ref().get()),
+                fmt::ptr(this), fmt::ptr(mDomTrack.get()),
                 mIsVideo ? "video" : "audio");
     mUnsettingSendTrack = true;
     if (mIsVideo) {
       mSendTrack->RemoveDirectListener(mListener);
     }
     mSendTrack->RemoveListener(mListener)->Then(
-        GetMainThreadSerialEventTarget(), __func__,
+        AbstractThread::MainThread(), __func__,
         [this, self = RefPtr<MediaPipelineTransmit>(this)] {
           mUnsettingSendTrack = false;
           mSendTrack = nullptr;
@@ -984,7 +1125,6 @@ void MediaPipelineTransmit::UpdateSendState() {
       mSendTrack->Destroy();
       mSendPort->Destroy();
       mSendPort = nullptr;
-      mSendPortSource = nullptr;
     }
   }
 }
@@ -998,35 +1138,34 @@ bool MediaPipelineTransmit::Transmitting() const {
 bool MediaPipelineTransmit::IsVideo() const { return mIsVideo; }
 
 void MediaPipelineTransmit::PrincipalChanged(dom::MediaStreamTrack* aTrack) {
-  MOZ_ASSERT(aTrack && aTrack == mDomTrack.Ref());
+  MOZ_ASSERT(aTrack && aTrack == mDomTrack);
 
   PeerConnectionWrapper pcw(mPc);
-  if (pcw.impl()) {
-    Document* doc = pcw.impl()->GetParentObject()->GetExtantDoc();
-    if (doc) {
-      UpdateSinkIdentity(doc->NodePrincipal(), pcw.impl()->GetPeerIdentity());
-    } else {
-      MOZ_LOG_FMT(gMediaPipelineLog, LogLevel::Info,
-                  "Can't update sink principal; document gone");
-    }
+  Document* doc =
+      pcw.impl() ? pcw.impl()->GetParentObject()->GetExtantDoc() : nullptr;
+  if (!doc) {
+    MOZ_LOG_FMT(gMediaPipelineLog, LogLevel::Info,
+                "Can't update sink principal; document gone");
+    mListener->SetEnabled(false);
+    return;
   }
+  UpdateSinkIdentity(doc->NodePrincipal(), pcw.impl()->GetPeerIdentity());
 }
 
 void MediaPipelineTransmit::UpdateSinkIdentity(
     nsIPrincipal* aPrincipal, const PeerIdentity* aSinkIdentity) {
   MOZ_ASSERT(NS_IsMainThread());
 
-  if (!mDomTrack.Ref()) {
-    // Nothing to do here
+  if (!mDomTrack) {
     return;
   }
 
-  bool enableTrack = aPrincipal->Subsumes(mDomTrack.Ref()->GetPrincipal());
+  bool enableTrack = aPrincipal->Subsumes(mDomTrack->GetPrincipal());
   if (!enableTrack) {
     // first try didn't work, but there's a chance that this is still available
     // if our track is bound to a peerIdentity, and the peer connection (our
     // sink) is bound to the same identity, then we can enable the track.
-    const PeerIdentity* trackIdentity = mDomTrack.Ref()->GetPeerIdentity();
+    const PeerIdentity* trackIdentity = mDomTrack->GetPeerIdentity();
     if (aSinkIdentity && trackIdentity) {
       enableTrack = (*aSinkIdentity == *trackIdentity);
     }
@@ -1045,10 +1184,6 @@ void MediaPipelineTransmit::TransportReady_s() {
 nsresult MediaPipelineTransmit::SetTrack(
     const RefPtr<MediaStreamTrack>& aDomTrack) {
   MOZ_ASSERT(NS_IsMainThread());
-  if (mDomTrack.Ref()) {
-    mDomTrack.Ref()->RemovePrincipalChangeObserver(this);
-  }
-
   if (aDomTrack) {
     nsString nsTrackId;
     aDomTrack->GetId(nsTrackId);
@@ -1060,18 +1195,9 @@ nsresult MediaPipelineTransmit::SetTrack(
   }
 
   mDescriptionInvalidated = true;
-  mDomTrack = aDomTrack;
-  if (mDomTrack.Ref()) {
-    mDomTrack.Ref()->AddPrincipalChangeObserver(this);
-    PrincipalChanged(mDomTrack.Ref());
-  }
+  mIntendedDomTrack = aDomTrack;
 
   return NS_OK;
-}
-
-RefPtr<dom::MediaStreamTrack> MediaPipelineTransmit::GetTrack() const {
-  MOZ_ASSERT(NS_IsMainThread());
-  return mDomTrack;
 }
 
 void MediaPipelineTransmit::SetSendTrackOverride(
@@ -1473,6 +1599,21 @@ void MediaPipelineReceiveAudio::UpdateListener() {
   }
 }
 
+static VideoRotation FromWebrtcVideoRotation(webrtc::VideoRotation aRotation) {
+  switch (aRotation) {
+    case webrtc::kVideoRotation_0:
+      return VideoRotation::kDegree_0;
+    case webrtc::kVideoRotation_90:
+      return VideoRotation::kDegree_90;
+    case webrtc::kVideoRotation_180:
+      return VideoRotation::kDegree_180;
+    case webrtc::kVideoRotation_270:
+      return VideoRotation::kDegree_270;
+  }
+  MOZ_ASSERT_UNREACHABLE("Bad webrtc::VideoRotation value");
+  return VideoRotation::kDegree_0;
+}
+
 class MediaPipelineReceiveVideo::PipelineListener
     : public GenericReceiveListener {
  public:
@@ -1503,7 +1644,7 @@ class MediaPipelineReceiveVideo::PipelineListener
   }
 
   void RenderVideoFrame(const webrtc::VideoFrame& aVideoFrame) {
-    PrincipalHandle principal;
+    PrincipalHandle principal = PRINCIPAL_HANDLE_NONE;
     {
       MutexAutoLock lock(mMutex);
       if (mForceDropFrames) {
@@ -1541,8 +1682,25 @@ class MediaPipelineReceiveVideo::PipelineListener
       yuvData.mCrChannel = const_cast<uint8_t*>(i420->DataV());
       yuvData.mPictureRect = IntRect(0, 0, i420->width(), i420->height());
       yuvData.mStereoMode = StereoMode::MONO;
-      // This isn't the best default.
+      // The color space the stream declares, which libwebrtc reads from an AV1
+      // sequence header or a VP9 frame header (or the RTP color space
+      // extension, which we don't negotiate); BT.601 limited where it declares
+      // none, as VP8 is by definition.
       yuvData.mYUVColorSpace = gfx::YUVColorSpace::BT601;
+      if (const auto& colorSpace = aVideoFrame.color_space()) {
+        const auto primaries = ToCicp(colorSpace->primaries());
+        yuvData.mYUVColorSpace =
+            gfxUtils::CicpToColorSpace(ToCicp(colorSpace->matrix()), primaries,
+                                       gMediaPipelineLog)
+                .valueOr(yuvData.mYUVColorSpace);
+        yuvData.mColorPrimaries =
+            gfxUtils::CicpToColorPrimaries(primaries, gMediaPipelineLog)
+                .valueOr(yuvData.mColorPrimaries);
+        yuvData.mTransferFunction =
+            gfxUtils::CicpToTransferFunction(ToCicp(colorSpace->transfer()))
+                .valueOr(yuvData.mTransferFunction);
+        yuvData.mColorRange = ToColorRange(colorSpace->range());
+      }
       yuvData.mChromaSubsampling =
           gfx::ChromaSubsampling::HALF_WIDTH_AND_HEIGHT;
 
@@ -1563,6 +1721,7 @@ class MediaPipelineReceiveVideo::PipelineListener
     }
 
     VideoSegment segment;
+    VideoRotation rotation = FromWebrtcVideoRotation(aVideoFrame.rotation());
     auto size = image->GetSize();
     auto processingDuration =
         aVideoFrame.processing_time()
@@ -1573,7 +1732,7 @@ class MediaPipelineReceiveVideo::PipelineListener
         image.forget(), size, principal,
         /* aForceBlack */ false, TimeStamp::Now(), processingDuration,
         aVideoFrame.rtp_timestamp(), aVideoFrame.ntp_time_ms(),
-        receiveTime ? receiveTime->us() : 0);
+        receiveTime ? receiveTime->us() : 0, rotation);
     mSource->AppendData(&segment);
   }
 

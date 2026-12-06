@@ -23,16 +23,10 @@ videocontrols-enterfullscreen-button =
     .aria-label = Full Screen
 videocontrols-exitfullscreen-button =
     .aria-label = Exit Full Screen
-videocontrols-casting-button-label =
-    .aria-label = Cast to Screen
 # .offlabel is processed by the video control custom element to be used
 # as a text-track label
 videocontrols-closed-caption-off =
     .offlabel = Off
-
-# This string is used as part of the Picture-in-Picture video toggle button when
-# the mouse is hovering it.
-videocontrols-picture-in-picture-label = Picture-in-Picture
 
 # This string is used as the label for a variation of the Picture-in-Picture video
 # toggle button when the mouse is hovering over the video.
@@ -50,6 +44,9 @@ videocontrols-error-src-not-supported = Video format or MIME type is not support
 videocontrols-error-no-source = No video with supported format and MIME type found.
 videocontrols-error-generic = Video playback aborted due to an unknown error.
 videocontrols-status-picture-in-picture = This video is playing in Picture-in-Picture mode.
+
+# Android counterpart of videocontrols-status-picture-in-picture.
+videocontrols-status-picture-in-picture-android = Video is playing in Picture-in-Picture
 
 # This message shows the current position and total video duration
 #

@@ -18,8 +18,6 @@ describe("Smart Window custom model settings", () => {
       set: [
         ["browser.preferences.aiControls", true],
         ["browser.smartwindow.enabled", true],
-        // TODO: Bug 2053495 - Refactor tests upon pref removal
-        ["browser.smartwindow.mistralRelease", false],
         ["browser.smartwindow.tos.consentTime", 1770830464],
       ],
     });
@@ -30,7 +28,6 @@ describe("Smart Window custom model settings", () => {
 
     // Clean up prefs that changed by tests
     Services.prefs.clearUserPref("browser.smartwindow.apiKey");
-    Services.prefs.clearUserPref("browser.smartwindow.endpoint");
     Services.prefs.clearUserPref("browser.smartwindow.firstrun.modelChoice");
     Services.prefs.clearUserPref("browser.smartwindow.model");
     Services.prefs.clearUserPref("browser.smartwindow.customEndpoint");
@@ -247,10 +244,11 @@ describe("Smart Window custom model settings", () => {
       "Save button is disabled when a previously saved custom model is loaded"
     );
 
-    const fastRadio = doc.querySelector(
-      'moz-radio[data-l10n-id="smart-window-model-fast"]'
+    const geminiRadio = await waitForModelRadio(
+      doc,
+      "smart-window-model-gemini"
     );
-    fastRadio.click();
+    geminiRadio.click();
 
     await BrowserTestUtils.waitForMutationCondition(
       doc.body,

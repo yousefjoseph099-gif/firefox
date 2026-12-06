@@ -13,7 +13,7 @@ class ThrowPropertyTest {
     @Test(expected = UnsupportedOperationException::class)
     fun `exception thrown when get value is called`() {
         val throwProperty = ThrowProperty<String>()
-        throwProperty.getValue(testProperty, ::testProperty)
+        val _ = throwProperty.getValue(testProperty, ::testProperty)
     }
 
     @Test(expected = UnsupportedOperationException::class)

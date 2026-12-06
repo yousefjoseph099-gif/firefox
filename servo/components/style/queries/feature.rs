@@ -4,10 +4,12 @@
 
 //! Query features.
 
+use crate::Atom;
 use crate::derives::*;
 use crate::parser::ParserContext;
+use crate::queries::boolean_expression::BooleanExpr;
+use crate::substitution::ReferenceFlags;
 use crate::values::computed::{self, CSSPixelLength, Ratio, Resolution};
-use crate::Atom;
 use cssparser::Parser;
 use selectors::kleene_value::KleeneValue;
 use std::fmt;
@@ -27,8 +29,8 @@ pub type KeywordSerializer = fn(KeywordDiscriminant) -> String;
 /// Parses a given identifier.
 pub type KeywordParser = for<'a, 'i, 't> fn(
     context: &'a ParserContext,
-    input: &'a mut Parser<'i, 't>,
-) -> Result<KeywordDiscriminant, ParseError<'i>>;
+    input: &'a mut Parser<'i>,
+) -> Result<KeywordDiscriminant, ParseError>;
 
 /// An evaluator for a given feature.
 ///
@@ -67,10 +69,10 @@ pub enum Evaluator {
 /// even make sense?).
 macro_rules! keyword_evaluator {
     ($actual_evaluator:ident, $keyword_type:ty) => {{
-        fn __parse<'i, 't>(
+        fn __parse(
             context: &$crate::parser::ParserContext,
-            input: &mut $crate::cssparser::Parser<'i, 't>,
-        ) -> Result<$crate::queries::feature::KeywordDiscriminant, ::style_traits::ParseError<'i>>
+            input: &mut $crate::cssparser::Parser,
+        ) -> Result<$crate::queries::feature::KeywordDiscriminant, ::style_traits::ParseError>
         {
             let kw = <$keyword_type as $crate::parser::Parse>::parse(context, input)?;
             Ok(kw as $crate::queries::feature::KeywordDiscriminant)
@@ -104,10 +106,10 @@ macro_rules! keyword_evaluator {
 
 /// Different flags or toggles that change how a expression is parsed or
 /// evaluated.
-#[derive(Clone, Copy, Debug, ToShmem)]
-pub struct FeatureFlags(u8);
+#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, ToShmem)]
+pub struct FeatureFlags(u16);
 bitflags! {
-    impl FeatureFlags : u8 {
+    impl FeatureFlags : u16 {
         /// The feature should only be parsed in chrome and ua sheets.
         const CHROME_AND_UA_ONLY = 1 << 0;
         /// The feature requires a -webkit- prefix.
@@ -124,6 +126,8 @@ bitflags! {
         const VIEWPORT_DEPENDENT = 1 << 6;
         /// The feature evaluation depends on style queries.
         const STYLE = 1 << 7;
+        /// The feature contains an unknown `<general-enclosed>` term.
+        const UNKNOWN_TERM = 1 << 8;
     }
 }
 
@@ -144,6 +148,33 @@ impl FeatureFlags {
     /// Returns our subset of container axis flags.
     pub fn container_axes(self) -> Self {
         self.intersection(Self::all_container_axes())
+    }
+}
+
+/// Resolves `FeatureFlags` for the query.
+pub trait FeatureFlagsInfo {
+    /// The feature flags of this query.
+    fn feature_flags(&self) -> FeatureFlags;
+}
+
+impl<T: FeatureFlagsInfo> FeatureFlagsInfo for BooleanExpr<T> {
+    fn feature_flags(&self) -> FeatureFlags {
+        match self {
+            Self::Test(test) => test.feature_flags(),
+            Self::GeneralEnclosed(..) => FeatureFlags::UNKNOWN_TERM,
+            Self::Unparsed(value) => {
+                // Substituting `var()` depends on the custom properties, like a style query does.
+                if value.references.flags.intersects(ReferenceFlags::VAR) {
+                    FeatureFlags::STYLE
+                } else {
+                    FeatureFlags::empty()
+                }
+            },
+            Self::Not(expr) | Self::InParens(expr) => expr.feature_flags(),
+            Self::Operation(exprs, _) => exprs.iter().fold(FeatureFlags::empty(), |flags, expr| {
+                flags | expr.feature_flags()
+            }),
+        }
     }
 }
 

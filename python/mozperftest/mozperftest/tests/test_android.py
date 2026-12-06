@@ -1,10 +1,9 @@
 #!/usr/bin/env python
-import pathlib
 from unittest import mock
 
 import mozunit
 import pytest
-from mozdevice import ADBError
+from mozdevice import ADBError, ADBTimeoutError
 
 from mozperftest.environment import SYSTEM
 from mozperftest.system.android import AndroidSetupError, DeviceError
@@ -100,6 +99,49 @@ def test_android_no_emulator_setup_without_flag(ensure_device):
         android(metadata)
 
     ensure_device.assert_not_called()
+
+
+def _run_android_layer():
+    args = {
+        "app": "fenix",
+        "flavor": "mobile-browser",
+        "android-install-apk": ["this.apk"],
+        "android": True,
+        "android-timeout": 30,
+        "android-capture-adb": "stdout",
+        "android-app-name": "org.mozilla.fenix",
+    }
+    mach_cmd, metadata, env = get_running_env(**args)
+    system = env.layers[SYSTEM]
+    android_layer = get_android_device_layer(system.layers)
+    with system as android, silence(system):
+        with mock.patch.object(android_layer, "info") as info, mock.patch.object(
+            android_layer, "warning"
+        ) as warning:
+            android(metadata)
+    return [c.args[0] for c in info.call_args_list], warning
+
+
+@mock.patch("mozperftest.system.VersionProducer", new=mock.MagicMock())
+@mock.patch("mozperftest.system.android.ADBLoggedDevice", new=FakeDevice)
+def test_android_logs_device_details():
+    details = "ro.build.fingerprint=vendor/model:14/1:user\ncpufreq policy0: governor=x"
+    with mock.patch.object(FakeDevice, "shell_output", return_value=details):
+        messages, warning = _run_android_layer()
+    assert "Device details:" in messages
+    assert "- ro.build.fingerprint=vendor/model:14/1:user" in messages
+    assert "- cpufreq policy0: governor=x" in messages
+    warning.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [ADBError("boom"), ADBTimeoutError("timeout")])
+@mock.patch("mozperftest.system.VersionProducer", new=mock.MagicMock())
+@mock.patch("mozperftest.system.android.ADBLoggedDevice", new=FakeDevice)
+def test_android_device_details_failure_is_not_fatal(error):
+    with mock.patch.object(FakeDevice, "shell_output", side_effect=error):
+        messages, warning = _run_android_layer()
+    assert "Device details:" not in messages
+    warning.assert_called_once()
 
 
 @mock.patch("mozperftest.system.VersionProducer", new=mock.MagicMock())
@@ -254,9 +296,6 @@ def test_android_failure():
 
 
 @mock.patch("mozperftest.system.VersionProducer", new=mock.MagicMock())
-@mock.patch(
-    "mozperftest.system.android.AndroidDevice.custom_apk_exists", new=lambda x: False
-)
 @mock.patch("mozperftest.utils.requests.get", new=requests_content())
 @mock.patch("mozperftest.system.android.ADBLoggedDevice")
 def test_android_apk_alias(device):
@@ -274,8 +313,8 @@ def test_android_apk_alias(device):
     with system as android, silence(system):
         android(metadata)
 
-    assert device.mock_calls[1][1][0] == "org.mozilla.fenix"
-    assert device.mock_calls[2][1][0].endswith("target.apk")
+    device.return_value.uninstall_app.assert_called_once_with("org.mozilla.fenix")
+    assert device.return_value.install_app.call_args[0][0].endswith("target.apk")
 
 
 @mock.patch("mozperftest.system.VersionProducer", new=mock.MagicMock())
@@ -350,85 +389,6 @@ def test_android_log_cat(device):
 
         andro.device.get_logcat.assert_called()
         andro.device.clear_logcat.assert_called()
-
-
-@mock.patch("mozperftest.system.VersionProducer", new=mock.MagicMock())
-@mock.patch("mozperftest.system.android.AndroidDevice.setup", new=mock.MagicMock)
-@mock.patch("mozperftest.system.android.Path")
-@mock.patch("mozperftest.system.android.ADBLoggedDevice", new=FakeDevice)
-def test_android_custom_apk(mozperftest_android_path):
-    args = {
-        "app": "fenix",
-        "flavor": "mobile-browser",
-        "android": True,
-    }
-
-    with temp_file(name="user_upload.apk", content="") as sample_apk:
-        sample_apk = pathlib.Path(sample_apk)
-        mozperftest_android_path.return_value = sample_apk
-
-        mach_cmd, metadata, env = get_running_env(**args)
-        system = env.layers[SYSTEM]
-        android = get_android_device_layer(system.layers)
-
-        with system as _, silence(system):
-            assert android._custom_apk_path is None
-            assert android.custom_apk_exists()
-            assert android.custom_apk_path == sample_apk
-
-    mozperftest_android_path.assert_called_once()
-
-
-@mock.patch("mozperftest.system.VersionProducer", new=mock.MagicMock())
-@mock.patch("mozperftest.system.android.AndroidDevice.setup", new=mock.MagicMock)
-@mock.patch("mozperftest.system.android.Path.exists")
-@mock.patch("mozperftest.system.android.ADBLoggedDevice", new=FakeDevice)
-def test_android_custom_apk_nonexistent(path_exists):
-    args = {
-        "app": "fenix",
-        "flavor": "mobile-browser",
-        "android": True,
-    }
-
-    path_exists.return_value = False
-
-    mach_cmd, metadata, env = get_running_env(**args)
-    system = env.layers[SYSTEM]
-    android = get_android_device_layer(system.layers)
-
-    with system as _, silence(system):
-        assert android._custom_apk_path is None
-        assert not android.custom_apk_exists()
-        assert android.custom_apk_path is None
-
-    path_exists.assert_called()
-
-
-@mock.patch("mozperftest.system.VersionProducer", new=mock.MagicMock())
-@mock.patch("mozperftest.system.android.Path")
-@mock.patch("mozperftest.system.android.ADBLoggedDevice", new=FakeDevice)
-def test_android_setup_custom_apk(mozperftest_android_path):
-    args = {
-        "app": "fenix",
-        "flavor": "mobile-browser",
-        "android": True,
-    }
-
-    with temp_file(name="user_upload.apk", content="") as sample_apk:
-        sample_apk = pathlib.Path(sample_apk)
-        mozperftest_android_path.return_value = sample_apk
-
-        mach_cmd, metadata, env = get_running_env(**args)
-        system = env.layers[SYSTEM]
-        android = get_android_device_layer(system.layers)
-
-        with system as _, silence(system):
-            # The custom apk should be found immediately, and it
-            # should replace any --android-install-apk settings
-            assert android._custom_apk_path == sample_apk
-            assert env.get_arg("android-install-apk") == [sample_apk]
-
-    mozperftest_android_path.assert_called_once()
 
 
 if __name__ == "__main__":

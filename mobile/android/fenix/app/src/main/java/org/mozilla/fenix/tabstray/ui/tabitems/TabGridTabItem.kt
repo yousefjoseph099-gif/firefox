@@ -50,19 +50,22 @@ import androidx.compose.ui.tooling.preview.PreviewParameter
 import androidx.compose.ui.unit.dp
 import mozilla.components.browser.state.state.TabSessionState
 import mozilla.components.compose.base.button.IconButton
+import mozilla.components.compose.base.theme.ThemedValue
+import mozilla.components.compose.base.theme.ThemedValueProvider
+import mozilla.components.compose.draggable.ItemInteractionState
 import mozilla.components.concept.engine.utils.ABOUT_HOME_URL
 import mozilla.components.support.base.utils.MAX_URI_LENGTH
 import mozilla.components.ui.icons.R as iconsR
 import org.mozilla.fenix.R
 import org.mozilla.fenix.compose.Favicon
 import org.mozilla.fenix.compose.TabThumbnail
+import org.mozilla.fenix.compose.swipeToDismissFade
 import org.mozilla.fenix.tabstray.TabsTrayTestTag
-import org.mozilla.fenix.tabstray.browser.compose.TabItemInteractionState
 import org.mozilla.fenix.tabstray.data.TabsTrayItem
 import org.mozilla.fenix.tabstray.data.createTab
+import org.mozilla.fenix.tabstray.telemetry.OnTabClose
+import org.mozilla.fenix.tabstray.telemetry.TabCloseType
 import org.mozilla.fenix.theme.FirefoxTheme
-import org.mozilla.fenix.theme.ThemedValue
-import org.mozilla.fenix.theme.ThemedValueProvider
 
 private val TabHeaderFaviconSize = 12.dp
 
@@ -73,7 +76,8 @@ private val TabHeaderFaviconSize = 12.dp
  * @param swipeToDismissBoxState The swipe state of the item.
  * @param swipingEnabled Whether swipe-to-dismiss is enabled.
  * @param interactionState The tab item's interaction state (hover, drag, etc)
- * @param onCloseClick Invoked when the close button is clicked.
+ * @param onTabClose Invoked when a gesture is performed to close a tab. The [TabsTrayItem.Tab] and [TabCloseType] are
+ *   returned with the callback.
  * @param onClick Invoked when the item is clicked.
  * @param modifier The Modifier param
  * @param thumbnailSizePx The size of the tab's thumbnail in pixels.
@@ -88,8 +92,8 @@ fun TabGridTabItem(
     tab: TabsTrayItem.Tab,
     swipeToDismissBoxState: SwipeToDismissBoxState,
     swipingEnabled: Boolean,
-    interactionState: TabItemInteractionState,
-    onCloseClick: (TabsTrayItem.Tab) -> Unit,
+    interactionState: ItemInteractionState,
+    onTabClose: OnTabClose,
     onClick: (TabsTrayItem) -> Unit,
     modifier: Modifier = Modifier,
     thumbnailSizePx: Int = 50,
@@ -107,8 +111,8 @@ fun TabGridTabItem(
     // SwipeToDismissBox invokes onDismiss from a LaunchedEffect keyed on the callback, so an
     // unstable lambda would re-close the tab on every recomposition that follows the dismissal.
     val currentTab by rememberUpdatedState(tab)
-    val currentOnCloseClick by rememberUpdatedState(onCloseClick)
-    val onDismiss = remember { { _: SwipeToDismissBoxValue -> currentOnCloseClick(currentTab) } }
+    val currentOnTabClose by rememberUpdatedState(onTabClose)
+    val onDismiss = remember { { _: SwipeToDismissBoxValue -> currentOnTabClose(currentTab, TabCloseType.SWIPE) } }
 
     SwipeToDismissBox(
         modifier = modifier,
@@ -118,7 +122,7 @@ fun TabGridTabItem(
         onDismiss = onDismiss,
     ) {
         TabContent(
-            modifier = Modifier.fadeOnSwipeToDismiss(swipeToDismissBoxState),
+            modifier = Modifier.swipeToDismissFade(swipeToDismissBoxState),
             tab = tab,
             thumbnailSize = thumbnailSizePx,
             selectionState = selectionState,
@@ -128,7 +132,7 @@ fun TabGridTabItem(
                     onClick = onClick,
                     onLongClick = onLongClick,
                 ),
-            onCloseTabClick = onCloseClick,
+            onTabClose = onTabClose,
             interactionState = interactionState,
             itemInfo = itemInfo,
             accessibilityActions = accessibilityActions,
@@ -144,7 +148,7 @@ fun TabGridTabItem(
  * @param modifier: The Modifier param
  * @param selectionState: The tab's selection state - active, multi-selection, etc.
  * @param clickHandler: The tab's click handler,
- * @param onCloseTabClick: Invoked when a tab is closed.
+ * @param onTabClose: Invoked when the close button is tapped, with [TabCloseType.TAP].
  * @param interactionState The tab item's interaction state (hover, drag, etc)
  * @param itemInfo: Optional CollectionItemInfo? for a11y to read this item in a collection.
  * @param accessibilityActions Accessibility actions offered on the item, such as reordering it.
@@ -161,8 +165,8 @@ private fun TabContent(
             isSelected = false,
         ),
     clickHandler: TabsTrayItemClickHandler,
-    onCloseTabClick: ((TabsTrayItem.Tab) -> Unit),
-    interactionState: TabItemInteractionState,
+    onTabClose: OnTabClose,
+    interactionState: ItemInteractionState,
     itemInfo: CollectionItemInfo? = null,
     accessibilityActions: List<CustomAccessibilityAction> = emptyList(),
 ) {
@@ -196,7 +200,7 @@ private fun TabContent(
                 Header(
                     tab = tab,
                     selectionState = selectionState,
-                    onCloseClick = onCloseTabClick,
+                    onTabClose = onTabClose,
                 )
 
                 Spacer(modifier = Modifier.height(FirefoxTheme.layout.space.static25))
@@ -210,10 +214,14 @@ private fun TabContent(
                         ),
                     shape = thumbnailShape,
                 ) {
-                    Thumbnail(
-                        tab = tab,
-                        size = thumbnailSize,
-                    )
+                    Box {
+                        Thumbnail(
+                            tab = tab,
+                            size = thumbnailSize,
+                        )
+
+                        MediaPlaybackIndicator(isMediaActive = tab.isMediaActive)
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(FirefoxTheme.layout.space.static50))
@@ -226,7 +234,7 @@ private fun TabContent(
 private fun Header(
     tab: TabsTrayItem.Tab,
     selectionState: TabsTrayItemSelectionState,
-    onCloseClick: (TabsTrayItem.Tab) -> Unit,
+    onTabClose: OnTabClose,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().wrapContentHeight(),
@@ -252,7 +260,7 @@ private fun Header(
         UtilityIcon(
             tab = tab,
             selectionState = selectionState,
-            onCloseClick = onCloseClick,
+            onTabClose = onTabClose,
         )
     }
 }
@@ -286,12 +294,12 @@ private fun TabIcon(tab: TabsTrayItem.Tab) {
 private fun UtilityIcon(
     tab: TabsTrayItem.Tab,
     selectionState: TabsTrayItemSelectionState,
-    onCloseClick: (TabsTrayItem.Tab) -> Unit,
+    onTabClose: OnTabClose,
 ) {
     if (!selectionState.multiSelectEnabled) {
         CloseButton(
             tab = tab,
-            onCloseClick = onCloseClick,
+            onTabClose = onTabClose,
         )
     } else {
         Box(
@@ -306,11 +314,11 @@ private fun UtilityIcon(
 @Composable
 private fun CloseButton(
     tab: TabsTrayItem.Tab,
-    onCloseClick: (TabsTrayItem.Tab) -> Unit,
+    onTabClose: OnTabClose,
 ) {
     IconButton(
         onClick = {
-            onCloseClick(tab)
+            onTabClose(tab, TabCloseType.TAP)
         },
         contentDescription =
             stringResource(
@@ -356,7 +364,7 @@ private data class TabGridItemPreviewState(
     val multiSelectionSelected: Boolean,
     val url: String = "www.mozilla.org",
     val title: String = "Mozilla Domain",
-    val interactionState: TabItemInteractionState = TabItemInteractionState(),
+    val interactionState: ItemInteractionState = ItemInteractionState(),
 )
 
 private val tabGridItemPreviewStateData: List<Pair<String, TabGridItemPreviewState>> =
@@ -425,7 +433,7 @@ private val tabGridItemPreviewStateData: List<Pair<String, TabGridItemPreviewSta
                 isActive = false,
                 multiSelectionEnabled = false,
                 multiSelectionSelected = false,
-                interactionState = TabItemInteractionState(isDragged = true),
+                interactionState = ItemInteractionState(isDragged = true),
             ),
         ),
         Pair(
@@ -434,7 +442,7 @@ private val tabGridItemPreviewStateData: List<Pair<String, TabGridItemPreviewSta
                 isActive = false,
                 multiSelectionEnabled = false,
                 multiSelectionSelected = false,
-                interactionState = TabItemInteractionState(isHoveredByItem = true),
+                interactionState = ItemInteractionState(isHoveredByItem = true),
             ),
         ),
     )
@@ -465,8 +473,33 @@ private fun TabGridItemPreview(
                 ),
             thumbnailSize = 108,
             clickHandler = TabsTrayItemClickHandler(onClick = {}, onCloseClick = {}),
-            onCloseTabClick = {},
+            onTabClose = { _, _ -> },
             interactionState = tabGridItemState.value.interactionState,
+        )
+    }
+}
+
+@Composable
+@PreviewLightDark
+private fun TabGridItemMediaPreview() {
+    FirefoxTheme {
+        TabContent(
+            tab =
+                createTab(
+                    url = "www.mozilla.org",
+                    title = "Mozilla Domain",
+                    isMediaActive = true,
+                ),
+            selectionState =
+                TabsTrayItemSelectionState(
+                    isSelected = false,
+                    isFocused = false,
+                    multiSelectEnabled = false,
+                ),
+            thumbnailSize = 108,
+            clickHandler = TabsTrayItemClickHandler(onClick = {}, onCloseClick = {}),
+            onTabClose = { _, _ -> },
+            interactionState = ItemInteractionState(),
         )
     }
 }

@@ -27,8 +27,12 @@ const OBSERVER_DEBOUNCE_TIMEOUT_MS = 5000;
  *   The page's title.
  * @property {string} url
  *   The page's URL.
+ * @property {number} visitCount
+ *   The number of times the page has been visited.
  * @property {string} guid
  *   The page's GUID.
+ * @property {number} userContextId
+ *   The userContextId of the visit, 0 for the default container.
  */
 
 /**
@@ -138,11 +142,13 @@ export class PlacesQuery {
     switch (sortBy) {
       case SORT_BY.DATE:
       case SORT_BY.DATESITE:
-        groupBy = "url, date(visit_date / 1000000, 'unixepoch', 'localtime')";
+        groupBy =
+          "url, v.userContextId, date(visit_date / 1000000, 'unixepoch', 'localtime')";
         break;
       case SORT_BY.SITE:
       case SORT_BY.LAST_VISITED:
-        groupBy = "url";
+      case SORT_BY.MOST_VISITED:
+        groupBy = "url, v.userContextId";
         break;
     }
     const whereClause =
@@ -151,14 +157,18 @@ export class PlacesQuery {
         : `WHERE visit_date >= (strftime('%s','now','localtime','start of day','-${Number(
             daysOld
           )} days','utc') * 1000000)`;
-    const sql = `SELECT MAX(visit_date) as visit_date, title, url, guid
+    const orderBy =
+      sortBy === SORT_BY.MOST_VISITED
+        ? "visit_count DESC, visit_date DESC"
+        : "visit_date DESC";
+    const sql = `SELECT MAX(visit_date) as visit_date, h.visit_count as visit_count, title, url, guid, v.userContextId
       FROM moz_historyvisits v
       JOIN moz_places h
       ON v.place_id = h.id
       AND hidden = 0
       ${whereClause}
       GROUP BY ${groupBy}
-      ORDER BY visit_date DESC
+      ORDER BY ${orderBy}
       LIMIT ${limit > 0 ? limit : -1}`;
     const rows = await db.executeCached(sql);
     if (this.#isClosed) {
@@ -200,14 +210,17 @@ export class PlacesQuery {
       case SORT_BY.LAST_VISITED:
         orderBy = "visit_date DESC";
         break;
+      case SORT_BY.MOST_VISITED:
+        orderBy = "visit_count DESC, visit_date DESC";
+        break;
     }
-    const sql = `SELECT MAX(visit_date) as visit_date, title, url, guid
+    const sql = `SELECT MAX(visit_date) as visit_date, h.visit_count as visit_count, title, url, guid, v.userContextId
       FROM moz_historyvisits v
       JOIN moz_places h
       ON v.place_id = h.id
       WHERE AUTOCOMPLETE_MATCH(:query, url, title, NULL, 1, 1, 1, 1, :matchBehavior, :searchBehavior, NULL)
       AND hidden = 0
-      GROUP BY url
+      GROUP BY url, v.userContextId
       ORDER BY ${orderBy}
       LIMIT ${limit > 0 ? limit : -1}`;
     if (this.#searchInProgress) {
@@ -384,8 +397,10 @@ export class PlacesQuery {
       title: row.getResultByName("title"),
       // @ts-expect-error - Bug 1966462
       url: row.getResultByName("url"),
+      visitCount: Number(row.getResultByName("visit_count")),
       // @ts-expect-error - Bug 1966462
       guid: row.getResultByName("guid"),
+      userContextId: Number(row.getResultByName("userContextId")),
     };
   }
 
@@ -402,7 +417,9 @@ export class PlacesQuery {
       date: new Date(event.visitTime),
       title: event.lastKnownTitle,
       url: event.url,
+      visitCount: event.visitCount,
       guid: event.pageGuid,
+      userContextId: event.userContextId,
     };
   }
 }
@@ -435,6 +452,16 @@ const SORT_BY = Object.freeze({
    * - No grouping.
    */
   LAST_VISITED: "lastvisited",
+
+  /**
+   * Flat list of all visited pages, ungrouped.
+   *
+   * Cache structure: `HistoryVisit[]`
+   * - An array of all pages sorted by all-time visit count, most visited
+   *   first, with ties sorted by newest first.
+   * - No grouping.
+   */
+  MOST_VISITED: "mostvisited",
 
   /**
    * Group visits by website/domain.
@@ -474,7 +501,10 @@ class HistoryCache {
   constructor(sortBy, placesQuery) {
     this.#sortBy = sortBy;
     this.#placesQuery = placesQuery;
-    this.#cache = sortBy === SORT_BY.LAST_VISITED ? [] : new Map();
+    this.#cache =
+      sortBy === SORT_BY.LAST_VISITED || sortBy === SORT_BY.MOST_VISITED
+        ? []
+        : new Map();
   }
 
   /**
@@ -547,7 +577,8 @@ class HistoryCache {
    */
   #getContainerForVisit(visit) {
     switch (this.#sortBy) {
-      case SORT_BY.LAST_VISITED: {
+      case SORT_BY.LAST_VISITED:
+      case SORT_BY.MOST_VISITED: {
         return /**@type {HistoryVisit[]} */ (this.#cache);
       }
 
@@ -643,8 +674,8 @@ class HistoryCache {
 
   /**
    * Handle duplicate detection and removal. If an older visit for the same
-   * URL exists in the container, it is removed. If a newer visit exists,
-   * the new visit is rejected.
+   * URL and userContextId exists in the container, it is removed. If a newer
+   * visit exists, the new visit is rejected.
    *
    * @param {HistoryVisit} visit
    *   The visit to check.
@@ -658,7 +689,10 @@ class HistoryCache {
     }
 
     for (let existingVisit of existingVisitsForUrl) {
-      if (container.includes(existingVisit)) {
+      if (
+        existingVisit.userContextId === visit.userContextId &&
+        container.includes(existingVisit)
+      ) {
         if (existingVisit.date.getTime() >= visit.date.getTime()) {
           return false;
         }
@@ -673,7 +707,7 @@ class HistoryCache {
 
   /**
    * Insert a visit into a container while maintaining descending chronological
-   * order.
+   * order, or descending visit count order when sorting by most visited.
    *
    * @param {HistoryVisit} visit
    *   The visit to insert.
@@ -681,6 +715,16 @@ class HistoryCache {
    *   The container to insert into.
    */
   #insertSortedIntoContainer(visit, container) {
+    if (this.#sortBy === SORT_BY.MOST_VISITED) {
+      let insertionPoint = lazy.BinarySearch.insertionIndexOf(
+        (a, b) =>
+          b.visitCount - a.visitCount || b.date.getTime() - a.date.getTime(),
+        container,
+        visit
+      );
+      container.splice(insertionPoint, 0, visit);
+      return;
+    }
     let insertionPoint = 0;
     if (visit.date.getTime() < container[0]?.date.getTime()) {
       insertionPoint = lazy.BinarySearch.insertionIndexOf(

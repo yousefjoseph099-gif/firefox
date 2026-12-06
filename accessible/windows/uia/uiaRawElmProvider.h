@@ -26,6 +26,8 @@ enum class RelationType;
 
 struct UiaRegistrations {
   PROPERTYID mAccessibleActions = 0;
+  PROPERTYID mIsWebContentRoot = 0;
+  PROPERTYID mMathML = 0;
 };
 
 /**
@@ -209,8 +211,10 @@ class uiaRawElmProvider : public IAccessibleEx,
       std::initializer_list<RelationType> aTypes) const;
   Accessible* GetLabeledBy() const;
   long GetLandmarkType() const;
+  void GetLocalizedControlType(nsAString& aLocalized) const;
   void GetLocalizedLandmarkType(nsAString& aLocalized) const;
   long GetLiveSetting() const;
+  bool IsWebContentRoot() const;
 };
 
 SAFEARRAY* AccessibleArrayToUiaArray(const nsTArray<Accessible*>& aAccs);

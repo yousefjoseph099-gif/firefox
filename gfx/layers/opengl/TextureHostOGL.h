@@ -38,14 +38,23 @@
 namespace mozilla {
 namespace gfx {
 class DataSourceSurface;
+class SourceSurface;
 }  // namespace gfx
 
 namespace layers {
 
 class Compositor;
 class CompositorOGL;
+#ifdef MOZ_WIDGET_ANDROID
+// Resolve the authorized host's descriptor and retain a best-effort image
+// through readback. Works with forwarding TextureHost wrappers.
+already_AddRefed<gfx::SourceSurface> GetAndroidImageReaderSurfaceForCanvas(
+    TextureHost* aTextureHost);
+#endif
+
 class AndroidHardwareBuffer;
 class AndroidImageConsumer;
+class AndroidImageReader;
 class SurfaceDescriptorAndroidHardwareBuffer;
 class TextureImageTextureSourceOGL;
 class GLTextureSource;
@@ -87,14 +96,6 @@ class TextureSourceOGL {
 
   virtual void BindTexture(GLenum aTextureUnit,
                            gfx::SamplingFilter aSamplingFilter) = 0;
-
-  // To be overridden in textures that need this. This method will be called
-  // when the compositor has used the texture to draw. This allows us to set
-  // a fence with glFenceSync which we can wait on later to ensure the GPU
-  // is done with the draw calls using that texture. We would like to be able
-  // to simply use glFinishObjectAPPLE, but this returns earlier than
-  // expected with nvidia drivers.
-  virtual void MaybeFenceTexture() {}
 
   virtual gfx::IntSize GetSize() const = 0;
 
@@ -271,39 +272,6 @@ class GLTextureSource : public DataTextureSource, public TextureSourceOGL {
   gfx::SurfaceFormat mFormat;
 };
 
-// This texture source try to wrap "aSurface" in ctor for compositor direct
-// access. Since we can't know the timing for gpu buffer access, the surface
-// should be alive until the ~ClientStorageTextureSource(). And if we try to
-// update the surface we mapped before, we need to call Sync() to make sure
-// the surface is not used by compositor.
-class DirectMapTextureSource : public GLTextureSource {
- public:
-  DirectMapTextureSource(gl::GLContext* aContext,
-                         gfx::DataSourceSurface* aSurface);
-  DirectMapTextureSource(TextureSourceProvider* aProvider,
-                         gfx::DataSourceSurface* aSurface);
-  ~DirectMapTextureSource();
-
-  bool Update(gfx::DataSourceSurface* aSurface,
-              nsIntRegion* aDestRegion = nullptr,
-              gfx::IntPoint* aSrcOffset = nullptr,
-              gfx::IntPoint* aDstOffset = nullptr) override;
-
-  // If aBlocking is false, check if this texture is no longer being used
-  // by the GPU - if aBlocking is true, this will block until the GPU is
-  // done with it.
-  bool Sync(bool aBlocking) override;
-
-  void MaybeFenceTexture() override;
-
- private:
-  bool UpdateInternal(gfx::DataSourceSurface* aSurface,
-                      nsIntRegion* aDestRegion, gfx::IntPoint* aSrcOffset,
-                      bool aInit);
-
-  GLsync mSync;
-};
-
 class GLTextureHost : public TextureHost {
  public:
   GLTextureHost(TextureFlags aFlags, GLuint aTextureHandle, GLenum aTarget,
@@ -434,6 +402,8 @@ class SurfaceTextureHost : public TextureHost {
   // SurfaceTexture uses android fence internally,
   bool NeedsDeferredDeletion() const override { return false; }
 
+  SurfaceDescriptor GetSurfaceDescriptor() override;
+
  protected:
   mozilla::java::GeckoSurfaceTexture::GlobalRef mSurfTex;
   const gfx::IntSize mSize;
@@ -448,10 +418,10 @@ class SurfaceTextureHost : public TextureHost {
 class AndroidHardwareBufferTextureSource : public TextureSource,
                                            public TextureSourceOGL {
  public:
-  AndroidHardwareBufferTextureSource(
+  static already_AddRefed<AndroidHardwareBufferTextureSource> Create(
       TextureSourceProvider* aProvider,
       AndroidHardwareBuffer* aAndroidHardwareBuffer, gfx::SurfaceFormat aFormat,
-      GLenum aTarget, GLenum aWrapMode, gfx::IntSize aSize);
+      GLenum aWrapMode, gfx::IntSize aSize);
 
   const char* Name() const override { return "SurfaceTextureSource"; }
 
@@ -466,7 +436,7 @@ class AndroidHardwareBufferTextureSource : public TextureSource,
 
   gfx::SurfaceFormat GetFormat() const override { return mFormat; }
 
-  GLenum GetTextureTarget() const override { return mTextureTarget; }
+  GLenum GetTextureTarget() const override { return LOCAL_GL_TEXTURE_2D; }
 
   GLenum GetWrapMode() const override { return mWrapMode; }
 
@@ -474,8 +444,12 @@ class AndroidHardwareBufferTextureSource : public TextureSource,
 
   gl::GLContext* gl() const { return mGL; }
 
- protected:
-  virtual ~AndroidHardwareBufferTextureSource();
+ private:
+  AndroidHardwareBufferTextureSource(
+      TextureSourceProvider* aProvider,
+      AndroidHardwareBuffer* aAndroidHardwareBuffer, gfx::SurfaceFormat aFormat,
+      GLenum aWrapMode, gfx::IntSize aSize);
+  ~AndroidHardwareBufferTextureSource() override;
 
   bool EnsureEGLImage();
   void DestroyEGLImage();
@@ -484,7 +458,6 @@ class AndroidHardwareBufferTextureSource : public TextureSource,
   RefPtr<gl::GLContext> mGL;
   RefPtr<AndroidHardwareBuffer> mAndroidHardwareBuffer;
   const gfx::SurfaceFormat mFormat;
-  const GLenum mTextureTarget;
   const GLenum mWrapMode;
   const gfx::IntSize mSize;
 
@@ -642,10 +615,17 @@ class AndroidImageReaderImageTextureHost : public TextureHost {
   // SurfaceTexture uses android fence internally,
   bool NeedsDeferredDeletion() const override { return false; }
 
-  const layers::GpuProcessAndroidImageReaderId mImageReaderId;
+  SurfaceDescriptor GetSurfaceDescriptor() override;
+
+  const AndroidImageReaderImageDescriptor mDescriptor;
   const layers::AndroidMediaCodecFrameId mFrameId;
   const gfx::IntSize mSize;
   const gfx::SurfaceFormat mFormat;
+
+ private:
+  // Taken when the descriptor arrives, so the reader and its cached frame
+  // stay alive after decoder shutdown. The render texture host shares it.
+  const RefPtr<AndroidImageReader> mImageReader;
 };
 
 #endif  // MOZ_WIDGET_ANDROID

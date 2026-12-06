@@ -15,7 +15,7 @@ const {
   DEFAULT_LAUNCH_ON_LOGIN_NIMBUS_FEATURE_ID,
   DEFAULT_LAUNCH_ON_LOGIN_PREF,
 } = ChromeUtils.importESModule(
-  "resource:///modules/DefaultLaunchOnLogin.sys.mjs"
+  "moz-src:///browser/components/defaultlaunchonlogin/DefaultLaunchOnLogin.sys.mjs"
 );
 const { LaunchOnLogin } = ChromeUtils.importESModule(
   "resource://gre/modules/LaunchOnLogin.sys.mjs"
@@ -28,7 +28,8 @@ const { updateAppInfo } = ChromeUtils.importESModule(
 );
 
 const CATEGORY_NAME = "browser-idle-startup";
-const MODULE_URI = "resource:///modules/DefaultLaunchOnLogin.sys.mjs";
+const MODULE_URI =
+  "moz-src:///browser/components/defaultlaunchonlogin/DefaultLaunchOnLogin.sys.mjs";
 
 NimbusTestUtils.init(this);
 
@@ -93,8 +94,7 @@ add_task(async function test_is_registered_in_idle_startup() {
 
 add_task(
   {
-    skip_if: () =>
-      !AppConstants.MOZ_NORMANDY || AppConstants.platform !== "linux",
+    skip_if: () => AppConstants.platform !== "linux",
   },
   async function test_disabled_when_pref_off() {
     let { createStub } = await runWith(true, true, true, false, false);
@@ -107,8 +107,7 @@ add_task(
 
 add_task(
   {
-    skip_if: () =>
-      !AppConstants.MOZ_NORMANDY || AppConstants.platform !== "linux",
+    skip_if: () => AppConstants.platform !== "linux",
   },
   async function test_enabled_when_pref_on() {
     let { createStub } = await runWith(true, true, true, false, true);
@@ -123,8 +122,7 @@ add_task(
 // defaultEnabled pref via the setPref mapping in FeatureManifest.yaml.
 add_task(
   {
-    skip_if: () =>
-      !AppConstants.MOZ_NORMANDY || AppConstants.platform !== "linux",
+    skip_if: () => AppConstants.platform !== "linux",
   },
   async function test_nimbus_enrollment_sets_pref() {
     let cleanup = await NimbusTestUtils.enrollWithFeatureConfig(
@@ -173,8 +171,7 @@ add_task(async function test_skips_on_unofficial_build() {
 
 add_task(
   {
-    skip_if: () =>
-      !AppConstants.MOZ_NORMANDY || AppConstants.platform !== "linux",
+    skip_if: () => AppConstants.platform !== "linux",
   },
   async function test_skips_when_windows_policy_denies() {
     let { createStub, approvedStub } = await runWith(
@@ -197,8 +194,7 @@ add_task(
 
 add_task(
   {
-    skip_if: () =>
-      !AppConstants.MOZ_NORMANDY || AppConstants.platform !== "linux",
+    skip_if: () => AppConstants.platform !== "linux",
   },
   async function test_skips_when_already_applied() {
     let { createStub, approvedStub } = await runWith(

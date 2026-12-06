@@ -630,6 +630,9 @@ void GeckoEditableSupport::FlushIMEChanges(FlushChangesFlag aFlags) {
 
   nsCOMPtr<nsIWidget> widget = GetWidget();
   NS_ENSURE_TRUE_VOID(widget);
+  const RefPtr<TextEventDispatcher> dispatcher =
+      mDispatcher ? mDispatcher.get() : widget->GetTextEventDispatcher();
+  NS_ENSURE_TRUE_VOID(dispatcher);
 
   struct TextRecord {
     TextRecord() : start(-1), oldEnd(-1), newEnd(-1) {}
@@ -669,22 +672,17 @@ void GeckoEditableSupport::FlushIMEChanges(FlushChangesFlag aFlags) {
            mIMEPendingTextChange.mRemovedEndOffset ||
        mIMEPendingTextChange.mStartOffset !=
            mIMEPendingTextChange.mAddedEndOffset)) {
-    WidgetQueryContentEvent queryTextContentEvent(true, eQueryTextContent,
-                                                  widget);
-
     if (mIMEPendingTextChange.mAddedEndOffset !=
         mIMEPendingTextChange.mStartOffset) {
-      queryTextContentEvent.InitForQueryTextContent(
-          mIMEPendingTextChange.mStartOffset,
-          mIMEPendingTextChange.mAddedEndOffset -
-              mIMEPendingTextChange.mStartOffset);
-      widget->DispatchEvent(&queryTextContentEvent);
-
-      if (shouldAbort(NS_WARN_IF(queryTextContentEvent.Failed()))) {
+      const Maybe<QueryContentResult> queryTextContentResult =
+          dispatcher->QueryTextContent(mIMEPendingTextChange.mStartOffset,
+                                       mIMEPendingTextChange.mAddedEndOffset -
+                                           mIMEPendingTextChange.mStartOffset);
+      if (shouldAbort(NS_WARN_IF(queryTextContentResult.isNothing()))) {
         return;
       }
 
-      textTransaction.text = queryTextContentEvent.mReply->DataRef();
+      textTransaction.text = queryTextContentResult->DataRef();
     }
 
     textTransaction.start =
@@ -705,23 +703,20 @@ void GeckoEditableSupport::FlushIMEChanges(FlushChangesFlag aFlags) {
     } else {
       // XXX Unfortunately we don't know current selection via selection
       //     change notification.
-      //     eQuerySelectedText might be newer data than text change data.
-      //     It means that GeckoEditableChild.onSelectionChange may throw
+      //     QueryNormalSelection() result might be newer data than text change
+      //     data. It means that GeckoEditableChild.onSelectionChange may throw
       //     IllegalArgumentException since we don't merge with newer text
       //     change.
-      WidgetQueryContentEvent querySelectedTextEvent(true, eQuerySelectedText,
-                                                     widget);
-      widget->DispatchEvent(&querySelectedTextEvent);
-
+      const Maybe<QueryContentResult> querySelectionResult =
+          dispatcher->QueryNormalSelection();
       if (shouldAbort(
-              NS_WARN_IF(querySelectedTextEvent.DidNotFindSelection()))) {
+              NS_WARN_IF(querySelectionResult.isNothing()) ||
+              NS_WARN_IF(!querySelectionResult->FoundSelectionRange()))) {
         return;
       }
 
-      selStart =
-          static_cast<int32_t>(querySelectedTextEvent.mReply->AnchorOffset());
-      selEnd =
-          static_cast<int32_t>(querySelectedTextEvent.mReply->FocusOffset());
+      selStart = static_cast<int32_t>(querySelectionResult->AnchorOffset());
+      selEnd = static_cast<int32_t>(querySelectionResult->FocusOffset());
     }
 
     if (aFlags == FLUSH_FLAG_RECOVER && textTransaction.IsValid()) {
@@ -812,36 +807,33 @@ void GeckoEditableSupport::UpdateCompositionRects() {
   nsCOMPtr<nsIWidget> widget = GetWidget();
   RefPtr<TextComposition> composition(GetComposition());
   NS_ENSURE_TRUE_VOID(mDispatcher && widget);
+  const OwningNonNull<TextEventDispatcher> dispatcher = *mDispatcher;
 
   jni::ObjectArray::LocalRef rects;
   if (composition) {
-    uint32_t offset = composition->NativeOffsetOfStartComposition();
-    WidgetQueryContentEvent queryTextRectsEvent(true, eQueryTextRectArray,
-                                                widget);
-    queryTextRectsEvent.InitForQueryTextRectArray(
-        offset, composition->String().Length());
-    widget->DispatchEvent(&queryTextRectsEvent);
+    const Maybe<QueryContentResult> queryTextRectArrayResult =
+        dispatcher->QueryTextRectArray(
+            composition->NativeOffsetOfStartComposition(),
+            composition->String().Length());
     rects = ConvertRectArrayToJavaRectFArray(
-        queryTextRectsEvent.Succeeded()
-            ? queryTextRectsEvent.mReply->mRectArray
+        queryTextRectArrayResult.isSome()
+            ? queryTextRectArrayResult->mRectArray
             : CopyableTArray<mozilla::LayoutDeviceIntRect>());
   } else {
     rects = ConvertRectArrayToJavaRectFArray(
         CopyableTArray<mozilla::LayoutDeviceIntRect>());
   }
 
-  WidgetQueryContentEvent queryCaretRectEvent(true, eQueryCaretRect, widget);
-  WidgetQueryContentEvent::Options options;
+  QueryContentOptions options;
   options.mRelativeToInsertionPoint = true;
-  queryCaretRectEvent.InitForQueryCaretRect(0, options);
-
-  widget->DispatchEvent(&queryCaretRectEvent);
+  const Maybe<QueryContentResult> queryCaretRectResult =
+      dispatcher->QueryCaretRect(0, options);
   auto caretRect =
-      queryCaretRectEvent.Succeeded()
-          ? java::sdk::RectF::New(queryCaretRectEvent.mReply->mRect.x,
-                                  queryCaretRectEvent.mReply->mRect.y,
-                                  queryCaretRectEvent.mReply->mRect.XMost(),
-                                  queryCaretRectEvent.mReply->mRect.YMost())
+      queryCaretRectResult.isSome()
+          ? java::sdk::RectF::New(queryCaretRectResult->mRect.x,
+                                  queryCaretRectResult->mRect.y,
+                                  queryCaretRectResult->mRect.XMost(),
+                                  queryCaretRectResult->mRect.YMost())
           : java::sdk::RectF::New();
 
   mEditable->UpdateCompositionRects(rects, caretRect);
@@ -899,7 +891,8 @@ bool GeckoEditableSupport::DoReplaceText(int32_t aStart, int32_t aEnd,
   */
   nsCOMPtr<nsIWidget> widget = GetWidget();
   NS_ENSURE_TRUE(mDispatcher && widget, false);
-  NS_ENSURE_SUCCESS(BeginInputTransaction(mDispatcher), false);
+  const OwningNonNull<TextEventDispatcher> dispatcher(*mDispatcher);
+  NS_ENSURE_SUCCESS(BeginInputTransaction(dispatcher), false);
 
   RefPtr<TextComposition> composition(GetComposition());
   MOZ_ASSERT(!composition || !composition->EditorIsHandlingLatestChange());
@@ -913,7 +906,7 @@ bool GeckoEditableSupport::DoReplaceText(int32_t aStart, int32_t aEnd,
   // Dispatch composition start to set current composition.
   bool needDispatchCompositionStart = false;
 
-  if (!mIMEKeyEvents.IsEmpty() || !composition || !mDispatcher->IsComposing() ||
+  if (!mIMEKeyEvents.IsEmpty() || !composition || !dispatcher->IsComposing() ||
       uint32_t(aStart) != composition->NativeOffsetOfStartComposition() ||
       uint32_t(aEnd) != composition->NativeOffsetOfStartComposition() +
                             composition->String().Length()) {
@@ -924,13 +917,11 @@ bool GeckoEditableSupport::DoReplaceText(int32_t aStart, int32_t aEnd,
 
 #ifdef NIGHTLY_BUILD
     {
-      WidgetQueryContentEvent querySelectedTextEvent(true, eQuerySelectedText,
-                                                     widget);
-      widget->DispatchEvent(&querySelectedTextEvent);
-      if (querySelectedTextEvent.Succeeded()) {
-        ALOGIME(
-            "IME: Current selection: %s",
-            ToString(querySelectedTextEvent.mReply->mOffsetAndData).c_str());
+      const Maybe<QueryContentResult> querySelectionResult =
+          dispatcher->QueryNormalSelection();
+      if (querySelectionResult.isSome()) {
+        ALOGIME("IME: Current selection: %s",
+                ToString(querySelectionResult->mOffsetAndData).c_str());
       }
     }
 #endif
@@ -940,12 +931,11 @@ bool GeckoEditableSupport::DoReplaceText(int32_t aStart, int32_t aEnd,
     if (aStart >= 0 && aEnd >= 0) {
       // Use text selection to set target position(s) for
       // insert, or replace, of text.
-      WidgetSelectionEvent event(true, eSetSelection, widget);
-      event.mOffset = uint32_t(aStart);
-      event.mLength = uint32_t(aEnd - aStart);
-      event.mExpandToClusterBoundary = false;
-      event.mReason = nsISelectionListener::IME_REASON;
-      status = widget->DispatchEvent(&event);
+      MOZ_ASSERT(dispatcher->GetWidget() == widget);
+      dispatcher->DispatchSetSelectionEvent(
+          uint32_t(aStart), uint32_t(aEnd - aStart),
+          ExpandToClusterBoundary::No, RangeDirection::Normal,
+          nsISelectionListener::IME_REASON);
     }
 
     if (!mIMEKeyEvents.IsEmpty()) {
@@ -957,7 +947,7 @@ bool GeckoEditableSupport::DoReplaceText(int32_t aStart, int32_t aEnd,
 
         status = nsEventStatus_eIgnore;
         if (event->mMessage != eKeyPress) {
-          mDispatcher->DispatchKeyboardEvent(event->mMessage, *event, status);
+          dispatcher->DispatchKeyboardEvent(event->mMessage, *event, status);
           // Skip default processing. It means that next key press shouldn't
           // be dispatched.
           ignoreNextKeyPress = event->mMessage == eKeyDown &&
@@ -968,7 +958,7 @@ bool GeckoEditableSupport::DoReplaceText(int32_t aStart, int32_t aEnd,
             ignoreNextKeyPress = false;
             continue;
           }
-          mDispatcher->MaybeDispatchKeypressEvents(*event, status);
+          dispatcher->MaybeDispatchKeypressEvents(*event, status);
           if (status == nsEventStatus_eConsumeNoDefault) {
             textChanged = true;
           }
@@ -1014,15 +1004,12 @@ bool GeckoEditableSupport::DoReplaceText(int32_t aStart, int32_t aEnd,
   }
 
   if (!StaticPrefs::intl_ime_use_composition_events_for_insert_text() &&
-      !composing && !mDispatcher->IsComposing() && aStart == aEnd &&
+      !composing && !dispatcher->IsComposing() && aStart == aEnd &&
       !string.IsEmpty()) {
     // We don't start composition yet and inserting text has no composition.
     // So we can simply insert text without composition.
     ALOGIME("IME: Don't use composition event to insert text");
-    WidgetContentCommandEvent insertTextEvent(true, eContentCommandInsertText,
-                                              widget);
-    insertTextEvent.mString = Some(string);
-    widget->DispatchEvent(&insertTextEvent);
+    (void)dispatcher->DispatchInsertTextCommandEvent(string);
     if (!mDispatcher || widget->Destroyed()) {
       return false;
     }
@@ -1033,13 +1020,12 @@ bool GeckoEditableSupport::DoReplaceText(int32_t aStart, int32_t aEnd,
   if (needDispatchCompositionStart) {
     // StartComposition sets composition string from selected string.
     nsEventStatus status = nsEventStatus_eIgnore;
-    mDispatcher->StartComposition(status);
+    dispatcher->StartComposition(status);
     if (!mDispatcher || widget->Destroyed()) {
       return false;
     }
   } else if (performDeletion) {
-    WidgetContentCommandEvent event(true, eContentCommandDelete, widget);
-    status = widget->DispatchEvent(&event);
+    (void)dispatcher->DispatchContentCommandEvent(eContentCommandDelete);
     if (!mDispatcher || widget->Destroyed()) {
       return false;
     }
@@ -1047,13 +1033,13 @@ bool GeckoEditableSupport::DoReplaceText(int32_t aStart, int32_t aEnd,
   }
 
   if (composing) {
-    mDispatcher->SetPendingComposition(string, mIMERanges);
-    mDispatcher->FlushPendingComposition(status);
+    dispatcher->SetPendingComposition(string, mIMERanges);
+    dispatcher->FlushPendingComposition(status);
     mIMEActiveCompositionCount++;
     // Ensure IME ranges are empty.
     mIMERanges->Clear();
-  } else if (!string.IsEmpty() || mDispatcher->IsComposing()) {
-    mDispatcher->CommitComposition(status, &string);
+  } else if (!string.IsEmpty() || dispatcher->IsComposing()) {
+    dispatcher->CommitComposition(status, &string);
     mIMEActiveCompositionCount++;
     textChanged = true;
   }
@@ -1110,15 +1096,16 @@ bool GeckoEditableSupport::DoUpdateComposition(int32_t aStart, int32_t aEnd,
     return false;
   }
 
-  nsCOMPtr<nsIWidget> widget = GetWidget();
+  const nsCOMPtr<nsIWidget> widget = GetWidget();
   NS_ENSURE_TRUE(mDispatcher && widget, false);
+  const OwningNonNull<TextEventDispatcher> dispatcher = *mDispatcher;
 
   const bool keepCurrent =
       !!(aFlags & java::GeckoEditableChild::FLAG_KEEP_CURRENT_COMPOSITION);
 
   // A composition with no ranges means we want to set the selection.
   if (mIMERanges->IsEmpty()) {
-    if (keepCurrent && mDispatcher->IsComposing()) {
+    if (keepCurrent && dispatcher->IsComposing()) {
       // Don't set selection if we want to keep current composition.
       return false;
     }
@@ -1126,12 +1113,11 @@ bool GeckoEditableSupport::DoUpdateComposition(int32_t aStart, int32_t aEnd,
     MOZ_ASSERT(aStart >= 0 && aEnd >= 0);
     const bool compositionChanged = RemoveComposition();
 
-    WidgetSelectionEvent selEvent(true, eSetSelection, widget);
-    selEvent.mOffset = std::min(aStart, aEnd);
-    selEvent.mLength = std::max(aStart, aEnd) - selEvent.mOffset;
-    selEvent.mReversed = aStart > aEnd;
-    selEvent.mExpandToClusterBoundary = false;
-    widget->DispatchEvent(&selEvent);
+    MOZ_ASSERT(dispatcher->GetWidget() == widget);
+    const uint32_t offset = std::min(aStart, aEnd);
+    dispatcher->DispatchSetSelectionEvent(
+        offset, std::max(aStart, aEnd) - offset, ExpandToClusterBoundary::No,
+        aStart > aEnd ? RangeDirection::Reversed : RangeDirection::Normal);
     return compositionChanged;
   }
 
@@ -1147,7 +1133,7 @@ bool GeckoEditableSupport::DoUpdateComposition(int32_t aStart, int32_t aEnd,
   MOZ_ASSERT(!composition || !composition->EditorIsHandlingLatestChange());
 
   nsEventStatus status = nsEventStatus_eIgnore;
-  if (!composition || !mDispatcher->IsComposing() ||
+  if (!composition || !dispatcher->IsComposing() ||
       uint32_t(aStart) != composition->NativeOffsetOfStartComposition() ||
       uint32_t(aEnd) != composition->NativeOffsetOfStartComposition() +
                             composition->String().Length()) {
@@ -1161,22 +1147,24 @@ bool GeckoEditableSupport::DoUpdateComposition(int32_t aStart, int32_t aEnd,
     // or if the existing composition doesn't match the new one.
     RemoveComposition();
 
-    {
-      WidgetSelectionEvent event(true, eSetSelection, widget);
-      event.mOffset = uint32_t(aStart);
-      event.mLength = uint32_t(aEnd - aStart);
-      event.mExpandToClusterBoundary = false;
-      event.mReason = nsISelectionListener::IME_REASON;
-      status = widget->DispatchEvent(&event);
-    }
+    MOZ_ASSERT(dispatcher->GetWidget() == widget);
+    dispatcher->DispatchSetSelectionEvent(
+        uint32_t(aStart), uint32_t(aEnd - aStart), ExpandToClusterBoundary::No,
+        RangeDirection::Normal, nsISelectionListener::IME_REASON);
 
     {
-      WidgetQueryContentEvent querySelectedTextEvent(true, eQuerySelectedText,
-                                                     widget);
-      status = widget->DispatchEvent(&querySelectedTextEvent);
-      MOZ_ASSERT(querySelectedTextEvent.Succeeded());
-      if (querySelectedTextEvent.FoundSelection()) {
-        string = querySelectedTextEvent.mReply->DataRef();
+      // XXX Hasn't already received selection change notification?
+      // https://searchfox.org/firefox-main/rev/6762e79efb6111d51bb58951c1ebdbac886526e7/layout/base/PresShell.cpp#9295-9301
+      // Then, we don't need to make ContentEventHandler recompute the new
+      // selection range.
+      const Maybe<QueryContentResult> querySelectionResult =
+          dispatcher->QueryNormalSelection();
+      // XXX I don't think this assert never fails because we dispatched event
+      // above especially RemoveComposition(), so, this could happen.
+      MOZ_ASSERT(querySelectionResult.isSome());
+      if (querySelectionResult && querySelectionResult->FoundSelectionRange())
+          [[likely]] {
+        string = querySelectionResult->DataRef();
       }
     }
   } else {
@@ -1216,23 +1204,23 @@ class MOZ_STACK_CLASS AutoSelectionRestore final {
   explicit AutoSelectionRestore(nsIWidget* widget,
                                 TextEventDispatcher* dispatcher)
       : mWidget(widget), mDispatcher(dispatcher) {
-    MOZ_ASSERT(widget);
-    if (!dispatcher || !dispatcher->IsComposing()) {
+    MOZ_ASSERT(mWidget);
+    if (!mDispatcher || !mDispatcher->IsComposing()) {
       mOffset = UINT32_MAX;
       mLength = UINT32_MAX;
       return;
     }
-    WidgetQueryContentEvent querySelectedTextEvent(true, eQuerySelectedText,
-                                                   widget);
-    widget->DispatchEvent(&querySelectedTextEvent);
-    if (querySelectedTextEvent.DidNotFindSelection()) {
+    const Maybe<QueryContentResult> querySelectionResult =
+        mDispatcher->QueryNormalSelection();
+    if (querySelectionResult.isNothing() ||
+        !querySelectionResult->FoundSelectionRange()) [[unlikely]] {
       mOffset = UINT32_MAX;
       mLength = UINT32_MAX;
       return;
     }
 
-    mOffset = querySelectedTextEvent.mReply->StartOffset();
-    mLength = querySelectedTextEvent.mReply->DataLength();
+    mOffset = querySelectionResult->StartOffset();
+    mLength = querySelectionResult->DataLength();
   }
 
   ~AutoSelectionRestore() {
@@ -1240,17 +1228,20 @@ class MOZ_STACK_CLASS AutoSelectionRestore final {
       return;
     }
 
-    WidgetSelectionEvent selection(true, eSetSelection, mWidget);
-    selection.mOffset = mOffset;
-    selection.mLength = mLength;
-    selection.mExpandToClusterBoundary = false;
-    selection.mReason = nsISelectionListener::IME_REASON;
-    mWidget->DispatchEvent(&selection);
+    // FIXME: If the range boundaries are around inline element boundaries, the
+    // restored range may be different from the original one because inline
+    // element boundaries do not advance offset in the flattened text. I wonder
+    // if we can add eSaveSelectionRange event and eRestoreSelectionRange events
+    // to make IMEContentObserver or something handle it.
+    MOZ_ASSERT(mDispatcher->GetWidget() == mWidget);
+    mDispatcher->DispatchSetSelectionEvent(
+        mOffset, mLength, ExpandToClusterBoundary::No, RangeDirection::Normal,
+        nsISelectionListener::IME_REASON);
   }
 
  private:
-  nsCOMPtr<nsIWidget> mWidget;
-  RefPtr<TextEventDispatcher> mDispatcher;
+  MOZ_KNOWN_LIVE const nsCOMPtr<nsIWidget> mWidget;
+  MOZ_KNOWN_LIVE const RefPtr<TextEventDispatcher> mDispatcher;
   uint32_t mOffset;
   uint32_t mLength;
 };
@@ -1336,14 +1327,11 @@ nsresult GeckoEditableSupport::NotifyIME(
           }
 
           if (!mEditable->HasEditableParent()) {
-            const dom::ContentChild* const contentChild =
-                dom::ContentChild::GetSingleton();
             if (dom::BrowserChild* browserChild =
                     widget->GetOwningBrowserChild()) {
-              const uint64_t contentId = contentChild->GetID();
               const uint64_t tabId = browserChild->GetTabId();
 
-              EnsureEditableParent(contentId, tabId);
+              EnsureEditableParent(tabId);
             }
           }
 
@@ -1605,16 +1593,14 @@ void GeckoEditableSupport::TransferParent(jni::Object::Param aEditableParent) {
   }
 }
 
-void GeckoEditableSupport::EnsureEditableParent(uint64_t aContentId,
-                                                uint64_t aTabId) {
+void GeckoEditableSupport::EnsureEditableParent(uint64_t aTabId) {
   MOZ_ASSERT(mEditableAttached);
   MOZ_ASSERT(mEditable);
 
   if (mEditable->HasEditableParent()) {
     return;
   }
-  java::GeckoServiceChildProcess::GetEditableParent(GetJavaEditable(),
-                                                    aContentId, aTabId);
+  java::GeckoServiceChildProcess::GetEditableParent(GetJavaEditable(), aTabId);
 }
 
 void GeckoEditableSupport::SetOnBrowserChild(dom::BrowserChild* aBrowserChild) {
@@ -1626,7 +1612,7 @@ void GeckoEditableSupport::SetOnBrowserChild(dom::BrowserChild* aBrowserChild) {
   RefPtr<widget::PuppetWidget> widget(aBrowserChild->WebWidget());
   NS_ENSURE_TRUE_VOID(contentChild && widget);
 
-  // Get the content/tab ID in order to get the correct
+  // Get the tab ID in order to get the correct
   // IGeckoEditableParent object, which GeckoEditableChild uses to
   // communicate with the parent process.
   const uint64_t contentId = contentChild->GetID();
@@ -1657,8 +1643,7 @@ void GeckoEditableSupport::SetOnBrowserChild(dom::BrowserChild* aBrowserChild) {
     accEditableSupport->mEditableAttached = true;
 
     // Connect the new child to a parent that corresponds to the BrowserChild.
-    java::GeckoServiceChildProcess::GetEditableParent(editableChild, contentId,
-                                                      tabId);
+    java::GeckoServiceChildProcess::GetEditableParent(editableChild, tabId);
     return;
   }
 
@@ -1682,7 +1667,7 @@ void GeckoEditableSupport::SetOnBrowserChild(dom::BrowserChild* aBrowserChild) {
   }
 
   // Transfer to a new parent that corresponds to the BrowserChild.
-  support->EnsureEditableParent(contentId, tabId);
+  support->EnsureEditableParent(tabId);
 }
 
 nsIWidget* GeckoEditableSupport::GetWidget() const {
@@ -1734,10 +1719,10 @@ void GeckoEditableSupport::OnImeInsertImage(jni::ByteArray::Param aData,
     return;
   }
 
-  WidgetContentCommandEvent command(true, eContentCommandPasteTransferable,
-                                    widget);
-  command.mTransferable = trans.forget();
-  widget->DispatchEvent(&command);
+  if (const RefPtr<TextEventDispatcher> dispatcher =
+          widget->GetTextEventDispatcher()) {
+    (void)dispatcher->DispatchPasteTransferableCommandEvent(trans);
+  }
 }
 
 void GeckoEditableSupport::PostHandleKeyEvent(WidgetKeyboardEvent* aEvent) {

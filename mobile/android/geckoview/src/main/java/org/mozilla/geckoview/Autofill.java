@@ -33,6 +33,13 @@ import org.mozilla.gecko.util.ThreadUtils;
 
 /** Autofill functionality for forms and input fields. */
 public class Autofill {
+  /**
+   * @deprecated Not meant to be instantiated. This constructor will become private.
+   */
+  @Deprecated
+  @DeprecationSchedule(id = "private-api-constructors", version = 167)
+  public Autofill() {}
+
   private static final boolean DEBUG = false;
 
   /** Autofill notification type definitions. */
@@ -467,7 +474,9 @@ public class Autofill {
     public void fillViewStructure(
         @NonNull final View view, @NonNull final ViewStructure structure, final int flags) {
       ThreadUtils.assertOnUiThread();
-      fillViewStructure(getRoot(), view, structure, flags);
+      final Node focused = getFocused();
+      final Node root = focused != null ? focused.getRoot() : null;
+      fillViewStructure(root != null ? root : getRoot(), view, structure, flags);
     }
 
     /**
@@ -670,11 +679,6 @@ public class Autofill {
      *
      * @return The dimensions of this node.
      */
-    /**
-     * Gets the dimensions of this node in CSS coordinates.
-     *
-     * @return The dimensions of this node
-     */
     @AnyThread
     @NonNull
     Rect getDimensions() {
@@ -692,11 +696,6 @@ public class Autofill {
       return mScreenRect;
     }
 
-    /**
-     * Set the dimensions of this node in screen coordinates.
-     *
-     * @param screenRect The dimensions of this node.
-     */
     /**
      * Sets the screen coordinates for this node.
      *
@@ -1189,7 +1188,7 @@ public class Autofill {
     @Override
     public void handleMessage(
         final String event, final GeckoBundle message, final EventCallback callback) {
-      Log.d(LOGTAG, "handleMessage " + event);
+      if (DEBUG) Log.d(LOGTAG, "handleMessage " + event);
       if ("GeckoView:AddAutofill".equals(event)) {
         addNode(message.getBundle("node"), callback);
       } else if ("GeckoView:StartAutofill".equals(event)) {

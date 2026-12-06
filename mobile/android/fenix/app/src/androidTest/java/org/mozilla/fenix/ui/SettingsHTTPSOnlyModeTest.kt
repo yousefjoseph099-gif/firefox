@@ -9,7 +9,7 @@ import androidx.core.net.toUri
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.customannotations.Converted
-import org.mozilla.fenix.customannotations.SmokeTest
+import org.mozilla.fenix.customannotations.Critical
 import org.mozilla.fenix.helpers.FenixTestRule
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
 import org.mozilla.fenix.helpers.MatcherHelper.itemContainingText
@@ -23,9 +23,7 @@ import org.mozilla.fenix.ui.robots.navigationToolbar
 class SettingsHTTPSOnlyModeTest {
     @get:Rule(order = 0) val fenixTestRule: FenixTestRule = FenixTestRule()
 
-    private val httpPageUrl = "http://example.com/"
     private val secondHttpPageUrl = "http://permission.site/"
-    private val httpsPageUrl = "https://example.com/"
     private val secondHttpsPageUrl = "https://permission.site/"
     private val insecureHttpPage = "http.badssl.com"
 
@@ -43,90 +41,16 @@ class SettingsHTTPSOnlyModeTest {
 
     @get:Rule(order = 2) val memoryLeaksRule = DetectMemoryLeaksRule(composeTestRule = { composeTestRule })
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1724825
-    @Test
-    fun httpsOnlyModeMenuItemsTest() {
-        homeScreen(composeTestRule) {}
-            .openThreeDotMenu {}
-            .clickSettingsButton {}
-            .openHttpsOnlyModeMenu {
-                verifyHttpsOnlyModeMenuHeader()
-                verifyHttpsOnlyModeSummary()
-                verifyHttpsOnlyModeIsEnabled(false)
-                verifyHttpsOnlyModeOptionsEnabled(false)
-                verifyHttpsOnlyOptionSelected(
-                    allTabsOptionSelected = false,
-                    privateTabsOptionSelected = false,
-                )
-                clickHttpsOnlyModeSwitch()
-                verifyHttpsOnlyModeIsEnabled(true)
-                verifyHttpsOnlyModeOptionsEnabled(true)
-                verifyHttpsOnlyOptionSelected(
-                    allTabsOptionSelected = true,
-                    privateTabsOptionSelected = false,
-                )
-            }
-            .goBack {
-                verifySettingsToolbar()
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1724827
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2091057
     @Converted(
         replacedBy =
             [
-                "org.mozilla.fenix.ui.efficiency.tests.SettingsHTTPSOnlyModeTest#httpsOnlyModeEnabledInNormalBrowsingTest"
+                "org.mozilla.fenix.ui.efficiency.tests.SettingsHTTPSOnlyModeTest#httpsOnlyModeExceptionPersistsForCurrentSessionTest"
             ],
-        bug = 2037892,
-        since = "2026-05",
+        bug = 2076438,
+        since = "2026-10",
     )
-    @SmokeTest
-    @Test
-    fun httpsOnlyModeEnabledInNormalBrowsingTest() {
-        homeScreen(composeTestRule) {}
-            .openThreeDotMenu {}
-            .clickSettingsButton {}
-            .openHttpsOnlyModeMenu {
-                clickHttpsOnlyModeSwitch()
-                verifyHttpsOnlyOptionSelected(
-                    allTabsOptionSelected = true,
-                    privateTabsOptionSelected = false,
-                )
-            }
-            .goBack {
-                verifySettingsOptionSummary("HTTPS-Only Mode", "On in all tabs")
-                exitMenu()
-            }
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(secondHttpPageUrl.toUri()) {
-                verifyPageContent("permission.site")
-            }
-            .openSearch {
-                verifyTypedToolbarText(secondHttpsPageUrl, exists = true)
-            }
-            .dismissSearchBar {}
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(insecureHttpPage.toUri()) {
-                verifyPageContent(httpsOnlyErrorTitle)
-                verifyPageContent(httpsOnlyErrorMessage)
-                verifyPageContent(httpsOnlyErrorMessage2)
-                verifyPageContent(httpsOnlyBackButton)
-                clickPageObject(composeTestRule, itemContainingText(httpsOnlyBackButton))
-                // Workaround required with Fission ON:
-                // Click back twice to avoid https://bugzilla.mozilla.org/show_bug.cgi?id=1932498
-                if (itemContainingText(httpsOnlyBackButton).waitForExists(waitingTimeShort)) {
-                    clickPageObject(composeTestRule, itemContainingText(httpsOnlyBackButton))
-                }
-                verifyPageContent("permission.site")
-            }
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(insecureHttpPage.toUri()) {
-                clickPageObject(composeTestRule, itemContainingText(httpsOnlyContinueButton))
-                verifyPageContent("http.badssl.com")
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2091057
+    @Critical
     @Test
     fun httpsOnlyModeExceptionPersistsForCurrentSessionTest() {
         homeScreen(composeTestRule) {}

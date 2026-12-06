@@ -4,8 +4,9 @@
 "use strict";
 
 /**
- * Test that the searchbar's unified search button gets an "add engine" badge
- * when the current page offers an opensearch engine.
+ * Test that the unified search button gets an "add engine" badge when the
+ * current page offers an opensearch engine, and that the address bar's button
+ * doesn't carry one while the search bar is in the toolbar.
  */
 
 // This page defines multiple opensearch engines.
@@ -30,7 +31,7 @@ add_task(async function test_badge() {
   );
   Assert.ok(
     !urlbarSwitcherButton.hasAttribute("addengines"),
-    "The addressbar's button should not be badged."
+    "The addressbar's button should not be badged while it only appears on focus."
   );
 
   let blankTab = await BrowserTestUtils.openNewForegroundTab(

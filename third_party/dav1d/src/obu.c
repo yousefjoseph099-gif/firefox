@@ -352,6 +352,11 @@ static int read_frame_size(Dav1dContext *const c, GetBits *const gb,
                 if (!ref->p.frame_hdr) return -1;
                 hdr->width[1] = ref->p.frame_hdr->width[1];
                 hdr->height = ref->p.frame_hdr->height;
+                if (hdr->width[1] > seqhdr->max_width ||
+                    hdr->height > seqhdr->max_height)
+                {
+                    return -1;
+                }
                 hdr->render_width = ref->p.frame_hdr->render_width;
                 hdr->render_height = ref->p.frame_hdr->render_height;
                 hdr->super_res.enabled = seqhdr->super_res && dav1d_get_bit(gb);
@@ -372,6 +377,11 @@ static int read_frame_size(Dav1dContext *const c, GetBits *const gb,
     if (hdr->frame_size_override) {
         hdr->width[1] = dav1d_get_bits(gb, seqhdr->width_n_bits) + 1;
         hdr->height = dav1d_get_bits(gb, seqhdr->height_n_bits) + 1;
+        if (hdr->width[1] > seqhdr->max_width ||
+            hdr->height > seqhdr->max_height)
+        {
+            return -1;
+        }
     } else {
         hdr->width[1] = seqhdr->max_width;
         hdr->height = seqhdr->max_height;
@@ -1340,7 +1350,9 @@ ptrdiff_t dav1d_parse_obus(Dav1dContext *const c, Dav1dData *const in) {
         c->tile[c->n_tile_data].data.sz = (size_t)(gb.ptr_end - gb.ptr);
         // ensure tile groups are in order and sane, see 6.10.1
         if (c->tile[c->n_tile_data].start > c->tile[c->n_tile_data].end ||
-            c->tile[c->n_tile_data].start != c->n_tiles)
+            c->tile[c->n_tile_data].start != c->n_tiles ||
+            c->tile[c->n_tile_data].end >= c->frame_hdr->tiling.cols *
+                                           c->frame_hdr->tiling.rows)
         {
             for (int i = 0; i <= c->n_tile_data; i++)
                 dav1d_data_unref_internal(&c->tile[i].data);
@@ -1463,21 +1475,35 @@ ptrdiff_t dav1d_parse_obus(Dav1dContext *const c, Dav1dData *const in) {
             }
 
             if ((c->n_itut_t35 + 1) > INT_MAX / (int)sizeof(*c->itut_t35)) goto error;
-            struct Dav1dITUTT35 *itut_t35 = dav1d_realloc(ALLOC_OBU_META, c->itut_t35,
-                                                          (c->n_itut_t35 + 1) * sizeof(*c->itut_t35));
-            if (!itut_t35) goto error;
-            c->itut_t35 = itut_t35;
-            memset(c->itut_t35 + c->n_itut_t35, 0, sizeof(*c->itut_t35));
+            uint8_t *const payload = dav1d_malloc(ALLOC_OBU_META, payload_size);
+            if (!payload) goto error;
 
-            struct itut_t35_ctx_context *itut_t35_ctx;
+            struct itut_t35_ctx_context *itut_t35_ctx = NULL;
             if (!c->n_itut_t35) {
                 assert(!c->itut_t35_ref);
                 itut_t35_ctx = dav1d_malloc(ALLOC_OBU_META, sizeof(struct itut_t35_ctx_context));
-                if (!itut_t35_ctx) goto error;
+                if (!itut_t35_ctx) {
+                    dav1d_free(payload);
+                    goto error;
+                }
+            }
+
+            struct Dav1dITUTT35 *itut_t35 = dav1d_realloc(ALLOC_OBU_META, c->itut_t35,
+                                                          (c->n_itut_t35 + 1) * sizeof(*c->itut_t35));
+            if (!itut_t35) {
+                dav1d_free(itut_t35_ctx);
+                dav1d_free(payload);
+                goto error;
+            }
+            c->itut_t35 = itut_t35;
+            memset(c->itut_t35 + c->n_itut_t35, 0, sizeof(*c->itut_t35));
+
+            if (!c->n_itut_t35) {
                 c->itut_t35_ref = dav1d_ref_init(&itut_t35_ctx->ref, c->itut_t35,
                                                  dav1d_picture_free_itut_t35, itut_t35_ctx, 0);
             } else {
-                assert(c->itut_t35_ref && atomic_load(&c->itut_t35_ref->ref_cnt) == 1);
+                assert(c->itut_t35_ref &&
+                       atomic_load_explicit(&c->itut_t35_ref->ref_cnt, memory_order_relaxed) == 1);
                 itut_t35_ctx = c->itut_t35_ref->user_data;
                 c->itut_t35_ref->const_data = (uint8_t *)c->itut_t35;
             }
@@ -1485,8 +1511,7 @@ ptrdiff_t dav1d_parse_obus(Dav1dContext *const c, Dav1dData *const in) {
             itut_t35_ctx->n_itut_t35 = c->n_itut_t35 + 1;
 
             Dav1dITUTT35 *const itut_t35_metadata = &c->itut_t35[c->n_itut_t35];
-            itut_t35_metadata->payload = dav1d_malloc(ALLOC_OBU_META, payload_size);
-            if (!itut_t35_metadata->payload) goto error;
+            itut_t35_metadata->payload = payload;
 
             itut_t35_metadata->country_code = country_code;
             itut_t35_metadata->country_code_extension_byte = country_code_extension_byte;
@@ -1573,16 +1598,10 @@ ptrdiff_t dav1d_parse_obus(Dav1dContext *const c, Dav1dData *const in) {
                                       &f->task_thread.ttd->lock);
                 Dav1dThreadPicture *const out_delayed =
                     &c->frame_thread.out_delayed[next];
-                if (out_delayed->p.data[0] || atomic_load(&f->task_thread.error)) {
-                    unsigned first = atomic_load(&c->task_thread.first);
-                    if (first + 1U < c->n_fc)
-                        atomic_fetch_add(&c->task_thread.first, 1U);
-                    else
-                        atomic_store(&c->task_thread.first, 0);
-                    atomic_compare_exchange_strong(&c->task_thread.reset_task_cur,
-                                                   &first, UINT_MAX);
-                    if (c->task_thread.cur && c->task_thread.cur < c->n_fc)
-                        c->task_thread.cur--;
+                if (out_delayed->p.data[0] ||
+                    atomic_load_explicit(&f->task_thread.error, memory_order_relaxed))
+                {
+                    dav1d_task_advance_first(c);
                 }
                 const int error = f->task_thread.retval;
                 if (error) {

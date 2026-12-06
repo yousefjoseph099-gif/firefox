@@ -8,6 +8,7 @@
 #include "Units.h"
 #include "mozilla/a11y/AccTypes.h"
 #include "mozilla/a11y/Role.h"
+#include "nsISupportsImpl.h"
 #include "nsRect.h"
 #include "nsStringFwd.h"
 
@@ -20,6 +21,10 @@ class nsIURI;
 
 namespace mozilla {
 class WritingMode;
+
+namespace intl {
+struct FluentArg;
+}
 
 namespace a11y {
 
@@ -171,6 +176,12 @@ class Accessible {
              uint8_t aRoleMapEntryIndex);
 
  public:
+  // AddRef/Release are pure virtual so that RefPtr<Accessible> can be used
+  // generically, while leaving the concrete refcounting implementation
+  // to subclasses (cycle-collected for LocalAccessible, plain virtual for
+  // RemoteAccessible).
+  NS_INLINE_DECL_PURE_VIRTUAL_REFCOUNTING
+
   /**
    * Return an id for this Accessible which is unique within the document.
    * Use nsAccUtils::GetAccessibleByID to retrieve an Accessible given an id
@@ -516,17 +527,16 @@ class Accessible {
 
   /**
    * Return action name at given index.
+   * Any literal name returned here must also be added to kActionL10nIds in
+   * accessible/basetypes/Accessible.cpp, with a matching message in
+   * dom/locales/en-US/dom/accessible.ftl.
    */
   virtual void ActionNameAt(uint8_t aIndex, nsAString& aName) = 0;
 
   /**
    * Default to localized action name.
    */
-  void ActionDescriptionAt(uint8_t aIndex, nsAString& aDescription) {
-    nsAutoString name;
-    ActionNameAt(aIndex, name);
-    TranslateString(name, aDescription);
-  }
+  void ActionDescriptionAt(uint8_t aIndex, nsAString& aDescription);
 
   /**
    * Invoke the accessible action.
@@ -605,6 +615,12 @@ class Accessible {
 
   bool IsTable() const { return HasGenericType(eTable); }
 
+  /**
+   * Return true for XUL trees and listboxes, which create their own cells
+   * rather than using CachedTableAccessible.
+   */
+  bool IsCustomTable() const { return IsXULTree() || IsXULListbox(); }
+
   bool IsHyperText() const { return HasGenericType(eHyperText); }
 
   bool IsSelect() const { return HasGenericType(eSelect); }
@@ -642,6 +658,8 @@ class Accessible {
 
   bool IsHTMLListItem() const { return mType == eHTMLLiType; }
 
+  bool IsHTMLListBullet() const { return mType == eHTMLListBulletType; }
+
   bool IsHTMLLink() const { return mType == eHTMLLinkType; }
 
   bool IsHTMLOptGroup() const { return mType == eHTMLOptGroupType; }
@@ -649,6 +667,8 @@ class Accessible {
   bool IsHTMLRadioButton() const { return mType == eHTMLRadioButtonType; }
 
   bool IsHTMLSpinner() const { return mType == eHTMLSpinnerType; }
+
+  bool IsHTMLRange() const { return mType == eHTMLRangeType; }
 
   bool IsHTMLTable() const { return mType == eHTMLTableType; }
   bool IsHTMLTableCell() const { return mType == eHTMLTableCellType; }
@@ -678,6 +698,8 @@ class Accessible {
 
   bool IsXULLabel() const { return mType == eXULLabelType; }
 
+  bool IsXULListbox() const { return mType == eXULListboxType; }
+
   bool IsXULListItem() const { return mType == eXULListItemType; }
 
   bool IsXULTabpanels() const { return mType == eXULTabpanelsType; }
@@ -691,7 +713,8 @@ class Accessible {
   }
 
   bool IsTextField() const {
-    return mType == eHTMLTextFieldType || mType == eHTMLTextPasswordFieldType;
+    return mType == eHTMLTextFieldType || mType == eHTMLTextPasswordFieldType ||
+           mType == eHTMLSpinnerType;
   }
 
   bool IsDateTimeField() const { return mType == eHTMLDateTimeFieldType; }
@@ -700,13 +723,9 @@ class Accessible {
 
   /**
    * Returns true if this is a generic container element that has no meaning on
-   * its own.
+   * its own. A section that is an ePub aria role is not generic.
    */
-  bool IsGeneric() const {
-    role accRole = Role();
-    return accRole == roles::TEXT || accRole == roles::TEXT_CONTAINER ||
-           accRole == roles::SECTION;
-  }
+  bool IsGeneric() const;
 
   /**
    * Returns the nearest ancestor in the document which is not a generic
@@ -800,10 +819,13 @@ class Accessible {
 #endif
 
   /**
-   * Return the localized string for the given key.
+   * Return the localized string for the given Fluent message identifier in
+   * dom/accessible.ftl.
    */
-  static void TranslateString(const nsString& aKey, nsAString& aStringOut,
-                              const nsTArray<nsString>& aParams = {});
+  static void TranslateString(const nsACString& aL10nId, nsAString& aStringOut);
+  static void TranslateString(const nsACString& aL10nId,
+                              const nsTArray<intl::FluentArg>& aArgs,
+                              nsAString& aStringOut);
 
   /*
    * Return calculated group level based on accessible hierarchy.

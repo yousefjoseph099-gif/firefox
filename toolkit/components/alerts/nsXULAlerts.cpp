@@ -41,11 +41,12 @@ NS_IMETHODIMP nsXULAlertCallbacks::OnAlertShow() {
   return mCallbacks->OnAlertShow();
 }
 
-NS_IMETHODIMP nsXULAlertCallbacks::OnAlertClick(nsIAlertAction* aAction) {
+NS_IMETHODIMP nsXULAlertCallbacks::OnAlertClick(
+    nsIAlertAction* aAction, nsIAlertCallbacks::ApplicationState aState) {
   if (!mCallbacks) {
     return NS_OK;
   }
-  return mCallbacks->OnAlertClick(aAction);
+  return mCallbacks->OnAlertClick(aAction, aState);
 }
 
 NS_IMETHODIMP nsXULAlertCallbacks::OnAlertDismissedFromForeground() {
@@ -93,6 +94,13 @@ NS_IMETHODIMP nsXULAlertCallbacks::OnAlertDisable() {
     return NS_OK;
   }
   return mCallbacks->OnAlertDisable();
+}
+
+NS_IMETHODIMP nsXULAlertCallbacks::OnAlertDisableWhenClosed() {
+  if (!mCallbacks) {
+    return NS_OK;
+  }
+  return mCallbacks->OnAlertDisableWhenClosed();
 }
 
 // We don't cycle collect nsXULAlerts since gXULAlerts will keep the instance
@@ -352,7 +360,7 @@ nsresult nsXULAlerts::ShowAlertImpl(nsIAlertNotification* aAlert,
     features.AppendLiteral(",private");
   }
   rv = wwatch->OpenWindow(
-      nullptr, "chrome://global/content/alerts/alert.xhtml"_ns, "_blank"_ns,
+      nullptr, "chrome://global/content/alerts/alert.xhtml"_ns, u"_blank"_ns,
       features, argsArray, getter_AddRefs(newWindow));
   NS_ENSURE_SUCCESS(rv, rv);
 
@@ -388,7 +396,8 @@ nsXULAlerts::SetSuppressForScreenSharing(bool aSuppress) {
 }
 
 NS_IMETHODIMP
-nsXULAlerts::CloseAlert(const nsAString& aAlertName, bool aContextClosed) {
+nsXULAlerts::CloseAlert(const nsAString& aAlertName,
+                        bool aContextClosed) MOZ_CAN_RUN_SCRIPT_BOUNDARY {
   mozIDOMWindowProxy* alert = mNamedWindows.GetWeak(aAlertName);
   if (nsCOMPtr<nsPIDOMWindowOuter> domWindow =
           nsPIDOMWindowOuter::From(alert)) {

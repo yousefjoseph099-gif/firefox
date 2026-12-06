@@ -6,6 +6,105 @@
 
 let AboutWebauthnService = null;
 
+const AUTH_OPTION_L10N = {
+  keys: {
+    plat: "about-webauthn-auth-option-plat",
+    rk: "about-webauthn-auth-option-rk",
+    clientPin: "about-webauthn-auth-option-clientpin",
+    up: "about-webauthn-auth-option-up",
+    uv: "about-webauthn-auth-option-uv",
+    pinUvAuthToken: "about-webauthn-auth-option-pinuvauthtoken",
+    noMcGaPermissionsWithClientPin:
+      "about-webauthn-auth-option-nomcgapermissionswithclientpin",
+    largeBlobs: "about-webauthn-auth-option-largeblobs",
+    ep: "about-webauthn-auth-option-ep",
+    bioEnroll: "about-webauthn-auth-option-bioenroll",
+    userVerificationMgmtPreview:
+      "about-webauthn-auth-option-userverificationmgmtpreview",
+    uvBioEnroll: "about-webauthn-auth-option-uvbioenroll",
+    authnrCfg: "about-webauthn-auth-option-authnrcfg",
+    uvAcfg: "about-webauthn-auth-option-uvacfg",
+    credMgmt: "about-webauthn-auth-option-credmgmt",
+    credentialMgmtPreview: "about-webauthn-auth-option-credentialmgmtpreview",
+    setMinPINLength: "about-webauthn-auth-option-setminpinlength",
+    makeCredUvNotRqd: "about-webauthn-auth-option-makecreduvnotrqd",
+    alwaysUv: "about-webauthn-auth-option-alwaysuv",
+  },
+  values: {
+    true: "about-webauthn-auth-option-true",
+    false: "about-webauthn-auth-option-false",
+    null: "about-webauthn-auth-option-null",
+  },
+};
+
+const AUTH_INFO_L10N = {
+  keys: {
+    versions: "about-webauthn-auth-info-versions",
+    extensions: "about-webauthn-auth-info-extensions",
+    aaguid: "about-webauthn-auth-info-aaguid",
+    max_msg_size: "about-webauthn-auth-info-max-msg-size",
+    pin_protocols: "about-webauthn-auth-info-pin-protocols",
+    max_credential_count_in_list:
+      "about-webauthn-auth-info-max-credential-count-in-list",
+    max_credential_id_length:
+      "about-webauthn-auth-info-max-credential-id-length",
+    transports: "about-webauthn-auth-info-transports",
+    algorithms: "about-webauthn-auth-info-algorithms",
+    max_ser_large_blob_array:
+      "about-webauthn-auth-info-max-ser-large-blob-array",
+    force_pin_change: "about-webauthn-auth-info-force-pin-change",
+    min_pin_length: "about-webauthn-auth-info-min-pin-length",
+    firmware_version: "about-webauthn-auth-info-firmware-version",
+    max_cred_blob_length: "about-webauthn-auth-info-max-cred-blob-length",
+    max_rpids_for_set_min_pin_length:
+      "about-webauthn-auth-info-max-rpids-for-set-min-pin-length",
+    preferred_platform_uv_attempts:
+      "about-webauthn-auth-info-preferred-platform-uv-attempts",
+    uv_modality: "about-webauthn-auth-info-uv-modality",
+    certifications: "about-webauthn-auth-info-certifications",
+    remaining_discoverable_credentials:
+      "about-webauthn-auth-info-remaining-discoverable-credentials",
+    vendor_prototype_config_commands:
+      "about-webauthn-auth-info-vendor-prototype-config-commands",
+    attestation_formats: "about-webauthn-auth-info-attestation-formats",
+    uv_count_since_last_pin_entry:
+      "about-webauthn-auth-info-uv-count-since-last-pin-entry",
+    long_touch_for_reset: "about-webauthn-auth-info-long-touch-for-reset",
+  },
+  values: {
+    true: "about-webauthn-auth-info-true",
+    false: "about-webauthn-auth-info-false",
+    null: "about-webauthn-auth-info-null",
+  },
+};
+
+var AboutWebauthnLogger = {
+  _topic: "webauthn-logging",
+  _initialized: false,
+
+  start() {
+    if (this._initialized) {
+      return;
+    }
+    Services.obs.addObserver(this, this._topic);
+    this._initialized = true;
+  },
+
+  stop() {
+    if (!this._initialized) {
+      return;
+    }
+    Services.obs.removeObserver(this, this._topic);
+    this._initialized = false;
+  },
+
+  observe(_aSubject, _aTopic, aData) {
+    let data = JSON.parse(aData);
+    let direction = data.direction == "response" ? "<--" : "-->";
+    let logarea = document.getElementById("webauthn-log");
+    logarea.textContent += `\n${direction} [${data.protocol}] ${data.data}\n`;
+  },
+};
 var AboutWebauthnManagerJS = {
   _topic: "about-webauthn-prompt",
   _initialized: false,
@@ -14,6 +113,7 @@ var AboutWebauthnManagerJS = {
   _curr_data: null,
   _current_tab: "",
   _previous_tab: "",
+  _logging: false,
 
   init() {
     if (this._initialized) {
@@ -102,7 +202,7 @@ var AboutWebauthnManagerJS = {
     if (data.type == "selected-device") {
       this._curr_data = data.auth_info;
       this.show_ui_based_on_authenticator_info(data);
-      fake_click_event_for_id("info-tab-button");
+      fake_click_event_for_id("logging-tab-button");
     } else if (data.type == "select-device") {
       set_info_text("about-webauthn-text-select-device");
     } else if (data.type == "pin-required") {
@@ -178,11 +278,16 @@ var AboutWebauthnManagerJS = {
       }
     } else if (data.type == "listen-success") {
       reset_page();
+      this._reset_in_progress = "";
+
       // Show results
       show_results_banner("success", "about-webauthn-results-success");
-      this._reset_in_progress = "";
       AboutWebauthnService.listen();
     } else if (data.type == "listen-error") {
+      this._reset_in_progress = "";
+      if (this._logging) {
+        return;
+      }
       reset_page();
 
       if (!data.error) {
@@ -233,7 +338,7 @@ var AboutWebauthnManagerJS = {
     }
   },
 
-  show_authenticator_options(options, element, l10n_base) {
+  show_authenticator_options(options, element, l10n) {
     let table = document.getElementById(element);
     var empty_table = document.createElement("table");
     empty_table.id = element;
@@ -251,15 +356,15 @@ var AboutWebauthnManagerJS = {
       var cell2 = row.insertCell(1);
 
       // Add some text to the new cells:
-      let key_text = this._l10n.formatValueSync(
-        l10n_base + "-" + key.toLowerCase().replace(/_/g, "-")
-      );
+      let key_text = Object.hasOwn(l10n.keys, key)
+        ? this._l10n.formatValueSync(l10n.keys[key])
+        : key;
       var key_node = document.createTextNode(key_text);
       cell1.appendChild(key_node);
       var raw_value = JSON.stringify(options[key]);
       var value = raw_value;
-      if (["true", "false", "null"].includes(raw_value)) {
-        value = this._l10n.formatValueSync(l10n_base + "-" + raw_value);
+      if (Object.hasOwn(l10n.values, raw_value)) {
+        value = this._l10n.formatValueSync(l10n.values[raw_value]);
       }
       var value_node = document.createTextNode(value);
       cell2.appendChild(value_node);
@@ -275,12 +380,12 @@ var AboutWebauthnManagerJS = {
       this.show_authenticator_options(
         data.auth_info.options,
         "authenticator-options",
-        "about-webauthn-auth-option"
+        AUTH_OPTION_L10N
       );
       this.show_authenticator_options(
         data.auth_info,
         "authenticator-info",
-        "about-webauthn-auth-info"
+        AUTH_INFO_L10N
       );
       // Check if token supports PINs
       if (data.auth_info.options.clientPin != null) {
@@ -522,16 +627,16 @@ function reset_page() {
   AboutWebauthnManagerJS._previous_tab = "";
   AboutWebauthnManagerJS._current_tab = "";
 
-  // Not using `document.getElementById("info-tab-button").click();`
+  // Not using `document.getElementById("logging-tab-button").click();`
   // here, because if we were focused on a category-button that got removed (e.g.
   // when unplugging the device), we have to reset the ARIA-related attributes
   // first, before we can click on the button, otherwise the a11y-tests
   // will complain. So we fake the click again.
   const evt = {
     detail: {},
-    currentTarget: document.getElementById("info-tab-button"),
+    currentTarget: document.getElementById("logging-tab-button"),
   };
-  open_info_tab(evt);
+  open_logging_tab(evt);
 }
 
 function sidebar_set_disabled(disabled) {
@@ -636,6 +741,35 @@ function cancel_confirmation() {
   close_temporary_overlay_tab();
 }
 
+function set_logging_buttons(logging) {
+  document.getElementById("start-logging-button").disabled = logging;
+  document.getElementById("stop-logging-button").disabled = !logging;
+}
+
+function start_logging() {
+  AboutWebauthnService.startLogging();
+  AboutWebauthnLogger.start();
+  AboutWebauthnManagerJS._logging = true;
+  reset_page();
+  sidebar_set_disabled(true);
+  set_logging_buttons(true);
+  AboutWebauthnService.cancel(0);
+}
+
+function stop_logging() {
+  AboutWebauthnService.stopLogging();
+  AboutWebauthnLogger.stop();
+  AboutWebauthnManagerJS._logging = false;
+  set_logging_buttons(false);
+  sidebar_set_disabled(false);
+  AboutWebauthnService.listen();
+}
+
+function clear_logging() {
+  let logarea = document.getElementById("webauthn-log");
+  logarea.textContent = "";
+}
+
 async function onLoad() {
   document.getElementById("set-pin-button").addEventListener("click", set_pin);
   document
@@ -662,6 +796,9 @@ async function onLoad() {
   document
     .getElementById("current-pin")
     .addEventListener("input", check_pin_repeat_is_correct);
+  let logging_button = document.getElementById("logging-tab-button");
+  logging_button.addEventListener("click", open_logging_tab);
+  logging_button.addEventListener("keydown", handle_keydowns);
   let info_button = document.getElementById("info-tab-button");
   info_button.addEventListener("click", open_info_tab);
   info_button.addEventListener("keydown", handle_keydowns);
@@ -677,6 +814,9 @@ async function onLoad() {
   bio_enrollments_button.addEventListener("click", open_bio_enrollments_tab);
   bio_enrollments_button.addEventListener("keydown", handle_keydowns);
   document
+    .getElementById("logging-tab-button")
+    .addEventListener("click", open_logging_tab);
+  document
     .getElementById("send-pin-button")
     .addEventListener("click", send_pin);
   document
@@ -691,6 +831,15 @@ async function onLoad() {
   document
     .getElementById("confirm-deletion-button")
     .addEventListener("click", confirm_deletion);
+  document
+    .getElementById("start-logging-button")
+    .addEventListener("click", start_logging);
+  document
+    .getElementById("stop-logging-button")
+    .addEventListener("click", stop_logging);
+  document
+    .getElementById("clear-logging-button")
+    .addEventListener("click", clear_logging);
   AboutWebauthnManagerJS.init();
   try {
     AboutWebauthnService.listen();
@@ -758,10 +907,10 @@ function open_tab(evt, tabName) {
   // Hide all others
   tabcontent = Array.from(document.getElementsByClassName("tabcontent"));
   tabcontent.forEach(tab => {
-    tab.style.display = "none";
+    tab.hidden = true;
   });
   // Display the one we selected
-  document.getElementById(tabName).style.display = "block";
+  document.getElementById(tabName).hidden = false;
 
   // If this is a temporary overlay, like pin-required, we don't
   // touch the sidebar and which button is selected.
@@ -794,6 +943,9 @@ function open_pin_tab(evt) {
 }
 function open_credentials_tab(evt) {
   open_tab(evt, "credential-management-section");
+}
+function open_logging_tab(evt) {
+  open_tab(evt, "logging-section");
 }
 function open_bio_enrollments_tab(evt) {
   // We can only list, if there are any registered already
@@ -857,6 +1009,12 @@ try {
     if (AboutWebauthnService) {
       AboutWebauthnService.cancel(0);
     }
+  });
+  window.addEventListener("unload", () => {
+    if (AboutWebauthnManagerJS._logging) {
+      AboutWebauthnService.stopLogging();
+    }
+    AboutWebauthnLogger.stop();
   });
 } catch (ex) {
   // Do nothing if we fail to create a singleton instance,

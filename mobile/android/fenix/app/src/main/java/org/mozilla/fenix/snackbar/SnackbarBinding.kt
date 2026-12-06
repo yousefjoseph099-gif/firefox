@@ -5,14 +5,14 @@
 package org.mozilla.fenix.snackbar
 
 import android.content.Context
+import androidx.annotation.StringRes
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.navigation.NavController
 import com.google.android.material.snackbar.BaseTransientBottomBar.LENGTH_INDEFINITE
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -44,6 +44,8 @@ import org.mozilla.fenix.ext.navigateWithBreadcrumb
 import org.mozilla.fenix.ext.tabClosedUndoMessage
 import org.mozilla.fenix.ipprotection.ui.IPProtectionSnackbarBinding
 import org.mozilla.fenix.settings.downloads.DownloadLocationManager
+import org.mozilla.fenix.tabstray.redux.state.Page
+import org.mozilla.fenix.tabstray.ui.AccessPoint
 import org.mozilla.fenix.utils.getSnackbarTimeout
 
 /**
@@ -58,6 +60,8 @@ import org.mozilla.fenix.utils.getSnackbarTimeout
  * @param sendTabUseCases [SendTabUseCases] used to send tabs to other devices.
  * @param customTabSessionId Optional custom tab session ID if navigating from a custom tab or null if the selected
  *   session should be used.
+ * @param applicationScope [CoroutineScope] tied to the application lifetime, used for retry operations that must
+ *   outlive the current UI component (e.g. retrying a failed send-tab-to-device action).
  * @param viewHasFocus Whether the host view is currently focused. Used to determine if the binding should consume the
  *   snackbar in case there are multiple bindings active (e.g., menu is shown on top of the home fragment, and both host
  *   snackbar bindings).
@@ -77,6 +81,7 @@ class SnackbarBinding(
     private val tabsUseCases: TabsUseCases,
     private val sendTabUseCases: SendTabUseCases?,
     private val customTabSessionId: String?,
+    private val applicationScope: CoroutineScope,
     private val viewHasFocus: () -> Boolean = { true },
     private val downloadFileUtils: DownloadFileUtils =
         DefaultDownloadFileUtils(
@@ -145,7 +150,7 @@ class SnackbarBinding(
                     is SnackbarState.DeletingBrowserDataInProgress -> {
                         snackbarDelegate.show(
                             text = R.string.deleting_browsing_data_in_progress,
-                            duration = Snackbar.LENGTH_INDEFINITE,
+                            duration = LENGTH_INDEFINITE,
                         )
 
                         appStore.dispatch(SnackbarAction.SnackbarShown)
@@ -163,7 +168,7 @@ class SnackbarBinding(
 
                         snackbarDelegate.show(
                             text = R.string.translation_in_progress_snackbar,
-                            duration = Snackbar.LENGTH_INDEFINITE,
+                            duration = LENGTH_INDEFINITE,
                         )
 
                         appStore.dispatch(SnackbarAction.SnackbarShown)
@@ -224,7 +229,6 @@ class SnackbarBinding(
                     }
 
                     is SnackbarState.ShareTabsFailed -> {
-                        @OptIn(DelicateCoroutinesApi::class)
                         snackbarDelegate.show(
                             text = R.string.sync_sent_tab_error_snackbar,
                             duration = Snackbar.LENGTH_LONG,
@@ -233,7 +237,7 @@ class SnackbarBinding(
                         ) {
                             sendTabUseCases ?: return@show
 
-                            GlobalScope.launch(ioDispatcher) {
+                            applicationScope.launch(ioDispatcher) {
                                 val operation =
                                     when (state.destination.size) {
                                         1 ->
@@ -362,6 +366,28 @@ class SnackbarBinding(
                         appStore.dispatch(SnackbarAction.SnackbarShown)
                     }
 
+                    is SnackbarState.TabAddedToGroup -> {
+                        snackbarDelegate.show(
+                            text = context.getString(R.string.snackbar_tab_added_to_group, state.groupTitle),
+                            duration = context.components.settings.getSnackbarTimeout(hasAction = true).value.toInt(),
+                            action = context.getString(R.string.snackbar_action_view),
+                        ) {
+                            navigateToTabsTrayWithGroup(state.groupId)
+                        }
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
+                    is SnackbarState.TabMovedToGroup -> {
+                        snackbarDelegate.show(
+                            text = context.getString(R.string.snackbar_tab_moved_to_group, state.groupTitle),
+                            duration = context.components.settings.getSnackbarTimeout(hasAction = true).value.toInt(),
+                            action = context.getString(R.string.snackbar_action_view),
+                        ) {
+                            navigateToTabsTrayWithGroup(state.groupId)
+                        }
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
                     is SnackbarState.URLCopiedToClipboard -> {
                         snackbarDelegate.show(
                             text = context.getString(R.string.browser_toolbar_url_copied_to_clipboard_snackbar)
@@ -371,12 +397,23 @@ class SnackbarBinding(
 
                     is SnackbarState.None -> Unit
 
-                    is SnackbarState.IPProtectionDataLimitReached ->
-                        handleIPProtectionDataLimitReachedSnackbarState(state)
+                    is SnackbarState.IPProtectionShowActionSettingsSnackbar ->
+                        showActionSettingsSnackbar(state.titleResId, state.arguments)
 
-                    is SnackbarState.IPProtectionConnectionError -> handleIPProtectionConnectionErrorSnackbarSate(state)
+                    is SnackbarState.IPProtectionShowSnackbar -> showIPProtectionSnackBar(state.title)
                 }
             }
+    }
+
+    private fun navigateToTabsTrayWithGroup(groupId: String) {
+        navController.navigate(
+            BrowserFragmentDirections.actionGlobalTabManagementFragment(
+                enterMultiselect = false,
+                accessPoint = AccessPoint.None, // Not setting this for now, since this will be removed for strip
+                page = Page.NormalTabs,
+                groupId = groupId,
+            )
+        )
     }
 
     private fun showBookmarkAddedSnackbarFor(state: SnackbarState.BookmarkAdded) {
@@ -435,12 +472,13 @@ class SnackbarBinding(
      * The state could be consumed by [IPProtectionSnackbarBinding] as well (e.g. three dot menu or trust panel opened),
      * in which case, to avoid showing snackbar twice, we only show it here if the view is active.
      */
-    private fun handleIPProtectionDataLimitReachedSnackbarState(state: SnackbarState.IPProtectionDataLimitReached) {
+    @Suppress("SpreadOperator") // getString(... *arguments..)
+    private fun showActionSettingsSnackbar(@StringRes titleResId: Int, arguments: List<Any>) {
         if (viewHasFocus()) {
             snackbarDelegate.show(
-                text = state.title,
-                duration = Snackbar.LENGTH_LONG,
-                action = context.getString(R.string.ip_protection_data_limit_reached_snackbar_action),
+                text = context.getString(titleResId, *arguments.toTypedArray()),
+                duration = context.components.settings.getSnackbarTimeout(hasAction = true).value.toInt(),
+                action = context.getString(R.string.ip_protection_open_settings_snackbar_action),
             ) {
                 navController.navigate(
                     BrowserFragmentDirections.actionGlobalIpProtectionFragment(
@@ -457,11 +495,11 @@ class SnackbarBinding(
      * The state could be consumed by [IPProtectionSnackbarBinding] as well (e.g. three dot menu or trust panel opened),
      * in which case, to avoid showing snackbar twice, we only show it here if the view is active.
      */
-    private fun handleIPProtectionConnectionErrorSnackbarSate(state: SnackbarState.IPProtectionConnectionError) {
+    private fun showIPProtectionSnackBar(title: String) {
         if (viewHasFocus()) {
             snackbarDelegate.show(
-                text = state.title,
-                duration = Snackbar.LENGTH_SHORT,
+                text = title,
+                duration = context.components.settings.getSnackbarTimeout().value.toInt(),
             )
 
             appStore.dispatch(SnackbarAction.SnackbarShown)

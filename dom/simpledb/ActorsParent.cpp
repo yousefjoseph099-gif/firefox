@@ -35,6 +35,7 @@
 #include "mozilla/dom/quota/ClientDirectoryLock.h"
 #include "mozilla/dom/quota/ClientDirectoryLockHandle.h"
 #include "mozilla/dom/quota/ClientImpl.h"
+#include "mozilla/dom/quota/ConditionalCompilation.h"
 #include "mozilla/dom/quota/FileStreams.h"
 #include "mozilla/dom/quota/PrincipalUtils.h"
 #include "mozilla/dom/quota/QuotaCommon.h"
@@ -70,6 +71,7 @@
 #include "nsThreadUtils.h"
 #include "nscore.h"
 #include "prio.h"
+#include "prtime.h"
 
 namespace mozilla::dom {
 
@@ -449,7 +451,7 @@ class CloseOp final : public ConnectionOperationBase {
  ******************************************************************************/
 
 class QuotaClient final : public mozilla::dom::quota::Client {
-  static QuotaClient* sInstance;
+  DEBUGONLY(static QuotaClient* sInstance);
 
  public:
   QuotaClient();
@@ -776,6 +778,15 @@ bool Connection::VerifyRequestParams(const SDBRequestParams& aParams) const {
 
   switch (aParams.type()) {
     case SDBRequestParams::TSDBRequestOpenParams: {
+      const auto& name = aParams.get_SDBRequestOpenParams().name();
+
+      // The name becomes part of a path passed to NUL-terminated OS APIs.
+      // Reject embedded NULs before they can truncate the on-disk leaf name.
+      if (NS_WARN_IF(name.Contains(u'\0'))) {
+        MOZ_CRASH_UNLESS_FUZZING();
+        return false;
+      }
+
       if (NS_WARN_IF(mOpen)) {
         MOZ_CRASH_UNLESS_FUZZING();
         return false;
@@ -1641,20 +1652,20 @@ void CloseOp::OnSuccess() {
  * QuotaClient
  ******************************************************************************/
 
-QuotaClient* QuotaClient::sInstance = nullptr;
+DEBUGONLY(QuotaClient* QuotaClient::sInstance = nullptr);
 
 QuotaClient::QuotaClient() {
   AssertIsOnBackgroundThread();
   MOZ_ASSERT(!sInstance, "We expect this to be a singleton!");
 
-  sInstance = this;
+  DEBUGONLY(sInstance = this);
 }
 
 QuotaClient::~QuotaClient() {
   AssertIsOnBackgroundThread();
   MOZ_ASSERT(sInstance == this, "We expect this to be a singleton!");
 
-  sInstance = nullptr;
+  DEBUGONLY(sInstance = nullptr);
 }
 
 mozilla::dom::quota::Client::Type QuotaClient::GetType() {
@@ -1721,8 +1732,15 @@ Result<UsageInfo, nsresult> QuotaClient::GetUsageForOrigin(
 
           MOZ_ASSERT(fileSize >= 0);
 
-          return usageInfo +
-                 UsageInfo{DatabaseUsageType(Some(uint64_t(fileSize)))};
+          QM_TRY_INSPECT(
+              const int64_t& lastModifiedTime,
+              MOZ_TO_RESULT_INVOKE_MEMBER(file, GetLastModifiedTime));
+
+          auto result = usageInfo +
+                        UsageInfo{DatabaseUsageType(Some(uint64_t(fileSize)))};
+          result.UpdateLastModifiedTime(lastModifiedTime *
+                                        int64_t(PR_USEC_PER_MSEC));
+          return result;
         }
 
         (void)WARN_IF_FILE_IS_UNKNOWN(*file);

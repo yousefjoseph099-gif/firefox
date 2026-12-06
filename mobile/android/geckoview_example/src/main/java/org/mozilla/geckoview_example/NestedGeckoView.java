@@ -4,6 +4,7 @@
 
 package org.mozilla.geckoview_example;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
@@ -21,7 +22,7 @@ import org.mozilla.geckoview.PanZoomController;
  *
  * <p>Based on: https://github.com/takahirom/webview-in-coordinatorlayout
  */
-public class NestedGeckoView extends GeckoView implements NestedScrollingChild {
+public final class NestedGeckoView extends GeckoView implements NestedScrollingChild {
 
   private int mLastY;
   private final int[] mScrollOffset = new int[2];
@@ -46,6 +47,7 @@ public class NestedGeckoView extends GeckoView implements NestedScrollingChild {
     setNestedScrollingEnabled(true);
   }
 
+  @SuppressLint("ClickableViewAccessibility")
   @Override
   public boolean onTouchEvent(MotionEvent ev) {
     MotionEvent event = MotionEvent.obtain(ev);

@@ -7,13 +7,14 @@ import functools
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from functools import partial
-from pprint import pprint
 
 import attr
 import mozpack.path as mozpath
@@ -28,7 +29,10 @@ from mozlint.result import Issue, IssueEncoder, ResultSummary
 here = os.path.abspath(os.path.dirname(__file__))
 topsrcdir = os.path.abspath(os.path.dirname(os.path.dirname(here)))
 DOC_ROOT = os.path.join(topsrcdir, "docs")
-BASE_LINK = "http://gecko-docs.mozilla.org-l1.s3-website.us-west-2.amazonaws.com/"
+DOCS_PREFIX = "docs"
+NOT_FOUND_ROOT = os.path.join(here, "not_found")
+BASE_LINK = "https://firefox-source-docs-stage.data-static-websites.nonprod.webservices.mozgcp.net/"
+PUBLISHED_LINK = "https://source.firefox.com/"
 
 
 # Helps manage in-tree documentation.
@@ -79,7 +83,7 @@ BASE_LINK = "http://gecko-docs.mozilla.org-l1.s3-website.us-west-2.amazonaws.com
     help="Serve documentation on the specified host and port, "
     'default "localhost:5500".',
 )
-@CommandArgument("--upload", action="store_true", help="Upload generated files to S3.")
+@CommandArgument("--upload", action="store_true", help="Upload generated files to GCS.")
 @CommandArgument(
     "-j",
     "--jobs",
@@ -87,7 +91,7 @@ BASE_LINK = "http://gecko-docs.mozilla.org-l1.s3-website.us-west-2.amazonaws.com
     dest="jobs",
     help="Distribute the build over N processes in parallel.",
 )
-@CommandArgument("--write-url", default=None, help="Write S3 Upload URL to text file")
+@CommandArgument("--write-url", default=None, help="Write the upload URL to text file")
 @CommandArgument(
     "--linkcheck", action="store_true", help="Check if the links are still valid"
 )
@@ -162,6 +166,7 @@ def build_docs(
 
     outdir = outdir or os.path.join(command_context.topobjdir, "docs")
     savedir = os.path.join(outdir, fmt)
+    docs_savedir = os.path.join(savedir, DOCS_PREFIX)
 
     if path is None:
         path = command_context.topsrcdir
@@ -192,14 +197,17 @@ def build_docs(
             )
         toggle_no_autodoc()
 
-    status, warnings = _run_sphinx(docdir, savedir, fmt=fmt, jobs=jobs, verbose=verbose)
+    status, warnings = _run_sphinx(
+        docdir, docs_savedir, fmt=fmt, jobs=jobs, verbose=verbose
+    )
     if status != 0:
         print(_dump_sphinx_backtrace())
         return die(
             f"failed to generate documentation:\n{path}: sphinx return code {status}"
         )
-    else:
-        print(f"\nGenerated documentation:\n{savedir}")
+    if fmt == "html":
+        _install_not_found_page(savedir)
+    print(f"\nGenerated documentation:\n{docs_savedir}")
 
     if not disable_warnings_check:
         with open(os.path.join(DOC_ROOT, "config.yml")) as fh:
@@ -211,10 +219,13 @@ def build_docs(
         if len(fatal_errors):
             return 1
 
-    # Upload the artifact containing the link to S3
+    # Write the artifact containing the link to the uploaded docs
     # This would be used by code-review to post the link to Phabricator
     if write_url is not None:
-        unique_link = BASE_LINK + unique_id + "/index.html"
+        if _publishes(project()):
+            unique_link = f"{PUBLISHED_LINK}{DOCS_PREFIX}/index.html"
+        else:
+            unique_link = f"{BASE_LINK}{unique_id}/{DOCS_PREFIX}/index.html"
         with open(write_url, "w") as fp:
             fp.write(unique_link)
             fp.flush()
@@ -229,14 +240,14 @@ def build_docs(
 
     if archive:
         archive_path = os.path.join(outdir, f"{project()}.tar.gz")
-        create_tarball(archive_path, savedir)
+        create_tarball(archive_path, docs_savedir)
         print(f"Archived to {archive_path}")
 
     if upload:
-        _s3_upload(savedir, project(), unique_id, version())
+        _gcs_upload(savedir, project(), unique_id, version())
 
     if not serve:
-        index_path = os.path.join(savedir, "index.html")
+        index_path = os.path.join(docs_savedir, "index.html")
         if auto_open and os.path.isfile(index_path):
             webbrowser.open(index_path)
         return
@@ -251,18 +262,21 @@ def build_docs(
 
     server = Server()
 
-    sphinx_trees = manager().trees or {savedir: docdir}
+    sphinx_trees = manager().trees or {docs_savedir: docdir}
     for _, src in sphinx_trees.items():
         run_sphinx = partial(
-            _run_sphinx, src, savedir, fmt=fmt, jobs=jobs, verbose=verbose
+            _run_sphinx, src, docs_savedir, fmt=fmt, jobs=jobs, verbose=verbose
         )
         server.watch(src, run_sphinx)
-    server.serve(
-        host=host,
-        port=port,
-        root=savedir,
-        open_url_delay=0.1 if auto_open else None,
-    )
+    if auto_open:
+        docs_url = f"http://{host}:{port}/{DOCS_PREFIX}/index.html"
+        threading.Timer(0.1, webbrowser.open, (docs_url,)).start()
+    server.serve(host=host, port=port, root=savedir)
+
+
+def _install_not_found_page(savedir):
+    shutil.copytree(NOT_FOUND_ROOT, savedir, dirs_exist_ok=True)
+    _write_redirects(os.path.join(savedir, "redirects.js"))
 
 
 def _dump_sphinx_backtrace():
@@ -409,70 +423,57 @@ def _find_doc_dir(path):
         if os.path.isdir(p):
             path = p
 
-    for index_file in ["index.rst", "index.md"]:
-        if os.path.exists(os.path.join(path, index_file)):
-            return path
+    if os.path.exists(os.path.join(path, "index.md")):
+        return path
 
 
-def _s3_upload(root, project, unique_id, version=None):
+def _publishes(project):
+    return project == "main" and os.environ.get("MOZ_SCM_LEVEL") == "3"
+
+
+def _write_redirects(path):
+    """Write the docs redirects as a script for 404.html to apply.
+
+    Neither GCS nor the CDN in front of it can redirect by prefix, so the
+    redirects happen client side when a request misses.
+    """
+    with open(os.path.join(DOC_ROOT, "config.yml")) as fh:
+        redirects = yaml.safe_load(fh)["redirects"]
+
+    redirects = [
+        [f"/{DOCS_PREFIX}/{k.strip('/')}", f"/{DOCS_PREFIX}/{v.strip('/')}"]
+        for k, v in redirects.items()
+    ]
+    with open(path, "w") as fh:
+        fh.write(f"const DOCS_REDIRECTS = {json.dumps(redirects, indent=1)};\n")
+
+
+def _gcs_upload(root, project, unique_id, version=None):
     # Workaround the issue
     # BlockingIOError: [Errno 11] write could not complete without blocking
     # https://github.com/travis-ci/travis-ci/issues/8920
     import fcntl
 
     from moztreedocs.package import distribution_files
-    from moztreedocs.upload import s3_set_redirects, s3_upload
+    from moztreedocs.upload import gcs_upload
 
     fcntl.fcntl(1, fcntl.F_SETFL, 0)
 
-    # Files are uploaded to multiple locations:
-    #
-    # <project>/latest
-    # <project>/<version>
-    #
-    # This allows multiple projects and versions to be stored in the
-    # S3 bucket.
+    # The main docs go to the bucket root on level 3, which is the published
+    # site, and to a per run prefix otherwise, which the review bot links to.
+    # A <project>/<version> copy is added when the docs set a version.
 
-    files = list(distribution_files(root))
-    key_prefixes = []
+    files = list(distribution_files(root, ignore_prefix=DOCS_PREFIX))
+
+    publish = _publishes(project)
+    dest = "" if publish else unique_id
+    gcs_upload(files, dest)
     if version:
-        key_prefixes.append(f"{project}/{version}")
+        gcs_upload(files, f"{project}/{version}")
 
-    # Until we redirect / to main/latest, upload the main docs
-    # to the root.
-    if project == "main":
-        key_prefixes.append("")
-
-    key_prefixes.append(unique_id)
-
-    with open(os.path.join(DOC_ROOT, "config.yml")) as fh:
-        redirects = yaml.safe_load(fh)["redirects"]
-
-    redirects = {k.strip("/"): v.strip("/") for k, v in redirects.items()}
-
-    all_redirects = {}
-
-    for prefix in key_prefixes:
-        s3_upload(files, prefix)
-
-        # Don't setup redirects for the "version" or "uuid" prefixes since
-        # we are exceeding a 50 redirect limit and external things are
-        # unlikely to link there anyway (see bug 1614908).
-        if (version and prefix.endswith(version)) or prefix == unique_id:
-            continue
-
-        redirect_prefix = prefix + "/" if prefix else ""
-        all_redirects.update({
-            redirect_prefix + k: redirect_prefix + v for k, v in redirects.items()
-        })
-
-    print("Redirects currently staged")
-    pprint(all_redirects, indent=1)
-
-    s3_set_redirects(all_redirects)
-
-    unique_link = BASE_LINK + unique_id + "/index.html"
-    print("Uploaded documentation can be accessed here " + unique_link)
+    if not publish:
+        unique_link = f"{BASE_LINK}{dest}/{DOCS_PREFIX}/index.html"
+        print("Uploaded documentation can be accessed here " + unique_link)
 
 
 @SubCommand(
@@ -546,8 +547,8 @@ def transform_error_regexp():
 
     # This regexp matches a couple of styles of message:
     #
-    # path/to/simpletest.rst: WARNING: document isn't included in any toctree
-    # path/to/index.rst:2: WARNING: Title underline too short.
+    # path/to/simpletest.md: WARNING: document isn't included in any toctree
+    # path/to/index.md:2: WARNING: Unknown directive type.
     #
     # The distinction is that some of them give a line number and some of them don't.
     # We need to replace the path, and split the text of the message so

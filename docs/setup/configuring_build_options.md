@@ -212,14 +212,32 @@ When using sccache, because of the operation on the files and storage,
 the initial build of Firefox will be slower.
 :::
 
-From version 0.14, the build system automatically sets `SCCACHE_BASEDIRS` to
-the object and source directories, as well as the sysroot and SDKs. sccache
-rewrites paths under those prefixes to be relative before computing cache keys,
-so builds performed in different worktrees (or in automation versus locally)
-share cache entries instead of missing on differing absolute paths. If you run a
-persistent sccache server, stop it once (`sccache --stop-server`) after
-upgrading so the new server picks up the setting. Set `SCCACHE_BASEDIRS`
-yourself at configure time to override the default.
+With sccache 0.20 or later, the build system sets `SCCACHE_BASEDIRS` to the
+object and source directories, as well as the sysroot and SDKs. sccache
+rewrites paths under those prefixes to be relative before computing cache
+keys, so builds in different checkouts share cache entries instead of missing
+on differing absolute paths. Unless path remapping is enabled, an object file
+reused from another checkout still refers to that checkout's paths in its
+debug information. Set `SCCACHE_BASEDIRS` yourself at configure time
+to override the default. sccache reads it when its server starts, so stop the
+server (`sccache --stop-server`) after it changes.
+
+Older versions of sccache don't get this default: their preprocessor cache
+mode, which the local disk cache uses by default, can return an object file
+built in another checkout whose headers differ
+([sccache issue 2863](https://github.com/mozilla/sccache/issues/2863)).
+If you set `SCCACHE_BASEDIRS` yourself with one of them, upgrade sccache, or
+also set `SCCACHE_DIRECT=false` and delete the `preprocessor` directory in
+your sccache cache.
+
+The build system also sets the local cache directory of sccache, ccache or
+buildcache to `cache/<tool>` in the mozbuild state directory (`~/.mozbuild` by
+default). Set `SCCACHE_DIR`, `CCACHE_DIR` or `BUILDCACHE_DIR` at configure
+time to override it. With the default directory, sccache ignores the
+`[cache.disk]` section of its configuration file, so set the cache size with
+`SCCACHE_CACHE_SIZE`. ccache and buildcache read their configuration from
+`ccache.conf` and `config.json` in that directory, and ccache commands run
+from a shell, such as `ccache -M`, need `CCACHE_DIR` set there too.
 
 ### buildcache
 
@@ -277,8 +295,8 @@ In order to enable `buildcache` for Firefox builds, you can use
 
 : Enable full optimizations for Rust code.
 
-You can make an optimized build with debugging symbols. See {ref}`Building
-with Debug Symbols <building-with-debug-symbols>`.
+You can make an optimized build with debugging symbols. See [Building
+with Debug Symbols](building_with_debug_symbols.md).
 
 ### Building as Beta or Release
 
@@ -290,11 +308,6 @@ with Debug Symbols <building-with-debug-symbols>`.
 
 - `beta`
 - `release`
-
-`early-beta` and `late-beta` are deprecated aliases of `beta`, accepted only
-transitionally so that existing mozconfigs keep working. The distinct early and
-late beta periods are being phased out, so both do exactly what `beta` does.
-Update your mozconfig to `--as-milestone=beta`; the aliases will be removed.
 
 ### Tests
 
@@ -355,7 +368,7 @@ builds."
 ## Building multiple projects from the same source tree
 
 It is possible to build multiple projects from the same source tree,
-as long as you [use a different objdir](#Building_with_an_Objdir) for
+as long as you [use a different objdir](#building-with-an-objdir) for
 each project.
 
 You need to create multiple `mozconfig` files.

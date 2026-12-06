@@ -165,6 +165,10 @@ static constexpr Register RegExpSearcherRegExpReg = CallTempReg0;
 static constexpr Register RegExpSearcherStringReg = CallTempReg2;
 static constexpr Register RegExpSearcherLastIndexReg = CallTempReg3;
 
+// Register used by the bailout tail and bailout stubs during stack
+// reconstruction.
+static constexpr Register BailoutStubHandlerReg = CallTempReg0;
+
 // GCC stack is aligned on 16 bytes. Ion does not maintain this for internal
 // calls. wasm code does.
 #if defined(__GNUC__) && !defined(__MINGW32__)
@@ -552,6 +556,7 @@ class Assembler : public AssemblerX86Shared {
   // Re-routes pending jumps to an external target, flushing the label in the
   // process.
   void retarget(Label* label, ImmPtr target, RelocationKind reloc) {
+    MOZ_ASSERT(!label->isNear());
     if (label->used()) {
       bool more;
       X86Encoding::JmpSrc jmp(label->offset());

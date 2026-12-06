@@ -145,9 +145,6 @@ TESTING_JS_MODULES += [
 
 SPHINX_TREES["toolkit_modules"] = "docs"
 
-with Files("docs/**"):
-    SCHEDULES.exclusive = ["docs"]
-
 EXTRA_JS_MODULES += [
     "AboutPagesUtils.sys.mjs",
     "ActorManagerParent.sys.mjs",
@@ -200,11 +197,11 @@ EXTRA_JS_MODULES += [
     "PrivateBrowsingUtils.sys.mjs",
     "ProcessType.sys.mjs",
     "ProfileAge.sys.mjs",
+    "ProfileKekPassword.sys.mjs",
     "Region.sys.mjs",
     "RemotePageAccessManager.sys.mjs",
     "ResetProfile.sys.mjs",
     "RustSharedRemoteSettingsService.sys.mjs",
-    "ScheduledTask.sys.mjs",
     "SelectionUtils.sys.mjs",
     "ServiceRequest.sys.mjs",
     "ShortcutUtils.sys.mjs",
@@ -222,9 +219,12 @@ EXTRA_JS_MODULES += [
 MOZ_SRC_FILES += [
     "ColorPickerPanel.sys.mjs",
     "DateTimePickerPanel.sys.mjs",
+    "EyeDropper.sys.mjs",
+    "EyeDropperMagnifier.sys.mjs",
     "FaviconUtils.sys.mjs",
     "InputPickerPanelCommon.sys.mjs",
     "RegionLocaleMap.sys.mjs",
+    "ScreenshotDimensions.sys.mjs",
 ]
 
 if CONFIG["MOZ_ASAN_REPORTER"]:
@@ -268,8 +268,11 @@ if "Android" != CONFIG["OS_TARGET"]:
         "GMPInstallManager.sys.mjs",
         "GMPUtils.sys.mjs",
         "LightweightThemeConsumer.sys.mjs",
+        "ScheduledTask.sys.mjs",
     ]
-
+    TESTING_JS_MODULES += [
+        "tests/modules/SystemDelay.sys.mjs",
+    ]
     DIRS += [
         "launchonlogin",
         "subprocess",
@@ -291,7 +294,7 @@ for var in (
     "MOZ_APP_DISPLAYNAME",
     "MOZ_APP_VERSION",
     "MOZ_APP_VERSION_DISPLAY",
-    "MOZ_BACKGROUNDTASK_CLSID",
+    "MOZ_BACKGROUNDTASK_ACTIVATABLE_CLASS_ID",
     "MOZ_BING_API_CLIENTID",
     "MOZ_BING_API_KEY",
     "MOZ_GOOGLE_SAFEBROWSING_API_KEY",
@@ -322,7 +325,6 @@ for var in (
 for var in (
     "NIGHTLY_BUILD",
     "RELEASE_OR_BETA",
-    "EARLY_BETA_OR_EARLIER",
     "MOZ_ESR",
     "ACCESSIBILITY",
     "MOZILLA_OFFICIAL",
@@ -335,12 +337,12 @@ for var in (
     "MOZ_WEBRTC",
     "MOZ_WMF_CDM",
     "MOZ_CRASHREPORTER",
-    "MOZ_NORMANDY",
     "MOZ_MAINTENANCE_SERVICE",
     "MOZ_BACKGROUNDTASKS",
     "MOZ_UPDATE_AGENT",
     "MOZ_BITS_DOWNLOAD",
     "MOZ_DEBUG",
+    "MOZ_DIAGNOSTIC_ASSERT_ENABLED",
     "MOZ_ASAN",
     "MOZ_ASAN_REPORTER",
     "MOZ_TSAN",
@@ -359,8 +361,9 @@ for var in (
     "MOZ_JXL",
     "MOZ_SYSTEM_POLICIES",
     "MOZ_SELECTABLE_PROFILES",
+    "MOZ_ENTERPRISE",
     "USE_LIBZ_RS",
-    "MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS",
+    "MOZ_PUSH_NOTIFICATION_HELPER",
 ):
     DEFINES[f"{var}_BOOL"] = "true" if CONFIG[var] else "false"
 

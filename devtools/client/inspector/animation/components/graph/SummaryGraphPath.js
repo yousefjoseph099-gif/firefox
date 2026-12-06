@@ -187,7 +187,8 @@ class SummaryGraphPath extends Component {
     const keyframesList =
       this.getOffsetAndEasingOnlyKeyframes(animatedPropertyMap);
     const totalDuration =
-      timeScale.getDuration() * Math.abs(animation.state.playbackRate);
+      timeScale.getDuration() *
+      Math.abs(animation.state.absoluteValues.playbackRate);
     const durationPerPixel = totalDuration / thisEl.parentNode.clientWidth;
 
     this.setState({
@@ -205,11 +206,14 @@ class SummaryGraphPath extends Component {
       // Undefined animation.state.type means that the animation had been removed already.
       // Even if the animation was removed, we still need the empty svg since the
       // component might be re-used.
-      return dom.svg();
+      return dom.svg({
+        width: "0",
+        height: "0",
+      });
     }
 
-    const { playbackRate, playBackRateMultiplier } = animation.state;
-    const { createdTime } = animation.state.absoluteValues;
+    const { playBackRateMultiplier } = animation.state;
+    const { createdTime, playbackRate } = animation.state.absoluteValues;
     const multiplier = Math.abs(playbackRate) * playBackRateMultiplier;
 
     // Absorb the playbackRate in viewBox of SVG and offset of child path elements

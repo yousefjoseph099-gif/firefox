@@ -9,6 +9,7 @@
 #include "HttpTrafficAnalyzer.h"
 #include "TimingStruct.h"
 #include "mozilla/Mutex.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/WeakPtr.h"
 #include "mozilla/net/DNS.h"
 #include "nsAHttpTransaction.h"
@@ -31,6 +32,7 @@ namespace net {
 class ConnectionEntry;
 class nsHttpHandler;
 class ASpdySession;
+class TunnelSetupTransaction;
 class WebTransportSessionBase;
 
 enum class ConnectionState : uint32_t {
@@ -85,6 +87,13 @@ class HttpConnectionBase : public nsSupportsWeakReference {
   virtual nsAHttpTransaction* Transaction() = 0;
   nsHttpConnectionInfo* ConnectionInfo() { return mConnInfo; }
 
+  // Re-point this connection at the wildcard proxy connection info when Happy
+  // Eyeballs re-homes an outer proxy connection onto the wildcard proxy entry.
+  void SetWildCardConnInfo(nsHttpConnectionInfo* aConnInfo) {
+    MOZ_ASSERT(aConnInfo && aConnInfo->IsWildCard());
+    mConnInfo = aConnInfo;
+  }
+
   virtual void CloseTransaction(nsAHttpTransaction*, nsresult,
                                 bool aIsShutdown = false) = 0;
 
@@ -130,6 +139,8 @@ class HttpConnectionBase : public nsSupportsWeakReference {
     *ci = do_AddRef(mConnInfo).take();
   }
   virtual void GetTLSSocketControl(nsITLSSocketControl** result) = 0;
+  // Tells the TLS socket control, if any, that its handshake timed out.
+  void NoteHandshakeTimeout();
 
   [[nodiscard]] virtual nsresult ResumeSend() = 0;
   [[nodiscard]] virtual nsresult ResumeRecv() = 0;
@@ -159,6 +170,9 @@ class HttpConnectionBase : public nsSupportsWeakReference {
                                   TimeStamp tcpConnectEnd,
                                   TimeStamp secureConnectionStart = TimeStamp(),
                                   TimeStamp connectEnd = TimeStamp());
+  // Gives aTrans, which is being activated on this connection, the connect
+  // phase of this connection, and hands it out only once.
+  void HandOffConnectPhase(nsAHttpTransaction* aTrans);
 
   virtual bool IsPersistent() = 0;
   virtual bool IsReused() = 0;
@@ -175,7 +189,7 @@ class HttpConnectionBase : public nsSupportsWeakReference {
   virtual nsIRequest::TRRMode EffectiveTRRMode() = 0;
   virtual TRRSkippedReason TRRSkipReason() = 0;
   virtual bool GetEchConfigUsed() = 0;
-  virtual PRIntervalTime LastWriteTime() = 0;
+  virtual TimeStamp LastWriteTime() = 0;
 
   void ChangeConnectionState(ConnectionState aState);
   ConnectionCloseReason CloseReason() const { return mCloseReason; }
@@ -190,6 +204,15 @@ class HttpConnectionBase : public nsSupportsWeakReference {
 
   bool IsProxyConnectInProgress() { return mState == SETTING_UP_TUNNEL; }
 
+  // Creates an inner connection tunnelled through this one, driven by aDriver
+  // itself rather than by a wrapper transaction created here. aDriver owns the
+  // CONNECT exchange; the real transaction is dispatched on the result only
+  // once that has succeeded.
+  virtual nsresult CreateInnerConnection(
+      TunnelSetupTransaction* aDriver, HttpConnectionBase** aInnerConnection) {
+    return NS_ERROR_NOT_IMPLEMENTED;
+  }
+
   virtual nsresult CreateTunnelStream(nsAHttpTransaction* httpTransaction,
                                       HttpConnectionBase** aHttpConnection,
                                       bool aIsExtendedCONNECT = false) = 0;
@@ -203,6 +226,11 @@ class HttpConnectionBase : public nsSupportsWeakReference {
 
   void SetIsRacing(bool aValue) { mIsRacing = aValue; }
   bool IsRacing() const { return mIsRacing; }
+
+  // Whether this connection runs in a stream of an HTTP/3 connection to a
+  // proxy.
+  void SetTunnelOverHttp3() { mTunnelOverHttp3 = true; }
+  bool TunnelOverHttp3() const { return mTunnelOverHttp3; }
   virtual void SetDontExclude() {}
 
  protected:
@@ -218,8 +246,11 @@ class HttpConnectionBase : public nsSupportsWeakReference {
   // Used to track whether this connection is serving the first request.
   bool mHasFirstHttpTransaction{false};
 
-  bool mBootstrappedTimingsSet{false};
+  // The connect phase of this connection, handed to the transaction it was
+  // established for when that transaction is activated. Set once afterwards,
+  // so that no other transaction can claim the same connect phase.
   TimingStruct mBootstrappedTimings;
+  bool mConnectPhaseHandedOff{false};
 
   Mutex mCallbacksLock{"nsHttpConnection::mCallbacksLock"};
   nsMainThreadPtrHandle<nsIInterfaceRequestor> mCallbacks
@@ -240,6 +271,8 @@ class HttpConnectionBase : public nsSupportsWeakReference {
   bool mAddressTypeReported{false};
 
   bool mIsRacing{false};
+
+  bool mTunnelOverHttp3{false};
 
   // Tunnel related functions:
   enum HttpConnectionState {
@@ -288,7 +321,7 @@ class HttpConnectionBase : public nsSupportsWeakReference {
   [[nodiscard]] nsresult PushBack(const char* data, uint32_t length) override; \
   void SetEvent(nsresult aStatus) override;                                    \
   virtual nsAHttpTransaction* Transaction() override;                          \
-  PRIntervalTime LastWriteTime() override;
+  TimeStamp LastWriteTime() override;
 
 }  // namespace net
 }  // namespace mozilla

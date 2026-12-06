@@ -1,7 +1,10 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 package org.mozilla.fenix.ui.robots
 
 import android.util.Log
-import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasContentDescription
@@ -286,16 +289,13 @@ class UnifiedTrustPanelRobot {
             Log.i(TAG, "verifyTheSiteSecurityOption: Verified that the web site is secure")
             Log.i(
                 TAG,
-                "verifyTheSiteSecurityOption: Trying to verify that the \"Secure connection\" option and \"Verified by\" description are displayed",
+                "verifyTheSiteSecurityOption: Trying to verify that the \"Secure connection\" link is displayed",
             )
+            // With the QWAC UI, the "Verified by" details are on the certificate details sub-page, not the panel.
             composeTestRule
                 .onNodeWithText(getStringResource(R.string.connection_security_panel_secure), useUnmergedTree = true)
                 .assertIsDisplayed()
-            composeTestRule.onNodeWithText("Verified by", useUnmergedTree = true, substring = true).assertIsDisplayed()
-            Log.i(
-                TAG,
-                "verifyTheSiteSecurityOption: Verified that the \"Secure connection\" option and \"Verified by\" description are displayed",
-            )
+            Log.i(TAG, "verifyTheSiteSecurityOption: Verified that the \"Secure connection\" link is displayed")
         } else {
             Log.i(TAG, "verifyTheSiteSecurityOption: Verified that the web site is not secure")
             Log.i(
@@ -322,7 +322,6 @@ class UnifiedTrustPanelRobot {
         composeTestRule.waitForIdle()
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun clickTheClearCookiesAndSiteDataButton(composeTestRule: ComposeTestRule) {
         Log.i(
             TAG,

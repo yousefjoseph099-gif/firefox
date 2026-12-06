@@ -16,7 +16,6 @@ clang=$MOZ_FETCHES_DIR/clang/bin/clang
 case "$target" in
 aarch64-apple-darwin)
   arch=arm64
-  export MACOSX_DEPLOYMENT_TARGET=11.0
   compiler_wrapper() {
     echo exec \$MOZ_FETCHES_DIR/clang/bin/$1 -mcpu=apple-m1 \"\$@\" > $1
     chmod +x $1
@@ -27,27 +26,39 @@ aarch64-apple-darwin)
   ;;
 x86_64-apple-darwin)
   arch=x86_64
-  export MACOSX_DEPLOYMENT_TARGET=10.15
+  # libc++ in the macOS 27 SDK emits a #warning when the deployment target is below 11.0.
+  EXTRA_CMAKE_FLAGS="
+    $EXTRA_CMAKE_FLAGS
+    -DCMAKE_C_FLAGS=-Wno-cpp
+    -DCMAKE_CXX_FLAGS=-Wno-cpp
+  "
   ;;
 esac
 
 case "$target" in
 *-apple-darwin)
+  MACOS_TARGET=$target
+  . $GECKO_PATH/taskcluster/scripts/misc/macos-setup.sh
   EXTRA_CMAKE_FLAGS="
     $EXTRA_CMAKE_FLAGS
-    -DCMAKE_LINKER=$MOZ_FETCHES_DIR/clang/bin/ld64.lld
-    -DCMAKE_LIPO=$MOZ_FETCHES_DIR/clang/bin/llvm-lipo
+    -DCMAKE_LINKER=$MACOS_LD
     -DCMAKE_SYSTEM_NAME=Darwin
     -DCMAKE_SYSTEM_VERSION=$MACOSX_DEPLOYMENT_TARGET
-    -DCMAKE_OSX_SYSROOT=$MOZ_FETCHES_DIR/MacOSX26.5.sdk
+    -DCMAKE_OSX_SYSROOT=$MACOS_SDK
     -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
     -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld
-    -DDARWIN_osx_ARCHS=$arch
-    -DDARWIN_osx_SYSROOT=$MOZ_FETCHES_DIR/MacOSX26.5.sdk
-    -DDARWIN_macosx_OVERRIDE_SDK_VERSION=11.0
-    -DDARWIN_osx_BUILTIN_ARCHS=$arch
     -DLLVM_DEFAULT_TARGET_TRIPLE=$target
   "
+  if [ "$what" = "compiler-rt" ]; then
+    EXTRA_CMAKE_FLAGS="
+      $EXTRA_CMAKE_FLAGS
+      -DCMAKE_LIPO=$MACOS_LIPO
+      -DDARWIN_osx_ARCHS=$arch
+      -DDARWIN_osx_SYSROOT=$MACOS_SDK
+      -DDARWIN_macosx_OVERRIDE_SDK_VERSION=11.0
+      -DDARWIN_osx_BUILTIN_ARCHS=$arch
+    "
+  fi
   # compiler-rt build script expects to find `codesign` in $PATH.
   # Give it a fake one.
   echo "#!/bin/sh" > codesign
@@ -78,6 +89,17 @@ case "$target" in
   if [ "$what" = "compiler-rt" ]; then
     exe_linker_flags="--rtlib=libgcc -L$PWD"
     touch libgcc.a
+
+    # Below API 29 the runtimes use emulated TLS. Link the builtins into them
+    # so that they don't rely on another library for __emutls_get_address.
+    # The host clang has no builtins for the target, so point the lookup at
+    # the ones built here.
+    triple=$($clang --target=$target -print-target-triple)
+    EXTRA_CMAKE_FLAGS="
+      $EXTRA_CMAKE_FLAGS
+      -DCOMPILER_RT_USE_BUILTINS_LIBRARY=ON
+      -DCOMPILER_RT_LIBRARY_builtins_$triple=clang_rt.builtins-$arch
+    "
   fi
   EXTRA_CMAKE_FLAGS="
     $EXTRA_CMAKE_FLAGS
@@ -182,6 +204,7 @@ eval cmake \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=${PWD}/${dir} \
   -DLLVM_ENABLE_ASSERTIONS=OFF \
+  -DLLVM_ENABLE_ZSTD=OFF \
   -DLLVM_CONFIG_PATH=$MOZ_FETCHES_DIR/clang/bin/llvm-config \
   $EXTRA_CMAKE_FLAGS
 

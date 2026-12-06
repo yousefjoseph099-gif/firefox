@@ -349,7 +349,6 @@ class RTC_EXPORT RTCOutboundRtpStreamStats final
   std::optional<uint32_t> frames_encoded;
   std::optional<uint32_t> key_frames_encoded;
   std::optional<double> total_encode_time;
-  std::optional<uint64_t> total_encoded_bytes_target;
   std::optional<uint32_t> frame_width;
   std::optional<uint32_t> frame_height;
   std::optional<double> frames_per_second;
@@ -482,6 +481,8 @@ class RTC_EXPORT RTCTransportStats final : public RTCStats {
   std::optional<std::string> ice_role;
   std::optional<std::string> ice_local_username_fragment;
   std::optional<std::string> ice_state;
+  // https://w3c.github.io/webrtc-stats/#dom-rtctransportstats-ccfbmessagessent
+  std::optional<int> ccfb_messages_sent;
   // https://w3c.github.io/webrtc-stats/#dom-rtctransportstats-ccfbmessagesreceived
   std::optional<int> ccfb_messages_received;
 };

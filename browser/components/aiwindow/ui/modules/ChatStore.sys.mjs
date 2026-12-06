@@ -3,19 +3,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
-  Sqlite: "resource://gre/modules/Sqlite.sys.mjs",
+const lazy = XPCOMUtils.declareLazy({
+  DeferredTask: "resource://gre/modules/DeferredTask.sys.mjs",
   CONFIRMATION_UI_TYPES:
     "moz-src:///browser/components/aiwindow/ui/modules/ToolUI.sys.mjs",
-});
-
-ChromeUtils.defineLazyGetter(lazy, "log", function () {
-  return console.createInstance({
-    prefix: "ChatStore",
-    maxLogLevelPref: "browser.smartwindow.chatStore.loglevel",
-  });
 });
 
 import {
@@ -23,10 +14,12 @@ import {
   CONVERSATION_UPDATED_DATE_INDEX,
   CONVERSATION_INSERT,
   MESSAGE_TABLE,
-  MESSAGE_ORDINAL_INDEX,
   MESSAGE_URL_INDEX,
   MESSAGE_CREATED_DATE_INDEX,
   MESSAGE_CONV_ID_INDEX,
+  MESSAGE_ROLE_CREATED_DATE_INDEX,
+  MESSAGE_PARENT_ID_INDEX,
+  MESSAGE_REVISION_ROOT_INDEX,
   MESSAGE_INSERT,
   TOOL_RESULT_TABLE,
   TOOL_RESULT_HISTORY_URL_INDEX,
@@ -49,19 +42,21 @@ import {
   REMOVE_ALL_SITE_URLS_FROM_MESSAGES,
   REMOVE_SITE_URL_FROM_MESSAGES,
   getConversationMessagesSql,
+  getDeleteConversationsByIdsSql,
   getDeleteMessagesByIdsSql,
   getDeleteEmptyConversationsSql,
   getUniformSamplingByConvIdsSql,
   LLM_TELEMETRY_TABLE,
   GET_LLM_TELEMETRY_BY_CONV_ID,
-  GET_LLM_TELEMETRY_DATA_BY_CONV_ID,
   UPSERT_LLM_TELEMETRY,
   MARK_LLM_TELEMETRY_UNPROCESSED,
   MARK_LLM_TELEMETRY_PROCESSED,
+  ADD_LLM_TELEMETRY_PROMPTS_COMPLETED,
   GET_CONVERSATIONS_FOR_TELEMETRY,
 } from "./ChatSql.sys.mjs";
 
 import { ChatMinimal } from "./ChatMessage.sys.mjs";
+import { SQLiteStoreBase } from "./SQLiteStoreBase.sys.mjs";
 
 export { ChatConversation } from "./ChatConversation.sys.mjs";
 export { ChatMessage, ChatMinimal } from "./ChatMessage.sys.mjs";
@@ -73,7 +68,6 @@ export {
 
 import {
   CURRENT_SCHEMA_VERSION,
-  DB_FOLDER_PATH,
   DB_FILE_NAME,
   PREF_BRANCH,
   CONVERSATION_STATUS,
@@ -88,15 +82,23 @@ import {
   stripResolvedAssets,
 } from "./ChatUtils.sys.mjs";
 
-// NOTE: Reference to migrations file, migrations.mjs has an example
-// migration function set up for a migration, and the eslint-disable-next-line
-// should be removed once we create the first migration.
-//
-// eslint-disable-next-line no-unused-vars
 import { migrations } from "./ChatMigrations.sys.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const MAX_DB_SIZE_BYTES = 75 * 1024 * 1024;
 const SORTS = ["ASC", "DESC"];
+const MAX_TELEMETRY_CONVERSATIONS = 50;
+
+// time to wait/collect before running recordDatabaseSize
+//  prevents running this function after every chunk of the response
+const DB_SIZE_RECORD_DELAY_MS = 10_000;
+
+// number of rows to delete at once (max is 999)
+const DELETE_CHUNK_SIZE = 250;
+
+// How long coalesced writes for a streaming message are held before they are
+// written. Chunks arrive at roughly 70/s, so persisting each one rewrites the
+// whole conversation dozens of times a second; see persistStreamingMessage.
+const STREAM_PERSIST_INTERVAL_MS = 1000;
 
 /**
  * Simple interface to store and retrieve chat conversations and messages.
@@ -140,16 +142,21 @@ const SORTS = ["ASC", "DESC"];
  *
  * @property {*} x ?
  */
-class ChatStore {
-  #asyncShutdownBlocker;
-  #conn;
-  #promiseConn;
+class ChatStore extends SQLiteStoreBase {
   #lastRecordedSize;
+  #sizeRecordTask;
+
+  /**
+   * Coalesced streaming writes, keyed by conversation id. At most one message
+   * per conversation streams at a time, so each entry tracks that message, the
+   * initial full write every narrow write depends on, and the pending task.
+   *
+   * @type {Map<string, {message: ChatMessage, ready: Promise, task: DeferredTask}>}
+   */
+  #streamingWrites = new Map();
 
   constructor() {
-    this.#asyncShutdownBlocker = async () => {
-      await this.#closeConnection();
-    };
+    super();
     this.#lastRecordedSize = null;
 
     this.QueryInterface = ChromeUtils.generateQI([
@@ -163,7 +170,7 @@ class ChatStore {
   observe(_subject, topic) {
     if (topic === "idle-daily") {
       this.pruneDatabase().catch(e => {
-        lazy.log.error("Could not prune chat database", e.message, e.stack);
+        this.log.error("Could not prune chat database", e.message, e.stack);
       });
     }
   }
@@ -174,20 +181,13 @@ class ChatStore {
    * @param {ChatConversation} conversation
    */
   async updateConversation(conversation) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
     const pageUrl = URL.parse(conversation.pageUrl);
 
-    await this.#conn
+    await this.connection
       .executeTransaction(async () => {
-        await this.#conn.executeCached(CONVERSATION_INSERT, {
+        await this.connection.executeCached(CONVERSATION_INSERT, {
           conv_id: conversation.id,
           title: conversation.title,
           description: conversation.description,
@@ -205,36 +205,162 @@ class ChatStore {
           ),
         });
 
-        const messages = conversation.messages.map(m => ({
-          message_id: m.id,
-          conv_id: conversation.id,
-          created_date: m.createdDate,
-          parent_message_id: m.parentMessageId,
-          revision_root_message_id: m.revisionRootMessageId,
-          ordinal: m.ordinal,
-          is_active_branch: m.isActiveBranch ? 1 : 0,
-          role: m.role,
-          model_id: m.modelId,
-          params: toJSONOrNull(m.params),
-          content: toJSONOrNull(m.content),
-          usage: toJSONOrNull(m.usage),
-          page_url: m.pageUrl?.href || "",
-          turn_index: m.turnIndex,
-          memories_enabled: m.memoriesEnabled,
-          memories_flag_source: m.memoriesFlagSource,
-          memories_applied_jsonb: toJSONOrNull(m.memoriesApplied),
-          web_search_queries_jsonb: toJSONOrNull(m.webSearchQueries),
-        }));
-        await this.#conn.executeCached(MESSAGE_INSERT, messages);
+        const messages = conversation.messages.map(m =>
+          this.#toMessageRow(conversation.id, m)
+        );
+        await this.connection.executeCached(MESSAGE_INSERT, messages);
 
         await this.#applyToolResults(conversation);
       })
       .catch(e => {
-        lazy.log.error("Transaction failed to execute", e.message, e.stack);
+        this.log.error("Transaction failed to execute", e.message, e.stack);
         throw e;
       });
 
-    this.#recordDatabaseSize();
+    this.#queueDatabaseSizeRecord();
+  }
+
+  #toMessageRow(convId, m) {
+    return {
+      message_id: m.id,
+      conv_id: convId,
+      created_date: m.createdDate,
+      parent_message_id: m.parentMessageId,
+      revision_root_message_id: m.revisionRootMessageId,
+      ordinal: m.ordinal,
+      is_active_branch: m.isActiveBranch ? 1 : 0,
+      role: m.role,
+      model_id: m.modelId,
+      params: toJSONOrNull(m.params),
+      content: toJSONOrNull(m.content),
+      usage: toJSONOrNull(m.usage),
+      page_url: m.pageUrl?.href || "",
+      turn_index: m.turnIndex,
+      memories_enabled: m.memoriesEnabled,
+      memories_flag_source: m.memoriesFlagSource,
+      memories_applied_jsonb: toJSONOrNull(m.memoriesApplied),
+      web_search_queries_jsonb: toJSONOrNull(m.webSearchQueries),
+    };
+  }
+
+  /**
+   * Persists a message that is receiving streamed content. Never rejects.
+   *
+   * A reply streams at roughly seventy chunks a second, and each chunk only
+   * appends to one message's body, so calling updateConversation per chunk
+   * re-serializes and rewrites the entire conversation dozens of times a
+   * second. Instead the first chunk for a message writes the conversation in
+   * full, which creates the conversation row and the message's parents that
+   * the narrow write's foreign keys need, and later chunks coalesce onto
+   * STREAM_PERSIST_INTERVAL_MS and rewrite only that message's row.
+   *
+   * Callers must call endStreamingWrites when the stream finishes or fails, so
+   * the last chunks land and no write can arrive after the conversation is
+   * deleted.
+   *
+   * @param {ChatConversation} conversation
+   * @param {ChatMessage} message - The message receiving streamed content.
+   */
+  persistStreamingMessage(conversation, message) {
+    if (!message) {
+      return;
+    }
+
+    const previous = this.#streamingWrites.get(conversation.id);
+    if (previous?.message === message) {
+      previous.task.arm();
+      return;
+    }
+
+    // First chunk for this message. The entry is registered before awaiting
+    // anything so the chunks that arrive during the full write below coalesce
+    // against it rather than each starting a full write of their own.
+    const entry = { message, ready: null, task: null };
+    this.#streamingWrites.set(conversation.id, entry);
+
+    entry.ready = (async () => {
+      await this.#endStreamingEntry(previous);
+      await this.updateConversation(conversation);
+    })();
+    entry.ready.catch(e => {
+      this.log.error(
+        "Could not persist a streaming message",
+        e.message,
+        e.stack
+      );
+    });
+
+    entry.task = new lazy.DeferredTask(async () => {
+      await entry.ready;
+      await this.#writeStreamingMessage(conversation.id, message);
+    }, STREAM_PERSIST_INTERVAL_MS);
+  }
+
+  /**
+   * Stops coalescing streaming writes and waits for the outstanding ones.
+   * Never rejects.
+   *
+   * @param {?string} [convId=null] - Limit to one conversation, or all of them.
+   * @param {boolean} [flush=true] - Run a pending coalesced write before
+   *   stopping. Pass false when the caller follows up with updateConversation,
+   *   which writes a superset of the same state.
+   */
+  async endStreamingWrites(convId = null, flush = true) {
+    const entries =
+      convId === null
+        ? Array.from(this.#streamingWrites.values())
+        : [this.#streamingWrites.get(convId)];
+
+    if (convId === null) {
+      this.#streamingWrites.clear();
+    } else {
+      this.#streamingWrites.delete(convId);
+    }
+
+    await Promise.all(
+      entries.map(entry => this.#endStreamingEntry(entry, flush))
+    );
+  }
+
+  /**
+   * Winds down one streaming entry. The caller is responsible for removing it
+   * from #streamingWrites first: finalize() permanently blocks arm(), so an
+   * entry must never be reachable once it has been passed here.
+   *
+   * @param {?object} entry - A #streamingWrites value, or null for a no-op.
+   * @param {boolean} [flush=true] - See endStreamingWrites.
+   */
+  async #endStreamingEntry(entry, flush = true) {
+    if (!entry) {
+      return;
+    }
+    if (!flush) {
+      entry.task.disarm();
+    }
+    try {
+      await entry.task.finalize();
+      await entry.ready;
+    } catch (e) {
+      this.log.error("Could not end streaming writes", e.message, e.stack);
+    }
+  }
+
+  /**
+   * Rewrites the row of a message receiving streamed content, leaving the rest
+   * of the conversation alone. A chunk can only dirty the message's content,
+   * memoriesApplied and webSearchQueries, which is exactly what MESSAGE_INSERT
+   * updates on conflict. Nothing on the conversation row changes while chunks
+   * arrive, and the database file barely moves, so neither the conversation
+   * upsert nor the size telemetry belongs on this path.
+   *
+   * @param {string} convId
+   * @param {ChatMessage} message
+   */
+  async #writeStreamingMessage(convId, message) {
+    await this.ensureDatabase();
+    await this.connection.executeCached(MESSAGE_INSERT, [
+      this.#toMessageRow(convId, message),
+    ]);
   }
 
   async #applyToolResults(conversation) {
@@ -274,7 +400,7 @@ class ChatStore {
     }
 
     if (toolResults.length) {
-      await this.#conn.executeCached(TOOL_RESULT_INSERT, toolResults);
+      await this.connection.executeCached(TOOL_RESULT_INSERT, toolResults);
     }
   }
 
@@ -284,19 +410,12 @@ class ChatStore {
    *
    */
   async deleteAllUrlsFromMessages() {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
-    await this.#conn
+    await this.connection
       .executeCached(REMOVE_ALL_SITE_URLS_FROM_MESSAGES)
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           "Could not remove all site urls from messages",
           e.message,
           e.stack
@@ -305,7 +424,7 @@ class ChatStore {
         throw e;
       });
 
-    this.#recordDatabaseSize();
+    this.#queueDatabaseSizeRecord();
   }
 
   /**
@@ -316,19 +435,12 @@ class ChatStore {
    * @param {string} page_url - A URL to remove from messages
    */
   async deleteUrlFromMessages(page_url) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
-    await this.#conn
+    await this.connection
       .executeCached(REMOVE_SITE_URL_FROM_MESSAGES, { page_url })
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           `Could not remove 'page_url' entries for ${page_url}`,
           e.message,
           e.stack
@@ -337,7 +449,7 @@ class ChatStore {
         throw e;
       });
 
-    this.#recordDatabaseSize();
+    this.#queueDatabaseSizeRecord();
   }
 
   /**
@@ -347,21 +459,14 @@ class ChatStore {
    * @returns {Array<ChatMinimal>} - List of ChatMinimal items
    */
   async findOldestConversations(numberOfConversations) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
-    const rows = await this.#conn
+    const rows = await this.connection
       .executeCached(CONVERSATIONS_OLDEST, {
         limit: numberOfConversations,
       })
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           "Could not retrieve oldest conversations.",
           e.message,
           e.stack
@@ -384,21 +489,14 @@ class ChatStore {
    * @returns {Array<ChatMinimal>} - List of ChatMinimal items
    */
   async findRecentConversations(numberOfConversations) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
-    const rows = await this.#conn
+    const rows = await this.connection
       .executeCached(CONVERSATIONS_MOST_RECENT, {
         limit: numberOfConversations,
       })
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           "Could not retrieve most recent conversations.",
           e.message,
           e.stack
@@ -423,14 +521,7 @@ class ChatStore {
    * @returns {ChatConversation} - The conversation and its messages
    */
   async findConversationById(conversationId) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
     const conversations = await this.#findConversationsWithMessages(
       CONVERSATION_BY_ID,
@@ -491,14 +582,7 @@ class ChatStore {
     limit = -1,
     offset = -1
   ) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
     const params = {
       start_date: startDate.getTime(),
@@ -513,7 +597,7 @@ class ChatStore {
       params.role = role;
     }
 
-    let rows = await this.#conn.executeCached(sql, params);
+    let rows = await this.connection.executeCached(sql, params);
 
     return parseMessageRows(rows);
   }
@@ -554,14 +638,7 @@ class ChatStore {
    * object path
    */
   async searchContent(keyChain, role = -1) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
     const path = `$.${keyChain}`;
 
@@ -576,7 +653,7 @@ class ChatStore {
       params.role = role;
     }
 
-    const rows = await this.#conn.executeCached(query, params);
+    const rows = await this.connection.executeCached(query, params);
 
     if (!rows.length) {
       return [];
@@ -601,22 +678,18 @@ class ChatStore {
    * first message body that matched the search string.
    */
   async search(searchString, includeMessages = true) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
     const path = `$.body`;
     const pattern = `%${this.#escapeForLike(searchString)}%`;
 
-    const rows = await this.#conn.executeCached(CONVERSATIONS_HISTORY_SEARCH, {
-      path,
-      pattern,
-    });
+    const rows = await this.connection.executeCached(
+      CONVERSATIONS_HISTORY_SEARCH,
+      {
+        path,
+        pattern,
+      }
+    );
 
     if (!rows.length) {
       return [];
@@ -643,14 +716,7 @@ class ChatStore {
    * @param {string} [sort="desc"] - desc|asc The sorting order based on updated_date for conversations
    */
   async chatHistoryView(pageNumber = 1, pageSize = 20, sort = "desc") {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
     const sorting = SORTS.find(item => item === sort.toUpperCase()) ?? "DESC";
     const offset = pageSize * (pageNumber - 1);
@@ -660,7 +726,7 @@ class ChatStore {
       offset,
     };
 
-    const rows = await this.#conn.executeCached(
+    const rows = await this.connection.executeCached(
       CONVERSATION_HISTORY.replace("{sort}", sorting),
       params
     );
@@ -668,91 +734,31 @@ class ChatStore {
     return parseChatHistoryViewRows(rows);
   }
 
-  /**
-   * Reads the actual bytes being used by the database as opposed
-   * to the physical size on disk of the sqlite file
-   *
-   * @returns {number} Current bytes in use by db
-   */
-  async getDbBytesInUse() {
-    const rows = await this.#conn.execute(
-      "SELECT sum(pgsize) AS size FROM dbstat WHERE aggregate = TRUE"
-    );
-
-    return rows[0].getResultByName("size") ?? 0;
+  async findOldestPrunableRecords(batchSize) {
+    return this.findOldestConversations(batchSize);
   }
 
   /**
-   * Prunes the database of old conversations in order to keep the
-   * database file size to stay under the specified maximum size.
+   * Deletes conversations in bulk. Messages are cascade-deleted via foreign
+   * key constraints. pruneDatabase records the resulting database size.
    *
-   * @param {number} [reduceByPercentage=0.05] - Percentage to reduce db file size by
-   * @param {number} [maxDbSizeBytes=MAX_DB_SIZE_BYTES] - Db max file size
-   * @param {number} [deleteBatchSize=2] - Number of conversations to delete
-   *                                       at a time
+   * @param {Array<string>} ids - The conv_ids of the conversations to delete
    */
-  async pruneDatabase(
-    reduceByPercentage = 0.05,
-    maxDbSizeBytes = MAX_DB_SIZE_BYTES,
-    deleteBatchSize = 50
-  ) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
-
-    const dbExists = await IOUtils.exists(this.databaseFilePath);
-    if (!dbExists) {
-      return;
+  async deletePrunableRecords(ids) {
+    for (let i = 0; i < ids.length; i += DELETE_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + DELETE_CHUNK_SIZE);
+      await this.connection.executeTransaction(async () => {
+        await this.connection.execute(
+          getDeleteConversationsByIdsSql(chunk.length),
+          chunk
+        );
+      });
     }
+  }
 
-    let dbSize = await this.getDbBytesInUse();
-    if (dbSize < maxDbSizeBytes) {
-      return;
-    }
-
-    const targetDbSize = Math.max(0, dbSize * (1 - reduceByPercentage));
-
-    const MAX_ITERATIONS = 100;
-    // how many "no size change" batches we tolerate
-    const MAX_STAGNANT = 5;
-    let iterations = 0;
-    let stagnantIterations = 0;
-
-    while (
-      dbSize > targetDbSize &&
-      iterations < MAX_ITERATIONS &&
-      stagnantIterations < MAX_STAGNANT
-    ) {
-      iterations++;
-
-      const oldestConversations =
-        await this.findOldestConversations(deleteBatchSize);
-
-      if (!oldestConversations.length) {
-        break;
-      }
-
-      for (const chat of oldestConversations) {
-        await this.deleteConversationById(chat.id);
-      }
-
-      const newDbSize = await this.getDbBytesInUse();
-      if (newDbSize >= dbSize) {
-        stagnantIterations++;
-      } else {
-        stagnantIterations = 0;
-      }
-
-      dbSize = newDbSize;
-    }
-
-    // Actually reclaim disk space.
-    await this.#conn.execute("PRAGMA incremental_vacuum;");
+  async pruneDatabase(...args) {
+    await super.pruneDatabase(...args);
+    await this.recordDatabaseSizeNow();
   }
 
   /**
@@ -761,19 +767,20 @@ class ChatStore {
    * @param {Array<ChatMessage>} messages
    */
   async deleteMessages(messages) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    // Land any coalesced streaming write for the affected conversations first,
+    // so one cannot fire afterwards and resurrect a row removed here, or a
+    // conversation the empty-conversation sweep below drops.
+    await Promise.all(
+      Array.from(new Set(messages.map(m => m.convId)), convId =>
+        this.endStreamingWrites(convId)
+      )
+    );
 
-    const chunkSize = 250;
+    await this.ensureDatabase();
+
     const chunks = [];
-    for (let i = 0; i < messages.length; i += chunkSize) {
-      chunks.push(messages.slice(i, i + chunkSize));
+    for (let i = 0; i < messages.length; i += DELETE_CHUNK_SIZE) {
+      chunks.push(messages.slice(i, i + DELETE_CHUNK_SIZE));
     }
 
     for (const chunk of chunks) {
@@ -785,9 +792,9 @@ class ChatStore {
         }, new Set())
       );
 
-      await this.#conn.executeTransaction(async () => {
+      await this.connection.executeTransaction(async () => {
         const deleteMessagesSql = getDeleteMessagesByIdsSql(chunk.length);
-        await this.#conn.execute(
+        await this.connection.execute(
           deleteMessagesSql,
           chunk.map(m => m.id)
         );
@@ -795,32 +802,11 @@ class ChatStore {
         const deleteConvsSql = getDeleteEmptyConversationsSql(
           conversations.length
         );
-        await this.#conn.execute(deleteConvsSql, conversations);
+        await this.connection.execute(deleteConvsSql, conversations);
       });
     }
 
-    this.#recordDatabaseSize();
-  }
-
-  /**
-   * Returns the file size of the database.
-   * Establishes a connection first to make sure the
-   * database exists.
-   *
-   * @returns {number} - The file size in bytes
-   */
-  async getDatabaseSize() {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
-
-    const stats = await IOUtils.stat(this.databaseFilePath);
-    return stats.size;
+    this.#queueDatabaseSizeRecord();
   }
 
   /**
@@ -829,20 +815,15 @@ class ChatStore {
    * @param {string} id - The conv_id of a conversation row to delete
    */
   async deleteConversationById(id) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.endStreamingWrites(id);
 
-    await this.#conn.execute(DELETE_CONVERSATION_BY_ID, {
+    await this.ensureDatabase();
+
+    await this.connection.execute(DELETE_CONVERSATION_BY_ID, {
       conv_id: id,
     });
 
-    this.#recordDatabaseSize();
+    this.#queueDatabaseSizeRecord();
   }
 
   /**
@@ -853,16 +834,11 @@ class ChatStore {
    * @param {Date} endDate - The end date, inclusive
    */
   async deleteConversationsByDateRange(startDate, endDate) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.endStreamingWrites();
 
-    await this.#conn.execute(DELETE_CONVERSATIONS_BY_DATE, {
+    await this.ensureDatabase();
+
+    await this.connection.execute(DELETE_CONVERSATIONS_BY_DATE, {
       start_date: startDate.getTime(),
       end_date: endDate.getTime(),
     });
@@ -872,59 +848,67 @@ class ChatStore {
    * Deletes all conversations and their messages.
    */
   async deleteAllConversations() {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.endStreamingWrites();
 
-    await this.#conn.execute(DELETE_ALL_CONVERSATIONS);
+    await this.ensureDatabase();
+
+    await this.connection.execute(DELETE_ALL_CONVERSATIONS);
   }
 
   /**
    * This method is meant to only be used for testing cleanup
    */
   async destroyDatabase() {
-    await this.#promiseConn?.catch(() => {});
-    await this.#removeDatabaseFiles();
-    this.#promiseConn = null;
+    this.#sizeRecordTask?.disarm();
+
+    // Disarm rather than flush: the database is going away, so a coalesced
+    // write has nowhere to land.
+    await this.endStreamingWrites(null, false);
+    await super.destroyDatabase();
     this.#recordDatabaseSizeValue(0);
   }
 
-  async #recordDatabaseSize() {
+  /**
+   * Measures and records the database size immediately, cancelling any
+   * measurement queued by #queueDatabaseSizeRecord(). Records even when the
+   * size is unchanged, so callers can rely on the metric having been set.
+   */
+  async recordDatabaseSizeNow() {
+    this.#sizeRecordTask?.disarm();
+    await this.#recordDatabaseSize(true);
+  }
+
+  /**
+   * Requests a database size measurement, coalescing requests that arrive
+   * within DB_SIZE_RECORD_DELAY_MS of each other. Callers on write paths
+   * should use this rather than measuring inline.
+   */
+  #queueDatabaseSizeRecord() {
+    this.#sizeRecordTask ??= new lazy.DeferredTask(
+      () => this.#recordDatabaseSize(),
+      DB_SIZE_RECORD_DELAY_MS
+    );
+    this.#sizeRecordTask.arm();
+  }
+
+  async #recordDatabaseSize(force = false) {
     let size = null;
     try {
       size = await this.getDatabaseSize();
     } catch (e) {
-      lazy.log.error("Could not record database size", e.message, e.stack);
+      this.log.error("Could not record database size", e.message, e.stack);
       return;
     }
 
-    this.#recordDatabaseSizeValue(size);
+    this.#recordDatabaseSizeValue(size, force);
   }
 
-  #recordDatabaseSizeValue(size) {
-    if (size === this.#lastRecordedSize) {
+  #recordDatabaseSizeValue(size, force = false) {
+    if (!force && size === this.#lastRecordedSize) {
       return;
     }
     this.#lastRecordedSize = size;
     Glean.smartWindow.chatStorage.set(size);
-  }
-
-  /**
-   * Gets the version of the schema currently set in the database.
-   *
-   * @returns {number}
-   */
-  async getDatabaseSchemaVersion() {
-    if (!this.#conn) {
-      await this.#ensureDatabase();
-    }
-
-    return this.#conn.getSchemaVersion();
   }
 
   async #getMessagesForConversations(conversations) {
@@ -935,13 +919,13 @@ class ChatStore {
     }, {});
 
     // Find all the messages for all the conversations.
-    const rows = await this.#conn
+    const rows = await this.connection
       .executeCached(
         getConversationMessagesSql(conversations.length),
         conversations.map(c => c.id)
       )
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           "Could not retrieve messages for conversatons",
           e.message,
           e.stack
@@ -955,7 +939,11 @@ class ChatStore {
     const byConv = {};
     parseMessageRows(rows).forEach(message => {
       if (convs[message.convId]) {
-        if (lazy.CONFIRMATION_UI_TYPES.includes(message.toolUIData?.uiType)) {
+        // open_tabs cards are self-contained and remain actionable after restart.
+        if (
+          lazy.CONFIRMATION_UI_TYPES.includes(message.toolUIData?.uiType) &&
+          message.toolUIData?.properties?.actionType !== "open_tabs"
+        ) {
           message.isRestored = true;
         }
         (byConv[message.convId] ??= []).push(message);
@@ -977,213 +965,25 @@ class ChatStore {
     return conversations;
   }
 
-  async #openConnection() {
-    lazy.log.debug("Opening new connection");
-
-    let markerData = null;
-    if (Services.profiler.IsActive()) {
-      let sizeLabel = "new";
-      try {
-        const stat = await IOUtils.stat(this.databaseFilePath);
-        sizeLabel = `${(stat.size / 1048576).toFixed(1)} MiB`;
-      } catch (_e) {}
-      markerData = { startTime: ChromeUtils.now(), sizeLabel };
-    }
-
-    try {
-      const confConfig = { path: this.databaseFilePath };
-      this.#conn = await lazy.Sqlite.openConnection(confConfig);
-    } catch (e) {
-      lazy.log.error("openConnection() could not open db:", e.message, e.stack);
-      throw e;
-    }
-
-    lazy.Sqlite.shutdown.addBlocker(
-      "ChatStore: Shutdown",
-      this.#asyncShutdownBlocker
-    );
-
-    try {
-      // TODO - Bug 2048333 Migrate this to default value 32k
-      await this.#conn.execute("PRAGMA page_size = 4096;");
-
-      // Setup WAL journaling, as it is generally faster.
-      await this.#conn.execute("PRAGMA journal_mode = WAL;");
-      await this.#conn.execute("PRAGMA wal_autocheckpoint = 16;");
-
-      // Store VACUUM information to be used by the VacuumManager.
-      await this.#conn.execute("PRAGMA auto_vacuum = INCREMENTAL;");
-      await this.#conn.execute("PRAGMA foreign_keys = ON;");
-    } catch (e) {
-      lazy.log.warn("Configuring SQLite PRAGMA settings: ", e.message);
-    }
-
-    if (markerData) {
-      ChromeUtils.addProfilerMarker(
-        "SmartWindow",
-        { startTime: markerData.startTime },
-        `ChatStore:open_db(${markerData.sizeLabel})`
-      );
-    }
+  async beforeShutdown() {
+    // Flush before closing: #recordDatabaseSize() would otherwise reopen the
+    // connection it is racing against. Drop the task afterwards so a write
+    // on a reopened connection builds a fresh one rather than arming a
+    // finalized task, which throws.
+    await this.#sizeRecordTask?.finalize();
+    this.#sizeRecordTask = null;
   }
 
-  async #closeConnection() {
-    if (!this.#conn) {
-      return;
-    }
-
-    lazy.log.debug("Closing connection");
-    lazy.Sqlite.shutdown.removeBlocker(this.#asyncShutdownBlocker);
-    try {
-      await this.#conn.close();
-    } catch (e) {
-      lazy.log.warn(`Error closing connection: ${e.message}`);
-    }
-    this.#conn = null;
-  }
-
-  /**
-   * @todo Bug 2005412
-   * Discuss implications of multiple instances of ChatStore
-   * and the potential issues with migrations/schemas.
-   */
-  async #ensureDatabase() {
-    if (this.#promiseConn) {
-      return this.#promiseConn;
-    }
-
-    let deferred = Promise.withResolvers();
-    this.#promiseConn = deferred.promise;
-    if (this.#removeDatabaseOnStartup) {
-      lazy.log.debug("Removing database on startup");
-      try {
-        await this.#removeDatabaseFiles();
-      } catch (e) {
-        deferred.reject(new Error("Could not remove the database files"));
-        return deferred.promise;
-      }
-    }
-
-    try {
-      await this.#openConnection();
-    } catch (e) {
-      if (
-        e.result == Cr.NS_ERROR_FILE_CORRUPTED ||
-        e.errors?.some(error => error.result == Ci.mozIStorageError.NOTADB)
-      ) {
-        lazy.log.warn("Invalid database detected, removing it.", e);
-        await this.#removeDatabaseFiles();
-      }
-    }
-
-    if (!this.#conn) {
-      try {
-        await this.#openConnection();
-      } catch (e) {
-        lazy.log.error(
-          "Could not open the database connection.",
-          e.message,
-          e.stack
-        );
-        deferred.reject(new Error("Could not open the database connection"));
-        return deferred.promise;
-      }
-    }
-
-    try {
-      await this.#initializeSchema();
-    } catch (e) {
-      lazy.log.warn(
-        "Failed to initialize the database schema, recreating the database.",
-        e
-      );
-      // If the schema cannot be initialized try to create a new database file.
-      await this.#removeDatabaseFiles();
-    }
-
-    deferred.resolve(this.#conn);
-    return this.#promiseConn;
-  }
-
-  async setSchemaVersion(version) {
-    await this.#conn.setSchemaVersion(version);
-  }
-
-  async #initializeSchema() {
-    const version = await this.getDatabaseSchemaVersion();
-
-    if (version == this.CURRENT_SCHEMA_VERSION) {
-      return;
-    }
-
-    if (version > this.CURRENT_SCHEMA_VERSION) {
-      await this.setSchemaVersion(this.CURRENT_SCHEMA_VERSION);
-      return;
-    }
-
-    // Must migrate the schema.
-    await this.#conn.executeTransaction(async () => {
-      if (version == 0) {
-        // This is a newly created database, just create the entities.
-        await this.#createDatabaseEntities();
-        await this.#conn.setSchemaVersion(this.CURRENT_SCHEMA_VERSION);
-        // eslint-disable-next-line no-useless-return
-        return;
-      }
-
-      await this.applyMigrations(version);
-      await this.setSchemaVersion(this.CURRENT_SCHEMA_VERSION);
-    });
-  }
-
-  async applyMigrations(version) {
-    for (const migration of migrations) {
-      if (typeof migration !== "function") {
-        continue;
-      }
-
-      await migration(this.#conn, version);
-    }
-  }
-
-  async #removeDatabaseFiles() {
-    lazy.log.debug("Removing database files");
-    await this.#closeConnection();
-    try {
-      for (let file of [
-        this.databaseFilePath,
-        PathUtils.join(DB_FOLDER_PATH, this.databaseFileName + "-wal"),
-        PathUtils.join(DB_FOLDER_PATH, this.databaseFileName + "-shm"),
-      ]) {
-        lazy.log.debug(`Removing ${file}`);
-        await IOUtils.remove(file, {
-          retryReadonly: true,
-          recursive: true,
-          ignoreAbsent: true,
-        });
-      }
-      this.#removeDatabaseOnStartup = false;
-    } catch (e) {
-      lazy.log.warn("Failed to remove database files", e);
-      // Try to clear on next startup.
-      this.#removeDatabaseOnStartup = true;
-      // Re-throw the exception for the caller.
-      throw e;
-    }
+  async beforeCloseConnection() {
+    // Flush even when no connection is open: an entry can still be pending
+    // when the connection was never opened or has already gone away.
+    await this.endStreamingWrites();
   }
 
   async #findConversationsWithMessages(sql, queryParams) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
+    await this.ensureDatabase();
 
-      return [];
-    });
-
-    let rows = await this.#conn.executeCached(sql, queryParams);
+    let rows = await this.connection.executeCached(sql, queryParams);
 
     const conversations = rows.map(parseConversationRow);
 
@@ -1206,13 +1006,13 @@ class ChatStore {
       return;
     }
 
-    const rows = await this.#conn
+    const rows = await this.connection
       .executeCached(
         getUniformSamplingByConvIdsSql(conversations.length),
         conversations.map(c => c.id)
       )
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           "Could not retrieve telemetry state for conversations",
           e.message,
           e.stack
@@ -1237,29 +1037,20 @@ class ChatStore {
   }
 
   /**
-   * Marks a conversation's LLM telemetry as unprocessed.
-   *
-   * If the record does not exist, it will be created with an empty prompts object.
-   * If it exists, only the processed flag is updated to 0.
+   * Marks a conversation's LLM telemetry as unprocessed and clears the
+   * prompts recorded as completed, since a new turn restarts the conversation.
    *
    * @param {string} conversationId - The ID of the conversation
    */
   async markLLMTelemetryUnprocessed(conversationId) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
-    await this.#conn
+    await this.connection
       .executeCached(MARK_LLM_TELEMETRY_UNPROCESSED, {
         conv_id: conversationId,
       })
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           `Could not mark LLM telemetry as unprocessed for ${conversationId}`,
           e.message,
           e.stack
@@ -1267,7 +1058,7 @@ class ChatStore {
         throw e;
       });
 
-    this.#recordDatabaseSize();
+    this.#queueDatabaseSizeRecord();
   }
 
   /**
@@ -1279,78 +1070,30 @@ class ChatStore {
    * @param {object} probabilities - New telemetry probability attributes to merge
    * @param {number} uniform_sampling_probability - Uniform sampling probability if any, or 0
    * @param {number} processed - Processed flag value, 0 for unprocessed and 1 for processed
+   * @param {string[]} triggers - Names of fired triggers to merge
    */
   async updateLLMTelemetryRecord(
     conversationId,
     prompts = {},
     probabilities = {},
     uniform_sampling_probability = 0,
-    processed = 0
+    processed = 0,
+    triggers = []
   ) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
-    await this.#conn
-      .executeTransaction(async () => {
-        const rows = await this.#conn.executeCached(
-          GET_LLM_TELEMETRY_DATA_BY_CONV_ID,
-          { conv_id: conversationId }
-        );
-
-        let existingPrompts = {};
-        let existingProbabilities = {};
-
-        if (rows.length) {
-          try {
-            existingPrompts = JSON.parse(
-              rows[0].getResultByName("telemetry_prompts") || "{}"
-            );
-          } catch (e) {
-            lazy.log.warn(
-              `Could not parse LLM telemetry prompts for ${conversationId}`,
-              e.message
-            );
-          }
-
-          try {
-            existingProbabilities = JSON.parse(
-              rows[0].getResultByName("telemetry_probabilities") || "{}"
-            );
-          } catch (e) {
-            lazy.log.warn(
-              `Could not parse LLM telemetry probabilities for ${conversationId}`,
-              e.message
-            );
-          }
-        }
-
-        const mergedPrompts = {
-          ...existingPrompts,
-          ...(prompts ?? {}),
-        };
-
-        const mergedProbabilities = {
-          ...(probabilities ?? {}),
-          ...existingProbabilities,
-        };
-
-        await this.#conn.executeCached(UPSERT_LLM_TELEMETRY, {
-          conv_id: conversationId,
-          telemetry_prompts: JSON.stringify(mergedPrompts),
-          telemetry_probabilities: JSON.stringify(mergedProbabilities),
-          uniform_sampling_probability,
-          processed_time: Date.now(),
-          processed,
-        });
+    await this.connection
+      .executeCached(UPSERT_LLM_TELEMETRY, {
+        conv_id: conversationId,
+        telemetry_prompts: JSON.stringify(prompts ?? {}),
+        telemetry_probabilities: JSON.stringify(probabilities ?? {}),
+        uniform_sampling_probability,
+        processed_time: Date.now(),
+        processed,
+        triggers: JSON.stringify(triggers ?? []),
       })
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           `Could not update LLM telemetry prompts for ${conversationId}`,
           e.message,
           e.stack
@@ -1358,7 +1101,7 @@ class ChatStore {
         throw e;
       });
 
-    this.#recordDatabaseSize();
+    this.#queueDatabaseSizeRecord();
   }
 
   /**
@@ -1368,21 +1111,14 @@ class ChatStore {
    * @returns {object|null} - LLM telemetry row, or null if none exists
    */
   async findLLMTelemetryByConversationId(conversationId) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
-    const rows = await this.#conn
+    const rows = await this.connection
       .executeCached(GET_LLM_TELEMETRY_BY_CONV_ID, {
         conv_id: conversationId,
       })
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           `Could not retrieve LLM telemetry for ${conversationId}`,
           e.message,
           e.stack
@@ -1407,55 +1143,39 @@ class ChatStore {
       ),
       processedTime: rows[0].getResultByName("processed_time"),
       processed: rows[0].getResultByName("processed"),
+      triggers: JSON.parse(rows[0].getResultByName("triggers") || "[]"),
+      promptsCompleted: JSON.parse(
+        rows[0].getResultByName("prompts_completed") || "{}"
+      ),
     };
   }
 
   /**
    * This method updates the llm_telemetry table to track the latest
-   * turn in which each prompt in telemetryPrompts was run
+   * turn in which each prompt in telemetryPrompts was run. Nothing is updated
+   * if a prompt has been triggered for a newer turn than telemetryPrompts
+   * holds, since that turn hasn't been processed.
    *
    * @param {string} convId
    * @param {{[key: string]: number}} telemetryPrompts
    * @param {number} turnIndex
    */
   async markLLMTelemetryProcessed(convId, telemetryPrompts, turnIndex) {
-    await this.#ensureDatabase().catch(e => {
-      lazy.log.error(
-        "Could not ensure a database connection.",
-        e.message,
-        e.stack
-      );
-      throw e;
-    });
+    await this.ensureDatabase();
 
-    await this.#conn
-      .executeTransaction(async () => {
-        const existingRows = await this.#conn.executeCached(
-          GET_LLM_TELEMETRY_BY_CONV_ID,
-          { conv_id: convId }
-        );
+    const newPrompts = Object.fromEntries(
+      Object.keys(telemetryPrompts).map(name => [name, turnIndex])
+    );
 
-        const existingPrompts = existingRows.length
-          ? JSON.parse(
-              existingRows[0].getResultByName("telemetry_prompts") || "{}"
-            )
-          : {};
-
-        const newPrompts = Object.fromEntries(
-          Object.keys(telemetryPrompts).map(name => [name, turnIndex])
-        );
-
-        await this.#conn.executeCached(MARK_LLM_TELEMETRY_PROCESSED, {
-          conv_id: convId,
-          processed_time: Date.now(),
-          telemetry_prompts: JSON.stringify({
-            ...existingPrompts,
-            ...newPrompts,
-          }),
-        });
+    await this.connection
+      .executeCached(MARK_LLM_TELEMETRY_PROCESSED, {
+        conv_id: convId,
+        processed_time: Date.now(),
+        telemetry_prompts: JSON.stringify(newPrompts),
+        latest_turn_index: Math.max(-1, ...Object.values(telemetryPrompts)),
       })
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
           `Could not mark ${convId} as processed.`,
           e.message,
           e.stack
@@ -1464,12 +1184,46 @@ class ChatStore {
       });
   }
 
-  async getConversationsForTelemetry() {
-    await this.#ensureDatabase();
-    const rows = await this.#conn
-      .executeCached(GET_CONVERSATIONS_FOR_TELEMETRY)
+  /**
+   * Records that the given telemetry prompts were sent for a conversation, so
+   * they aren't sent again if the rest of the conversation's prompts are
+   * retried.
+   *
+   * @param {string} convId
+   * @param {{[key: string]: number}} promptTurns - The turn each sent prompt
+   *   was sent for, keyed by prompt name
+   */
+  async addLLMTelemetryPromptsCompleted(convId, promptTurns) {
+    await this.ensureDatabase();
+
+    await this.connection
+      .executeCached(ADD_LLM_TELEMETRY_PROMPTS_COMPLETED, {
+        conv_id: convId,
+        prompts_completed: JSON.stringify(promptTurns),
+      })
       .catch(e => {
-        lazy.log.error(
+        this.log.error(
+          `Could not record completed prompts for ${convId}.`,
+          e.message,
+          e.stack
+        );
+        throw e;
+      });
+  }
+
+  /**
+   * Fetches unprocessed conversations awaiting end-of-conversation telemetry,
+   * oldest first. Each record carries the telemetry `type` and `event` it
+   * was selected for.
+   *
+   * @param {number} [limit] - Maximum number of conversations to return
+   */
+  async getConversationsForTelemetry(limit = MAX_TELEMETRY_CONVERSATIONS) {
+    await this.ensureDatabase();
+    const rows = await this.connection
+      .executeCached(GET_CONVERSATIONS_FOR_TELEMETRY, { limit })
+      .catch(e => {
+        this.log.error(
           "Failed to fetch conversations for telemetry",
           e.message,
           e.stack
@@ -1478,62 +1232,74 @@ class ChatStore {
       });
 
     return rows.map(row => ({
+      type: "chat",
+      event: "endOfConversation",
       convId: row.getResultByName("conv_id"),
       telemetryJobs: JSON.parse(row.getResultByName("telemetryJobs") ?? "{}"),
       telemetryProbs: JSON.parse(row.getResultByName("telemetryProbs") ?? "{}"),
       uniformSamplingProbability: row.getResultByName(
         "uniform_sampling_probability"
       ),
+      triggers: JSON.parse(row.getResultByName("triggers") ?? "[]"),
+      promptsCompleted: JSON.parse(
+        row.getResultByName("promptsCompleted") ?? "{}"
+      ),
       modelId: row.getResultByName("model_id"),
       turnIndex: row.getResultByName("turn_index"),
     }));
-  }
-
-  async #createDatabaseEntities() {
-    await this.#conn.execute(CONVERSATION_TABLE);
-    await this.#conn.execute(CONVERSATION_UPDATED_DATE_INDEX);
-    await this.#conn.execute(MESSAGE_TABLE);
-    await this.#conn.execute(MESSAGE_ORDINAL_INDEX);
-    await this.#conn.execute(MESSAGE_URL_INDEX);
-    await this.#conn.execute(MESSAGE_CREATED_DATE_INDEX);
-    await this.#conn.execute(MESSAGE_CONV_ID_INDEX);
-    await this.#conn.execute(TOOL_RESULT_TABLE);
-    await this.#conn.execute(TOOL_RESULT_HISTORY_URL_INDEX);
-    await this.#conn.execute(LLM_TELEMETRY_TABLE);
-  }
-
-  get #removeDatabaseOnStartup() {
-    return Services.prefs.getBoolPref(
-      `${PREF_BRANCH}.removeDatabaseOnStartup`,
-      false
-    );
-  }
-
-  set #removeDatabaseOnStartup(value) {
-    lazy.log.debug(`Setting removeDatabaseOnStartup to ${value}`);
-    Services.prefs.setBoolPref(`${PREF_BRANCH}.removeDatabaseOnStartup`, value);
   }
 
   static get CONVERSATION_STATUS() {
     return CONVERSATION_STATUS;
   }
 
-  get CURRENT_SCHEMA_VERSION() {
-    return CURRENT_SCHEMA_VERSION;
+  get logPrefix() {
+    return "ChatStore";
   }
 
-  get connection() {
-    return this.#conn;
+  get logLevelPref() {
+    return "browser.smartwindow.chatStore.logLevel";
+  }
+
+  get shutdownBlockerName() {
+    return "ChatStore: Shutdown";
+  }
+
+  get CURRENT_SCHEMA_VERSION() {
+    return CURRENT_SCHEMA_VERSION;
   }
 
   get databaseFileName() {
     return DB_FILE_NAME;
   }
 
-  get databaseFilePath() {
-    return PathUtils.join(PathUtils.profileDir, this.databaseFileName);
+  get prefBranch() {
+    return PREF_BRANCH;
+  }
+
+  get createEntityStatements() {
+    return [
+      CONVERSATION_TABLE,
+      CONVERSATION_UPDATED_DATE_INDEX,
+      MESSAGE_TABLE,
+      MESSAGE_URL_INDEX,
+      MESSAGE_CREATED_DATE_INDEX,
+      MESSAGE_CONV_ID_INDEX,
+      MESSAGE_ROLE_CREATED_DATE_INDEX,
+      MESSAGE_PARENT_ID_INDEX,
+      MESSAGE_REVISION_ROOT_INDEX,
+      TOOL_RESULT_TABLE,
+      TOOL_RESULT_HISTORY_URL_INDEX,
+      LLM_TELEMETRY_TABLE,
+    ];
+  }
+
+  get migrations() {
+    return migrations;
   }
 }
 
+// TODO Bug 2005412: discuss implications of multiple instances of ChatStore
+// and the potential issues with migrations/schemas.
 const chatStore = new ChatStore();
 export { chatStore as ChatStore };

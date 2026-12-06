@@ -6,12 +6,12 @@
 add_task(async function test_active_policies() {
   await setupPolicyEngineWithJson({
     policies: {
-      DisablePrivateBrowsing: true,
+      PrivateBrowsingModeAvailability: 1,
     },
   });
 
   let expected = {
-    DisablePrivateBrowsing: true,
+    PrivateBrowsingModeAvailability: 1,
   };
 
   Assert.deepEqual(
@@ -28,11 +28,9 @@ add_task(async function test_wrong_policies() {
     },
   });
 
-  let expected = {};
-
   Assert.deepEqual(
     await Services.policies.getActivePolicies(),
-    expected,
+    {},
     "Wrong policies ignored"
   );
 });

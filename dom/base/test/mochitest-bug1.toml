@@ -1,5 +1,4 @@
 [DEFAULT]
-tags = "condprof"
 prefs = [
   "formhelper.autozoom.force-disable.test-only=true",
   "network.http.referer.sendFromRefresh=false",
@@ -425,12 +424,6 @@ skip-if = [
 ]
 
 ["test_bug426646.html"]
-skip-if = [
-  "http2",
-  "http3",
-]
-
-["test_bug428847.html"]
 skip-if = [
   "http2",
   "http3",

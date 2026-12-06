@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+/// <reference path="./moz-box-item.tagmap.d.ts" />
+
 import { html, classMap } from "../vendor/lit.all.mjs";
 import { MozBoxBase } from "../lit-utils.mjs";
 import { GROUP_TYPES } from "chrome://global/content/elements/moz-box-group.mjs";
@@ -34,18 +36,13 @@ const NAVIGATION_VALUE = {
  * context for specific settings.
  *
  * @tagname moz-box-item
- * @property {string} label - Label for the button.
- * @property {string} description - Descriptive text for the button.
- * @property {string} iconSrc - The src for an optional icon shown next to the label.
- * @property {string} supportPage - The name of the SUMO support page to link to.
- * @property {"default"|"medium-icon"|"large-icon"} layout - Layout style for the box content.
  * @slot default - Slot for the box item's content, which overrides label and description.
  * @slot support-link - Slot for custom support link element.
  * @slot description - Slot for custom description content.
  * @slot actions - Slot for the actions positioned at the end of the component container.
  * @slot actions-start - Slot for the actions positioned at the start of the component container.
  */
-export default class MozBoxItem extends MozBoxBase {
+export class MozBoxItem extends MozBoxBase {
   #actionEls = [];
 
   static properties = {
@@ -64,15 +61,44 @@ export default class MozBoxItem extends MozBoxBase {
 
   constructor() {
     super();
+
+    /**
+     * Layout style for the box content.
+     *
+     * @type {"default" | "medium-icon" | "large-icon"}
+     */
     this.layout = "default";
+
+    /**
+     * The name of the SUMO support page to link to.
+     *
+     * @type {string | undefined}
+     */
+    this.supportPage = undefined;
+
+    /**
+     * Whether an element is slotted into the support-link slot.
+     *
+     * @type {boolean | undefined}
+     */
+    this._hasSlottedSupportLink = undefined;
+
+    /**
+     * Whether content is slotted into the description slot.
+     *
+     * @type {boolean}
+     */
     this._hasSlottedDescription = false;
+
     this.addEventListener("keydown", e => this.handleKeydown(e));
   }
 
+  /** @internal */
   get hasSupportPage() {
     return this.supportPage || this._hasSlottedSupportLink;
   }
 
+  /** @internal */
   get hasDescription() {
     return this.description || this._hasSlottedDescription;
   }
@@ -153,13 +179,7 @@ export default class MozBoxItem extends MozBoxBase {
     return NAVIGATION_DIRECTIONS.LTR;
   }
 
-  get isDocumentRTL() {
-    if (typeof Services !== "undefined") {
-      return Services.locale.isAppLocaleRTL;
-    }
-    return document.dir === "rtl";
-  }
-
+  /** @internal */
   get isDraggable() {
     const reorderableParent = this.closest("moz-box-group");
     return (
@@ -174,6 +194,7 @@ export default class MozBoxItem extends MozBoxBase {
    * Whether the item itself can receive focus, rather than delegating
    * focus to one of its action elements.
    *
+   * @internal
    * @returns {boolean}
    */
   get isFocusable() {
@@ -181,30 +202,41 @@ export default class MozBoxItem extends MozBoxBase {
   }
 
   /**
-   * Focuses the item, or delegates to an action element when the item
-   * isn't directly focusable.
+   * Focuses the item, or its first action when the item isn't directly
+   * focusable.
    *
-   * @param {KeyboardEvent} [event]
+   * @param {FocusOptions} [options]
    */
-  focus(event) {
+  focus(options) {
     if (this.isFocusable) {
-      super.focus();
+      super.focus(options);
       return;
     }
 
-    if (event?.key == "Up" || event?.key == "ArrowUp") {
-      let actionEls = this.actionsSlotEl.assignedElements();
-      let lastActions = actionEls.length
-        ? actionEls
-        : this.actionsStartSlotEl?.assignedElements();
-      let lastAction = lastActions?.[lastActions.length - 1];
-      lastAction?.focus();
-    } else {
-      let firstAction =
-        this.actionsStartSlotEl?.assignedElements()?.[0] ??
-        this.actionsSlotEl.assignedElements()?.[0];
-      firstAction?.focus();
+    let firstAction =
+      this.actionsStartSlotEl?.assignedElements()?.[0] ??
+      this.actionsSlotEl.assignedElements()?.[0];
+    firstAction?.focus(options);
+  }
+
+  /**
+   * Focuses the item in response to arrow key navigation. Moving up into an
+   * item that isn't directly focusable lands on its last action.
+   *
+   * @param {KeyboardEvent} event
+   */
+  focusFromEvent(event) {
+    if (this.isFocusable || (event.key != "Up" && event.key != "ArrowUp")) {
+      this.focus();
+      return;
     }
+
+    let actionEls = this.actionsSlotEl.assignedElements();
+    let lastActions = actionEls.length
+      ? actionEls
+      : this.actionsStartSlotEl?.assignedElements();
+    let lastAction = lastActions?.[lastActions.length - 1];
+    lastAction?.focus();
   }
 
   getActionEls() {

@@ -85,9 +85,7 @@ const JSClass ErrorObject::protoClasses[JSEXN_ERROR_LIMIT] = {
     IMPLEMENT_ERROR_PROTO_CLASS(CompileError),
     IMPLEMENT_ERROR_PROTO_CLASS(LinkError),
     IMPLEMENT_ERROR_PROTO_CLASS(RuntimeError),
-#ifdef ENABLE_WASM_JSPI
     IMPLEMENT_ERROR_PROTO_CLASS(SuspendError),
-#endif
 };
 
 static bool exn_toSource(JSContext* cx, unsigned argc, Value* vp);
@@ -143,9 +141,7 @@ IMPLEMENT_NATIVE_ERROR_PROPERTIES(DebuggeeWouldRun)
 IMPLEMENT_NATIVE_ERROR_PROPERTIES(CompileError)
 IMPLEMENT_NATIVE_ERROR_PROPERTIES(LinkError)
 IMPLEMENT_NATIVE_ERROR_PROPERTIES(RuntimeError)
-#ifdef ENABLE_WASM_JSPI
 IMPLEMENT_NATIVE_ERROR_PROPERTIES(SuspendError)
-#endif
 
 #define IMPLEMENT_NATIVE_ERROR_SPEC(name) \
   {ErrorObject::createConstructor,        \
@@ -186,9 +182,7 @@ const ClassSpec ErrorObject::classSpecs[JSEXN_ERROR_LIMIT] = {
     IMPLEMENT_NONGLOBAL_ERROR_SPEC(CompileError),
     IMPLEMENT_NONGLOBAL_ERROR_SPEC(LinkError),
     IMPLEMENT_NONGLOBAL_ERROR_SPEC(RuntimeError),
-#ifdef ENABLE_WASM_JSPI
     IMPLEMENT_NONGLOBAL_ERROR_SPEC(SuspendError),
-#endif
 };
 
 #define IMPLEMENT_ERROR_CLASS_CORE(name, reserved_slots) \
@@ -230,9 +224,7 @@ const JSClass ErrorObject::classes[JSEXN_ERROR_LIMIT] = {
     IMPLEMENT_ERROR_CLASS(CompileError),
     IMPLEMENT_ERROR_CLASS(LinkError),
     IMPLEMENT_ERROR_CLASS_MAYBE_WASM_TRAP(RuntimeError),
-#ifdef ENABLE_WASM_JSPI
     IMPLEMENT_ERROR_CLASS(SuspendError),
-#endif
 };
 
 static void exn_finalize(JS::GCContext* gcx, JSObject* obj) {
@@ -240,6 +232,12 @@ static void exn_finalize(JS::GCContext* gcx, JSObject* obj) {
     // Bug 1560019: This allocation is not currently tracked.
     gcx->deleteUntracked(report);
   }
+}
+
+// The fileName and lineNumber arguments are non-standard. Only use these
+// arguments if converting them can't throw or have side-effects.
+static bool IsUsableLegacyErrorArg(const Value& v) {
+  return v.isString() || v.isNumber() || v.isBoolean() || v.isNullOrUndefined();
 }
 
 static ErrorObject* CreateErrorObject(JSContext* cx, const CallArgs& args,
@@ -283,7 +281,8 @@ static ErrorObject* CreateErrorObject(JSContext* cx, const CallArgs& args,
 
   RootedString fileName(cx);
   uint32_t sourceId = 0;
-  if (!hasOptions && args.length() > messageArg + 1) {
+  if (!hasOptions && args.length() > messageArg + 1 &&
+      IsUsableLegacyErrorArg(args[messageArg + 1])) {
     fileName = ToString<CanGC>(cx, args[messageArg + 1]);
   } else {
     fileName = cx->runtime()->emptyString;
@@ -303,7 +302,8 @@ static ErrorObject* CreateErrorObject(JSContext* cx, const CallArgs& args,
 
   uint32_t lineNumber;
   JS::ColumnNumberOneOrigin columnNumber;
-  if (!hasOptions && args.length() > messageArg + 2) {
+  if (!hasOptions && args.length() > messageArg + 2 &&
+      IsUsableLegacyErrorArg(args[messageArg + 2])) {
     if (!ToUint32(cx, args[messageArg + 2], &lineNumber)) {
       return nullptr;
     }
@@ -1897,7 +1897,7 @@ JSObject* js::CopyErrorObject(JSContext* cx, Handle<ErrorObject*> err) {
   if (!cx->compartment()->wrap(cx, &stack)) {
     return nullptr;
   }
-  if (stack && JS_IsDeadWrapper(stack)) {
+  if (stack && !stack->canUnwrapAs<SavedFrame>()) {
     // ErrorObject::create expects |stack| to be either nullptr or a (possibly
     // wrapped) SavedFrame instance.
     stack = nullptr;

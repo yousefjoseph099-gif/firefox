@@ -31,8 +31,6 @@ const PREF_EM_CHECK_UPDATE_SECURITY = "extensions.checkUpdateSecurity";
 const PREF_SYS_ADDON_UPDATE_ENABLED = "extensions.systemAddon.update.enabled";
 const PREF_REMOTESETTINGS_DISABLED = "extensions.remoteSettings.disabled";
 const PREF_USE_REMOTE = "extensions.webextensions.remote";
-const PREF_AMTELEMETRY_ADDONS_BUILDER =
-  "extensions.telemetry.EnvironmentAddonBuilder";
 const PREF_GLEAN_PING_ADDONS_UPDATED_DELAY_MS =
   "extensions.gleanPingAddons.updated.delay";
 const PREF_GLEAN_PING_ADDONS_UPDATED_IDLE_TIMEOUT_MS =
@@ -90,6 +88,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   AddonRepository: "resource://gre/modules/addons/AddonRepository.sys.mjs",
   DeferredTask: "resource://gre/modules/DeferredTask.sys.mjs",
   Extension: "resource://gre/modules/Extension.sys.mjs",
+  GuardSets: "resource://gre/modules/ExtensionPermissions.sys.mjs",
   ObjectUtils: "resource://gre/modules/ObjectUtils.sys.mjs",
   RemoteSettings: "resource://services-settings/remote-settings.sys.mjs",
   TelemetryUtils: "resource://gre/modules/TelemetryUtils.sys.mjs",
@@ -105,13 +104,6 @@ XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
   "WEBEXT_POSTDOWNLOAD_THIRD_PARTY",
   PREF_EM_POSTDOWNLOAD_THIRD_PARTY,
-  false
-);
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "AMTELEMETRY_ADDONS_BUILDER_ENABLED",
-  PREF_AMTELEMETRY_ADDONS_BUILDER,
   false
 );
 
@@ -193,6 +185,12 @@ const GMP_PROVIDER_REGISTERED_TOPIC = "gmp-provider-registered";
 // The maximum length of strings collected in the Glean addons.activeAddons/activeTheme/activeGMPlugins
 // metrics properties (e.g. description).
 const MAX_ADDON_STRING_LENGTH = 100;
+
+// Notification to inform TelemetryEnvironment of changes to the set of active
+// add-ons, so it can trigger an environment change (with the same frequency as
+// the old environment.addons).
+export const TELEMETRY_ENVIRONMENT_ADDONS_CHANGED_TOPIC =
+  "telemetry-environment-addons-changed";
 
 const UNNAMED_PROVIDER = "<unnamed-provider>";
 function providerName(aProvider) {
@@ -653,6 +651,7 @@ var AddonManagerInternal = {
 
       // Enable the AMRemoteSettings client.
       AMRemoteSettings.init();
+      AMGuardApprovals.init();
 
       // clear this for xpcshell test restarts
       for (let provider in this.telemetryDetails) {
@@ -1064,6 +1063,7 @@ var AddonManagerInternal = {
     Services.obs.removeObserver(this, XPIPROVIDER_BLOCKLIST_ATTENTION_UPDATED);
 
     AMRemoteSettings.shutdown();
+    AMGuardApprovals.shutdown();
 
     let savedError = null;
     // Only shut down providers if they've been started.
@@ -1123,7 +1123,7 @@ var AddonManagerInternal = {
     switch (aTopic) {
       case INTL_LOCALES_CHANGED: {
         // Asynchronously fetch and update the addons cache.
-        lazy.AddonRepository.backgroundUpdateCheck();
+        lazy.AddonRepository.updateIfLocaleChanged();
         return;
       }
 
@@ -1211,8 +1211,10 @@ var AddonManagerInternal = {
       case PREF_REMOTESETTINGS_DISABLED: {
         if (Services.prefs.getBoolPref(PREF_REMOTESETTINGS_DISABLED, false)) {
           AMRemoteSettings.shutdown();
+          AMGuardApprovals.shutdown();
         } else {
           AMRemoteSettings.init();
+          AMGuardApprovals.init();
         }
         break;
       }
@@ -1766,7 +1768,7 @@ var AddonManagerInternal = {
    * Asynchronously gets an AddonInstall for a URL.
    *
    * @param  aUrl
-   *         The string represenation of the URL where the add-on is located
+   *         The string representation of the URL where the add-on is located
    * @param  {object} [aOptions = {}]
    *         Additional options for this install
    * @param  {string} [aOptions.hash]
@@ -1775,8 +1777,15 @@ var AddonManagerInternal = {
    *         An optional placeholder name while the add-on is being downloaded
    * @param  {string | object} [aOptions.icons]
    *         Optional placeholder icons while the add-on is being downloaded
+   * @param  {string} [aOptions.id]
+   *         An optional expected add-on ID, the installation fails if the
+   *         add-on being installed has a different ID.
+   * @param  {string} [aOptions.type]
+   *         An optional expected add-on type, the installation fails if the
+   *         add-on being installed has a different type.
    * @param  {string} [aOptions.version]
-   *         An optional placeholder version while the add-on is being downloaded
+   *         An optional expected add-on version, the installation fails if the
+   *         add-on being installed has a different version.
    * @param  {XULElement} [aOptions.browser]
    *         An optional <browser> element for download permissions prompts.
    * @param  {nsIPrincipal} [aOptions.triggeringPrincipal]
@@ -1827,6 +1836,20 @@ var AddonManagerInternal = {
       }
     } else {
       aOptions.icons = {};
+    }
+
+    if (aOptions.id && typeof aOptions.id != "string") {
+      throw Components.Exception(
+        "expected addon ID must be a string or null",
+        Cr.NS_ERROR_INVALID_ARG
+      );
+    }
+
+    if (aOptions.type && typeof aOptions.type != "string") {
+      throw Components.Exception(
+        "expected addon type must be a string or null",
+        Cr.NS_ERROR_INVALID_ARG
+      );
     }
 
     if (aOptions.version && typeof aOptions.version != "string") {
@@ -4425,6 +4448,7 @@ export var AddonManager = {
    * id exists).
    *
    * NOTE:
+   *
    * - This method is limited to built-in add-ons
    *   auto-installed in the "app-builtin-addons" location
    *   based on the list bundled in Firefox Desktop builds as
@@ -4730,10 +4754,13 @@ AMRemoteSettings = {
 
       if (!this.client) {
         this.client = lazy.RemoteSettings(this.RS_COLLECTION);
-        this.onSync = this.processEntries.bind(this);
-        this.client.on("sync", this.onSync);
+        // Skip processing if AMRemoteSettings was shut down or initialized
+        // again since this listener was created.
+        const onSync = () => this.onSync === onSync && this.processEntries();
+        this.onSync = onSync;
+        this.client.on("sync", onSync);
         // Process existing entries if any, once the browser has been fully initialized.
-        this.promiseStartup.then(() => this.processEntries());
+        this.promiseStartup.then(onSync);
       }
     } catch (err) {
       logger.error("Failure to initialize AddonManager RemoteSettings", err);
@@ -4821,21 +4848,52 @@ AMRemoteSettings = {
 };
 
 /**
+ * Extensions approved for FxA hosts, from `main/addons-approved-fxa`,
+ * one `{ "addon_id": "<id>" }` record per extension. Applied from the
+ * local RemoteSettings database at startup and after every sync.
+ */
+export var AMGuardApprovals = {
+  RS_COLLECTION: "addons-approved-fxa",
+
+  client: null,
+  onSync: () => AMGuardApprovals.processEntries(),
+
+  init() {
+    if (Services.prefs.getBoolPref(PREF_REMOTESETTINGS_DISABLED, false)) {
+      return;
+    }
+    this.client = lazy.RemoteSettings(this.RS_COLLECTION);
+    this.client.on("sync", this.onSync);
+    AMRemoteSettings.promiseStartup.then(() => this.processEntries());
+  },
+
+  shutdown() {
+    this.client?.off("sync", this.onSync);
+    this.client = null;
+  },
+
+  async processEntries() {
+    if (!this.client) {
+      return;
+    }
+    try {
+      let entries = await this.client.get({ syncIfEmpty: false });
+      lazy.GuardSets.updateFxaApprovedIds(entries.map(entry => entry.addon_id));
+    } catch (err) {
+      logger.error("Failure to process FxA guard approvals", err);
+    }
+  },
+};
+
+/**
  * Encapsulates the Glean addons.activeAddons/activeTheme/activeGMPlugins data collection.
  *
- * In Firefox Desktop build the EnvironmentAddonBuilder is managed from the TelemetryEnvironment,
- * whereas on Firefox for Android / GeckoView builds it is managed from the AMTelemetry singleton
- * defined in this same ES module.
+ * Managed from the AMTelemetry singleton defined in this same ES module.
  */
 export class EnvironmentAddonBuilder {
-  // Used by TelemetryEnvironment to determine if it is still
-  // responsible for creating and managing the EnvironmentAddonBuilder
-  // instance as part of the legacy TelemetryEnvironment.
-  static isTelemetryEnvironmentEnabled = () =>
-    !lazy.AMTELEMETRY_ADDONS_BUILDER_ENABLED;
-
-  constructor(environment) {
-    this._environment = environment;
+  constructor() {
+    // Populated by _updateAddons.
+    this.addons = {};
 
     // The pending task blocks addon manager shutdown. It can either be the initial load
     // or a change load.
@@ -4863,13 +4921,11 @@ export class EnvironmentAddonBuilder {
     this._submitGleanPingAddonsUpdatedTask = null;
 
     this._log = console.createInstance({
-      prefix: "EnvironmentAddonBuilder",
+      logModule: "EnvironmentAddonBuilder",
       maxLogLevel: Services.prefs.getBoolPref(PREF_LOGGING_ENABLED, false)
         ? "Debug"
         : "Warn",
     });
-
-    this._currentData = {};
   }
 
   /**
@@ -4931,6 +4987,9 @@ export class EnvironmentAddonBuilder {
         }
       } catch (err) {
         this._log.error("init - Exception in _updateAddons", err);
+        // Replay the uncaught reject (e.g. so that a rejection coming
+        // from databaseReady would not be detected as caught and handled).
+        Promise.reject(err);
       } finally {
         this._pendingTask = null;
         this._shutdownState = "_pendingTask init complete. No longer blocking.";
@@ -5001,46 +5060,12 @@ export class EnvironmentAddonBuilder {
     if (aTopic == GMP_PROVIDER_REGISTERED_TOPIC) {
       Services.obs.removeObserver(this, GMP_PROVIDER_REGISTERED_TOPIC);
       this._gmpProviderObserverAdded = false;
-      let gmpPluginsPromise = this._getActiveGMPlugins();
-      gmpPluginsPromise.then(
-        gmpPlugins => {
-          let { addons } = this._currentEnvironment;
-          addons.activeGMPlugins = gmpPlugins;
-        },
-        err => {
-          this._log.error("blocklist observe: Error collecting plugins", err);
-        }
-      );
+      this._checkForChanges("gmp-provider-registered");
     }
   }
 
   // Internal helper methods and getters.
-  get _currentEnvironment() {
-    return this._environment?._currentEnvironment ?? this._currentData;
-  }
-
-  _onEnvironmentChange(changeReason, oldEnvironment) {
-    this._environment?._onEnvironmentChange(changeReason, oldEnvironment);
-  }
-
   _onAddonChange(addon) {
-    // On builds where this metric is also reported in the legacy telemetry main ping
-    // as part of the TelemetryEnvironment, return earlier if the add-on is a non-system builtin
-    // to keep the old behavior unchanged (to reduce the change of changing the frequency of the
-    // legacy telemetry main ping as an unexpected side-effect).
-    //
-    // NOTE: on android builds this check is expected to never be true, and the non-system builtin
-    // add-ons like webcompat to be part of the activeAddons Glean metric. This early return
-    // can be dropped completely (along with the similar logic from the _getActiveAddons method)
-    // once we have migrated the Desktop builds away from the legacy TelemetryEnvironment.
-    if (
-      !lazy.AMTELEMETRY_ADDONS_BUILDER_ENABLED &&
-      addon &&
-      addon.isBuiltin &&
-      !addon.isSystem
-    ) {
-      return;
-    }
     this._log.trace(`_onAddonChange ${addon?.id ? addon.id : ""}`);
     this._checkForChanges("addons-changed");
   }
@@ -5060,7 +5085,10 @@ export class EnvironmentAddonBuilder {
         this._pendingTask = null;
         this._shutdownState = "No longer blocking, _updateAddons resolved";
         if (result.changed) {
-          this._onEnvironmentChange(changeReason, result.oldEnvironment);
+          Services.obs.notifyObservers(
+            null,
+            TELEMETRY_ENVIRONMENT_ADDONS_CHANGED_TOPIC
+          );
           this._scheduleGleanPingAddonsUpdated();
         }
       },
@@ -5140,7 +5168,6 @@ export class EnvironmentAddonBuilder {
    *
    * @returns Promise<Object> This returns a Promise resolved with a status object with the following members:
    *   changed - Whether the environment changed.
-   *   oldEnvironment - Only set if a change occured, contains the environment data before the change.
    */
   async _updateAddons() {
     this._log.trace("_updateAddons");
@@ -5154,19 +5181,16 @@ export class EnvironmentAddonBuilder {
     };
 
     let result = {
-      changed:
-        !this._currentEnvironment.addons ||
-        !lazy.ObjectUtils.deepEqual(
-          addons.activeAddons,
-          this._currentEnvironment.addons.activeAddons
-        ),
+      changed: !lazy.ObjectUtils.deepEqual(
+        addons.activeAddons,
+        this.addons.activeAddons
+      ),
     };
 
     if (result.changed) {
       this._log.trace("_updateAddons: addons differ");
-      result.oldEnvironment = Cu.cloneInto(this._currentEnvironment, {});
     }
-    this._currentEnvironment.addons = addons;
+    this.addons = addons;
 
     // Convert into the appropriate schema and record the addon environment
     // data in Glean
@@ -5208,17 +5232,6 @@ export class EnvironmentAddonBuilder {
     this._addonsAreFull = fullData;
     let activeAddons = {};
     for (let addon of allAddons) {
-      // NOTE: This if block should be dropped completely (along with the similar one
-      // on the _onAddonChange side) once we have migrated the Desktop builds away from
-      // the legacy TelemetryEnvironment
-      if (
-        !lazy.AMTELEMETRY_ADDONS_BUILDER_ENABLED &&
-        addon.isBuiltin &&
-        !addon.isSystem
-      ) {
-        continue;
-      }
-
       // Weird addon data in the wild can lead to exceptions while collecting
       // the data.
       try {
@@ -5394,7 +5407,7 @@ export class EnvironmentAddonBuilder {
  */
 AMTelemetry = {
   telemetrySetupDone: false,
-  telemetryAddonBuilder: null,
+  addonsBuilder: null,
 
   // This method is called by the AddonManager, once it has been started, so that we can
   // init the telemetry event category and start listening for the events related to the
@@ -5413,12 +5426,10 @@ AMTelemetry = {
     AddonManager.addInstallListener(this);
     AddonManager.addAddonListener(this);
 
-    if (lazy.AMTELEMETRY_ADDONS_BUILDER_ENABLED) {
-      this.telemetryAddonBuilder = new EnvironmentAddonBuilder();
-      this.telemetryAddonBuilder.init().finally(() => {
-        this.telemetryAddonBuilder.watchForChanges();
-      });
-    }
+    this.addonsBuilder = new EnvironmentAddonBuilder();
+    this.addonsBuilder.init().finally(() => {
+      this.addonsBuilder.watchForChanges();
+    });
   },
 
   // NOTE: used by AddonTestUtils.promiseShutdownManager to ensure
@@ -5436,8 +5447,8 @@ AMTelemetry = {
     AddonManager.removeInstallListener(this);
     AddonManager.removeAddonListener(this);
 
-    await this.telemetryAddonBuilder?.uninit();
-    this.telemetryAddonBuilder = null;
+    await this.addonsBuilder?.uninit();
+    this.addonsBuilder = null;
 
     this.telemetrySetupDone = false;
   },
@@ -5989,11 +6000,16 @@ AMBrowserExtensionsImport = {
    *
    * @param {string} browserId A browser identifier.
    * @param {Array<string} extensionIDs A list of non-Firefox extension IDs.
+   * @param {object} [options]
+   * @param {object} [options.mappedAddons] An already fetched
+   *                                        `AddonRepository.getMappedAddons`
+   *                                        result for `extensionIDs`. When
+   *                                        omitted, it is fetched from AMO.
    * @returns {Promise<object>} The return value is an object with data for
    *                            the caller.
    * @throws {Error} When there are pending imported add-ons.
    */
-  async stageInstalls(browserId, extensionIDs) {
+  async stageInstalls(browserId, extensionIDs, { mappedAddons } = {}) {
     // In case we have an import in progress, we throw so that the caller knows
     // that there is already an import in progress, which it may want to either
     // cancel or complete.
@@ -6018,7 +6034,8 @@ AMBrowserExtensionsImport = {
         addons: importedAddons,
         matchedIDs,
         unmatchedIDs,
-      } = await this.addonRepository.getMappedAddons(browserId, extensionIDs));
+      } = mappedAddons ??
+      (await this.addonRepository.getMappedAddons(browserId, extensionIDs)));
 
       Glean.browserMigration.matchedExtensions.set(matchedIDs);
       Glean.browserMigration.unmatchedExtensions.set(unmatchedIDs);
@@ -6040,7 +6057,7 @@ AMBrowserExtensionsImport = {
       importedAddons
         // Do not import add-ons already installed.
         .filter(({ id }) => !alreadyInstalledIDs.includes(id))
-        .map(async ({ id, sourceURI, name, version, icons }) => {
+        .map(async ({ id, sourceURI, name, version, icons, type }) => {
           let addonInstall;
 
           try {
@@ -6050,6 +6067,8 @@ AMBrowserExtensionsImport = {
               icons,
               telemetryInfo: { source: this.TELEMETRY_SOURCE },
               promptHandler: this._installPromptHandler,
+              id,
+              type,
             });
           } catch (err) {
             return Promise.reject(err);

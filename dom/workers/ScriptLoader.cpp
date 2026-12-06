@@ -350,7 +350,7 @@ class ChannelGetterRunnable final : public WorkerMainThreadRunnable {
         mLoadInfo.mReferrerInfo, getter_AddRefs(channel));
     NS_ENSURE_SUCCESS(mResult, true);
 
-    mResult = mLoadInfo.SetPrincipalsAndCSPFromChannel(channel);
+    mResult = mLoadInfo.SetPrincipalsAndPolicyContainerFromChannel(channel);
     NS_ENSURE_SUCCESS(mResult, true);
 
     mLoadInfo.mChannel = std::move(channel);
@@ -608,7 +608,7 @@ nsContentPolicyType WorkerScriptLoader::GetContentPolicyType(
 
     if (aRequest->AsModuleRequest()->IsDynamicImport()) {
       if (aRequest->AsModuleRequest()->mModuleType ==
-          JS::ModuleType::JavaScript) {
+          JS::ModuleType::JavaScriptOrWasm) {
         return nsIContentPolicy::TYPE_INTERNAL_MODULE;
       } else {
         MOZ_ASSERT(aRequest->AsModuleRequest()->mModuleType ==
@@ -707,8 +707,8 @@ already_AddRefed<ScriptLoadRequest> WorkerScriptLoader::CreateScriptLoadRequest(
   if (mWorkerRef->Private()->WorkerType() == WorkerType::Classic ||
       IsDebuggerScript()) {
     request = new ScriptLoadRequest(ScriptKind::eClassic, SRIMetadata(),
-                                    nullptr,  // mReferrer
-                                    loadContext);
+                                    /* aReferrer = */ nullptr, loadContext,
+                                    /* aClassicScriptHintEncoding = */ nullptr);
   } else {
     // Implements part of "To fetch a worklet/module worker script graph"
     // including, setting up the request with a credentials mode,
@@ -735,7 +735,7 @@ already_AddRefed<ScriptLoadRequest> WorkerScriptLoader::CreateScriptLoadRequest(
 
     // Part of Step 2. This sets the Top-level flag to true
     request = new ModuleLoadRequest(
-        JS::ModuleType::JavaScript, SRIMetadata(), referrer, loadContext,
+        JS::ModuleType::JavaScriptOrWasm, SRIMetadata(), referrer, loadContext,
         ModuleLoadRequest::Kind::TopLevel, moduleLoader, nullptr);
   }
 
@@ -962,12 +962,9 @@ nsresult WorkerScriptLoader::LoadScript(
   // window has a docshell, the caching behavior of this worker should match
   // that of that docshell.
   if (topWorkerPrivate->IsDedicatedWorker()) {
-    nsCOMPtr<nsPIDOMWindowInner> window = topWorkerPrivate->GetWindow();
-    if (window) {
-      nsCOMPtr<nsIDocShell> docShell = window->GetDocShell();
-      if (docShell) {
-        nsresult rv = docShell->GetDefaultLoadFlags(&loadFlags);
-        NS_ENSURE_SUCCESS(rv, rv);
+    if (nsCOMPtr<nsPIDOMWindowInner> window = topWorkerPrivate->GetWindow()) {
+      if (nsCOMPtr<nsIDocShell> docShell = window->GetDocShell()) {
+        loadFlags = docShell->GetDefaultLoadFlags();
       }
     }
   }
@@ -1053,9 +1050,10 @@ nsresult WorkerScriptLoader::LoadScript(
   // For each debugger script, a non-debugger script load of the same script
   // should have occured prior that processed the headers.
   if (!IsDebuggerScript()) {
-    JS::ModuleType moduleType = request->IsModuleRequest()
-                                    ? request->AsModuleRequest()->mModuleType
-                                    : JS::ModuleType::JavaScript;
+    Maybe<JS::ModuleType> moduleType;
+    if (request->IsModuleRequest()) {
+      moduleType = Some(request->AsModuleRequest()->mModuleType);
+    }
 
     bool requiresStrictMimeCheck =
         GetContentPolicyType(request) ==
@@ -1168,6 +1166,14 @@ bool WorkerScriptLoader::EvaluateScript(JSContext* aCx,
                                         ScriptLoadRequest* aRequest) {
   mWorkerRef->Private()->AssertIsOnWorkerThread();
   MOZ_ASSERT(!IsDynamicImport(aRequest));
+
+  // Make sure TryShutdown() bails while evaluation is in progress.
+  // ProcessPendingRequests() calls TryShutdown() once we return.
+  ++mEvaluatingScriptCount;
+  auto decrementEvaluatingScriptCount = MakeScopeExit([&] {
+    MOZ_ASSERT(mEvaluatingScriptCount > 0);
+    --mEvaluatingScriptCount;
+  });
 
   WorkerLoadContext* loadContext = aRequest->GetWorkerLoadContext();
 
@@ -1582,7 +1588,9 @@ void ScriptLoaderRunnable::CancelMainThread(nsresult aCancelResult) {
     mCancelMainThread = Some(aCancelResult);
 
     for (ThreadSafeRequestHandle* handle : mLoadingRequests) {
-      if (handle->IsEmpty()) {
+      // Finishing an earlier request can have scheduled execution of this one,
+      // handing it over to the worker thread.
+      if (handle->ExecutionScheduled()) {
         continue;
       }
 
@@ -1626,7 +1634,7 @@ void ScriptLoaderRunnable::DispatchProcessPendingRequests() {
     // unset.
     auto firstItToExecute = std::find_if(
         begin, end, [](const RefPtr<ThreadSafeRequestHandle>& requestHandle) {
-          return !requestHandle->mExecutionScheduled;
+          return !requestHandle->ExecutionScheduled();
         });
 
     if (firstItToExecute == end) {
@@ -1639,13 +1647,13 @@ void ScriptLoaderRunnable::DispatchProcessPendingRequests() {
     const auto firstItUnexecutable =
         std::find_if(firstItToExecute, end,
                      [](RefPtr<ThreadSafeRequestHandle>& requestHandle) {
-                       MOZ_ASSERT(!requestHandle->IsEmpty());
+                       MOZ_ASSERT(!requestHandle->ExecutionScheduled());
                        if (!requestHandle->Finished()) {
                          return true;
                        }
 
                        // We can execute this one.
-                       requestHandle->mExecutionScheduled = true;
+                       requestHandle->SetExecutionScheduled();
 
                        return false;
                      });

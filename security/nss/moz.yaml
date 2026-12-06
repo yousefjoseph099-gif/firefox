@@ -9,8 +9,8 @@ origin:
   description: nss
   url: https://hg-edge.mozilla.org/projects/nss
 
-  release: 966619e1f903197f5690c06fd01f5d9a1595328b (2026-08-13T15:35:32Z).
-  revision: 966619e1f903197f5690c06fd01f5d9a1595328b
+  release: 08b07f30e0c1263a68c4206a1d4a8480c77b6513 (2026-12-04T18:11:51Z).
+  revision: 08b07f30e0c1263a68c4206a1d4a8480c77b6513
 
   license: MPL-2.0
   license-file: COPYING
@@ -19,17 +19,20 @@ vendoring:
   url: https://github.com/mozilla/nss
   source-hosting: github
   vendor-directory: security/nss/
-  skip-vendoring-steps:
+  skip-steps:
     - update-moz-build
   exclude:
     - .hgignore
     - .hgtags
   keep:
     - TAG-INFO
-  update-actions:
-    - action: run-script
-      cwd: '{topsrcdir}'
-      script: '{cwd}/security/manager/tools/regen_root_ca_metadata.py'
+  stages:
+    - name: fetch
+      actions:
+        - action: fetch
+        - action: run-script
+          cwd: '{topsrcdir}'
+          script: '{cwd}/security/manager/tools/regen_root_ca_metadata.py'
 
 updatebot:
   maintainer-phab: "#nss-reviewers"
@@ -41,5 +44,5 @@ updatebot:
   tasks:
     - type: vendoring
       enabled: true
-      frequency: 1 week
-      blocking: 2063354
+      frequency: 1 day
+      blocking: 2101614

@@ -182,6 +182,37 @@
         await hidden;
       });
 
+      add_task(async function testPopoverLeavesHostOverflowAlone() {
+        let host = panelList.parentElement;
+        host.style.overflow = "auto";
+        let overflowValues = [];
+        let observer = new MutationObserver(() =>
+          overflowValues.push(host.style.overflow)
+        );
+        observer.observe(host, { attributeFilter: ["style"] });
+
+        let shown = BrowserTestUtils.waitForEvent(panelList, "shown");
+        panelList.show();
+        await shown;
+        observer.disconnect();
+
+        isDeeply(
+          overflowValues,
+          [],
+          "Showing a popover panel doesn't touch the host's style"
+        );
+        is(
+          host.style.overflow,
+          "auto",
+          "Showing a popover panel keeps the host's overflow"
+        );
+
+        let hidden = BrowserTestUtils.waitForEvent(panelList, "hidden");
+        panelList.hide();
+        await hidden;
+        host.style.overflow = "";
+      });
+
       add_task(async function testPopoverPanelHidesOnOutsideScroll() {
         let shown = BrowserTestUtils.waitForEvent(panelList, "shown");
         panelList.show();
@@ -314,6 +345,47 @@
           !panelList.open,
           "Panel open attribute should be false after light dismiss"
         );
+      });
+
+      add_task(async function testPressDragReleaseLightDismiss() {
+        // Mimic moz-button: open on mousedown, so nothing is open at pointerdown.
+        let openOnMousedown = e => panelList.toggle(e);
+        anchorButton.addEventListener("mousedown", openOnMousedown);
+
+        try {
+          let shown = BrowserTestUtils.waitForEvent(panelList, "shown");
+          synthesizeMouseAtCenter(anchorButton, { type: "mousedown" });
+          await shown;
+
+          ok(
+            panelList.matches(":popover-open"),
+            "Panel should be open after press"
+          );
+          ok(panelList.open, "Panel open attribute should be true after press");
+
+          let hidden = BrowserTestUtils.waitForEvent(panelList, "hidden");
+          synthesizeMouseAtCenter(document.body, { type: "mouseup" });
+
+          is(
+            getComputedStyle(panelList).display,
+            "none",
+            "Panel should not render outside the top layer after light dismiss"
+          );
+
+          await hidden;
+
+          ok(
+            !panelList.matches(":popover-open"),
+            "Panel should be closed after press-drag-release"
+          );
+          ok(
+            !panelList.open,
+            "Panel open attribute should be false after press-drag-release"
+          );
+        } finally {
+          anchorButton.removeEventListener("mousedown", openOnMousedown);
+          await closePanels();
+        }
       });
 
       add_task(async function testSecondPanelAutoClosesFirst() {

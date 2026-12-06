@@ -782,6 +782,37 @@ void RTCRtpTransceiver::NegotiatedDetailsToAudioCodecConfigs(
   }
 }
 
+/*static*/
+void RTCRtpTransceiver::EarlyRecvCodecsToAudioCodecConfigs(
+    JsepTrack& aTrack, std::vector<AudioCodecConfig>* aConfigs) {
+  Maybe<AudioCodecConfig> telephoneEvent;
+
+  aTrack.ForEachEarlyRecvCodec(
+      [&](const UniquePtr<JsepCodecDescription>& codec) {
+        if (!codec->mEnabled || codec->Type() != SdpMediaSection::kAudio ||
+            !codec->DirectionSupported(sdp::kRecv)) {
+          return;
+        }
+        Maybe<AudioCodecConfig> config;
+        const JsepAudioCodecDescription& audio =
+            static_cast<const JsepAudioCodecDescription&>(*codec);
+        JsepCodecDescToAudioCodecConfig(audio, &config);
+        if (!config) {
+          return;
+        }
+        if (config->mName == "telephone-event") {
+          telephoneEvent = std::move(config);
+        } else {
+          aConfigs->push_back(std::move(*config));
+        }
+      });
+
+  // Put telephone event at the back, because webrtc.org crashes if we don't
+  if (telephoneEvent) {
+    aConfigs->push_back(std::move(*telephoneEvent));
+  }
+}
+
 auto RTCRtpTransceiver::GetActivePayloadTypes() const
     -> RefPtr<ActivePayloadTypesPromise> {
   if (!mConduit) {
@@ -818,10 +849,8 @@ static auto JsepCodecDescToVideoCodecConfig(
     return Nothing();
   }
 
-  UniquePtr<VideoCodecConfigH264> h264Config;
-
   if (aCodec.mName == "H264") {
-    h264Config = MakeUnique<VideoCodecConfigH264>();
+    auto h264Config = std::make_unique<VideoCodecConfigH264>();
     size_t spropSize = sizeof(h264Config->sprop_parameter_sets);
     strncpy(h264Config->sprop_parameter_sets,
             aCodec.mSpropParameterSets.c_str(), spropSize);
@@ -901,6 +930,25 @@ void RTCRtpTransceiver::NegotiatedDetailsToVideoCodecConfigs(
       aConfigs->push_back(std::move(config));
     });
   }
+}
+
+/*static*/
+void RTCRtpTransceiver::EarlyRecvCodecsToVideoCodecConfigs(
+    JsepTrack& aTrack, std::vector<VideoCodecConfig>* aConfigs) {
+  aTrack.ForEachEarlyRecvCodec(
+      [&](const UniquePtr<JsepCodecDescription>& codec) {
+        if (!codec->mEnabled || codec->Type() != SdpMediaSection::kVideo ||
+            !codec->DirectionSupported(sdp::kRecv)) {
+          return;
+        }
+        const JsepVideoCodecDescription& video =
+            static_cast<const JsepVideoCodecDescription&>(*codec);
+
+        JsepCodecDescToVideoCodecConfig(video).apply(
+            [&](VideoCodecConfig config) {
+              aConfigs->push_back(std::move(config));
+            });
+      });
 }
 
 /* static */
@@ -1308,7 +1356,7 @@ RefPtr<RTCStatsPromise> RTCRtpTransceiver::ApplyCodecStats(
                   // We have all the data we need to register codec stats and
                   // assign codecIds for this transceiver's rtp stream stats.
 
-                  auto report = MakeUnique<RTCStatsCollection>();
+                  auto report = std::make_unique<RTCStatsCollection>();
                   FlattenStats(std::move(aTransceiverStats), report.get());
 
                   // Find the codec stats we are looking for, based on the
@@ -1381,7 +1429,7 @@ RefPtr<RTCStatsPromise> RTCRtpTransceiver::ApplyCodecStats(
           GetMainThreadSerialEventTarget(), __func__,
           [finalCodecStats = std::move(finalCodecStats)](
               nsTArray<UniquePtr<RTCStatsCollection>> aStats) mutable {
-            auto finalStats = MakeUnique<RTCStatsCollection>();
+            auto finalStats = std::make_unique<RTCStatsCollection>();
             FlattenStats(std::move(aStats), finalStats.get());
             MOZ_ASSERT(finalStats->mCodecStats.IsEmpty());
             if (!finalStats->mCodecStats.SetCapacity(finalCodecStats->size(),

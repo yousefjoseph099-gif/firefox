@@ -11,6 +11,7 @@
 #include "modules/pacing/task_queue_paced_sender.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -139,8 +140,6 @@ TEST(TaskQueuePacedSenderTest, PacesPackets) {
           DataRate::BitsPerSec(kDefaultPacketSize * 8 * kPacketsToSend),
           /*pad_rate=*/DataRate::Zero()));
   pacer.EnsureStarted();
-  pacer.EnqueuePackets(
-      GeneratePackets(RtpPacketMediaType::kVideo, kPacketsToSend));
 
   // Expect all of them to be sent.
   size_t packets_sent = 0;
@@ -156,6 +155,10 @@ TEST(TaskQueuePacedSenderTest, PacesPackets) {
       });
 
   const Timestamp start_time = time_controller.GetClock()->CurrentTime();
+  // Enqueued after setting up the expectation, since the first packet is sent
+  // from within EnqueuePackets() when called on the pacer's task queue.
+  pacer.EnqueuePackets(
+      GeneratePackets(RtpPacketMediaType::kVideo, kPacketsToSend));
 
   // Packets should be sent over a period of close to 1s. Expect a little
   // lower than this since initial probing is a bit quicker.
@@ -184,8 +187,6 @@ TEST(TaskQueuePacedSenderTest, PacesPacketsWithBurst) {
           /*pad_rate=*/DataRate::Zero(),
           /*time_window=*/TimeDelta::Seconds(0.5)));
   pacer.EnsureStarted();
-  pacer.EnqueuePackets(
-      GeneratePackets(RtpPacketMediaType::kVideo, kPacketsToSend));
 
   // Expect all of them to be sent.
   size_t packets_sent = 0;
@@ -201,6 +202,10 @@ TEST(TaskQueuePacedSenderTest, PacesPacketsWithBurst) {
       });
 
   const Timestamp start_time = time_controller.GetClock()->CurrentTime();
+  // Enqueued after setting up the expectation, since the first packet is sent
+  // from within EnqueuePackets() when called on the pacer's task queue.
+  pacer.EnqueuePackets(
+      GeneratePackets(RtpPacketMediaType::kVideo, kPacketsToSend));
 
   // Packets should be sent over a period of close to 1s. Expect a little
   // lower than this since initial probing is a bit quicker.
@@ -356,12 +361,12 @@ TEST(TaskQueuePacedSenderTest, ProbingOverridesCoalescingWindow) {
   // Add 10 packets. The first should be sent immediately since the buffers
   // are clear. This will also trigger the probe to start.
   EXPECT_CALL(packet_router, SendPacket).Times(AtLeast(1));
-  pacer.CreateProbeClusters(
-      {{.at_time = time_controller.GetClock()->CurrentTime(),
-        .target_data_rate = kPacingDataRate * 2,
-        .target_duration = TimeDelta::Millis(15),
-        .target_probe_count = 5,
-        .id = 17}});
+  pacer.CreateProbeClusters(std::array{
+      ProbeClusterConfig{.at_time = time_controller.GetClock()->CurrentTime(),
+                         .target_data_rate = kPacingDataRate * 2,
+                         .target_duration = TimeDelta::Millis(15),
+                         .target_probe_count = 5,
+                         .id = 17}});
   pacer.EnqueuePackets(GeneratePackets(RtpPacketMediaType::kVideo, 10));
   time_controller.AdvanceTime(TimeDelta::Zero());
   ::testing::Mock::VerifyAndClearExpectations(&packet_router);
@@ -399,11 +404,11 @@ TEST(TaskQueuePacedSenderTest, SchedulesProbeAtSentTime) {
 
   // Enqueue two packets, only the first is sent immediately and the next
   // will be scheduled for sending in 4ms.
-  pacer.EnqueuePackets(GeneratePackets(RtpPacketMediaType::kVideo, 2));
   const int kNotAProbe = PacedPacketInfo::kNotAProbe;
   EXPECT_CALL(packet_router,
               SendPacket(_, ::testing::Field(&PacedPacketInfo::probe_cluster_id,
                                              kNotAProbe)));
+  pacer.EnqueuePackets(GeneratePackets(RtpPacketMediaType::kVideo, 2));
   // Advance to less than 3ms before next packet send time.
   time_controller.AdvanceTime(TimeDelta::Micros(1001));
 
@@ -411,12 +416,12 @@ TEST(TaskQueuePacedSenderTest, SchedulesProbeAtSentTime) {
   // packets the probe needs.
   const DataRate kProbeRate = 2 * kPacingDataRate;
   const int kProbeClusterId = 1;
-  pacer.CreateProbeClusters(
-      {{.at_time = time_controller.GetClock()->CurrentTime(),
-        .target_data_rate = kProbeRate,
-        .target_duration = TimeDelta::Millis(15),
-        .target_probe_count = 4,
-        .id = kProbeClusterId}});
+  pacer.CreateProbeClusters(std::array{
+      ProbeClusterConfig{.at_time = time_controller.GetClock()->CurrentTime(),
+                         .target_data_rate = kProbeRate,
+                         .target_duration = TimeDelta::Millis(15),
+                         .target_probe_count = 4,
+                         .id = kProbeClusterId}});
 
   // Expected size for each probe in a cluster is twice the expected bits sent
   // during min_probe_delta.
@@ -474,13 +479,13 @@ TEST(TaskQueuePacedSenderTest, NoMinSleepTimeWhenProbing) {
   const int kProbeClusterId = 1;
   DataRate kProbingRate = kPacingDataRate * 10;
 
-  pacer.CreateProbeClusters(
-      {{.at_time = time_controller.GetClock()->CurrentTime(),
-        .target_data_rate = kProbingRate,
-        .target_duration = TimeDelta::Millis(15),
-        .min_probe_delta = kMinProbeDelta,
-        .target_probe_count = 5,
-        .id = kProbeClusterId}});
+  pacer.CreateProbeClusters(std::array{
+      ProbeClusterConfig{.at_time = time_controller.GetClock()->CurrentTime(),
+                         .target_data_rate = kProbingRate,
+                         .target_duration = TimeDelta::Millis(15),
+                         .min_probe_delta = kMinProbeDelta,
+                         .target_probe_count = 5,
+                         .id = kProbeClusterId}});
 
   // Advance time less than PacingController::kMinSleepTime, probing packets
   // for the first millisecond should be sent immediately. Min delta between
@@ -643,12 +648,12 @@ TEST(TaskQueuePacedSenderTest, ProbingStopDuringSendLoop) {
   const int kProbeClusterId = 1;
   const DataRate kProbingRate = kPacingDataRate;
 
-  pacer.CreateProbeClusters(
-      {{.at_time = time_controller.GetClock()->CurrentTime(),
-        .target_data_rate = kProbingRate,
-        .target_duration = TimeDelta::Millis(15),
-        .target_probe_count = 4,
-        .id = kProbeClusterId}});
+  pacer.CreateProbeClusters(std::array{
+      ProbeClusterConfig{.at_time = time_controller.GetClock()->CurrentTime(),
+                         .target_data_rate = kProbingRate,
+                         .target_duration = TimeDelta::Millis(15),
+                         .target_probe_count = 4,
+                         .id = kProbeClusterId}});
 
   const int kPacketsToSend = 100;
   const TimeDelta kPacketsPacedTime =
@@ -810,6 +815,42 @@ TEST(TaskQueuePacedSenderTest,
   pacer.EnqueuePackets(
       GeneratePackets(RtpPacketMediaType::kVideo, /*num_packets=*/2));
   time_controller.AdvanceTime(TimeDelta::Millis(10));
+}
+
+TEST(TaskQueuePacedSenderTest, SendsPacketsEnqueuedOnTaskQueueBeforeReturning) {
+  FieldTrials trials = CreateTestFieldTrials();
+  GlobalSimulatedTimeController time_controller(Timestamp::Millis(1234));
+  MockPacketRouter packet_router;
+  TaskQueuePacedSender pacer(
+      time_controller.GetClock(), &packet_router, trials,
+      PacingController::kMinSleepTime, TaskQueuePacedSender::kNoPacketHoldback,
+      time_controller.GetMainThread(),
+      PacerConfig::Create(time_controller.GetClock()->CurrentTime(),
+                          /*send_rate=*/DataRate::KilobitsPerSec(500),
+                          /*pad_rate=*/DataRate::Zero()));
+  pacer.EnsureStarted();
+
+  int packets_sent = 0;
+  bool send_packet_stack = false;
+  EXPECT_CALL(packet_router, SendPacket)
+      .Times(2)
+      .WillRepeatedly([&](std::unique_ptr<RtpPacketToSend> /* packet */,
+                          const PacedPacketInfo& /* cluster_info */) {
+        EXPECT_FALSE(send_packet_stack);
+        send_packet_stack = true;
+        absl::Cleanup cleanup = [&] { send_packet_stack = false; };
+        if (++packets_sent == 1) {
+          pacer.EnqueuePackets(GeneratePackets(RtpPacketMediaType::kAudio, 1));
+        }
+      });
+
+  // The test runs on the pacer's task queue, so the first packet is sent
+  // before EnqueuePackets() returns. The packet enqueued from within
+  // SendPacket() is sent from a separate task.
+  pacer.EnqueuePackets(GeneratePackets(RtpPacketMediaType::kAudio, 1));
+  EXPECT_EQ(packets_sent, 1);
+  time_controller.AdvanceTime(TimeDelta::Zero());
+  EXPECT_EQ(packets_sent, 2);
 }
 
 }  // namespace test

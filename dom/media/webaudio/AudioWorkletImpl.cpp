@@ -14,6 +14,7 @@
 #include "mozilla/dom/MessagePort.h"
 #include "mozilla/dom/WorkletThread.h"
 #include "nsGlobalWindowInner.h"
+#include "nsRFPService.h"
 
 namespace mozilla {
 
@@ -58,7 +59,10 @@ AudioWorkletImpl::AudioWorkletImpl(nsPIDOMWindowInner* aWindow,
                                    dom::UniqueMessagePortId&& aPortIdentifier)
     : WorkletImpl(aWindow, aPrincipal),
       mDestinationTrack(aDestinationTrack),
-      mGlobalScopePortIdentifier(std::move(aPortIdentifier)) {}
+      mGlobalScopePortIdentifier(std::move(aPortIdentifier)) {
+  // WorkletPerformance::Now() runs on the real-time audio thread.
+  nsRFPService::InitTimePrecisionReduction();
+}
 
 AudioWorkletImpl::~AudioWorkletImpl() = default;
 
@@ -85,6 +89,20 @@ void AudioWorkletImpl::OnAddModulePromiseSettled() const {
   profiler_add_marker(ProfilerStringView("AudioWorklet.addModule"),
                       geckoprofiler::category::MEDIA_RT,
                       {MarkerTiming::IntervalEnd()});
+}
+
+void AudioWorkletImpl::OnFinishedOnExecutionThread() {
+  if (mGlobalScopePortIdentifier.neutered()) {
+    // ConstructGlobalScope() consumed it.
+    return;
+  }
+  // addModule() was never called, so the global scope's port is still open.
+  // ~UniqueMessagePortId closes it over PBackground, which on the graph thread
+  // would bind the connection to the graph as its serial event target and
+  // outlive it, so destroy the identifier on the main thread instead.
+  MOZ_ALWAYS_SUCCEEDS(NS_DispatchToMainThread(NS_NewRunnableFunction(
+      "AudioWorkletImpl::ReleaseGlobalScopePortIdentifier",
+      [identifier = std::move(mGlobalScopePortIdentifier)] {})));
 }
 
 already_AddRefed<dom::WorkletGlobalScope>

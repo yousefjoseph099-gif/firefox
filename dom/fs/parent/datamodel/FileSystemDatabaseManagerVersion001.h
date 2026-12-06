@@ -66,7 +66,8 @@ class FileSystemDatabaseManagerVersion001 : public FileSystemDatabaseManager {
   nsresult GetFile(const EntryId& aEntryId, const FileId& aFileId,
                    const FileMode& aMode, ContentType& aType,
                    TimeStamp& lastModifiedMilliSeconds, Path& aPath,
-                   nsCOMPtr<nsIFile>& aFile) const override;
+                   nsCOMPtr<nsIFile>& aFile,
+                   bool aCreate = true) const override;
 
   Result<FileSystemDirectoryListing, QMResult> GetDirectoryEntries(
       const EntryId& aParent, PageNumber aPage) const override;
@@ -104,13 +105,15 @@ class FileSystemDatabaseManagerVersion001 : public FileSystemDatabaseManager {
   nsresult MergeFileId(const EntryId& aEntryId, const FileId& aFileId,
                        bool aAbort) override;
 
+  nsresult RemoveFileIdsWithoutMainFile() override;
+
   void Close() override;
 
   nsresult BeginUsageTracking(const FileId& aFileId) override;
 
   nsresult EndUsageTracking(const FileId& aFileId) override;
 
-  virtual ~FileSystemDatabaseManagerVersion001() = default;
+  virtual ~FileSystemDatabaseManagerVersion001();
 
  protected:
   virtual Result<bool, QMResult> DoesFileIdExist(const FileId& aFileId) const;

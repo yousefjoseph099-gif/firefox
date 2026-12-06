@@ -1,6 +1,12 @@
 [DEFAULT]
 head = "head_urlclassifier.js"
-tags = "condprof"
+# These tests exercise url-classifier's own tracking protection features, so
+# keep it as the channel classifier even where the content classifier is the
+# default engine.
+prefs = [
+  "privacy.trackingprotection.content.mirror.mode=0",
+  "privacy.trackingprotection.urlclassifier.disable_for_channel_classifier=false",
+]
 skip-if = [
   "os == 'android'",
 ]
@@ -17,9 +23,6 @@ support-files = ["data/**"]
 ["test_channelClassifierService.js"]
 
 ["test_dbservice.js"]
-skip-if = [
-  "condprof", # Bug 1769828
-]
 
 ["test_digest256.js"]
 
@@ -33,8 +36,15 @@ tags = "remote-settings"
 
 ["test_hashcompleter_v4.js"]
 
+["test_hashcompleter_v5_ohttp.js"]
+prefs = ["security.storage.encryption.sqlite.enabled=false"]
+tags = "remote-settings"
+
 ["test_listmanager.js"]
 run-sequentially = ["true"] # fails 85% of the time in parallel
+
+["test_listmanager_v5_update_timing.js"]
+run-sequentially = ["true"] # shares the list manager singleton
 
 ["test_malwaretable_pref.js"]
 
@@ -47,6 +57,10 @@ run-sequentially = ["true"] # fails 85% of the time in parallel
 ["test_prefixset.js"]
 
 ["test_provider_url.js"]
+
+["test_realtime_key_service.js"]
+prefs = ["security.storage.encryption.sqlite.enabled=false"]
+tags = "remote-settings"
 
 ["test_rsListService.js"]
 prefs = ["security.storage.encryption.sqlite.enabled=false"]

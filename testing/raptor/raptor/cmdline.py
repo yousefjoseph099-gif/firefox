@@ -3,6 +3,8 @@
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 import argparse
 import os
+import shutil
+import sys
 
 from mozlog.commandline import add_logging_group
 
@@ -27,6 +29,7 @@ ANDROID_APPS = FIREFOX_ANDROID_APPS + CHROME_ANDROID_APPS
 FIREFOX_APPS = FIREFOX_ANDROID_APPS + [FIREFOX]
 
 CHROMIUM_DISTROS = [CHROME, CHROMIUM_RELEASE]
+SAFARI_APPS = [SAFARI, SAFARI_TP]
 APPS = {
     FIREFOX: {"long_name": "Firefox Desktop"},
     CHROME: {"long_name": "Google Chrome Desktop"},
@@ -79,6 +82,53 @@ APP_BINARIES = {
 }
 
 
+def default_desktop_binary(app):
+    """Return the usual install location of a non-Firefox desktop browser on
+    this platform, or None if it isn't installed there."""
+    candidates = []
+    if app == CHROME:
+        if sys.platform == "darwin":
+            candidates = [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            ]
+        elif sys.platform == "win32":
+            candidates = [
+                os.path.join(
+                    os.environ[var], "Google", "Chrome", "Application", "chrome.exe"
+                )
+                for var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+                if os.environ.get(var)
+            ]
+        else:
+            candidates = [
+                shutil.which("google-chrome"),
+                shutil.which("google-chrome-stable"),
+                "/usr/bin/google-chrome",
+            ]
+    elif app == SAFARI and sys.platform == "darwin":
+        candidates = ["/Applications/Safari.app/Contents/MacOS/Safari"]
+    elif app == SAFARI_TP and sys.platform == "darwin":
+        candidates = [
+            "/Applications/Safari Technology Preview.app/Contents/MacOS/"
+            "Safari Technology Preview"
+        ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def absolute_binary_argv(argv, binary):
+    """Append `--binary <binary>` to argv when `binary` is an absolute path.
+
+    argparse keeps the last value, so this overrides any earlier spelling
+    of the option (--binary, --bin, -b<path>, ...).
+    """
+    if not binary or not os.path.isabs(binary):
+        return argv
+    return argv + ["--binary", binary]
+
+
 def print_all_activities():
     all_activities = []
     for next_app in APPS:
@@ -107,8 +157,8 @@ def create_parser(mach_interface=False):
         required=True,
         dest="test",
         help="Name of Raptor test to run (can be a top-level suite name i.e. "
-        "'--test speedometer3','--test raptor-tp6-1', or for page-load "
-        "tests a suite sub-test i.e. '--test raptor-tp6-google-firefox')",
+        "'--test speedometer3','--test browsertime-tp6', or for page-load "
+        "tests a suite sub-test i.e. '--test amazon')",
     )
     add_arg(
         "--app",
@@ -194,7 +244,7 @@ def create_parser(mach_interface=False):
         action="store_true",
         dest="gecko_profile",
         help="Profile the run and output the results in $MOZ_UPLOAD_DIR. "
-        "After talos is finished, profiler.firefox.com will be launched in Firefox "
+        "After raptor is finished, profiler.firefox.com will be launched in Firefox "
         "so you can analyze the local profiles. To disable auto-launching of "
         "profiler.firefox.com, set the DISABLE_PROFILE_LAUNCH=1 env var. "
         "Copy paste the parameters used in this profiling run directly from about:profiling in Nightly.",
@@ -313,7 +363,10 @@ def create_parser(mach_interface=False):
         help="Parameters to add to the test_url query string",
     )
     add_arg(
-        "--print-tests", action=_PrintTests, help="Print all available Raptor tests"
+        "--print-tests",
+        "--list-tests",
+        action=_PrintTests,
+        help="Print all available Raptor tests",
     )
     add_arg(
         "--debug-mode",
@@ -341,14 +394,6 @@ def create_parser(mach_interface=False):
         action="store_false",
         default=True,
         help="Disable Fission (site isolation) in Gecko.",
-    )
-    add_arg(
-        "--enable-fission-mobile",
-        dest="fission_mobile",
-        action="store_true",
-        default=False,
-        help="Temporary work-around to enable fission on mobile as it is enabled "
-        "by default for desktop now but not mobile.",
     )
     add_arg(
         "--setpref",
@@ -555,6 +600,15 @@ def create_parser(mach_interface=False):
         "Options: median.",
     )
     add_arg(
+        "--perfherder-extra-option",
+        dest="perfherder_extra_options",
+        action="append",
+        default=[],
+        metavar="OPTION",
+        help="Add an extra option to the Perfherder data, which puts the results "
+        "in a separate series. Can be given more than once.",
+    )
+    add_arg(
         "--benchmark-repository",
         dest="benchmark_repository",
         default=None,
@@ -598,9 +652,11 @@ def create_parser(mach_interface=False):
 def verify_options(parser, args):
     ctx = vars(args)
     if args.binary is None and args.app != "chrome-m":
-        args.binary = APP_BINARIES.get(args.app, None)
+        args.binary = APP_BINARIES.get(args.app) or default_desktop_binary(args.app)
         if args.binary is None:
-            parser.error("--binary is required!")
+            parser.error(
+                f"Couldn't find an installed {args.app}, pass --binary <path/to/binary>"
+            )
         else:
             print(f"Using {args.binary} as default binary argument for {args.app} app")
 

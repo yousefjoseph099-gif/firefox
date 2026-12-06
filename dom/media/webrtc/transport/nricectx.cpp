@@ -44,6 +44,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "ScopedNSSTypes.h"
 #include "logging.h"
 #include "mozilla/Preferences.h"
+#include "mozpkix/nss_scoped_ptrs.h"
 #include "nr_socket_proxy_config.h"
 #include "nsCOMPtr.h"
 #include "nsError.h"
@@ -124,45 +125,65 @@ static int nr_crypto_nss_random_bytes(UCHAR* buf, size_t len) {
 static int nr_crypto_nss_hmac(UCHAR* key, size_t keyl, UCHAR* buf, size_t bufl,
                               UCHAR* result) {
   CK_MECHANISM_TYPE mech = CKM_SHA_1_HMAC;
-  PK11SlotInfo* slot = nullptr;
-  MOZ_ASSERT(keyl > 0);
-  SECItem keyi = {siBuffer, key, static_cast<unsigned int>(keyl)};
-  PK11SymKey* skey = nullptr;
-  PK11Context* hmac_ctx = nullptr;
+  ScopedPK11SlotInfo slot = nullptr;
+  CK_KEY_DERIVATION_STRING_DATA idkey;
+  SECItem keyi;
+  ScopedPK11SymKey tmpKey = nullptr;
+  ScopedPK11SymKey skey = nullptr;
+  ScopedPK11Context hmac_ctx = nullptr;
   SECStatus status;
   unsigned int hmac_len;
   SECItem param = {siBuffer, nullptr, 0};
-  int err = R_INTERNAL;
 
-  slot = PK11_GetInternalKeySlot();
-  if (!slot) goto abort;
+  if (keyl == 0) return R_INTERNAL;
 
-  skey = PK11_ImportSymKey(slot, mech, PK11_OriginUnwrap, CKA_SIGN, &keyi,
-                           nullptr);
-  if (!skey) goto abort;
+  slot = ScopedPK11SlotInfo(PK11_GetInternalKeySlot());
+  if (!slot) return R_INTERNAL;
 
-  hmac_ctx = PK11_CreateContextBySymKey(mech, CKA_SIGN, skey, &param);
-  if (!hmac_ctx) goto abort;
+  if (PK11_IsFIPS()) {
+    // Both PK11_KeyGen and PK11_Derive expect `keyl` to be an int
+    if (keyl > std::numeric_limits<int>::max()) return R_INTERNAL;
+    idkey = {key, static_cast<unsigned long>(keyl)};
+    keyi = {siBuffer, (unsigned char*)&idkey, sizeof(idkey)};
+    // PK11_ImportSymKey is not allowed to be called in FIPS-mode.
+    // We use a somewhat dirty trick using PK11_Derive instead.
+    // The resulting key/HMAC is the same.
+    //
+    // First, create a new key
+    tmpKey = ScopedPK11SymKey(PK11_KeyGen(slot.get(), mech, nullptr,
+                                          static_cast<int>(keyl), nullptr));
+    if (!tmpKey) return R_INTERNAL;
 
-  status = PK11_DigestBegin(hmac_ctx);
-  if (status != SECSuccess) goto abort;
+    // Second, prepend the actual key material we need to import in front of the
+    // new key and then truncate everything up to keyl, effectively throwing
+    // away the newly generated key entirely.
+    skey = ScopedPK11SymKey(
+        PK11_Derive(tmpKey.get(), CKM_CONCATENATE_DATA_AND_BASE, &keyi, mech,
+                    CKA_SIGN, static_cast<int>(keyl)));
+  } else {
+    if (keyl > std::numeric_limits<unsigned int>::max()) return R_INTERNAL;
+    keyi = {siBuffer, key, static_cast<unsigned int>(keyl)};
+    skey = ScopedPK11SymKey(PK11_ImportSymKey(
+        slot.get(), mech, PK11_OriginUnwrap, CKA_SIGN, &keyi, nullptr));
+  }
+  if (!skey) return R_INTERNAL;
 
-  status = PK11_DigestOp(hmac_ctx, buf, bufl);
-  if (status != SECSuccess) goto abort;
+  hmac_ctx = ScopedPK11Context(
+      PK11_CreateContextBySymKey(mech, CKA_SIGN, skey.get(), &param));
+  if (!hmac_ctx) return R_INTERNAL;
 
-  status = PK11_DigestFinal(hmac_ctx, result, &hmac_len, 20);
-  if (status != SECSuccess) goto abort;
+  status = PK11_DigestBegin(hmac_ctx.get());
+  if (status != SECSuccess) return R_INTERNAL;
+
+  status = PK11_DigestOp(hmac_ctx.get(), buf, bufl);
+  if (status != SECSuccess) return R_INTERNAL;
+
+  status = PK11_DigestFinal(hmac_ctx.get(), result, &hmac_len, 20);
+  if (status != SECSuccess) return R_INTERNAL;
 
   MOZ_ASSERT(hmac_len == 20);
 
-  err = 0;
-
-abort:
-  if (hmac_ctx) PK11_DestroyContext(hmac_ctx, PR_TRUE);
-  if (skey) PK11_FreeSymKey(skey);
-  if (slot) PK11_FreeSlot(slot);
-
-  return err;
+  return 0;
 }
 
 static int nr_crypto_nss_md5(UCHAR* buf, size_t bufl, UCHAR* result) {
@@ -210,17 +231,13 @@ static bool ToNicerStunStruct(const char* aAddrForFqdn,
     return false;
   }
 
-  const char* host = aAddrForFqdn ? aAddrForFqdn : aEntry.mUri.mHost.get();
+  const char* ip = aAddrForFqdn ? aAddrForFqdn : aEntry.mUri.mHost.get();
+  const char* domainName = aAddrForFqdn ? aEntry.mUri.mHost.get() : nullptr;
 
-  if (nr_str_port_to_transport_addr(host, aEntry.mUri.mPort, protocol,
+  if (nr_str_port_to_transport_addr(ip, domainName, aEntry.mUri.mPort, protocol,
                                     &(aResult->addr))) {
     MOZ_MTLOG(ML_ERROR, "Failed to init STUN server");
     return false;
-  }
-
-  if (aAddrForFqdn) {
-    std::strncpy(aResult->addr.fqdn, aEntry.mUri.mHost.get(),
-                 sizeof(aResult->addr.fqdn) - 1);  // Don't stomp trailing null
   }
 
   if (isTls) {
@@ -365,6 +382,31 @@ void NrIceCtx::DestroyStream(const std::string& id) {
   }
 }
 
+nsresult NrIceCtx::ResizeCandidatePool(uint8_t aSize, const std::string& aUfrag,
+                                       const std::string& aPwd) {
+  ASSERT_ON_THREAD(sts_target_);
+
+  int r = nr_ice_ctx_resize_candidate_pool(ctx_, aSize, aUfrag.c_str(),
+                                           aPwd.c_str());
+  if (r) {
+    MOZ_MTLOG(ML_ERROR, "Couldn't resize the candidate pool for '"
+                            << name_ << "': error=" << r);
+    return NS_ERROR_FAILURE;
+  }
+
+  return NS_OK;
+}
+
+void NrIceCtx::EmptyCandidatePool() {
+  ASSERT_ON_THREAD(sts_target_);
+  nr_ice_ctx_empty_candidate_pool(ctx_);
+}
+
+uint8_t NrIceCtx::CandidatePoolSize() const {
+  ASSERT_ON_THREAD(sts_target_);
+  return nr_ice_ctx_candidate_pool_size(ctx_);
+}
+
 // Handler callbacks
 int NrIceCtx::select_pair(void* obj, nr_ice_media_stream* stream,
                           int component_id, nr_ice_cand_pair** potentials,
@@ -446,9 +488,7 @@ int NrIceCtx::stream_checking(void* obj, nr_ice_media_stream* stream) {
   NrIceCtx* ctx = static_cast<NrIceCtx*>(obj);
   RefPtr<NrIceMediaStream> s = ctx->FindStream(stream);
 
-  MOZ_ASSERT(s);
-
-  if (!s->AnyGenerationIsConnected()) {
+  if (s && !s->AnyGenerationIsConnected()) {
     // the checking state only applies if we aren't connected
     ctx->SignalConnectionStateChange(s, ICE_CTX_CHECKING);
   }
@@ -564,7 +604,7 @@ int NrIceCtx::msg_recvd(void* obj, nr_ice_peer_ctx* pctx,
   // Streams which do not exist should never have packets.
   MOZ_ASSERT(s);
 
-  s->SignalPacketReceived(s, component_id, msg, len);
+  s->PacketReceived(stream, component_id, msg, len);
 
   return 0;
 }
@@ -905,9 +945,10 @@ nsresult NrIceCtx::SetIceServers(const nsTArray<ParsedIceServer>& aServers,
     // dependency.
     nr_transport_addr parsed;
     bool isFqdn = false;
-    if (!nr_str_port_to_transport_addr(entry.mUri.mHost.get(), entry.mUri.mPort,
-                                       IPPROTO_UDP, &parsed)) {
-      isFqdn = parsed.fqdn[0] != '\0';
+    if (nr_str_port_to_transport_addr(entry.mUri.mHost.get(), nullptr,
+                                      entry.mUri.mPort, IPPROTO_UDP, &parsed)) {
+      // Failed to parse, uri's host must be a domain name
+      isFqdn = true;
     }
 
     if (isFqdn) {
@@ -1005,16 +1046,23 @@ void NrIceCtx::SetCtxFlags(bool default_route_only) {
   }
 }
 
-nsresult NrIceCtx::StartGathering(bool default_route_only,
-                                  bool obfuscate_host_addresses) {
+void NrIceCtx::SetGatheringFlags(bool default_route_only,
+                                 bool obfuscate_host_addresses) {
   ASSERT_ON_THREAD(sts_target_);
-  MOZ_MTLOG(ML_NOTICE, "NrIceCtx(" << name_ << "): " << __func__);
 
   if (obfuscate_host_addresses) {
     nr_ice_ctx_add_flags(ctx_, NR_ICE_CTX_FLAGS_OBFUSCATE_HOST_ADDRESSES);
   }
 
   SetCtxFlags(default_route_only);
+}
+
+nsresult NrIceCtx::StartGathering(bool default_route_only,
+                                  bool obfuscate_host_addresses) {
+  ASSERT_ON_THREAD(sts_target_);
+  MOZ_MTLOG(ML_NOTICE, "NrIceCtx(" << name_ << "): " << __func__);
+
+  SetGatheringFlags(default_route_only, obfuscate_host_addresses);
 
   // This might start gathering for the first time, or again after
   // renegotiation, or might do nothing at all if gathering has already
@@ -1024,6 +1072,13 @@ nsresult NrIceCtx::StartGathering(bool default_route_only,
   if (r && r != R_WOULDBLOCK) {
     MOZ_MTLOG(ML_ERROR, "ICE FAILED: Couldn't gather ICE candidates for '"
                             << name_ << "', error=" << r);
+    // nICEr does not fire stream_gathered when nr_ice_gather fails before
+    // the streams are initialized. Gathering is over, so content must still
+    // get end-of-candidates.
+    for (auto& [id, stream] : streams_) {
+      (void)id;
+      stream->GatheringFailed();
+    }
     SignalAllStreamsFailed();
     return NS_ERROR_FAILURE;
   }
@@ -1106,7 +1161,7 @@ nsresult NrIceCtx::StartChecks() {
     return NS_ERROR_FAILURE;
   }
 
-  r = nr_ice_peer_ctx_start_checks2(peer_, 1);
+  r = nr_ice_peer_ctx_start_checks(peer_);
   if (r) {
     if (r == R_NOT_FOUND) {
       MOZ_MTLOG(ML_INFO, "Couldn't start peer checks on "
@@ -1190,7 +1245,9 @@ void NrIceCtx::GenerateObfuscatedAddress(nr_ice_candidate* candidate,
 
       obfuscated_host_addresses_[*actual_address] = *mdns_address;
     }
-    candidate->mdns_addr = strdup(mdns_address->c_str());
+    strncpy(candidate->addr.fqdn, mdns_address->c_str(),
+            sizeof(candidate->addr.fqdn));
+    candidate->addr.fqdn[sizeof(candidate->addr.fqdn) - 1] = '\0';
   }
 }
 

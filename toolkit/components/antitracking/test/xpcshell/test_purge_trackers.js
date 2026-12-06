@@ -52,9 +52,6 @@ async function setupTest(aCookieBehavior) {
 
   // Enables us to test localStorage in xpcshell.
   Services.prefs.setBoolPref("dom.storage.client_validation", false);
-
-  // Needed for BounceTrackingProtection.
-  do_get_profile(true);
 }
 
 /**
@@ -82,16 +79,60 @@ add_task(async function testNotPurging() {
   Services.prefs.setBoolPref("privacy.purge_trackers.enabled", true);
 
   Services.prefs.setBoolPref("privacy.sanitize.sanitizeOnShutdown", true);
+
+  // Before the Sanitizer has migrated the clearOnShutdown prefs, the old
+  // prefs are used.
+  for (let pref of [
+    "privacy.clearOnShutdown.history",
+    "privacy.clearOnShutdown.siteSettings",
+  ]) {
+    Services.prefs.setBoolPref(pref, true);
+    await PurgeTrackerService.purgeTrackingCookieJars();
+    ok(
+      SiteDataTestUtils.hasCookies(TRACKING_PAGE),
+      `cookie remains (${pref}).`
+    );
+    Services.prefs.clearUserPref(pref);
+  }
+
+  // After the migration, the clearOnShutdown_v2 prefs are used and the old
+  // prefs are ignored.
+  Services.prefs.setBoolPref(
+    "privacy.sanitize.clearOnShutdown.hasMigratedToNewPrefs3",
+    true
+  );
+  for (let pref of [
+    "privacy.clearOnShutdown_v2.browsingHistoryAndDownloads",
+    "privacy.clearOnShutdown_v2.siteSettings",
+  ]) {
+    Services.prefs.setBoolPref(pref, true);
+    await PurgeTrackerService.purgeTrackingCookieJars();
+    ok(
+      SiteDataTestUtils.hasCookies(TRACKING_PAGE),
+      `cookie remains (${pref}).`
+    );
+    Services.prefs.clearUserPref(pref);
+  }
+
   Services.prefs.setBoolPref("privacy.clearOnShutdown.history", true);
+  Services.prefs.setBoolPref("privacy.clearOnShutdown.siteSettings", true);
   await PurgeTrackerService.purgeTrackingCookieJars();
-  ok(SiteDataTestUtils.hasCookies(TRACKING_PAGE), "cookie remains.");
-  Services.prefs.clearUserPref("privacy.sanitize.sanitizeOnShutdown");
+  ok(
+    !SiteDataTestUtils.hasCookies(TRACKING_PAGE),
+    "cookie cleared, old prefs are ignored after the migration."
+  );
   Services.prefs.clearUserPref("privacy.clearOnShutdown.history");
+  Services.prefs.clearUserPref("privacy.clearOnShutdown.siteSettings");
+  Services.prefs.clearUserPref(
+    "privacy.sanitize.clearOnShutdown.hasMigratedToNewPrefs3"
+  );
+  Services.prefs.clearUserPref("privacy.sanitize.sanitizeOnShutdown");
+  SiteDataTestUtils.addToCookies({ origin: TRACKING_PAGE });
 
   await PurgeTrackerService.purgeTrackingCookieJars();
   ok(!SiteDataTestUtils.hasCookies(TRACKING_PAGE), "cookie cleared.");
 
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 });
 
 /**
@@ -180,7 +221,7 @@ async function testIndexedDBAndLocalStorage() {
     Assert.equal(usage, 0, "quota storage was deleted");
   });
 
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 }
 
 /**
@@ -232,7 +273,7 @@ async function testBaseDomain() {
     await SiteDataTestUtils.clear();
   }
 
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 }
 
 /**
@@ -297,7 +338,7 @@ async function testUserInteraction(ownerPage) {
   await SiteDataTestUtils.clear();
 
   Services.prefs.clearUserPref("privacy.purge_trackers.consider_entity_list");
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 }
 
 /**
@@ -410,7 +451,7 @@ async function testQuotaStorage() {
     await SiteDataTestUtils.clear();
   }
 
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 }
 
 /**
@@ -504,7 +545,7 @@ async function testExpiredInteractionPermission() {
     );
   }
 
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 }
 
 /*
@@ -553,7 +594,7 @@ async function testNotPurgingFromAllowedWebsites() {
 
   PermissionTestUtils.remove(TRACKING_PAGE2, "cookie");
 
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 }
 
 /*
@@ -602,7 +643,7 @@ async function testNotPurgingLocalStorage() {
 
   PermissionTestUtils.remove(TRACKING_PAGE2, "cookie");
 
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 }
 
 /*
@@ -653,7 +694,7 @@ async function testNotPurgingFromHTTP() {
 
   PermissionTestUtils.remove(HTTP_TRACKING_PAGE2, "cookie");
 
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 }
 
 /*
@@ -702,7 +743,7 @@ async function testNotPurgingFromDifferentScheme() {
 
   PermissionTestUtils.remove(HTTP_TRACKING_PAGE, "cookie");
 
-  UrlClassifierTestUtils.cleanupTestTrackers();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
 }
 
 add_task(async function () {
@@ -729,4 +770,50 @@ add_task(async function () {
     await testNotPurgingFromHTTP();
     await testNotPurgingFromDifferentScheme();
   }
+});
+
+/**
+ * Test that purging trackers does not clear Bounce Tracking Protection state
+ * for the purged sites.
+ */
+add_task(async function testNotPurgingBounceTrackingProtectionState() {
+  await UrlClassifierTestUtils.addTestTrackers();
+  await setupTest(Ci.nsICookieService.BEHAVIOR_PARTITION_FOREIGN);
+
+  Services.prefs.setIntPref(
+    "privacy.bounceTrackingProtection.mode",
+    Ci.nsIBounceTrackingProtection.MODE_ENABLED
+  );
+  let btp = Cc["@mozilla.org/bounce-tracking-protection;1"].getService(
+    Ci.nsIBounceTrackingProtection
+  );
+  btp.clearAll();
+
+  const ACTIVATION_TRACKER = "https://tracking.example.org";
+  const CANDIDATE_TRACKER = "https://itisatracker.org";
+  let now = Date.now() * 1000;
+  btp.testAddUserActivation({}, "example.org", now);
+  btp.testAddBounceTrackerCandidate({}, "itisatracker.org", now);
+  SiteDataTestUtils.addToCookies({ origin: ACTIVATION_TRACKER });
+  SiteDataTestUtils.addToCookies({ origin: CANDIDATE_TRACKER });
+
+  await PurgeTrackerService.purgeTrackingCookieJars();
+
+  ok(!SiteDataTestUtils.hasCookies(ACTIVATION_TRACKER), "cookie cleared.");
+  ok(!SiteDataTestUtils.hasCookies(CANDIDATE_TRACKER), "cookie cleared.");
+  Assert.deepEqual(
+    btp.testGetUserActivationHosts({}).map(entry => entry.siteHost),
+    ["example.org"],
+    "BTP user activation for the purged site is retained."
+  );
+  Assert.deepEqual(
+    btp.testGetBounceTrackerCandidateHosts({}).map(entry => entry.siteHost),
+    ["itisatracker.org"],
+    "BTP bounce tracker candidate for the purged site is retained."
+  );
+
+  btp.clearAll();
+  await SiteDataTestUtils.clear();
+  await UrlClassifierTestUtils.cleanupTestTrackers();
+  Services.prefs.clearUserPref("privacy.bounceTrackingProtection.mode");
 });

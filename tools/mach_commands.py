@@ -270,13 +270,21 @@ def npm(command_context, args):
     path = os.path.abspath(os.path.dirname(npm_path))
     os.environ["PATH"] = "{}{}{}".format(path, os.pathsep, os.environ["PATH"])
 
-    # karma-firefox-launcher needs the path to firefox binary.
-    firefox_bin = command_context.get_binary_path(validate_exists=False)
-    if os.path.exists(firefox_bin):
-        os.environ["FIREFOX_BIN"] = firefox_bin
+    # karma-firefox-launcher needs the path to the firefox binary, when there is
+    # one. validate_exists=False means a path is returned even if nothing was built
+    # there, and a tree that has not been configured has no path to offer at all.
+    from mozbuild.base import BuildEnvironmentNotFoundException
+
+    try:
+        firefox_bin = command_context.get_binary_path(validate_exists=False)
+    except BuildEnvironmentNotFoundException:
+        pass  # karma-firefox-launcher copes with FIREFOX_BIN unset
+    else:
+        if os.path.exists(firefox_bin):
+            os.environ["FIREFOX_BIN"] = firefox_bin
 
     return command_context.run_process(
-        [npm_path, "--scripts-prepend-node-path=auto"] + args,
+        [npm_path] + args,
         pass_thru=True,  # Avoid eating npm output/error messages
         ensure_exit_code=False,  # Don't throw on non-zero exit code.
     )
@@ -311,12 +319,12 @@ def npx(command_context, args):
 
 
 @Command(
-    "firefox-devtools-mcp",
+    "firefox-mcp",
     category="devenv",
-    description="Run the firefox-devtools-mcp server with the local build.",
+    description="Run the Firefox MCP server with the local build.",
 )
 @CommandArgument("args", nargs=argparse.REMAINDER)
-def devtools_mcp(command_context, args):
+def firefox_mcp(command_context, args):
     import os
     from pathlib import Path
 
@@ -341,8 +349,18 @@ def devtools_mcp(command_context, args):
 
     return npx(
         command_context,
-        ["@mozilla/firefox-devtools-mcp-moz"] + extra_args + args,
+        ["@mozilla/firefox-mcp-moz"] + extra_args + args,
     )
+
+
+@Command(
+    "firefox-devtools-mcp",
+    category="devenv",
+    description="Alias for the firefox-mcp command.",
+)
+@CommandArgument("args", nargs=argparse.REMAINDER)
+def firefox_devtools_mcp(command_context, args):
+    return firefox_mcp(command_context, args)
 
 
 def logspam_create_parser(subcommand):

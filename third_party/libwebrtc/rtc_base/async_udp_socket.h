@@ -14,14 +14,13 @@
 #include <stddef.h>
 
 #include <memory>
-#include <optional>
 
 #include "absl/base/nullability.h"
 #include "api/environment/environment.h"
 #include "api/sequence_checker.h"
-#include "api/units/time_delta.h"
 #include "rtc_base/async_packet_socket.h"
 #include "rtc_base/buffer.h"
+#include "rtc_base/clock_aligner.h"
 #include "rtc_base/socket.h"
 #include "rtc_base/socket_address.h"
 #include "rtc_base/socket_factory.h"
@@ -73,10 +72,12 @@ class AsyncUDPSocket : public AsyncPacketSocket {
   const Environment env_;
   RTC_NO_UNIQUE_ADDRESS SequenceChecker sequence_checker_;
   std::unique_ptr<Socket> socket_;
+  // IP header size of sent packets. Determined once, since looking up the local
+  // address takes a system call.
+  const size_t ip_overhead_bytes_;
   bool has_set_ect1_options_ = false;
   Buffer buffer_ RTC_GUARDED_BY(sequence_checker_);
-  std::optional<TimeDelta> socket_time_offset_
-      RTC_GUARDED_BY(sequence_checker_);
+  ClockAligner clock_aligner_ RTC_GUARDED_BY(sequence_checker_);
 };
 
 }  //  namespace webrtc

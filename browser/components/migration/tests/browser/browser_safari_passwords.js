@@ -4,13 +4,13 @@
 "use strict";
 
 const { SafariProfileMigrator } = ChromeUtils.importESModule(
-  "resource:///modules/SafariProfileMigrator.sys.mjs"
+  "moz-src:///browser/components/migration/SafariProfileMigrator.sys.mjs"
 );
 const { LoginCSVImport } = ChromeUtils.importESModule(
   "resource://gre/modules/LoginCSVImport.sys.mjs"
 );
 const { MigrationWizardChild } = ChromeUtils.importESModule(
-  "resource:///actors/MigrationWizardChild.sys.mjs"
+  "moz-src:///browser/components/migration/MigrationWizardChild.sys.mjs"
 );
 
 const TEST_FILE_PATH = getTestFilePath("dummy_file.csv");
@@ -110,6 +110,9 @@ async function testSafariPasswordHelper(
   // Have the migrator claim that only BOOKMARKS are only available.
   sandbox
     .stub(SafariProfileMigrator.prototype, "getMigrateData")
+    .resolves(MigrationUtils.resourceTypes.BOOKMARKS);
+  sandbox
+    .stub(SafariProfileMigrator.prototype, "getImportableMigrateData")
     .resolves(MigrationUtils.resourceTypes.BOOKMARKS);
 
   let migrateStub;
@@ -492,6 +495,9 @@ add_task(async function test_launch_macos_passwords_app() {
     // Have the migrator claim that only BOOKMARKS are only available.
     sandbox
       .stub(SafariProfileMigrator.prototype, "getMigrateData")
+      .resolves(MigrationUtils.resourceTypes.BOOKMARKS);
+    sandbox
+      .stub(SafariProfileMigrator.prototype, "getImportableMigrateData")
       .resolves(MigrationUtils.resourceTypes.BOOKMARKS);
 
     // Return a fake nsIFile whose path really exists (so the parent's async

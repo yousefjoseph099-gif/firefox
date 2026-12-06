@@ -7,7 +7,6 @@
 package org.mozilla.fenix.ui
 
 import androidx.compose.ui.test.junit4.v2.AndroidComposeTestRule as AndroidComposeTestRuleV2
-import androidx.core.net.toUri
 import androidx.test.rule.ActivityTestRule
 import org.junit.Ignore
 import org.junit.Rule
@@ -17,35 +16,23 @@ import org.mozilla.fenix.R
 import org.mozilla.fenix.customannotations.Converted
 import org.mozilla.fenix.customannotations.SkipLeaks
 import org.mozilla.fenix.customannotations.SmokeTest
-import org.mozilla.fenix.helpers.AppAndSystemHelper.assertExternalAppOpens
-import org.mozilla.fenix.helpers.AppAndSystemHelper.assertNativeAppOpens
-import org.mozilla.fenix.helpers.AppAndSystemHelper.assertYoutubeAppOpens
 import org.mozilla.fenix.helpers.AppAndSystemHelper.clickSystemHomeScreenShortcutAddButton
 import org.mozilla.fenix.helpers.Constants
-import org.mozilla.fenix.helpers.Constants.PackageName.GOOGLE_DOCS
-import org.mozilla.fenix.helpers.Constants.PackageName.PRINT_SPOOLER
 import org.mozilla.fenix.helpers.DataGenerationHelper.createCustomTabIntent
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
 import org.mozilla.fenix.helpers.FenixTestRule
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
 import org.mozilla.fenix.helpers.MatcherHelper
 import org.mozilla.fenix.helpers.MatcherHelper.itemContainingText
-import org.mozilla.fenix.helpers.MockBrowserDataHelper
 import org.mozilla.fenix.helpers.MockBrowserDataHelper.createBookmarkItem
 import org.mozilla.fenix.helpers.TestAssetHelper.articleSummaryAsset
 import org.mozilla.fenix.helpers.TestAssetHelper.firstForeignWebPageAsset
 import org.mozilla.fenix.helpers.TestAssetHelper.getGenericAsset
-import org.mozilla.fenix.helpers.TestAssetHelper.navigablePageStartAsset
-import org.mozilla.fenix.helpers.TestAssetHelper.navigablePageTargetAsset
 import org.mozilla.fenix.helpers.TestAssetHelper.pdfFormAsset
 import org.mozilla.fenix.helpers.TestAssetHelper.refreshAsset
-import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
-import org.mozilla.fenix.helpers.TestAssetHelper.waitingTimeLong
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTimeVeryShort
-import org.mozilla.fenix.helpers.TestHelper.clickSnackbarButton
 import org.mozilla.fenix.helpers.TestHelper.closeApp
 import org.mozilla.fenix.helpers.TestHelper.exitMenu
-import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.restartApp
 import org.mozilla.fenix.helpers.TestHelper.verifySnackBarText
 import org.mozilla.fenix.helpers.TestHelper.waitForAppWindowToBeUpdated
@@ -69,7 +56,6 @@ class MainMenuTest {
             HomeActivityIntentTestRule(
                 skipOnboarding = true,
                 isPageLoadTranslationsPromptEnabled = false,
-                shakeToSummarizeFeatureFlagEnabled = true,
             )
         ) {
             it.activity
@@ -84,127 +70,6 @@ class MainMenuTest {
         )
 
     @get:Rule(order = 2) val memoryLeaksRule = DetectMemoryLeaksRule(composeTestRule = { composeTestRule })
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080168
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyMainMenuItemsTest"],
-        bug = 2040343,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun verifyMainMenuItemsTest() {
-        homeScreen(composeTestRule) {}
-            .openThreeDotMenu {
-                verifyHomeMainMenuItems()
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080124
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheBrowserViewMainMenuItemsTest"],
-        bug = 2040343,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheBrowserViewMainMenuItemsTest() {
-        val testPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(testPage.url) {}
-            .openThreeDotMenu {
-                verifyPageMainMenuItems()
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080133
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifySwitchToDesktopSiteIsDisabledOnPDFsTest"],
-        bug = 2041624,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun verifySwitchToDesktopSiteIsDisabledOnPDFsTest() {
-        val pdfPage = mockWebServer.pdfFormAsset
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(pdfPage.url) {
-                waitForPageToLoad()
-                verifyPageContent(pdfPage.content)
-            }
-            .openThreeDotMenu {
-                verifySwitchToDesktopSiteButtonIsEnabled(isEnabled = false)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080130
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.FindInPageTest#verifyTheFindInPageMenuItemTest"],
-        bug = 2030658,
-        since = "2026-04",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheFindInPageMenuItemTest() {
-        val testPage = mockWebServer.getGenericAsset(3)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(testPage.url) {
-                mDevice.waitForIdle()
-            }
-            .openThreeDotMenu {}
-            .clickFindInPageButton {
-                verifyFindInPageNextButton()
-                verifyFindInPagePrevButton()
-                verifyFindInPageCloseButton()
-                enterFindInPageQuery("a")
-                verifyFindInPageResult("1/3")
-                clickFindInPageNextButton()
-                verifyFindInPageResult("2/3")
-                clickFindInPageNextButton()
-                verifyFindInPageResult("3/3")
-                clickFindInPagePrevButton()
-                verifyFindInPageResult("2/3")
-                clickFindInPagePrevButton()
-                verifyFindInPageResult("1/3")
-            }
-            .closeFindInPageWithCloseButton(composeTestRule) {
-                verifyFindInPageBar(false)
-            }
-            .openThreeDotMenu {}
-            .clickFindInPageButton {
-                enterFindInPageQuery("3")
-                verifyFindInPageResult("1/1")
-            }
-            .closeFindInPageWithBackButton(composeTestRule) {
-                verifyFindInPageBar(false)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080136
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheHistoryMenuItemTest"],
-        bug = 2041634,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheHistoryMenuItemTest() {
-        val testPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(testPage.url) {}
-            .openThreeDotMenu {}
-            .clickHistoryButton {
-                verifyHistoryMenuView(historyItemExists = true)
-            }
-            .goBack {
-                verifyPageContent(testPage.content)
-            }
-    }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080138
     @Converted(
@@ -227,33 +92,6 @@ class MainMenuTest {
             .exitDownloadsManagerToBrowser {
                 verifyPageContent(testPage.content)
             }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080139
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyThePasswordsMenuItemTest"],
-        bug = 2042398,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun verifyThePasswordsMenuItemTest() {
-        val testPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(testPage.url) {}
-            .openThreeDotMenu {}
-            .clickPasswordsButton {
-                verifySecurityPromptForLogins()
-                tapSetupLater()
-                verifyEmptySavedLoginsListView()
-            }
-            .goBack {}
-
-        exitMenu()
-        browserScreen(composeTestRule) {
-            verifyPageContent(testPage.content)
-        }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080151
@@ -308,10 +146,7 @@ class MainMenuTest {
                 recommendedExtensionTitle = installRecommendedAddon(composeTestRule)
                 verifyAddonPermissionPrompt(recommendedExtensionTitle)
                 acceptPermissionToInstallAddon()
-                verifyAddonInstallCompletedPrompt(
-                    recommendedExtensionTitle,
-                    composeTestRule.activityRule,
-                )
+                verifyAddonInstallCompletedPrompt(recommendedExtensionTitle)
                 closeAddonInstallCompletePrompt()
             }
 
@@ -356,10 +191,7 @@ class MainMenuTest {
                 recommendedExtensionTitle = installRecommendedAddon(composeTestRule)
                 verifyAddonPermissionPrompt(recommendedExtensionTitle)
                 acceptPermissionToInstallAddon()
-                verifyAddonInstallCompletedPrompt(
-                    recommendedExtensionTitle,
-                    composeTestRule.activityRule,
-                )
+                verifyAddonInstallCompletedPrompt(recommendedExtensionTitle)
                 closeAddonInstallCompletePrompt()
             }
         browserScreen(composeTestRule) {
@@ -470,71 +302,6 @@ class MainMenuTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080115
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheSaveToCollectionSubMenuOptionTest"],
-        bug = 2048584,
-        since = "2026-06",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheSaveToCollectionSubMenuOptionTest() {
-        val collectionTitle = "First Collection"
-        val firstTestPage = mockWebServer.getGenericAsset(1)
-        val secondTestPage = mockWebServer.getGenericAsset(2)
-
-        composeTestRule.activityRule.applySettingsExceptions {
-            // Disabling these features to have better visibility of the Collections view
-            it.isRecentlyVisitedFeatureEnabled = false
-            it.isRecentTabsFeatureEnabled = false
-        }
-
-        MockBrowserDataHelper.createCollection(
-            Pair(firstTestPage.url.toString(), firstTestPage.title),
-            title = collectionTitle,
-        )
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(secondTestPage.url) {}
-            .openThreeDotMenu {
-                clickTheMoreButton()
-            }
-            .clickSaveToCollectionButton {}
-            .selectExistingCollection(collectionTitle) {
-                verifySnackBarText("Tab saved")
-            }
-            .goToHomescreen {}
-            .expandCollection(collectionTitle) {
-                verifyTabSavedInCollection(firstTestPage.title)
-                verifyTabSavedInCollection(secondTestPage.title)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080118
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheSaveAsPDFSubMenuOptionTest"],
-        bug = 2053797,
-        since = "2026-07",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheSaveAsPDFSubMenuOptionTest() {
-        val testPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(testPage.url) {}
-            .openThreeDotMenu {
-                clickTheMoreButton()
-            }
-            .clickSaveAsPDFButton {
-                verifyDownloadPrompt(composeTestRule, testPage.title + ".pdf")
-            }
-            .clickDownload(composeTestRule) {
-                clickSnackbarButton(composeTestRule = composeTestRule, "OPEN")
-                assertExternalAppOpens(GOOGLE_DOCS)
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080111
     @Converted(
         replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheTranslatePageSubMenuOptionTest"],
@@ -596,85 +363,6 @@ class MainMenuTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080117
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheOpenInAppSubMenuOptionIsEnabledTest"],
-        bug = 2058136,
-        since = "2026-07",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheOpenInAppSubMenuOptionIsEnabledTest() {
-        val youtubeURL = "vnd.youtube://".toUri()
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(youtubeURL) {
-                waitForPageToLoad(waitingTime)
-            }
-            .openThreeDotMenu {
-                clickTheMoreButton()
-                verifyOpenInAppButtonIsEnabled(appName = "YouTube", isEnabled = true)
-                clickOpenInAppButton(appName = "YouTube")
-                assertYoutubeAppOpens()
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080131
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyDesktopSiteModeOnOffIsEnabledTest"],
-        bug = 2048234,
-        since = "2026-06",
-    )
-    @SmokeTest
-    @Test
-    fun verifyDesktopSiteModeOnOffIsEnabledTest() {
-        val defaultWebPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(defaultWebPage.url) {}
-            .openThreeDotMenu {
-                verifySwitchToDesktopSiteButton()
-                verifyDesktopSiteButtonState(isEnabled = false)
-                clickSwitchToDesktopSiteButton()
-            }
-        browserScreen(composeTestRule) {
-                waitForPageToLoad(pageLoadWaitingTime = waitingTimeLong)
-            }
-            .openThreeDotMenu {
-                verifyDesktopSiteButtonState(isEnabled = true)
-                clickSwitchToDesktopSiteButton()
-            }
-        browserScreen(composeTestRule) {
-                waitForPageToLoad(pageLoadWaitingTime = waitingTimeLong)
-            }
-            .openThreeDotMenu {
-                verifyDesktopSiteButtonState(isEnabled = false)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080119
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyThePrintSubMenuOptionTest"],
-        bug = 2057199,
-        since = "2026-07",
-    )
-    @SmokeTest
-    @Test
-    fun verifyThePrintSubMenuOptionTest() {
-        val defaultWebPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(defaultWebPage.url) {
-                mDevice.waitForIdle()
-            }
-            .openThreeDotMenu {
-                clickTheMoreButton()
-                clickPrintContentButton()
-                assertNativeAppOpens(composeTestRule, PRINT_SPOOLER)
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080156
     @Converted(
         replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheExtensionInstallationTest"],
@@ -697,10 +385,7 @@ class MainMenuTest {
             .clickExtensionsButton {
                 recommendedExtensionTitle = installRecommendedAddon(composeTestRule)
                 acceptPermissionToInstallAddon()
-                verifyAddonInstallCompletedPrompt(
-                    recommendedExtensionTitle,
-                    composeTestRule.activityRule,
-                )
+                verifyAddonInstallCompletedPrompt(recommendedExtensionTitle)
                 closeAddonInstallCompletePrompt()
             }
         browserScreen(composeTestRule) {}
@@ -817,50 +502,6 @@ class MainMenuTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080101
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.CustomTabsTest#verifyTheFindInPageMenuItemInACustomTabTest"],
-        bug = 2057409,
-        since = "2026-07",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheFindInPageMenuItemInACustomTabTest() {
-        val customTabPage = mockWebServer.getGenericAsset(3)
-
-        intentReceiverActivityTestRule.launchActivity(createCustomTabIntent(customTabPage.url.toString()))
-
-        customTabScreen(composeTestRule) {}
-            .openMainMenu {}
-            .clickFindInPageButton {
-                verifyFindInPageNextButton()
-                verifyFindInPagePrevButton()
-                verifyFindInPageCloseButton()
-                enterFindInPageQuery("a")
-                verifyFindInPageResult("1/3")
-                clickFindInPageNextButton()
-                verifyFindInPageResult("2/3")
-                clickFindInPageNextButton()
-                verifyFindInPageResult("3/3")
-                clickFindInPagePrevButton()
-                verifyFindInPageResult("2/3")
-                clickFindInPagePrevButton()
-                verifyFindInPageResult("1/3")
-            }
-            .closeFindInPageWithCloseButton(composeTestRule) {
-                verifyFindInPageBar(false)
-            }
-            .openThreeDotMenu {}
-            .clickFindInPageButton {
-                enterFindInPageQuery("3")
-                verifyFindInPageResult("1/1")
-            }
-            .closeFindInPageWithBackButton(composeTestRule) {
-                verifyFindInPageBar(false)
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080107
     @Test
     fun verifyTheClosingBehaviourWhenTappingOutsideTheCustomTabMainMenuTest() {
@@ -945,10 +586,7 @@ class MainMenuTest {
             .clickExtensionsButton {
                 recommendedExtensionTitle = installRecommendedAddon(composeTestRule)
                 acceptPermissionToInstallAddon()
-                verifyAddonInstallCompletedPrompt(
-                    recommendedExtensionTitle,
-                    composeTestRule.activityRule,
-                )
+                verifyAddonInstallCompletedPrompt(recommendedExtensionTitle)
                 closeAddonInstallCompletePrompt()
             }
         browserScreen(composeTestRule) {}
@@ -986,27 +624,6 @@ class MainMenuTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080112
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheReportBrokenSiteSubMenuOptionTest"],
-        bug = 2060267,
-        since = "2026-08",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheReportBrokenSiteSubMenuOptionTest() {
-        val defaultWebPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(defaultWebPage.url) {}
-            .openThreeDotMenu {
-                clickTheMoreButton()
-            }
-            .clickReportBrokenSiteButton {
-                verifyWebCompatReporterViewItems(websiteURL = defaultWebPage.url.toString())
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2937924
     @Ignore("https://bugzilla.mozilla.org/show_bug.cgi?id=2053348")
     @Test
@@ -1025,30 +642,6 @@ class MainMenuTest {
                 clickSiteDoesNotLoadReason(composeTestRule)
                 verifyChooseReasonErrorMessageIsNotDisplayed(composeTestRule)
                 verifySendButtonIsEnabled(isEnabled = true)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2937926
-    @Ignore("https://bugzilla.mozilla.org/show_bug.cgi?id=2053348")
-    @Test
-    fun verifyThatTheBrokenSiteFormSubmissionCanBeCanceledTest() {
-        val defaultWebPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(defaultWebPage.url) {}
-            .openThreeDotMenu {
-                clickTheMoreButton()
-            }
-            .clickReportBrokenSiteButton {
-                verifyWebCompatReporterViewItems(defaultWebPage.url.toString())
-                clickSiteDoesNotLoadReason(composeTestRule)
-                clickBrokenSiteFormCancelButton(composeTestRule)
-            }
-            .openThreeDotMenu {
-                clickTheMoreButton()
-            }
-            .clickReportBrokenSiteButton {
-                verifyWhatIsBrokenField(composeTestRule)
             }
     }
 
@@ -1201,25 +794,6 @@ class MainMenuTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080172
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheExtensionsMenuOptionTest"],
-        bug = 2024907,
-        since = "2026-03",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheExtensionsMenuOptionTest() {
-        homeScreen(composeTestRule) {}
-            .openThreeDotMenu {}
-            .clickExtensionsButton {
-                verifyAddonsListIsDisplayed(true)
-            }
-            .goBackToHomeScreen {
-                verifyHomeComponent()
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080173
     @Test
     fun verifyTheHistoryMenuOptionTest() {
@@ -1315,113 +889,6 @@ class MainMenuTest {
         }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080125
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheMainMenuBackButtonTest"],
-        bug = 2043207,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheMainMenuBackButtonTest() {
-        val firstWebPage = mockWebServer.getGenericAsset(1)
-        val nextWebPage = mockWebServer.getGenericAsset(2)
-
-        navigationToolbar(composeTestRule) {}.enterURLAndEnterToBrowser(firstWebPage.url) {}
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(nextWebPage.url) {
-                verifyUrl(nextWebPage.url.toString())
-            }
-            .openThreeDotMenu {}
-            .clickPreviousPageButton {
-                waitForAppWindowToBeUpdated()
-                verifyUrl(firstWebPage.url.toString())
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4245654
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheMainMenuBackButtonLongPressTest"],
-        bug = 2058469,
-        since = "2026-06",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheMainMenuBackButtonLongPressTest() {
-        val firstWebPage = mockWebServer.getGenericAsset(1)
-        val nextWebPage = mockWebServer.getGenericAsset(2)
-
-        navigationToolbar(composeTestRule) {}.enterURLAndEnterToBrowser(firstWebPage.url) {}
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(nextWebPage.url) {
-                verifyUrl(nextWebPage.url.toString())
-            }
-            .openThreeDotMenu {}
-            .longClickPreviousPageButton {
-                waitForAppWindowToBeUpdated()
-                verifyTabHistorySheetIsDisplayed(true)
-                verifyTabHistoryContainsWebsite(nextWebPage.url.toString(), true)
-                verifyTabHistoryContainsWebsite(firstWebPage.url.toString(), true)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080126
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheMainMenuForwardButtonTest"],
-        bug = 2043207,
-        since = "2026-05",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheMainMenuForwardButtonTest() {
-        val firstWebPage = mockWebServer.getGenericAsset(1)
-        val nextWebPage = mockWebServer.getGenericAsset(2)
-
-        navigationToolbar(composeTestRule) {}.enterURLAndEnterToBrowser(firstWebPage.url) {}
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(nextWebPage.url) {
-                verifyUrl(nextWebPage.url.toString())
-            }
-            .openThreeDotMenu {}
-            .clickPreviousPageButton {
-                mDevice.waitForIdle()
-                verifyUrl(firstWebPage.url.toString())
-            }
-            .openThreeDotMenu {}
-            .clickForwardButton {
-                waitForAppWindowToBeUpdated()
-                verifyUrl(nextWebPage.url.toString())
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4245662
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheMainMenuForwardButtonLongPressTest"],
-        bug = 2058469,
-        since = "2026-06",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheMainMenuForwardButtonLongPressTest() {
-        val firstWebPage = mockWebServer.getGenericAsset(1)
-        val nextWebPage = mockWebServer.getGenericAsset(2)
-
-        navigationToolbar(composeTestRule) {}.enterURLAndEnterToBrowser(firstWebPage.url) {}
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(nextWebPage.url) {
-                verifyUrl(nextWebPage.url.toString())
-            }
-            .openThreeDotMenu {}
-            .clickPreviousPageButton {}
-            .openThreeDotMenu {}
-            .longClickForwardPageButton {
-                waitForAppWindowToBeUpdated()
-                verifyTabHistorySheetIsDisplayed(true)
-                verifyTabHistoryContainsWebsite(nextWebPage.url.toString(), true)
-                verifyTabHistoryContainsWebsite(firstWebPage.url.toString(), true)
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080127
     @Test
     fun verifyTheRefreshButtonTest() {
@@ -1437,34 +904,6 @@ class MainMenuTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080134
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheExtensionsMainMenuListTest"],
-        bug = 2060267,
-        since = "2026-08",
-        notes =
-            "Legacy verifyTheRecommendedAddons asserted three named addons, each with its own " +
-                "\"Add <addon>\" install button, retrying against a hardcoded candidate list. The port asserts " +
-                "that a recommended-addon row is present instead, since which addons AMO recommends is " +
-                "server-driven. The per-addon install-button check did not carry over.",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheExtensionsMainMenuListTest() {
-        val testPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(testPage.url) {}
-            .openThreeDotMenu {
-                verifyTryRecommendedExtensionButton()
-            }
-            .clickExtensionsChevronFromMainMenu {
-                verifyRecommendedAddonsViewFromRedesignedMainMenu(composeTestRule)
-                clickCollapseExtensionsChevronFromMainMenu(composeTestRule)
-                verifyExtensionsMainMenuOptionIsCollapsed(composeTestRule, areExtensionsInstalled = false)
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080135
     @Test
     fun verifyTheMoreMainMenuListTest() {
@@ -1475,28 +914,6 @@ class MainMenuTest {
             .openThreeDotMenu {
                 clickMoreOptionChevron()
                 verifyMoreMainMenuItems()
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080137
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheBookmarksMainMenuItemTest"],
-        bug = 2057417,
-        since = "2026-07",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheBookmarksMainMenuItemTest() {
-        val testPage = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(testPage.url) {}
-            .openThreeDotMenu {}
-            .clickBookmarksButton {
-                verifyEmptyBookmarksMenuView()
-            }
-            .goBackToBrowserScreen {
-                verifyPageContent(testPage.content)
             }
     }
 
@@ -1532,115 +949,6 @@ class MainMenuTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080096
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.CustomTabsTest#verifyTheMainMenuBackButtonFromCustomTabTest"],
-        bug = 2057414,
-        since = "2026-07",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheMainMenuBackButtonFromCustomTabTest() {
-        val customMenuItem = "TestMenuItem"
-        val customTabPage = mockWebServer.getGenericAsset(4)
-
-        intentReceiverActivityTestRule.launchActivity(
-            createCustomTabIntent(
-                customTabPage.url.toString(),
-                customMenuItem,
-            )
-        )
-
-        customTabScreen(composeTestRule) {
-                clickPageObject(composeTestRule, itemContainingText("Link 1"))
-            }
-            .openMainMenu {}
-            .clickBackButtonFromMenu {
-                waitForPageToLoad(waitingTime)
-            }
-
-        browserScreen(composeTestRule) {
-            verifyPageContent(customTabPage.content)
-        }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4245663
-    @Converted(
-        replacedBy =
-            [
-                "org.mozilla.fenix.ui.efficiency.tests.CustomTabsTest#verifyTheMainMenuBackButtonLongClickFromCustomTabTest"
-            ],
-        bug = 2060267,
-        since = "2026-08",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheMainMenuBackButtonLongClickFromCustomTabTest() {
-        val customMenuItem = "TestMenuItem"
-        val startPage = mockWebServer.navigablePageStartAsset
-        val targetPage = mockWebServer.navigablePageTargetAsset
-
-        intentReceiverActivityTestRule.launchActivity(
-            createCustomTabIntent(
-                startPage.url.toString(),
-                customMenuItem,
-            )
-        )
-
-        customTabScreen(composeTestRule) {
-                clickPageObject(composeTestRule, itemContainingText("Go to target page"))
-            }
-            .openMainMenu {}
-            .longClickBackButtonFromMenu {
-                waitForAppWindowToBeUpdated()
-            }
-
-        browserScreen(composeTestRule) {
-            verifyTabHistorySheetIsDisplayed(true)
-            verifyTabHistoryContainsWebsite(startPage.url.toString(), true)
-            verifyTabHistoryContainsWebsite(targetPage.url.toString(), true)
-        }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080097
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.CustomTabsTest#verifyTheMainMenuForwardButtonFromCustomTabTest"],
-        bug = 2057414,
-        since = "2026-07",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheMainMenuForwardButtonFromCustomTabTest() {
-        val customMenuItem = "TestMenuItem"
-        val firstCustomTabPage = mockWebServer.getGenericAsset(4)
-        val secondCustomTabPage = mockWebServer.getGenericAsset(1)
-
-        intentReceiverActivityTestRule.launchActivity(
-            createCustomTabIntent(
-                firstCustomTabPage.url.toString(),
-                customMenuItem,
-            )
-        )
-
-        customTabScreen(composeTestRule) {
-                clickPageObject(composeTestRule, itemContainingText("Link 1"))
-            }
-            .openMainMenu {}
-            .clickBackButtonFromMenu {
-                waitForPageToLoad(waitingTime)
-                verifyPageContent(firstCustomTabPage.content)
-            }
-
-        customTabScreen(composeTestRule) {}
-            .openMainMenu {}
-            .clickForwardButtonFromMenu {
-                waitForPageToLoad(waitingTime)
-                verifyPageContent(secondCustomTabPage.content)
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080098
     @Test
     fun verifyTheMainMenuRefreshButtonFromCustomTabTest() {
@@ -1664,32 +972,6 @@ class MainMenuTest {
             }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080099
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.CustomTabsTest#verifyTheMainMenuShareButtonFromCustomTabTest"],
-        bug = 2063252,
-        since = "2026-08",
-    )
-    @Test
-    fun verifyTheMainMenuShareButtonFromCustomTabTest() {
-        val customMenuItem = "TestMenuItem"
-        val customTabPage = mockWebServer.getGenericAsset(1)
-
-        intentReceiverActivityTestRule.launchActivity(
-            createCustomTabIntent(
-                customTabPage.url.toString(),
-                customMenuItem,
-            )
-        )
-
-        customTabScreen(composeTestRule) {}
-            .openMainMenu {}
-            .clickShareButtonFromRedesignedMenu {
-                verifyShareTabLayout()
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080102
     @Test
     fun verifySwitchToDesktopSiteIsDisabledOnPDFsFromCustomTabTest() {
@@ -1704,54 +986,14 @@ class MainMenuTest {
         )
 
         browserScreen(composeTestRule) {
+            clickPageObject(composeTestRule, itemContainingText("Stay in"))
             verifyPageContent(customTabPDF.content)
         }
 
         customTabScreen(composeTestRule) {}
             .openMainMenu {
                 verifySwitchToDesktopSiteButton()
-                verifyDesktopSiteButtonState(isEnabled = false)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080110
-    @Converted(
-        replacedBy = ["org.mozilla.fenix.ui.efficiency.tests.MainMenuTest#verifyTheMoreMainMenuSubListTest"],
-        bug = 2062245,
-        since = "2026-08",
-    )
-    @SmokeTest
-    @Test
-    fun verifyTheMoreMainMenuSubListTest() {
-        val firstTestPage = mockWebServer.firstForeignWebPageAsset
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(firstTestPage.url) {}
-            .openThreeDotMenu {
-                clickTheMoreButton()
-                verifyMoreMainMenuItems()
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4036009
-    @Ignore("Will be fixed in bug 2059592")
-    @SmokeTest
-    @Test
-    fun verifyTheMoreMainMenuSummarizePageButtonTest() {
-        composeTestRule.activityRule.applySettingsExceptions {
-            it.hasSeenShakeToSummarizeToolbarCfr = false
-        }
-
-        val articlePage = mockWebServer.articleSummaryAsset
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(articlePage.url) {
-                waitForPageToLoad()
-                clickTheDismissButtonOnSummarizeCFR()
-            }
-            .openThreeDotMenu {
-                clickTheMoreButton()
-                verifySummarizePageButton()
+                verifyDesktopSiteButtonIsDisabled()
             }
     }
 

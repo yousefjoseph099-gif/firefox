@@ -14,9 +14,6 @@ interface TabManagementFeatureHelper {
     /** Whether the Tab Manager opening animation is enabled. */
     val openingAnimationEnabled: Boolean
 
-    /** Whether the Tab Groups feature is enabled. */
-    val tabGroupsEnabled: Boolean
-
     /** Whether drag and drop is enabled for the Tab Groups feature. */
     val tabGroupsDragAndDropEnabled: Boolean
 
@@ -28,6 +25,12 @@ interface TabManagementFeatureHelper {
 
     /** Control whether reorder happens live during a drag and drop action for Tab Groups. */
     val tabGroupsLiveReorderEnabled: Boolean
+
+    /** Whether the Tab Groups strip is shown while the active tab is in a group. */
+    val tabGroupsStripEnabled: Boolean
+
+    /** Control whether Tab Group options show up in the browser menu. */
+    val showTabGroupsInMenu: Boolean
 }
 
 /** The default implementation of [TabManagementFeatureHelper]. */
@@ -36,9 +39,6 @@ data object DefaultTabManagementFeatureHelper : TabManagementFeatureHelper {
     override val openingAnimationEnabled: Boolean
         get() = Config.channel.isDebug || FxNimbus.features.tabManagementEnhancements.value().openingAnimationEnabled
 
-    override val tabGroupsEnabled: Boolean
-        get() = Config.channel.isDebug || FxNimbus.features.tabGroups.value().enabled
-
     override val tabGroupsDragAndDropEnabled: Boolean
         get() = Config.channel.isDebug || FxNimbus.features.tabGroupsDragAndDrop.value().enabled
 
@@ -46,10 +46,16 @@ data object DefaultTabManagementFeatureHelper : TabManagementFeatureHelper {
         get() = FxNimbus.features.tabGroupsLiveReorder.value().enabled
 
     override val ungroupTabGroupEnabled: Boolean
-        get() = false
+        get() = Config.channel.isDebug || FxNimbus.features.tabGroupsUngroup.value().enabled
 
     override val tabGroupsOnboardingEnabled: Boolean
         get() = Config.channel.isDebug || FxNimbus.features.tabGroupsOnboarding.value().enabled
+
+    override val tabGroupsStripEnabled: Boolean
+        get() = FxNimbus.features.tabGroupsStrip.value().enabled
+
+    override val showTabGroupsInMenu: Boolean
+        get() = FxNimbus.features.tabGroupsMenu.value().enabled
 }
 
 val LocalTabManagementFeatureHelper =

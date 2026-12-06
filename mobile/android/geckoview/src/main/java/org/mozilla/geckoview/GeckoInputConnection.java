@@ -114,7 +114,7 @@ import org.mozilla.gecko.util.ThreadUtils;
               }
             }
             log.append(")");
-            Log.d(LOGTAG, log.toString());
+            if (DEBUG) Log.d(LOGTAG, log.toString());
 
             mCallLevel.append(' ');
             Object ret = method.invoke(ic, args);
@@ -128,7 +128,7 @@ import org.mozilla.gecko.util.ThreadUtils;
             if (!method.getReturnType().equals(Void.TYPE)) {
               GeckoEditable.debugAppend(log.append(": "), ret);
             }
-            Log.d(LOGTAG, log.toString());
+            if (DEBUG) Log.d(LOGTAG, log.toString());
             return ret;
           }
         };
@@ -500,7 +500,7 @@ import org.mozilla.gecko.util.ThreadUtils;
               public void run() {
                 Looper.prepare();
                 synchronized (GeckoInputConnection.class) {
-                  sBackgroundHandler = new Handler();
+                  sBackgroundHandler = new Handler(Looper.myLooper());
                   GeckoInputConnection.class.notify();
                 }
                 Looper.loop();

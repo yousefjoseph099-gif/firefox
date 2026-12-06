@@ -1,6 +1,6 @@
 <!-- go/cmark -->
 
-<!--* freshness: {owner: 'danilchap' reviewed: '2026-04-02'} *-->
+<!--* freshness: {owner: 'danilchap' reviewed: '2026-10-06'} *-->
 
 # Using Abseil in WebRTC
 
@@ -35,6 +35,8 @@ library.
 - `absl_nonnull` and `absl_nullable`
 
 - `absl::NoDestructor`
+
+- `absl::Overload`
 
 - `absl::WrapUnique`
 

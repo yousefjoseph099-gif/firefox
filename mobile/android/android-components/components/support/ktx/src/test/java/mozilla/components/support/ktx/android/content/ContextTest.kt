@@ -84,7 +84,7 @@ class ContextTest {
 
     @Test
     fun `isPermissionGranted() returns same service as checkSelfPermission()`() {
-        val application = ShadowApplication()
+        val application = shadowOf(testContext as Application)
 
         assertEquals(
             testContext.isPermissionGranted(WRITE_EXTERNAL_STORAGE),
@@ -93,6 +93,7 @@ class ContextTest {
 
         application.grantPermissions(WRITE_EXTERNAL_STORAGE)
 
+        assertTrue(testContext.isPermissionGranted(WRITE_EXTERNAL_STORAGE))
         assertEquals(
             testContext.isPermissionGranted(WRITE_EXTERNAL_STORAGE),
             testContext.checkSelfPermission(WRITE_EXTERNAL_STORAGE) == PERMISSION_GRANTED,
@@ -128,7 +129,7 @@ class ContextTest {
         @Suppress("DEPRECATION") val shareIntent: Intent = chooserIntent.extras!!.get(EXTRA_INTENT) as Intent
 
         assertTrue(chooserIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
-        assertTrue(chooserIntent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+        assertTrue(chooserIntent.flags and FLAG_ACTIVITY_NEW_TASK != 0)
         assertEquals(context.getString(R.string.mozac_support_ktx_menu_share_with), chooserTitle)
         assertEquals(ACTION_SEND, shareIntent.action)
 

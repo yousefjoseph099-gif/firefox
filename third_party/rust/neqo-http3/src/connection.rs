@@ -8,20 +8,21 @@ use std::{
     cell::RefCell,
     fmt::{self, Debug, Display, Formatter},
     mem,
+    num::NonZeroUsize,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use neqo_common::{
-    Bytes, Decoder, Header, MessageType, Role, qdebug, qerror, qinfo, qtrace, qwarn,
-};
+use neqo_common::{Bytes, Decoder, Header, MessageType, Role};
 use neqo_qpack as qpack;
 use neqo_transport::{
-    AppError, CloseReason, Connection, DatagramTracking, State, StreamId, StreamType, ZeroRttState,
+    AppError, CloseReason, Connection, DatagramQueueCapacity, DatagramQueueOutcome,
+    DatagramTracking, State, StreamId, StreamType, ZeroRttState,
     streams::{SendGroupId, SendOrder},
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use strum::Display;
+use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     CloseType, Error, Http3Parameters, Http3StreamType, HttpRecvStreamEvents, NewStreamType,
@@ -34,12 +35,13 @@ use crate::{
         ConnectType,
         extended_connect::{
             self, ExtendedConnectEvents, ExtendedConnectFeature, ExtendedConnectType,
+            TransportPrerequisites,
             send_group::Generator as SendGroupGenerator,
             webtransport_streams::{WebTransportRecvStream, WebTransportSendStream},
         },
     },
     frames::HFrame,
-    push_controller::PushController,
+    headers_checks::headers_valid,
     qpack_decoder_receiver::DecoderRecvStream,
     qpack_encoder_receiver::EncoderRecvStream,
     recv_message::{RecvMessage, RecvMessageInfo},
@@ -49,12 +51,78 @@ use crate::{
     stream_type_reader::NewStreamHeadReader,
 };
 
-pub struct RequestDescription<'b, T: RequestTarget> {
-    pub method: &'b str,
-    pub connect_type: Option<ConnectType>,
-    pub target: T,
-    pub headers: &'b [Header],
-    pub priority: Priority,
+/// Number of unidirectional streams HTTP/3 opens for its own use (control, QPACK encoder, QPACK
+/// decoder).  Streams of reserved types (RFC 9114, Section 6.2.3), which a peer may also open,
+/// are deliberately not counted: how many a given peer opens is a guess.
+pub const HTTP3_UNI_CONTROL_STREAMS: u64 = 3;
+
+/// Upper bound on the connection-wide incoming stream limit derived from anticipated
+/// `WebTransport` streams.
+///
+/// Without a cap, an application-controlled value summed across an unbounded number of sessions
+/// could ratchet the advertised `MAX_STREAMS` arbitrarily high; the limit is monotonic, so it
+/// never comes back down as sessions close.
+pub const MAX_ANTICIPATED_INCOMING_STREAMS: u64 = 10_000;
+
+/// A request whose headers are valid.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RequestDescription {
+    headers: Vec<Header>,
+    connect_type: Option<ConnectType>,
+    priority: Priority,
+}
+
+impl RequestDescription {
+    /// # Errors
+    ///
+    /// `InvalidInput` if the method does not match `connect_type` or the headers are not valid.
+    pub fn new<T: RequestTarget>(
+        method: &str,
+        target: &T,
+        headers: &[Header],
+        connect_type: Option<ConnectType>,
+        priority: Priority,
+    ) -> Res<Self> {
+        info!("Request method={method} target={target:?}");
+        match connect_type {
+            Some(_) if method != "CONNECT" => {
+                warn!("Method {method} with CONNECT type {connect_type:?}");
+                return Err(Error::InvalidInput);
+            }
+            None if method == "CONNECT" => {
+                warn!("Method CONNECT without CONNECT type");
+                return Err(Error::InvalidInput);
+            }
+            _ => {}
+        }
+
+        let mut final_headers = vec![Header::new(":method", method)];
+        if connect_type == Some(ConnectType::Classic) {
+            // > The :scheme and :path pseudo-header fields are omitted
+            //
+            // <https://datatracker.ietf.org/doc/html/rfc9114#section-4.4>
+            final_headers.push(Header::new(":authority", target.authority()));
+        } else {
+            final_headers.extend([
+                Header::new(":scheme", target.scheme()?),
+                Header::new(":authority", target.authority()),
+                Header::new(":path", target.path()?),
+            ]);
+        }
+        if let Some(ConnectType::Extended(protocol)) = connect_type {
+            final_headers.push(Header::new(":protocol", protocol.to_string()));
+            if protocol == ExtendedConnectType::ConnectUdp {
+                final_headers.push(Header::new("capsule-protocol", "?1"));
+            }
+        }
+        final_headers.extend_from_slice(headers);
+        headers_valid(&final_headers, MessageType::Request).map_err(|_| Error::InvalidInput)?;
+        Ok(Self {
+            headers: final_headers,
+            connect_type,
+            priority,
+        })
+    }
 }
 
 /// Possible actions on an HTTP Extended CONNECT session request.
@@ -136,7 +204,6 @@ impl Http3State {
 ///   is [`NewStreamHeadReader`].
 /// - [`Http3StreamType::Http`]: [`SendMessage`] and [`RecvMessage`] handlers are responsible for
 ///   this type of streams.
-/// - [`Http3StreamType::Push`]: [`RecvMessage`] is responsible for this type of streams.
 /// - [`Http3StreamType::ExtendedConnect`]: [`extended_connect::session::Session`] is responsible
 ///   sender and receiver handler.
 /// - [`Http3StreamType::WebTransport`]: [`WebTransportSendStream`] and [`WebTransportRecvStream`]
@@ -324,11 +391,13 @@ impl Http3Connection {
             ))),
             webtransport: ExtendedConnectFeature::new(
                 ExtendedConnectType::WebTransport,
-                conn_params.get_webtransport(),
+                role,
+                conn_params.webtransport_enabled(),
             ),
             connect_udp: ExtendedConnectFeature::new(
                 ExtendedConnectType::ConnectUdp,
-                conn_params.get_connect(),
+                role,
+                conn_params.connect_enabled(),
             ),
             local_params: conn_params,
             settings_state: Http3RemoteSettingsState::NotReceived,
@@ -354,7 +423,7 @@ impl Http3Connection {
     /// This function creates and initializes, i.e. send stream type, the control and qpack
     /// streams.
     fn initialize_http3_connection(&mut self, conn: &mut Connection) -> Res<()> {
-        qdebug!("[{self}] Initialize the http3 connection");
+        debug!("[{self}] Initialize the http3 connection");
         self.control_stream_local.create(conn)?;
 
         self.send_settings();
@@ -363,7 +432,7 @@ impl Http3Connection {
     }
 
     fn send_settings(&mut self) {
-        qdebug!("[{self}] Send settings");
+        debug!("[{self}] Send settings");
         self.control_stream_local.queue_frame(&HFrame::Settings {
             settings: HSettings::from(&self.local_params),
         });
@@ -376,13 +445,13 @@ impl Http3Connection {
     }
 
     fn create_qpack_streams(&self, conn: &mut Connection) -> Res<()> {
-        qdebug!("[{self}] create_qpack_streams");
+        debug!("[{self}] create_qpack_streams");
         self.qpack_encoder
             .borrow_mut()
-            .add_send_stream(conn.stream_create(StreamType::UniDi)?);
+            .add_send_stream(conn.stream_create(StreamType::UniDi)?)?;
         self.qpack_decoder
             .borrow_mut()
-            .add_send_stream(conn.stream_create(StreamType::UniDi)?);
+            .add_send_stream(conn.stream_create(StreamType::UniDi)?)?;
         Ok(())
     }
 
@@ -469,7 +538,7 @@ impl Http3Connection {
     /// event is received.  This registers the stream with a
     /// [`NewStreamHeadReader`] handler.
     pub(crate) fn add_new_stream(&mut self, stream_id: StreamId) {
-        qtrace!("[{self}] A new stream: {stream_id}");
+        trace!("[{self}] A new stream: {stream_id}");
         self.recv_streams.insert(
             stream_id,
             Box::new(NewStreamHeadReader::new(stream_id, self.role)),
@@ -485,7 +554,7 @@ impl Http3Connection {
         stream_id: StreamId,
         now: Instant,
     ) -> Res<ReceiveOutput> {
-        qtrace!("[{self}] Readable stream {stream_id}");
+        trace!("[{self}] Readable stream {stream_id}");
 
         if let Some(recv_stream) = self.recv_streams.get_mut(&stream_id) {
             let res = recv_stream.receive(conn, now);
@@ -503,7 +572,7 @@ impl Http3Connection {
         now: Instant,
     ) -> Res<()> {
         for stream_id in unblocked_streams {
-            qdebug!("[{self}] Stream {stream_id} is unblocked");
+            debug!("[{self}] Stream {stream_id} is unblocked");
             if let Some(r) = self.recv_streams.get_mut(&stream_id) {
                 let res = r
                     .http_stream()
@@ -519,9 +588,8 @@ impl Http3Connection {
     /// This function handles reading from all streams, i.e. control, qpack, request/response
     /// stream and unidi stream that still do not have a type.
     /// The function cannot handle:
-    /// 1) a `Push(_)`, `Http` or `WebTransportStream(_)` stream
-    /// 2) frames `MaxPushId`, `PriorityUpdateRequest`, `PriorityUpdateRequestPush` or `Goaway` must
-    ///    be handled by `Http3Client`/`Server`.
+    /// 1) a `Http` or `WebTransportStream(_)` stream
+    /// 2) frames `PriorityUpdateRequest` or `Goaway` must be handled by `Http3Client`/`Server`.
     ///
     /// The function returns `ReceiveOutput`.
     pub(crate) fn handle_stream_readable(
@@ -544,16 +612,14 @@ impl Http3Connection {
             ReceiveOutput::ControlFrames(control_frames) => {
                 let mut rest = Vec::new();
                 for cf in control_frames {
-                    if let Some(not_handled) = self.handle_control_frame(cf)? {
+                    if let Some(not_handled) = self.handle_control_frame(conn, cf)? {
                         rest.push(not_handled);
                     }
                 }
                 Ok(ReceiveOutput::ControlFrames(rest))
             }
             ReceiveOutput::NewStream(
-                NewStreamType::Push(_)
-                | NewStreamType::Http(_)
-                | NewStreamType::WebTransportStream(_),
+                NewStreamType::Http(_) | NewStreamType::WebTransportStream(_),
             )
             | ReceiveOutput::NoOutput => Ok(output),
             ReceiveOutput::NewStream(_) => {
@@ -569,8 +635,9 @@ impl Http3Connection {
         app_error: AppError,
         conn: &mut Connection,
     ) -> Res<()> {
-        qinfo!("[{self}] Handle a stream reset stream_id={stream_id} app_err={app_error}");
+        info!("[{self}] Handle a stream reset stream_id={stream_id} app_err={app_error}");
 
+        // TODO: https://github.com/mozilla/neqo/issues/4322
         self.close_recv(stream_id, CloseType::ResetRemote(app_error), conn)
     }
 
@@ -580,7 +647,7 @@ impl Http3Connection {
         app_error: AppError,
         conn: &mut Connection,
     ) -> Res<()> {
-        qinfo!("[{self}] Handle stream_stop_sending stream_id={stream_id} app_err={app_error}");
+        info!("[{self}] Handle stream_stop_sending stream_id={stream_id} app_err={app_error}");
 
         if self.send_stream_is_critical(stream_id) {
             return Err(Error::HttpClosedCriticalStream);
@@ -597,7 +664,7 @@ impl Http3Connection {
         conn: &mut Connection,
         state: &State,
     ) -> Res<bool> {
-        qdebug!("[{self}] Handle state change {state:?}");
+        debug!("[{self}] Handle state change {state:?}");
         match state {
             State::Handshaking => {
                 if self.role == Role::Server
@@ -657,6 +724,10 @@ impl Http3Connection {
             self.settings_state = Http3RemoteSettingsState::NotReceived;
             self.streams_with_pending_data.clear();
             // TODO: investigate whether this code can automatically retry failed transactions.
+            // No extended-CONNECT session can be among these, so there is no
+            // per-session datagram queue on the `Connection` to drop: neither
+            // feature is negotiated in 0-RTT (`set_0rtt_settings` never enables
+            // them), and creating a session fails with `Unavailable` until one is.
             self.send_streams.clear();
             self.recv_streams.clear();
             Ok(())
@@ -669,7 +740,7 @@ impl Http3Connection {
     pub(crate) fn handle_datagram(&mut self, datagram: Vec<u8>) {
         let mut decoder = Decoder::new(&datagram);
         let Some(id) = decoder.decode_varint() else {
-            qdebug!("[{self}] handle_datagram: failed to decode session ID");
+            debug!("[{self}] handle_datagram: failed to decode session ID");
             return;
         };
         let varint_len = decoder.offset();
@@ -679,13 +750,11 @@ impl Http3Connection {
             .get_mut(&StreamId::from(id * 4))
             .and_then(|s| s.extended_connect_session())
         else {
-            qdebug!("[{self}] handle_datagram for unknown extended connect session");
+            debug!("[{self}] handle_datagram for unknown extended connect session");
             return;
         };
 
-        stream
-            .borrow_mut()
-            .datagram(Bytes::new(datagram, varint_len));
+        stream.borrow().datagram(Bytes::new(datagram, varint_len));
     }
 
     fn check_stream_exists(&self, stream_type: Http3StreamType) -> Res<()> {
@@ -702,7 +771,7 @@ impl Http3Connection {
 
     /// If the new stream is a control or QPACK stream, this function creates a proper handler
     /// and perform a read.
-    /// if the new stream is a `Push(_)`, `Http` or `WebTransportStream(_)` stream, the function
+    /// if the new stream is a `Http` or `WebTransportStream(_)` stream, the function
     /// returns `ReceiveOutput::NewStream(_)` and the caller will handle it.
     /// If the stream is of a unknown type the stream will be closed.
     fn handle_new_stream(
@@ -719,33 +788,30 @@ impl Http3Connection {
                     .insert(stream_id, Box::new(ControlStreamRemote::new(stream_id)));
             }
 
-            NewStreamType::Push(push_id) => {
-                qinfo!("[{self}] A new push stream {stream_id} push_id:{push_id}");
-            }
             NewStreamType::Decoder => {
-                qdebug!("[{self}] A new remote qpack encoder stream {stream_id}");
+                debug!("[{self}] A new remote qpack encoder stream {stream_id}");
                 self.check_stream_exists(Http3StreamType::Decoder)?;
                 self.recv_streams.insert(
                     stream_id,
                     Box::new(DecoderRecvStream::new(
                         stream_id,
                         Rc::clone(&self.qpack_decoder),
-                    )),
+                    )?),
                 );
             }
             NewStreamType::Encoder => {
-                qdebug!("[{self}] A new remote qpack decoder stream {stream_id}");
+                debug!("[{self}] A new remote qpack decoder stream {stream_id}");
                 self.check_stream_exists(Http3StreamType::Encoder)?;
                 self.recv_streams.insert(
                     stream_id,
                     Box::new(EncoderRecvStream::new(
                         stream_id,
                         Rc::clone(&self.qpack_encoder),
-                    )),
+                    )?),
                 );
             }
             NewStreamType::Http(_) => {
-                qinfo!("[{self}] A new http stream {stream_id}");
+                info!("[{self}] A new http stream {stream_id}");
             }
             NewStreamType::WebTransportStream(session_id) => {
                 let session_exists = self
@@ -762,7 +828,7 @@ impl Http3Connection {
                     Ok(()) | Err(neqo_transport::Error::InvalidStreamId) => (),
                     Err(e) => return Err(Error::from(e)),
                 }
-                qinfo!("[{self}] A new WebTransport stream {stream_id} for session {session_id}");
+                info!("[{self}] A new WebTransport stream {stream_id} for session {session_id}");
             }
             NewStreamType::Unknown => {
                 conn.stream_stop_sending(stream_id, Error::HttpStreamCreation.code())?;
@@ -773,19 +839,21 @@ impl Http3Connection {
             NewStreamType::Control | NewStreamType::Decoder | NewStreamType::Encoder => {
                 self.stream_receive(conn, stream_id, now)
             }
-            NewStreamType::Push(_)
-            | NewStreamType::Http(_)
-            | NewStreamType::WebTransportStream(_) => Ok(ReceiveOutput::NewStream(stream_type)),
+            NewStreamType::Http(_) | NewStreamType::WebTransportStream(_) => {
+                Ok(ReceiveOutput::NewStream(stream_type))
+            }
             NewStreamType::Unknown => Ok(ReceiveOutput::NoOutput),
         }
     }
 
     /// This is called when an application closes the connection.
     pub fn close(&mut self, error: AppError) {
-        qdebug!("[{self}] Close connection error {error:?}");
+        debug!("[{self}] Close connection error {error:?}");
         self.state = Http3State::Closing(CloseReason::Application(error));
-        if (!self.send_streams.is_empty() || !self.recv_streams.is_empty()) && (error == 0) {
-            qwarn!("close(0) called when streams still active");
+        if (!self.send_streams.is_empty() || !self.recv_streams.is_empty())
+            && (error == 0 || error == Error::HttpNone.code())
+        {
+            debug!("close(H3_NO_ERROR) called when streams still active");
         }
         self.send_streams.clear();
         self.recv_streams.clear();
@@ -802,9 +870,9 @@ impl Http3Connection {
     ///  - if the stream is not done and there is no error, return `output` and the caller will
     ///    handle it.
     ///  - in case of an error:
-    ///    - if it is only a stream error and the stream is not critical, send `STOP_SENDING` frame,
-    ///      remove the stream from `recv_streams` and inform the listener that the stream has been
-    ///      reset.
+    ///    - if it is only a stream error and the stream is not critical, send `STOP_SENDING` and
+    ///      `RESET_STREAM` frames, remove the stream from `recv_streams` and `send_streams`, and
+    ///      inform the listener that the stream has been reset.
     ///    - otherwise this is a connection error. In this case, propagate the error to the caller
     ///      that will handle it properly.
     fn handle_stream_manipulation_output<U>(
@@ -825,98 +893,13 @@ impl Http3Connection {
                 if e.stream_reset_error() && !self.recv_stream_is_critical(stream_id) {
                     drop(conn.stream_stop_sending(stream_id, e.code()));
                     self.close_recv(stream_id, CloseType::LocalError(e.code()), conn)?;
+                    self.close_send(stream_id, CloseType::LocalError(e.code()), conn);
+                    drop(conn.stream_reset_send(stream_id, e.code()));
                     return Ok((U::default(), false));
                 }
             }
         }
         output
-    }
-
-    fn create_request_headers<T>(request: &RequestDescription<T>) -> Res<Vec<Header>>
-    where
-        T: RequestTarget,
-    {
-        match request.connect_type {
-            Some(_) if request.method != "CONNECT" => {
-                qwarn!("Method CONNECT without CONNECT type");
-                return Err(Error::InvalidInput);
-            }
-            None if request.method == "CONNECT" => {
-                qwarn!(
-                    "Method {} with CONNECT type {:?}",
-                    request.method,
-                    request.connect_type
-                );
-                return Err(Error::InvalidInput);
-            }
-            _ => {}
-        }
-
-        let mut headers = match request.connect_type {
-            None => {
-                vec![
-                    Header::new(":method", request.method),
-                    Header::new(":scheme", request.target.scheme()),
-                    Header::new(":authority", request.target.authority()),
-                    Header::new(":path", request.target.path()),
-                ]
-            }
-            Some(ConnectType::Classic) => {
-                // > The :scheme and :path pseudo-header fields are omitted
-                //
-                // <https://datatracker.ietf.org/doc/html/rfc9114#section-4.4>
-                vec![
-                    Header::new(":method", request.method),
-                    Header::new(":authority", request.target.authority()),
-                ]
-            }
-            Some(ConnectType::Extended(protocol)) => {
-                let mut h = vec![
-                    Header::new(":method", request.method),
-                    Header::new(":scheme", request.target.scheme()),
-                    Header::new(":authority", request.target.authority()),
-                    Header::new(":path", request.target.path()),
-                    Header::new(":protocol", protocol.to_string()),
-                ];
-                if protocol == ExtendedConnectType::ConnectUdp {
-                    h.push(Header::new("capsule-protocol", "?1"));
-                }
-                h
-            }
-        };
-
-        headers.extend_from_slice(request.headers);
-        Ok(headers)
-    }
-
-    pub fn request<T>(
-        &mut self,
-        conn: &mut Connection,
-        send_events: Box<dyn SendStreamEvents>,
-        recv_events: Box<dyn HttpRecvStreamEvents>,
-        push_handler: Option<Rc<RefCell<PushController>>>,
-        request: &RequestDescription<T>,
-        now: Instant,
-    ) -> Res<StreamId>
-    where
-        T: RequestTarget,
-    {
-        qinfo!(
-            "[{self}] Request method={} target: {:?}",
-            request.method,
-            request.target,
-        );
-        let id = self.create_bidi_transport_stream(conn)?;
-        self.request_with_stream(
-            id,
-            conn,
-            send_events,
-            recv_events,
-            push_handler,
-            request,
-            now,
-        )?;
-        Ok(id)
     }
 
     fn create_bidi_transport_stream(&self, conn: &mut Connection) -> Res<StreamId> {
@@ -930,34 +913,29 @@ impl Http3Connection {
             _ => {}
         }
 
-        let id = conn
-            .stream_create(StreamType::BiDi)
-            .map_err(|e| Error::map_stream_create_errors(&e))?;
+        let id = conn.stream_create(StreamType::BiDi)?;
         conn.stream_keep_alive(id, true)?;
         Ok(id)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "Yes, but they are needed.")]
-    fn request_with_stream<T>(
+    pub fn request(
         &mut self,
-        stream_id: StreamId,
         conn: &mut Connection,
         send_events: Box<dyn SendStreamEvents>,
         recv_events: Box<dyn HttpRecvStreamEvents>,
-        push_handler: Option<Rc<RefCell<PushController>>>,
-        request: &RequestDescription<T>,
+        request: &RequestDescription,
         now: Instant,
-    ) -> Res<()>
-    where
-        T: RequestTarget,
-    {
-        let final_headers = Self::create_request_headers(request)?;
+    ) -> Res<StreamId> {
+        let stream_id = self.create_bidi_transport_stream(conn)?;
 
         let stream_type = if request.connect_type.is_some() {
             Http3StreamType::ExtendedConnect
         } else {
             Http3StreamType::Http
         };
+        let send_initial_priority_update = self.local_params.send_initial_priority_update_enabled()
+            && stream_type == Http3StreamType::Http
+            && request.priority != Priority::default();
 
         let mut send_message = SendMessage::new(
             MessageType::Request,
@@ -970,7 +948,7 @@ impl Http3Connection {
         send_message
             .http_stream()
             .ok_or(Error::Internal)?
-            .send_headers(&final_headers, conn)?;
+            .send_headers(&request.headers, conn)?;
 
         self.add_streams(
             stream_id,
@@ -984,10 +962,12 @@ impl Http3Connection {
                 },
                 Rc::clone(&self.qpack_decoder),
                 recv_events,
-                push_handler,
-                PriorityHandler::new(false, request.priority),
+                PriorityHandler::new(request.priority, send_initial_priority_update),
             )),
         );
+        if send_initial_priority_update {
+            self.control_stream_local.queue_update_priority(stream_id);
+        }
 
         // Call immediately send so that at least headers get sent. This will make Firefox faster,
         // since it can send request body immediately in most cases and does not need to do
@@ -996,7 +976,7 @@ impl Http3Connection {
             .get_mut(&stream_id)
             .ok_or(Error::InvalidStreamId)?
             .send(conn, now)?;
-        Ok(())
+        Ok(stream_id)
     }
 
     /// Stream data are read directly into a buffer supplied as a parameter of this function to
@@ -1013,7 +993,7 @@ impl Http3Connection {
         buf: &mut [u8],
         now: Instant,
     ) -> Res<(usize, bool)> {
-        qdebug!("[{self}] read_data from stream {stream_id}");
+        debug!("[{self}] read_data from stream {stream_id}");
         let res = self
             .recv_streams
             .get_mut(&stream_id)
@@ -1030,7 +1010,7 @@ impl Http3Connection {
         stream_id: StreamId,
         error: AppError,
     ) -> Res<()> {
-        qdebug!("[{self}] Reset sending side of stream {stream_id} error={error}");
+        debug!("[{self}] Reset sending side of stream {stream_id} error={error}");
 
         if self.send_stream_is_critical(stream_id) {
             return Err(Error::InvalidStreamId);
@@ -1054,7 +1034,7 @@ impl Http3Connection {
         stream_id: StreamId,
         now: Instant,
     ) -> Res<()> {
-        qtrace!("[{self}] Commit reliable size on stream {stream_id}");
+        trace!("[{self}] Commit reliable size on stream {stream_id}");
         // The request is routed through the send stream so that any data still buffered in the
         // HTTP/3 layer is flushed to the transport before the commitment is made.
         self.send_streams
@@ -1069,7 +1049,7 @@ impl Http3Connection {
         stream_id: StreamId,
         error: AppError,
     ) -> Res<()> {
-        qdebug!("[{self}] Send stop sending for stream {stream_id} error={error}");
+        debug!("[{self}] Send stop sending for stream {stream_id} error={error}");
         if self.recv_stream_is_critical(stream_id) {
             return Err(Error::InvalidStreamId);
         }
@@ -1146,7 +1126,7 @@ impl Http3Connection {
         error: AppError,
         conn: &mut Connection,
     ) -> Res<()> {
-        qinfo!("[{self}] cancel_fetch {stream_id} error={error}");
+        info!("[{self}] cancel_fetch {stream_id} error={error}");
         let send_stream = self.send_streams.get(&stream_id);
         let recv_stream = self.recv_streams.get(&stream_id);
         match (send_stream, recv_stream) {
@@ -1164,9 +1144,7 @@ impl Http3Connection {
             (None, Some(s)) => {
                 if !matches!(
                     s.stream_type(),
-                    Http3StreamType::Http
-                        | Http3StreamType::Push
-                        | Http3StreamType::ExtendedConnect
+                    Http3StreamType::Http | Http3StreamType::ExtendedConnect
                 ) {
                     return Err(Error::InvalidStreamId);
                 }
@@ -1198,7 +1176,7 @@ impl Http3Connection {
         stream_id: StreamId,
         now: Instant,
     ) -> Res<()> {
-        qdebug!("[{self}] Close the sending side for stream {stream_id}");
+        debug!("[{self}] Close the sending side for stream {stream_id}");
         debug_assert!(self.state.active());
         let send_stream = self
             .send_streams
@@ -1219,13 +1197,20 @@ impl Http3Connection {
         &mut self,
         conn: &mut Connection,
         events: Box<dyn ExtendedConnectEvents>,
-        target: T,
+        target: &T,
         headers: &[Header],
         connect_type: ExtendedConnectType,
     ) -> Res<StreamId>
     where
         T: RequestTarget,
     {
+        let request = RequestDescription::new(
+            "CONNECT",
+            target,
+            headers,
+            Some(ConnectType::Extended(connect_type)),
+            Priority::default(),
+        )?;
         let id = self.create_bidi_transport_stream(conn)?;
 
         let extended_conn = Rc::new(RefCell::new(extended_connect::session::Session::new(
@@ -1242,16 +1227,9 @@ impl Http3Connection {
             Box::new(Rc::clone(&extended_conn)),
         );
 
-        let final_headers = Self::create_request_headers(&RequestDescription {
-            method: "CONNECT",
-            target,
-            headers,
-            connect_type: Some(ConnectType::Extended(connect_type)),
-            priority: Priority::default(),
-        })?;
         extended_conn
             .borrow_mut()
-            .send_request(&final_headers, conn)?;
+            .send_request(&request.headers, conn)?;
         self.streams_with_pending_data.insert(id);
         Ok(id)
     }
@@ -1286,19 +1264,19 @@ impl Http3Connection {
                 Err(Error::InvalidState)
             }
             (Some(s), Some(_r), SessionAcceptAction::Reject(headers)) => {
-                if s.http_stream()
+                let sent = s
+                    .http_stream()
                     .ok_or(Error::InvalidStreamId)?
-                    .send_headers(headers, conn)
-                    .is_ok()
-                {
+                    .send_headers(headers, conn);
+                if sent.is_ok() {
                     drop(self.stream_close_send(conn, stream_id, now));
                     // TODO issue 1294: add a timer to clean up the recv_stream if the peer does not
                     // do that in a short time.
                     self.streams_with_pending_data.insert(stream_id);
                 } else {
-                    self.cancel_fetch(stream_id, Error::HttpRequestRejected.code(), conn)?;
+                    self.reject_extended_connect(conn, stream_id);
                 }
-                Ok(())
+                sent
             }
             (Some(_), Some(_), SessionAcceptAction::Accept) => {
                 self.do_accept_extended_connect(conn, stream_id, events, connect_type, &[])
@@ -1323,15 +1301,14 @@ impl Http3Connection {
         }
         response_headers.extend_from_slice(extra_headers);
 
-        if self
+        let sent = self
             .send_streams
             .get_mut(&stream_id)
             .ok_or(Error::InvalidStreamId)?
             .http_stream()
             .ok_or(Error::InvalidStreamId)?
-            .send_headers(&response_headers, conn)
-            .is_ok()
-        {
+            .send_headers(&response_headers, conn);
+        if sent.is_ok() {
             let extended_conn = Rc::new(RefCell::new(
                 extended_connect::session::Session::new_with_http_streams(
                     stream_id,
@@ -1353,10 +1330,23 @@ impl Http3Connection {
             );
             self.streams_with_pending_data.insert(stream_id);
         } else {
-            self.cancel_fetch(stream_id, Error::HttpRequestRejected.code(), conn)?;
-            return Err(Error::InvalidStreamId);
+            self.reject_extended_connect(conn, stream_id);
+            return sent;
         }
         Ok(())
+    }
+
+    /// Unlike `cancel_fetch`, this allows the send and receive streams to still differ in type.
+    fn reject_extended_connect(&mut self, conn: &mut Connection, stream_id: StreamId) {
+        let error = Error::HttpRequestRejected.code();
+        if let Some(mut s) = self.send_streams.remove(&stream_id) {
+            s.handle_stop_sending(CloseType::ResetApp(error));
+        }
+        if let Some(mut s) = self.recv_streams.remove(&stream_id) {
+            drop(s.reset(CloseType::ResetApp(error)));
+        }
+        drop(conn.stream_reset_send(stream_id, error));
+        drop(conn.stream_stop_sending(stream_id, error));
     }
 
     /// Invoked when GOAWAY is received. It flags all open WebTransport
@@ -1420,14 +1410,102 @@ impl Http3Connection {
             .ok_or(Error::InvalidStreamId)
     }
 
+    /// Look up a `WebTransport` session by its CONNECT stream ID.
+    ///
+    /// # Errors
+    /// Returns `InvalidStreamId` if the session doesn't exist or is not a `WebTransport`
+    /// session. Extended CONNECT sessions of other protocols (connect-udp) share the same
+    /// stream tables, so every `webtransport_*` entry point must filter on the type.
+    pub(crate) fn webtransport_session(
+        &self,
+        session_id: StreamId,
+    ) -> Res<Rc<RefCell<extended_connect::session::Session>>> {
+        let session = self.get_extended_connect_session(session_id)?;
+        let is_webtransport = session.borrow().connect_type() == ExtendedConnectType::WebTransport;
+        if is_webtransport {
+            Ok(session)
+        } else {
+            Err(Error::InvalidStreamId)
+        }
+    }
+
+    /// Get statistics for a WebTransport session.
+    ///
+    /// # Errors
+    /// Returns error if session doesn't exist or is not a WebTransport session.
+    pub(crate) fn webtransport_session_stats(
+        &self,
+        session_id: StreamId,
+    ) -> Res<extended_connect::stats::SessionStats> {
+        let Some(stats) = self.webtransport_session(session_id)?.borrow().stats() else {
+            debug_assert!(false, "a WebTransport session should always have stats");
+            return Err(Error::InvalidStreamId);
+        };
+        Ok(stats)
+    }
+
+    /// Recompute the connection's incoming limit for `stream_type` as the sum over open
+    /// `WebTransport` sessions; see
+    /// [`crate::webtransport::ClientSession::webtransport_set_anticipated_incoming_uni_streams`].
+    /// Walks every receive stream: call per session, not per stream.
+    ///
+    /// # Errors
+    /// Returns `InvalidStreamId` if the session does not exist, is not a `WebTransport`
+    /// session, or is already closing.
+    pub(crate) fn webtransport_set_anticipated_incoming_streams(
+        &self,
+        conn: &mut Connection,
+        session_id: StreamId,
+        stream_type: StreamType,
+        value: u16,
+    ) -> Res<()> {
+        let session = self.webtransport_session(session_id)?;
+        if session.borrow().is_closing() {
+            return Err(Error::InvalidStreamId);
+        }
+        session
+            .borrow_mut()
+            .set_anticipated_incoming(stream_type, value);
+
+        let total: u64 = self
+            .recv_streams
+            .values()
+            .filter_map(|s| {
+                let session = s.extended_connect_session()?;
+                let session = session.borrow();
+                (!session.is_closing()
+                    && session.connect_type() == ExtendedConnectType::WebTransport)
+                    .then(|| u64::from(session.anticipated_incoming(stream_type)))
+            })
+            .sum::<u64>()
+            .min(MAX_ANTICIPATED_INCOMING_STREAMS);
+
+        let total_including_h3 = match stream_type {
+            // HTTP/3 opens its own unidirectional streams (control and the two QPACK
+            // streams) out of the same limit, so they have to be added on top.
+            StreamType::UniDi => total + HTTP3_UNI_CONTROL_STREAMS,
+            StreamType::BiDi => total,
+        };
+        debug!(
+            "[{self}] Session {session_id} anticipates {value} incoming {stream_type:?} streams, connection total {total_including_h3}"
+        );
+        conn.set_remote_max_streams(stream_type, total_including_h3);
+        Ok(())
+    }
+
     pub(crate) fn extended_connect_close_session(
         &mut self,
         conn: &mut Connection,
         session_id: StreamId,
+        connect_type: ExtendedConnectType,
         error: u32,
         message: &str,
         now: Instant,
-    ) -> Res<()> {
+    ) -> Res<Rc<RefCell<extended_connect::session::Session>>> {
+        let session = self.get_extended_connect_session(session_id)?;
+        if session.borrow().connect_type() != connect_type {
+            return Err(Error::InvalidStreamId);
+        }
         let send_stream = self
             .send_streams
             .get_mut(&session_id)
@@ -1440,7 +1518,7 @@ impl Http3Connection {
         } else if send_stream.has_data_to_send() {
             self.streams_with_pending_data.insert(session_id);
         }
-        Ok(())
+        Ok(session)
     }
 
     fn get_extended_connect_session(
@@ -1492,7 +1570,7 @@ impl Http3Connection {
         recv_events: Box<dyn RecvStreamEvents>,
         send_group: Option<SendGroupId>,
     ) -> Res<StreamId> {
-        qtrace!(
+        trace!(
             "Create new WebTransport stream session={session_id} type={stream_type:?} send_group={send_group:?}"
         );
 
@@ -1504,9 +1582,7 @@ impl Http3Connection {
             return Err(Error::InvalidState);
         }
 
-        let stream_id = conn
-            .stream_create(stream_type)
-            .map_err(|e| Error::map_stream_create_errors(&e))?;
+        let stream_id = conn.stream_create(stream_type)?;
         // Set outgoing WebTransport streams to be fair (share bandwidth)
         conn.stream_fairness(stream_id, true)?;
         // Register the stream with its send group in the transport scheduler so that
@@ -1518,7 +1594,6 @@ impl Http3Connection {
         self.webtransport_create_stream_internal(
             wt,
             stream_id,
-            session_id,
             (send_events, recv_events),
             true,
             send_group,
@@ -1533,14 +1608,13 @@ impl Http3Connection {
         send_events: Box<dyn SendStreamEvents>,
         recv_events: Box<dyn RecvStreamEvents>,
     ) -> Res<()> {
-        qtrace!("Create new WebTransport stream session={session_id} stream_id={stream_id}");
+        trace!("Create new WebTransport stream session={session_id} stream_id={stream_id}");
 
         let wt = self.get_extended_connect_session(session_id)?;
 
         self.webtransport_create_stream_internal(
             wt,
             stream_id,
-            session_id,
             (send_events, recv_events),
             false,
             None,
@@ -1552,11 +1626,13 @@ impl Http3Connection {
         &mut self,
         webtransport_session: Rc<RefCell<extended_connect::session::Session>>,
         stream_id: StreamId,
-        session_id: StreamId,
         events: (Box<dyn SendStreamEvents>, Box<dyn RecvStreamEvents>),
         local: bool,
         send_group: Option<SendGroupId>,
     ) -> Res<()> {
+        if webtransport_session.borrow().connect_type() != ExtendedConnectType::WebTransport {
+            return Err(Error::InvalidStreamId);
+        }
         let (send_events, recv_events) = events;
         webtransport_session.borrow_mut().add_stream(stream_id)?;
         if stream_id.stream_type() == StreamType::UniDi {
@@ -1565,7 +1641,6 @@ impl Http3Connection {
                     stream_id,
                     Box::new(WebTransportSendStream::new(
                         stream_id,
-                        session_id,
                         send_events,
                         webtransport_session,
                         true,
@@ -1577,7 +1652,6 @@ impl Http3Connection {
                     stream_id,
                     Box::new(WebTransportRecvStream::new(
                         stream_id,
-                        session_id,
                         recv_events,
                         webtransport_session,
                     )),
@@ -1588,7 +1662,6 @@ impl Http3Connection {
                 stream_id,
                 Box::new(WebTransportSendStream::new(
                     stream_id,
-                    session_id,
                     send_events,
                     Rc::clone(&webtransport_session),
                     local,
@@ -1596,7 +1669,6 @@ impl Http3Connection {
                 )),
                 Box::new(WebTransportRecvStream::new(
                     stream_id,
-                    session_id,
                     recv_events,
                     webtransport_session,
                 )),
@@ -1605,6 +1677,10 @@ impl Http3Connection {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors send_datagram's own params plus session_id/conn"
+    )]
     pub(crate) fn extended_connect_send_datagram<I: Into<DatagramTracking>>(
         &self,
         session_id: StreamId,
@@ -1612,17 +1688,75 @@ impl Http3Connection {
         buf: &[u8],
         id: I,
         now: Instant,
-    ) -> Res<()> {
+        send_group_id: SendGroupId,
+        send_order: SendOrder,
+    ) -> Res<DatagramQueueOutcome> {
         self.validate_extended_connect_session(session_id)?
             .borrow_mut()
-            .send_datagram(conn, buf, id, now)
+            .send_datagram(conn, buf, id, now, send_group_id, send_order)
     }
 
-    /// If the control stream has received frames `MaxPushId`, `Goaway`, `PriorityUpdateRequest` or
-    /// `PriorityUpdateRequestPush` which handling is specific to the client and server, we must
-    /// give them to the specific client/server handler.
-    fn handle_control_frame(&mut self, f: HFrame) -> Res<Option<HFrame>> {
-        qdebug!("[{self}] Handle a control frame {f:?}");
+    pub(crate) fn webtransport_session_set_max_buffered_datagrams(
+        &self,
+        conn: &mut Connection,
+        session_id: StreamId,
+        mark: Option<NonZeroUsize>,
+    ) -> Res<()> {
+        self.webtransport_session(session_id)?
+            .borrow()
+            .set_max_buffered_datagrams(conn, mark);
+        Ok(())
+    }
+
+    pub(crate) fn webtransport_session_set_datagram_max_age(
+        &self,
+        conn: &mut Connection,
+        session_id: StreamId,
+        max_age: Option<Duration>,
+        now: Instant,
+    ) -> Res<()> {
+        self.webtransport_session(session_id)?
+            .borrow_mut()
+            .set_datagram_max_age(conn, max_age, now);
+        Ok(())
+    }
+
+    /// See [`crate::webtransport::ClientSession::webtransport_datagram_queue_capacity`].
+    ///
+    /// # Errors
+    /// Returns `InvalidStreamId` if the session does not exist or is not a `WebTransport`
+    /// session.
+    pub(crate) fn webtransport_datagram_queue_capacity(
+        &self,
+        conn: &Connection,
+        session_id: StreamId,
+    ) -> Res<DatagramQueueCapacity> {
+        Ok(self
+            .webtransport_session(session_id)?
+            .borrow()
+            .datagram_queue_capacity(conn))
+    }
+
+    /// Record expired, sent and too-big datagram counts for each active
+    /// extended-CONNECT session.  Returns the number expired.
+    pub(crate) fn expire_datagram_queues(&self, conn: &mut Connection, now: Instant) -> u64 {
+        self.recv_streams
+            .values()
+            .filter_map(|s| s.extended_connect_session())
+            .filter(|s| s.borrow().is_active())
+            .map(|s| {
+                let mut s = s.borrow_mut();
+                s.report_sent_datagrams(conn);
+                s.expire_datagrams(conn, now)
+            })
+            .sum()
+    }
+
+    /// Frames whose handling is specific to the client and server (`Goaway`,
+    /// `PriorityUpdateRequest`, and the unsupported server-push control frames) are given to the
+    /// specific client/server handler.
+    fn handle_control_frame(&mut self, conn: &Connection, f: HFrame) -> Res<Option<HFrame>> {
+        debug!("[{self}] Handle a control frame {f:?}");
         if !matches!(f, HFrame::Settings { .. })
             && !matches!(
                 self.settings_state,
@@ -1633,14 +1767,14 @@ impl Http3Connection {
         }
         match f {
             HFrame::Settings { settings } => {
-                self.handle_settings(settings)?;
+                self.handle_settings(conn, settings)?;
                 Ok(None)
             }
             HFrame::Goaway { .. }
-            | HFrame::MaxPushId { .. }
-            | HFrame::CancelPush { .. }
             | HFrame::PriorityUpdateRequest { .. }
-            | HFrame::PriorityUpdatePush { .. } => Ok(Some(f)),
+            | HFrame::CancelPush
+            | HFrame::MaxPushId
+            | HFrame::PriorityUpdatePush => Ok(Some(f)),
             _ => Err(Error::HttpFrameUnexpected),
         }
     }
@@ -1652,24 +1786,37 @@ impl Http3Connection {
         Ok(())
     }
 
-    fn handle_settings(&mut self, new_settings: HSettings) -> Res<()> {
-        qdebug!("[{self}] Handle SETTINGS frame");
+    fn handle_settings(&mut self, conn: &Connection, new_settings: HSettings) -> Res<()> {
+        debug!("[{self}] Handle SETTINGS frame");
+        let prereqs = TransportPrerequisites::new(
+            conn.remote_datagram_size() > 0,
+            conn.peer_supports_reliable_stream_reset(),
+        );
         match &self.settings_state {
             Http3RemoteSettingsState::NotReceived => {
                 self.set_qpack_settings(&new_settings)?;
-                self.webtransport.handle_settings(&new_settings);
-                self.connect_udp.handle_settings(&new_settings);
+                self.webtransport.handle_settings(&new_settings, &prereqs);
+                self.connect_udp.handle_settings(&new_settings, &prereqs);
                 self.settings_state = Http3RemoteSettingsState::Received(new_settings);
                 Ok(())
             }
             Http3RemoteSettingsState::ZeroRtt(settings) => {
-                self.webtransport.handle_settings(&new_settings);
-                self.connect_udp.handle_settings(&new_settings);
+                self.webtransport.handle_settings(&new_settings, &prereqs);
+                self.connect_udp.handle_settings(&new_settings, &prereqs);
                 let mut qpack_changed = false;
                 for st in &[
                     HSettingType::MaxHeaderListSize,
                     HSettingType::MaxTableCapacity,
                     HSettingType::BlockedStreams,
+                    HSettingType::EnableConnect,
+                    // [RFC 9297, Section 2.1.1](https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1)
+                    // requires a client that stored SETTINGS_H3_DATAGRAM with its
+                    // 0-RTT state to terminate the connection with H3_SETTINGS_ERROR
+                    // if the server's new value is smaller than the stored one.
+                    // [draft-ietf-webtrans-http3, Section 3.2](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3#section-3.2)
+                    // states the same rule for the WebTransport setting.
+                    HSettingType::EnableWebTransport,
+                    HSettingType::EnableH3Datagram,
                 ] {
                     let zero_rtt_value = settings.get(*st);
                     let new_value = new_settings.get(*st);
@@ -1677,7 +1824,7 @@ impl Http3Connection {
                         continue;
                     }
                     if zero_rtt_value > new_value {
-                        qerror!(
+                        error!(
                             "[{self}] The new({new_value}) and the old value({zero_rtt_value}) of setting {st:?} do not match"
                         );
                         return Err(Error::HttpSettings);
@@ -1698,7 +1845,7 @@ impl Http3Connection {
                     }
                 }
                 if qpack_changed {
-                    qdebug!("[{self}] Settings after zero rtt differ");
+                    debug!("[{self}] Settings after zero rtt differ");
                     self.set_qpack_settings(&(new_settings))?;
                 }
                 self.settings_state = Http3RemoteSettingsState::Received(new_settings);
@@ -1719,15 +1866,6 @@ impl Http3Connection {
             self.streams_with_pending_data.insert(stream_id);
         }
         self.send_streams.insert(stream_id, send_stream);
-        self.recv_streams.insert(stream_id, recv_stream);
-    }
-
-    /// Add a new recv stream. This is used for push streams.
-    pub(crate) fn add_recv_stream(
-        &mut self,
-        stream_id: StreamId,
-        recv_stream: Box<dyn RecvStream>,
-    ) {
         self.recv_streams.insert(stream_id, recv_stream);
     }
 
@@ -1797,6 +1935,8 @@ impl Http3Connection {
         wt: &Rc<RefCell<extended_connect::session::Session>>,
         conn: &mut Connection,
     ) {
+        wt.borrow_mut().drop_queued_datagrams(conn);
+
         let (recv, send) = wt.borrow_mut().take_sub_streams();
 
         #[expect(
@@ -1804,7 +1944,7 @@ impl Http3Connection {
             reason = "OK to loop over active streams in an undefined order."
         )]
         for id in recv {
-            qtrace!("Remove the extended connect sub receiver stream {id}");
+            trace!("Remove the extended connect sub receiver stream {id}");
             // Use CloseType::ResetRemote so that an event will be sent. CloseType::LocalError would
             // have the same effect.
             if let Some(mut s) = self.recv_streams.remove(&id) {
@@ -1817,7 +1957,7 @@ impl Http3Connection {
             reason = "OK to loop over active streams in an undefined order."
         )]
         for id in send {
-            qtrace!("Remove the extended connect sub send stream {id}");
+            trace!("Remove the extended connect sub send stream {id}");
             if let Some(mut s) = self.send_streams.remove(&id) {
                 s.handle_stop_sending(CloseType::ResetRemote(Error::HttpRequestCancelled.code()));
             }
@@ -1918,39 +2058,29 @@ impl Http3Connection {
 mod tests {
     use http::Uri;
 
-    use crate::{
-        Error, Priority,
-        connection::{Http3Connection, RequestDescription},
-        features::ConnectType,
-    };
+    use crate::{Error, Priority, connection::RequestDescription, features::ConnectType};
 
     #[test]
-    fn create_request_headers_connect_without_connect_type() {
-        let request = RequestDescription {
-            method: "CONNECT",
-            target: &Uri::from_static("https://example.com"),
-            headers: &[],
-            connect_type: None,
-            priority: Priority::default(),
-        };
-        assert_eq!(
-            Http3Connection::create_request_headers(&request),
-            Err(Error::InvalidInput)
+    fn request_description_connect_without_connect_type() {
+        let request = RequestDescription::new(
+            "CONNECT",
+            &Uri::from_static("https://example.com"),
+            &[],
+            None,
+            Priority::default(),
         );
+        assert_eq!(request, Err(Error::InvalidInput));
     }
 
     #[test]
-    fn create_request_headers_connect_type_without_connect() {
-        let request = RequestDescription {
-            method: "GET",
-            target: &Uri::from_static("https://example.com"),
-            headers: &[],
-            connect_type: Some(ConnectType::Classic),
-            priority: Priority::default(),
-        };
-        assert_eq!(
-            Http3Connection::create_request_headers(&request),
-            Err(Error::InvalidInput)
+    fn request_description_connect_type_without_connect() {
+        let request = RequestDescription::new(
+            "GET",
+            &Uri::from_static("https://example.com"),
+            &[],
+            Some(ConnectType::Classic),
+            Priority::default(),
         );
+        assert_eq!(request, Err(Error::InvalidInput));
     }
 }

@@ -2,13 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-@file:Suppress("TooManyFunctions")
-
 package org.mozilla.fenix.ui.robots
 
 import android.graphics.drawable.ColorDrawable
 import android.util.Log
-import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
@@ -32,7 +29,6 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
@@ -40,33 +36,28 @@ import androidx.core.content.ContextCompat
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions
 import androidx.test.espresso.assertion.PositionAssertions.isPartiallyBelow
-import androidx.test.espresso.matcher.RootMatchers
 import androidx.test.espresso.matcher.ViewMatchers
 import androidx.test.espresso.matcher.ViewMatchers.withId
-import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiObjectNotFoundException
-import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
-import mozilla.components.browser.menu.R as menuR
+import kotlin.test.assertNotNull
 import mozilla.components.compose.base.R as composeBaseR
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.ADDRESSBAR_URL_BOX
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.TABS_COUNTER
-import org.hamcrest.CoreMatchers.allOf
 import org.junit.Assert.assertTrue
 import org.mozilla.fenix.R
 import org.mozilla.fenix.helpers.Constants.RETRY_COUNT
 import org.mozilla.fenix.helpers.Constants.TAG
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
+import org.mozilla.fenix.helpers.DataGenerationHelper.sponsoredShortcuts
 import org.mozilla.fenix.helpers.MatcherHelper.assertItemIsChecked
 import org.mozilla.fenix.helpers.MatcherHelper.assertUIObjectExists
 import org.mozilla.fenix.helpers.MatcherHelper.itemContainingText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithClassNameAndIndex
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithDescription
-import org.mozilla.fenix.helpers.MatcherHelper.itemWithIndex
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResId
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdAndIndex
-import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdAndText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdContainingText
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTimeLong
@@ -78,11 +69,10 @@ import org.mozilla.fenix.helpers.TestHelper.packageName
 import org.mozilla.fenix.home.topsites.TopSitesTestTag
 import org.mozilla.fenix.home.topsites.TopSitesTestTag.TOP_SITE_CARD_FAVICON
 import org.mozilla.fenix.home.ui.HomepageTestTag.HOMEPAGE
+import org.mozilla.fenix.home.ui.HomepageTestTag.HOMEPAGE_GRADIENT_WALLPAPER
 import org.mozilla.fenix.home.ui.HomepageTestTag.HOMEPAGE_PRIVATE_BROWSING_LEARN_MORE_LINK
-import org.mozilla.fenix.home.ui.HomepageTestTag.HOMEPAGE_STORY
 import org.mozilla.fenix.home.ui.HomepageTestTag.HOMEPAGE_WORDMARK_LOGO
 import org.mozilla.fenix.home.ui.HomepageTestTag.HOMEPAGE_WORDMARK_TEXT
-import org.mozilla.fenix.home.ui.HomepageTestTag.POCKET_STORIES
 import org.mozilla.fenix.home.ui.HomepageTestTag.PRIVATE_BROWSING_HOMEPAGE_BUTTON
 import org.mozilla.fenix.tabstray.TabsTrayTestTag
 
@@ -93,7 +83,9 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
     fun verifyHomeScreen() = assertUIObjectExists(homeScreen())
 
     fun verifyPrivateBrowsingHomeScreenItems() {
-        verifyHomeScreenAppBarItems()
+        // The redesigned private homepage header deliberately hides the wordmark, so we don't call the
+        // shared verifyHomeScreenAppBarItems() here (it still checks the wordmark for normal-mode tests).
+        assertUIObjectExists(homeScreen(), privateBrowsingButton())
         composeTestRule.waitForIdle()
         mDevice.waitForIdle()
         assertUIObjectExists(itemContainingText(getStringResource(R.string.felt_privacy_desc_card_title)))
@@ -156,20 +148,20 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         }
     }
 
-    fun <A : androidx.activity.ComponentActivity, R : org.junit.rules.TestRule> verifyEdgeToEdgeWallpaperApplied(
+    fun <A : androidx.activity.ComponentActivity, R : org.junit.rules.TestRule> verifyGradientWallpaperApplied(
         composeTestRule: AndroidComposeTestRule<R, A>
     ) {
-        Log.i(TAG, "verifyEdgeToEdgeWallpaperApplied: Verifying edge-to-edge wallpaper background")
-        verifyWindowBackgroundDrawable(composeTestRule, R.drawable.home_background_gradient)
-        Log.i(TAG, "verifyEdgeToEdgeWallpaperApplied: Verified edge-to-edge wallpaper background")
+        Log.i(TAG, "verifyGradientWallpaperApplied: Verifying gradient wallpaper background")
+        composeTestRule.waitUntilAtLeastOneExists(hasTestTag(HOMEPAGE_GRADIENT_WALLPAPER), timeoutMillis = 5_000)
+        Log.i(TAG, "verifyGradientWallpaperApplied: Verified gradient wallpaper background")
     }
 
-    fun <A : androidx.activity.ComponentActivity, R : org.junit.rules.TestRule> verifyDefaultWallpaperApplied(
+    fun <A : androidx.activity.ComponentActivity, R : org.junit.rules.TestRule> verifySolidWallpaperApplied(
         composeTestRule: AndroidComposeTestRule<R, A>
     ) {
-        Log.i(TAG, "verifyDefaultWallpaperApplied: Verifying default wallpaper background")
+        Log.i(TAG, "verifySolidWallpaperApplied: Verifying solid wallpaper background")
         verifyWindowBackgroundDrawable(composeTestRule, R.color.fx_mobile_surface)
-        Log.i(TAG, "verifyDefaultWallpaperApplied: Verified default wallpaper background")
+        Log.i(TAG, "verifySolidWallpaperApplied: Verified solid wallpaper background")
     }
 
     fun <A : androidx.activity.ComponentActivity, R : org.junit.rules.TestRule> verifyPrivateModeBackgroundApplied(
@@ -180,7 +172,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "verifyPrivateModeBackgroundApplied: Verified private mode background is applied")
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyExistingTopSitesList() {
         Log.i(TAG, "verifyExistingTopSitesList: Waiting for $waitingTime ms until the top sites list exists")
         this@HomeScreenRobot.composeTestRule.waitUntilAtLeastOneExists(
@@ -225,7 +216,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
             exists = false,
         )
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyExistingTopSitesTabs(vararg titles: String) {
         titles.forEach { title ->
             Log.i(
@@ -255,18 +245,22 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "verifyAddShortcutButtonExists: Verified that the \"Add shortcut\" button exists")
     }
 
-    fun verifySponsoredShortcutDetails(sponsoredShortcutTitle: String, position: Int) {
-        assertUIObjectExists(
-            itemWithResIdAndIndex(resourceId = "top_sites_list.top_site_item", index = position - 1)
-                .getChild(UiSelector().resourceId(TOP_SITE_CARD_FAVICON))
+    /**
+     * Asserts the [ordinal]th sponsored shortcut has a favicon and the expected title.
+     *
+     * @param sponsoredShortcutTitle The shortcut title which is expected.
+     * @param ordinal One-based index among the sponsored shortcuts only, matching
+     *   [org.mozilla.fenix.helpers.DataGenerationHelper.getSponsoredShortcutTitle].
+     */
+    fun verifySponsoredShortcutDetails(sponsoredShortcutTitle: String, ordinal: Int) {
+        val sponsoredShortcut = sponsoredShortcuts()[ordinal - 1]
+        assertNotNull(
+            sponsoredShortcut.findObject(By.res(TOP_SITE_CARD_FAVICON)),
+            "Sponsored shortcut #$ordinal has no favicon",
         )
-        assertUIObjectExists(
-            itemWithResIdAndIndex(resourceId = "top_sites_list.top_site_item", index = position - 1)
-                .getChild(UiSelector().textContains(sponsoredShortcutTitle))
-        )
-        assertUIObjectExists(
-            itemWithResIdAndIndex(resourceId = "top_sites_list.top_site_item", index = position - 1)
-                .getChild(UiSelector().textContains(getStringResource(R.string.top_sites_sponsored_label)))
+        assertNotNull(
+            sponsoredShortcut.findObject(By.textContains(sponsoredShortcutTitle)),
+            "Sponsored shortcut #$ordinal is not titled $sponsoredShortcutTitle",
         )
     }
 
@@ -304,29 +298,26 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         assertUIObjectExists(itemContainingText(getStringResource(R.string.top_sites_edit_dialog_url_error)))
     }
 
-    fun verifyJumpBackInSectionIsDisplayed() {
-        assertUIObjectExists(itemContainingText(getStringResource(R.string.recent_tabs_header)))
+    fun verifyContinueSectionIsDisplayed() {
+        assertUIObjectExists(itemContainingText(getStringResource(R.string.recent_tabs_header_2)))
     }
 
-    fun verifyJumpBackInSectionIsNotDisplayed() =
+    fun verifyContinueSectionIsNotDisplayed() =
         this@HomeScreenRobot.composeTestRule
-            .onNodeWithText(getStringResource(R.string.recent_tabs_header))
+            .onNodeWithText(getStringResource(R.string.recent_tabs_header_2))
             .assertIsNotDisplayed()
 
-    fun verifyJumpBackInItemTitle(testRule: ComposeTestRule, itemTitle: String) {
-        Log.i(TAG, "verifyJumpBackInItemTitle: Trying to verify jump back in item with title: $itemTitle")
+    fun verifyContinueItemTitle(testRule: ComposeTestRule, itemTitle: String) {
+        Log.i(TAG, "verifyContinueItemTitle: Trying to verify continue item with title: $itemTitle")
         testRule.onNodeWithTag("recent.tab.title", useUnmergedTree = true).assert(hasText(itemTitle))
-        Log.i(TAG, "verifyJumpBackInItemTitle: Verified jump back in item with title: $itemTitle")
+        Log.i(TAG, "verifyContinueItemTitle: Verified continue item with title: $itemTitle")
     }
 
-    fun verifyJumpBackInItemWithUrl(testRule: ComposeTestRule, itemUrl: String) {
-        Log.i(TAG, "verifyJumpBackInItemWithUrl: Trying to verify jump back in item with URL: $itemUrl")
+    fun verifyContinueItemWithUrl(testRule: ComposeTestRule, itemUrl: String) {
+        Log.i(TAG, "verifyContinueItemWithUrl: Trying to verify continue item with URL: $itemUrl")
         testRule.onNodeWithTag("recent.tab.url", useUnmergedTree = true).assert(hasText(itemUrl))
-        Log.i(TAG, "verifyJumpBackInItemWithUrl: Verified jump back in item with URL: $itemUrl")
+        Log.i(TAG, "verifyContinueItemWithUrl: Verified continue item with URL: $itemUrl")
     }
-
-    fun verifyJumpBackInShowAllButton() =
-        assertUIObjectExists(itemContainingText(getStringResource(R.string.recent_tabs_show_all)))
 
     fun verifyRecentlyVisitedSectionIsDisplayed(exists: Boolean) =
         assertUIObjectExists(itemContainingText(getStringResource(R.string.history_metadata_header_2)), exists = exists)
@@ -373,7 +364,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
     }
 
     // Collections elements
-    @OptIn(ExperimentalTestApi::class)
     fun verifyCollectionIsDisplayed(title: String, collectionExists: Boolean = true) {
         if (collectionExists) {
             Log.i(
@@ -401,49 +391,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
             .onNodeWithContentDescription(getStringResource(R.string.content_description_private_browsing))
             .performClick()
         Log.i(TAG, "togglePrivateBrowsingModeOnOff: Clicked private browsing home screen button")
-    }
-
-    @OptIn(ExperimentalTestApi::class)
-    fun verifyThoughtProvokingStories(enabled: Boolean) {
-        if (enabled) {
-            Log.i(
-                TAG,
-                "verifyThoughtProvokingStories: Trying to wait $waitingTimeLong ms for the \"$POCKET_STORIES\" node to appear in the semantics tree",
-            )
-            composeTestRule.waitUntilAtLeastOneExists(hasTestTag(POCKET_STORIES), timeoutMillis = waitingTimeLong)
-            Log.i(TAG, "verifyThoughtProvokingStories: The \"$POCKET_STORIES\" node appeared in the semantics tree")
-            Log.i(TAG, "verifyThoughtProvokingStories: Trying to scroll to the \"$POCKET_STORIES\" node")
-            composeTestRule.onNodeWithTag(HOMEPAGE).performScrollToNode(hasTestTag(POCKET_STORIES))
-            Log.i(TAG, "verifyThoughtProvokingStories: Scrolled to the \"$POCKET_STORIES\" node")
-            Log.i(TAG, "verifyThoughtProvokingStories: Trying to verify the Pocket stories header is displayed")
-            assertUIObjectExists(itemContainingText(getStringResource(R.string.pocket_stories_header_2)))
-            Log.i(TAG, "verifyThoughtProvokingStories: Verified the Pocket stories header is displayed")
-        } else {
-            Log.i(TAG, "verifyThoughtProvokingStories: Trying to verify the Pocket stories header does not exist")
-            assertUIObjectExists(
-                itemContainingText(getStringResource(R.string.pocket_stories_header_2)),
-                exists = false,
-            )
-            Log.i(TAG, "verifyThoughtProvokingStories: Verified the Pocket stories header does not exist")
-        }
-    }
-
-    fun verifyPocketRecommendedStoriesItems() {
-        Log.i(TAG, "verifyPocketRecommendedStoriesItems: Trying to scroll into view the \"Stories\" pocket section")
-        this@HomeScreenRobot.composeTestRule.onNodeWithTag(HOMEPAGE).performScrollToNode(hasTestTag(POCKET_STORIES))
-        Log.i(TAG, "verifyPocketRecommendedStoriesItems: Scrolled into view the \"Stories\" pocket section")
-        for (position in 0..7) {
-            Log.i(
-                TAG,
-                "verifyPocketRecommendedStoriesItems: Trying to scroll into view the featured pocket story from position: $position",
-            )
-            pocketStoriesList().scrollIntoView(UiSelector().index(position))
-            Log.i(
-                TAG,
-                "verifyPocketRecommendedStoriesItems: Scrolled into view the featured pocket story from position: $position",
-            )
-            assertUIObjectExists(itemWithIndex(position))
-        }
     }
 
     fun verifyToolbarPosition(bottomPosition: Boolean) {
@@ -475,7 +422,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "verifyAddressBarPosition: Verified that the navigation toolbar is set to bottom")
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyNimbusMessageCard(title: String, text: String, action: String) {
         for (str in listOf(title, text, action)) {
             composeTestRule.waitUntil(waitingTime) {
@@ -520,7 +466,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         )
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyTheTermsOfUseOnboardingCard() {
         composeTestRule.waitUntilAtLeastOneExists(
             hasText(getStringResource(R.string.onboarding_welcome_to_firefox)),
@@ -597,7 +542,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "clickTheOnboardingCardContinueButton: Waited for compose rule to be idle")
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun clickContinueIfMarketingCardShown() {
         val marketingCardExists =
             composeTestRule
@@ -614,7 +558,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         }
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyTheSetAsDefaultBrowserOnboardingCard() {
         composeTestRule.waitUntilAtLeastOneExists(
             hasText(getStringResource(R.string.nova_onboarding_set_to_default_title_2)),
@@ -726,7 +669,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         )
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyAddToHomepageBottomSheet() {
         composeTestRule.waitUntilAtLeastOneExists(
             hasText(getStringResource(R.string.homepage_shortcuts_add_to_homepage)),
@@ -785,7 +727,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
         }
     }
 
-    @OptIn(ExperimentalTestApi::class)
     fun verifyEnterAWebsiteUrlDialog() {
         composeTestRule.waitUntilAtLeastOneExists(
             hasText(getStringResource(R.string.homepage_shortcuts_add_website_title)),
@@ -903,7 +844,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
             return ThreeDotMenuMainRobot.Transition(composeTestRule)
         }
 
-        @OptIn(ExperimentalTestApi::class)
         fun openSearch(interact: SearchRobot.() -> Unit): SearchRobot.Transition {
             Log.i(TAG, "openSearch: Waiting for $waitingTime until the URL bar exists")
             composeTestRule.waitUntilAtLeastOneExists(hasTestTag(ADDRESSBAR_URL_BOX), waitingTime)
@@ -1009,6 +949,18 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
             return BrowserRobot.Transition(composeTestRule)
         }
 
+        fun openFirstTopSiteTab(interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
+            Log.i(TAG, "openFirstTopSiteTab: Trying to scroll to first top site item")
+            composeTestRule.firstTopSiteItem().performScrollTo()
+            Log.i(TAG, "openFirstTopSiteTab: Scrolled to first top site item")
+            Log.i(TAG, "openFirstTopSiteTab: Trying to click first top site item")
+            composeTestRule.firstTopSiteItem().performClick()
+            Log.i(TAG, "openFirstTopSiteTab: Clicked first top site item")
+
+            BrowserRobot(composeTestRule).interact()
+            return BrowserRobot.Transition(composeTestRule)
+        }
+
         fun editTopSite(
             title: String,
             url: String,
@@ -1041,7 +993,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
             return Transition(composeTestRule)
         }
 
-        @OptIn(ExperimentalTestApi::class)
         fun removeTopSite(interact: HomeScreenRobot.() -> Unit): Transition {
             Log.i(TAG, "removeTopSite: Trying to click the \"Remove\" menu button")
             composeTestRule.contextMenuItemRemove().performClick()
@@ -1105,14 +1056,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
             return BrowserRobot.Transition(composeTestRule)
         }
 
-        fun clickSaveTabsToCollectionButton(interact: TabDrawerRobot.() -> Unit): TabDrawerRobot.Transition {
-            Log.i(TAG, "clickSaveTabsToCollectionButton: Trying to click save tabs to collection button")
-            saveTabsToCollectionButton(composeTestRule).performClick()
-            Log.i(TAG, "clickSaveTabsToCollectionButton: Clicked save tabs to collection button")
-            TabDrawerRobot(composeTestRule).interact()
-            return TabDrawerRobot.Transition(composeTestRule)
-        }
-
         fun expandCollection(title: String, interact: CollectionRobot.() -> Unit): CollectionRobot.Transition {
             Log.i(TAG, "expandCollection: Trying to click collection with title: $title")
             itemContainingText(title).click()
@@ -1136,60 +1079,8 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
                 "openRecentlyVisitedSearchGroupHistoryList: Clicked recently visited search group with title: $title",
             )
 
-            HistoryRobot().interact()
+            HistoryRobot(composeTestRule).interact()
             return HistoryRobot.Transition(composeTestRule)
-        }
-
-        fun clickJumpBackInShowAllButton(interact: TabDrawerRobot.() -> Unit): TabDrawerRobot.Transition {
-            Log.i(
-                TAG,
-                "clickJumpBackInShowAllButton: Trying to click \"Show all\" button and wait for $waitingTime ms for a new window",
-            )
-            mDevice
-                .findObject(
-                    UiSelector()
-                        .descriptionContains(getStringResource(R.string.recent_tabs_show_all_content_description_2))
-                )
-                .clickAndWaitForNewWindow(waitingTime)
-            Log.i(
-                TAG,
-                "clickJumpBackInShowAllButton: Clicked \"Show all\" button and wait for $waitingTime ms for a new window",
-            )
-
-            TabDrawerRobot(composeTestRule).interact()
-            return TabDrawerRobot.Transition(composeTestRule)
-        }
-
-        @OptIn(ExperimentalTestApi::class)
-        fun clickPocketStoryItem(position: Int, interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
-            Log.i(TAG, "clickPocketStoryItem: Trying to scroll to the \"$POCKET_STORIES\" section")
-            composeTestRule.onNodeWithTag(HOMEPAGE).performScrollToNode(hasTestTag(POCKET_STORIES))
-            Log.i(TAG, "clickPocketStoryItem: Scrolled to the \"$POCKET_STORIES\" section")
-            composeTestRule.waitForIdle()
-            Log.i(
-                TAG,
-                "clickPocketStoryItem: Trying to wait $waitingTimeLong ms for at least one \"$HOMEPAGE_STORY\" node to appear",
-            )
-            composeTestRule.waitUntilAtLeastOneExists(hasTestTag(HOMEPAGE_STORY), timeoutMillis = waitingTimeLong)
-            val storyNodes = composeTestRule.onAllNodesWithTag(HOMEPAGE_STORY)
-            val storyNodeList = storyNodes.fetchSemanticsNodes()
-            check(position in 1..storyNodeList.size) {
-                "clickPocketStoryItem: requested position $position but only ${storyNodeList.size} \"$HOMEPAGE_STORY\" nodes found"
-            }
-            Log.i(
-                TAG,
-                "clickPocketStoryItem: \"$HOMEPAGE_STORY\" nodes are present, scrolling item at position $position into view",
-            )
-            storyNodes[position - 1].performScrollTo()
-            composeTestRule.waitForIdle()
-            Log.i(TAG, "clickPocketStoryItem: Trying to click pocket story item at position $position")
-            storyNodes[position - 1].performClick()
-            Log.i(TAG, "clickPocketStoryItem: Clicked pocket story item at position $position")
-            composeTestRule.waitForIdle()
-            mDevice.waitForIdle()
-
-            BrowserRobot(composeTestRule).interact()
-            return BrowserRobot.Transition(composeTestRule)
         }
 
         fun clickSetAsDefaultBrowserOnboardingButton(interact: SettingsRobot.() -> Unit): SettingsRobot.Transition {
@@ -1206,7 +1097,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
             return SettingsRobot.Transition()
         }
 
-        @OptIn(ExperimentalTestApi::class)
         fun clickAddShortcutButton(interact: HomeScreenRobot.() -> Unit): Transition {
             Log.i(TAG, "clickAddShortcutButton: Trying to click the \"Add shortcut\" shortcut button")
             composeTestRule.onNodeWithTag(TopSitesTestTag.ADD_SHORTCUT_TITLE, useUnmergedTree = true).performClick()
@@ -1216,7 +1106,6 @@ class HomeScreenRobot(private val composeTestRule: ComposeTestRule) {
             return Transition(composeTestRule)
         }
 
-        @OptIn(ExperimentalTestApi::class)
         fun clickAddWebsiteButton(interact: HomeScreenRobot.() -> Unit): Transition {
             Log.i(TAG, "clickAddWebsiteButton: Trying to click the \"Add website\" button")
             composeTestRule.onNodeWithTag(TopSitesTestTag.ADD_WEBSITE, useUnmergedTree = true).performClick()
@@ -1233,22 +1122,9 @@ fun homeScreen(composeTestRule: ComposeTestRule, interact: HomeScreenRobot.() ->
     return HomeScreenRobot.Transition(composeTestRule)
 }
 
-private fun homeScreenList() = UiScrollable(UiSelector().resourceId(HOMEPAGE).scrollable(true)).setAsVerticalList()
-
-private fun saveTabsToCollectionButton(composeTestRule: ComposeTestRule) =
-    composeTestRule.onNodeWithText(getStringResource(R.string.tabs_menu_save_to_collection1))
-
 private fun tabsCounterFromRedesignedToolbar() = itemWithResId("$packageName:id/counter_box")
 
 private fun tabsCounter() = mDevice.findObject(By.res("$packageName:id/counter_root"))
-
-private fun sponsoredShortcut(sponsoredShortcutTitle: String) =
-    onView(
-        allOf(
-            withId(R.id.top_site_title),
-            withText(sponsoredShortcutTitle),
-        )
-    )
 
 private fun homeScreen() = itemWithResId("$packageName:id/homepageView")
 
@@ -1270,26 +1146,14 @@ private fun navigationToolbar() = itemWithResId("$packageName:id/composable_tool
 
 private fun menuButton() = itemWithDescription(getStringResource(R.string.content_description_menu))
 
-private fun tabCounter(numberOfOpenTabs: String) =
-    itemWithResIdAndText("$packageName:id/counter_text", numberOfOpenTabs)
-
-fun deleteFromHistory() =
-    onView(
-            allOf(
-                withId(menuR.id.simple_text),
-                withText(R.string.delete_from_history),
-            )
-        )
-        .inRoot(RootMatchers.isPlatformPopup())
-
-private fun pocketStoriesList() = UiScrollable(UiSelector().resourceId(POCKET_STORIES)).setAsHorizontalList()
-
 private fun firefoxOptionSetAsDefaultBrowserDialogRadioButton() =
     itemWithClassNameAndIndex(
             className = "android.widget.RadioButton",
             index = 2,
         )
         .getFromParent(UiSelector().className("android.widget.LinearLayout").index(1))
+
+private fun ComposeTestRule.firstTopSiteItem() = onAllNodesWithTag(TopSitesTestTag.TOP_SITE_ITEM_ROOT).onFirst()
 
 private fun ComposeTestRule.topSiteItem(title: String) =
     onAllNodesWithTag(TopSitesTestTag.TOP_SITE_ITEM_ROOT).filter(hasAnyChild(hasText(title))).onFirst()

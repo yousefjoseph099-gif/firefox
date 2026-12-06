@@ -164,6 +164,8 @@ class EventSourceImpl final : public nsIChannelEventSink,
 
   bool IsTargetThread() const { return NS_GetCurrentThread() == mTargetThread; }
 
+  bool DispatchesToMainThread() const { return mIsMainThread || mIsShutDown; }
+
   uint16_t ReadyState() {
     auto lock = mSharedData.Lock();
     if (lock->mEventSource) {
@@ -245,7 +247,6 @@ class EventSourceImpl final : public nsIChannelEventSink,
   nsCOMPtr<nsIPrincipal> mPrincipal;
   Maybe<ClientInfo> mClientInfo;
   Maybe<ServiceWorkerDescriptor> mController;
-  nsString mOrigin;
   nsCOMPtr<nsITimer> mTimer;
   nsCOMPtr<nsIHttpChannel> mHttpChannel;
 
@@ -258,6 +259,10 @@ class EventSourceImpl final : public nsIChannelEventSink,
     // We can't check for the 1st state with a simple nsString.
     Maybe<nsString> mLastEventID;
     nsString mData;
+    // Origin of the connection this message was parsed from. Copied per
+    // message because a reconnect can change it while older messages are
+    // still queued.
+    nsString mOrigin;
   };
 
   // Message related data members. May be set / initialized when initializing
@@ -336,6 +341,8 @@ class EventSourceImpl final : public nsIChannelEventSink,
   struct SharedData {
     RefPtr<EventSource> mEventSource;
     UniquePtr<EventSourceServiceNotifier> mServiceNotifier;
+    // Origin of the current connection's final URL, i.e. after redirects.
+    nsString mOrigin;
   };
 
   DataMutex<SharedData> mSharedData;
@@ -480,8 +487,10 @@ void EventSourceImpl::CleanupOnMainThread() {
   AssertIsOnMainThread();
   MOZ_ASSERT(IsClosed());
 
-  // Call ShutDown before cleaning any members.
   MOZ_ASSERT(!mIsShutDown);
+  // Cancel first: once mIsShutDown is set, Dispatch() forwards channel events
+  // to the main thread.
+  ResetConnection();
   mIsShutDown = true;
 
   if (mIsMainThread) {
@@ -493,7 +502,6 @@ void EventSourceImpl::CleanupOnMainThread() {
     mTimer = nullptr;
   }
 
-  ResetConnection();
   mPrincipal = nullptr;
   mSrc = nullptr;
 }
@@ -543,10 +551,6 @@ nsresult EventSourceImpl::ParseURL(const nsAString& aURL) {
 
   NS_ENSURE_SUCCESS(rv, NS_ERROR_DOM_SYNTAX_ERR);
 
-  nsAutoString origin;
-  rv = nsContentUtils::GetWebExposedOriginSerialization(srcURI, origin);
-  NS_ENSURE_SUCCESS(rv, rv);
-
   nsAutoCString spec;
   rv = srcURI->GetSpec(spec);
   NS_ENSURE_SUCCESS(rv, rv);
@@ -562,7 +566,6 @@ nsresult EventSourceImpl::ParseURL(const nsAString& aURL) {
     lock->mEventSource->mOriginalURL = NS_ConvertUTF8toUTF16(spec);
   }
   mSrc = std::move(srcURI);
-  mOrigin = std::move(origin);
   return NS_OK;
 }
 
@@ -682,9 +685,18 @@ EventSourceImpl::OnStartRequest(nsIRequest* aRequest) {
     }
   }
 
+  nsCOMPtr<nsIURI> finalURI;
+  rv = NS_GetFinalChannelURI(httpChannel, getter_AddRefs(finalURI));
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  nsAutoString origin;
+  rv = nsContentUtils::GetWebExposedOriginSerialization(finalURI, origin);
+  NS_ENSURE_SUCCESS(rv, rv);
+
   {
     auto lock = mSharedData.Lock();
-    lock->mServiceNotifier = MakeUnique<EventSourceServiceNotifier>(
+    lock->mOrigin = origin;
+    lock->mServiceNotifier = std::make_unique<EventSourceServiceNotifier>(
         this, mHttpChannel->ChannelId(), mInnerWindowID);
   }
   rv = Dispatch(NewRunnableMethod("dom::EventSourceImpl::AnnounceConnection",
@@ -927,12 +939,14 @@ EventSourceImpl::GetInterface(const nsIID& aIID, void** aResult) {
 
 NS_IMETHODIMP
 EventSourceImpl::IsOnCurrentThread(bool* aResult) {
-  *aResult = IsTargetThread();
+  *aResult = IsOnCurrentThreadInfallible();
   return NS_OK;
 }
 
 NS_IMETHODIMP_(bool)
-EventSourceImpl::IsOnCurrentThreadInfallible() { return IsTargetThread(); }
+EventSourceImpl::IsOnCurrentThreadInfallible() {
+  return DispatchesToMainThread() ? NS_IsMainThread() : IsTargetThread();
+}
 
 nsresult EventSourceImpl::GetBaseURI(nsIURI** aBaseURI) {
   MOZ_ASSERT(!mIsShutDown);
@@ -1456,6 +1470,11 @@ nsresult EventSourceImpl::DispatchCurrentMessageEvent() {
     message->mEventName.AssignLiteral("message");
   }
 
+  {
+    auto lock = mSharedData.Lock();
+    message->mOrigin = lock->mOrigin;
+  }
+
   mMessagesToDispatch.Push(message.release());
 
   if (!mGoingToDispatchAllMessages) {
@@ -1535,8 +1554,9 @@ void EventSourceImpl::DispatchAllMessageEvents() {
         new MessageEvent(eventSource, nullptr, nullptr);
 
     event->InitMessageEvent(nullptr, message->mEventName, CanBubble::eNo,
-                            Cancelable::eNo, jsData, mOrigin, mLastEventID,
-                            nullptr, Sequence<OwningNonNull<MessagePort>>());
+                            Cancelable::eNo, jsData, message->mOrigin,
+                            mLastEventID, nullptr,
+                            Sequence<OwningNonNull<MessagePort>>());
     event->SetTrusted(true);
 
     // We can't hold the mutex while dispatching the event because the mutex is
@@ -1569,7 +1589,7 @@ nsresult EventSourceImpl::SetFieldAndClear() {
     return NS_OK;
   }
   if (!mCurrentMessage) {
-    mCurrentMessage = MakeUnique<Message>();
+    mCurrentMessage = std::make_unique<Message>();
   }
   char16_t first_char;
   first_char = mLastFieldName.CharAt(0);
@@ -1891,23 +1911,16 @@ EventSourceImpl::Dispatch(already_AddRefed<nsIRunnable> aEvent,
   // FIXME: This dispatch implementation has inconsistent leaking behaviour when
   // `NS_DISPATCH_FALLIBLE` is not specified.
   nsCOMPtr<nsIRunnable> event_ref(aEvent);
-  if (mIsMainThread) {
+  if (DispatchesToMainThread()) {
     return NS_DispatchToMainThread(event_ref.forget(), aFlags);
-  }
-
-  if (mIsShutDown) {
-    // We want to avoid clutter about errors in our shutdown logs,
-    // so just report NS_OK (we have no explicit return value
-    // for shutdown).
-    return NS_OK;
   }
 
   // If the target is a worker, we have to use a custom WorkerRunnableDispatcher
   // runnable.
   auto workerRef = mWorkerRef.Lock();
-  // Return NS_OK if the worker has already shutdown
+  // The worker ref is released only after shutdown.
   if (!*workerRef) {
-    return NS_OK;
+    return NS_DispatchToMainThread(event_ref.forget(), aFlags);
   }
   RefPtr<WorkerRunnableDispatcher> event = new WorkerRunnableDispatcher(
       this, (*workerRef)->Private(), event_ref.forget());

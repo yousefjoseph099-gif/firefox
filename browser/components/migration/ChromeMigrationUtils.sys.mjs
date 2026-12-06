@@ -7,12 +7,18 @@ import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
+  AddonRepository: "resource://gre/modules/addons/AddonRepository.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
-  MigrationUtils: "resource:///modules/MigrationUtils.sys.mjs",
+  MigrationUtils:
+    "moz-src:///browser/components/migration/MigrationUtils.sys.mjs",
+  PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+  clearTimeout: "resource://gre/modules/Timer.sys.mjs",
+  setTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
 
 const S100NS_FROM1601TO1970 = 0x19db1ded53e8000;
 const S100NS_PER_MS = 10;
+const CHROME_PAGE_TRANSITION_CORE_MASK = 0xff;
 
 export var ChromeMigrationUtils = {
   // Supported browsers with importable logins.
@@ -31,6 +37,24 @@ export var ChromeMigrationUtils = {
   //   },
   // }
   _extensionLocaleStrings: {},
+
+  // Optionally override the `AddonRepository`, mainly for testing purposes.
+  _addonRepository: null,
+  get addonRepository() {
+    return this._addonRepository || lazy.AddonRepository;
+  },
+
+  // Maximum time to wait for AMO to map extension IDs before giving up.
+  _extensionMatchTimeoutMs: 5000,
+
+  // Pending or successful `getMappedAddons` lookups for each browser key and
+  // set of extension IDs. Shared by profiles with the same extensions, and
+  // cleared each time the migration wizard opens.
+  _mappedAddonsCache: new Map(),
+
+  clearMappedAddonsCache() {
+    this._mappedAddonsCache.clear();
+  },
 
   get supportsLoginsForPlatform() {
     return ["macosx", "win"].includes(AppConstants.platform);
@@ -66,6 +90,64 @@ export var ChromeMigrationUtils = {
       console.error(ex);
     }
     return extensionList;
+  },
+
+  /**
+   * Ask AMO which extension IDs map to Firefox add-ons, giving up after
+   * `_extensionMatchTimeoutMs`. Concurrent calls for the same extensions share
+   * one request, and successful results are cached until
+   * `clearMappedAddonsCache` is called.
+   *
+   * @param {string} aBrowserKey - The browser migrator key
+   * @param {string[]} extensionIDs - Extension IDs from the other browser.
+   * @returns {Promise<object|null>} The `getMappedAddons` result, or null if
+   *   the lookup failed or timed out.
+   */
+  async getMappedAddons(aBrowserKey, extensionIDs) {
+    const cacheKey = JSON.stringify([aBrowserKey, extensionIDs.toSorted()]);
+    let mappedAddonsPromise = this._mappedAddonsCache.get(cacheKey);
+    if (!mappedAddonsPromise) {
+      mappedAddonsPromise = this._fetchMappedAddons(aBrowserKey, extensionIDs);
+      this._mappedAddonsCache.set(cacheKey, mappedAddonsPromise);
+    }
+
+    let mappedAddons = await mappedAddonsPromise;
+    if (
+      !mappedAddons &&
+      this._mappedAddonsCache.get(cacheKey) === mappedAddonsPromise
+    ) {
+      this._mappedAddonsCache.delete(cacheKey);
+    }
+    return mappedAddons;
+  },
+
+  /**
+   * One AMO lookup bounded by `_extensionMatchTimeoutMs`. Never rejects.
+   *
+   * @param {string} aBrowserKey - The browser migrator key
+   * @param {string[]} extensionIDs - Extension IDs from the other browser.
+   * @returns {Promise<object|null>} The `getMappedAddons` result, or null on
+   *   failure or timeout.
+   */
+  async _fetchMappedAddons(aBrowserKey, extensionIDs) {
+    let timeoutId;
+    let timeout = new Promise((_, reject) => {
+      timeoutId = lazy.setTimeout(
+        () => reject(new Error("Timed out getting mapped extensions")),
+        this._extensionMatchTimeoutMs
+      );
+    });
+    try {
+      return await Promise.race([
+        this.addonRepository.getMappedAddons(aBrowserKey, extensionIDs),
+        timeout,
+      ]);
+    } catch (ex) {
+      console.error(ex);
+      return null;
+    } finally {
+      lazy.clearTimeout(timeoutId);
+    }
   },
 
   /**
@@ -271,6 +353,19 @@ export var ChromeMigrationUtils = {
 
     const SUB_DIRECTORIES = {
       win: {
+        Arc: [
+          [
+            "LocalAppData",
+            "Packages",
+            // The package family name suffix is a hash of the publisher, so
+            // match on the package name instead of hardcoding it.
+            { prefix: "TheBrowserCompany.Arc_" },
+            "LocalCache",
+            "Local",
+            "Arc",
+            "User Data",
+          ],
+        ],
         Brave: [
           ["LocalAppData", "BraveSoftware", "Brave-Browser", "User Data"],
         ],
@@ -286,6 +381,7 @@ export var ChromeMigrationUtils = {
         Vivaldi: [["LocalAppData", "Vivaldi", "User Data"]],
       },
       macosx: {
+        Arc: [["ULibDir", "Application Support", "Arc", "User Data"]],
         Brave: [
           ["ULibDir", "Application Support", "BraveSoftware", "Brave-Browser"],
         ],
@@ -345,13 +441,56 @@ export var ChromeMigrationUtils = {
           targetPath = Services.dirsvc.get(rootDir, Ci.nsIFile).path;
         }
 
-        targetPath = PathUtils.join(targetPath, ...subfolders.slice(1));
-        if (await IOUtils.exists(targetPath)) {
+        targetPath = await this._resolveSubfolders(
+          targetPath,
+          subfolders.slice(1)
+        );
+        if (targetPath) {
           return targetPath;
         }
       } catch (ex) {
         // The path logic here shouldn't error, so log it:
         console.error(ex);
+      }
+    }
+    return null;
+  },
+
+  /**
+   * Joins path components onto a base path and returns the result if it
+   * exists, or null otherwise.
+   *
+   * @param {string} basePath
+   * @param {Array<string|{prefix: string}>} components
+   *   Path components. A `{ prefix }` component matches any child directory
+   *   whose name starts with that prefix; each match is tried in turn.
+   * @returns {Promise<string|null>}
+   */
+  async _resolveSubfolders(basePath, components) {
+    let index = components.findIndex(c => typeof c !== "string");
+    if (index === -1) {
+      let path = PathUtils.join(basePath, ...components);
+      return (await IOUtils.exists(path)) ? path : null;
+    }
+
+    let parent = PathUtils.join(basePath, ...components.slice(0, index));
+    let { prefix } = components[index];
+    let children;
+    try {
+      children = await IOUtils.getChildren(parent);
+    } catch {
+      return null;
+    }
+    for (let child of children.sort()) {
+      if (!PathUtils.filename(child).startsWith(prefix)) {
+        continue;
+      }
+      let resolved = await this._resolveSubfolders(
+        child,
+        components.slice(index + 1)
+      );
+      if (resolved) {
+        return resolved;
       }
     }
     return null;
@@ -422,6 +561,86 @@ export var ChromeMigrationUtils = {
    */
   dateToChromeTime(aDate) {
     return (aDate * 10000 + S100NS_FROM1601TO1970) / S100NS_PER_MS;
+  },
+
+  /**
+   * Convert a Chrome visit transition to the closest Places transition type.
+   * Only the core transition (the low byte) is considered; qualifier bits are
+   * ignored. The Chrome core transition values are defined in:
+   * https://source.chromium.org/chromium/chromium/src/+/main:ui/base/page_transition_types.h;l=29-113;drc=23246e7a66e250e1221b9488c0ff3a44d83af097
+   *
+   * @param {number|null} chromeTransition
+   *   The `transition` column of the Chrome `visits` table, or null if
+   *   unavailable.
+   * @param {number} typedCount
+   *   The `typed_count` of the URL, used as a fallback when
+   *   `chromeTransition` is null.
+   * @returns {number} One of `PlacesUtils.history.TRANSITIONS`.
+   */
+  chromeTransitionToPlaces(chromeTransition, typedCount) {
+    const { TRANSITIONS } = lazy.PlacesUtils.history;
+    if (chromeTransition == null) {
+      return typedCount > 0 ? TRANSITIONS.TYPED : TRANSITIONS.LINK;
+    }
+    switch (chromeTransition & CHROME_PAGE_TRANSITION_CORE_MASK) {
+      case 1: // TYPED
+      case 5: // GENERATED
+      case 9: // KEYWORD
+      case 10: // KEYWORD_GENERATED
+        return TRANSITIONS.TYPED;
+      case 2: // AUTO_BOOKMARK
+        return TRANSITIONS.BOOKMARK;
+      case 3: // AUTO_SUBFRAME
+        return TRANSITIONS.EMBED;
+      case 4: // MANUAL_SUBFRAME
+        return TRANSITIONS.FRAMED_LINK;
+      case 8: // RELOAD
+        return TRANSITIONS.RELOAD;
+      default:
+        return TRANSITIONS.LINK;
+    }
+  },
+
+  /**
+   * Merge the children of the same Chrome bookmark root coming from several
+   * bookmark files (e.g. "Bookmarks" and "AccountBookmarks"). URL items are
+   * concatenated in order; folders with the same name are merged recursively
+   * so that a subfolder present in more than one file yields a single folder
+   * holding the items from all of them. The input arrays are not modified.
+   *
+   * @param {Array<Array<object>|undefined>} childrenArrays
+   *   The per-file children arrays for a given root, in import order.
+   * @returns {Array<object>} The merged list of Chrome bookmark items.
+   */
+  mergeBookmarkChildren(childrenArrays) {
+    let merged = [];
+    let foldersByName = new Map();
+    for (let children of childrenArrays) {
+      if (!children) {
+        continue;
+      }
+      for (let item of children) {
+        if (item.type == "folder") {
+          let existing = foldersByName.get(item.name);
+          if (existing) {
+            existing.children = this.mergeBookmarkChildren([
+              existing.children,
+              item.children,
+            ]);
+            continue;
+          }
+          let folder = {
+            ...item,
+            children: this.mergeBookmarkChildren([item.children]),
+          };
+          foldersByName.set(item.name, folder);
+          merged.push(folder);
+        } else {
+          merged.push(item);
+        }
+      }
+    }
+    return merged;
   },
 
   /**

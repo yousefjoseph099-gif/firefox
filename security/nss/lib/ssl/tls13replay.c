@@ -40,7 +40,9 @@ tls13_ReleaseAntiReplayContext(SSLAntiReplayContext *ctx)
     if (!ctx) {
         return;
     }
-    if (PR_ATOMIC_DECREMENT(&ctx->refCount) >= 1) {
+    PRInt32 refCount = PR_ATOMIC_DECREMENT(&ctx->refCount);
+    PORT_ReleaseAssert(refCount >= 0);
+    if (refCount != 0) {
         return;
     }
 
@@ -67,7 +69,8 @@ SSLAntiReplayContext *
 tls13_RefAntiReplayContext(SSLAntiReplayContext *ctx)
 {
     PORT_Assert(ctx);
-    PR_ATOMIC_INCREMENT(&ctx->refCount);
+    PRInt32 refCount = PR_ATOMIC_INCREMENT(&ctx->refCount);
+    PORT_ReleaseAssert(refCount > 1);
     return ctx;
 }
 
@@ -258,8 +261,8 @@ tls13_IsReplay(const sslSocket *ss, const sslSessionID *sid)
     size = ctx->filters[0].k * (ctx->filters[0].bits + 7) / 8;
     PORT_Assert(size <= SSL_MAX_BLOOM_FILTER_SIZE);
     rv = tls13_HkdfExpandLabelRaw(ctx->key, ssl_hash_sha256,
-                                  ss->xtnData.pskBinder.data,
-                                  ss->xtnData.pskBinder.len,
+                                  ss->xtnData.msg.pskBinder.data,
+                                  ss->xtnData.msg.pskBinder.len,
                                   label, strlen(label),
                                   ss->protocolVariant, buf, size);
     if (rv != SECSuccess) {

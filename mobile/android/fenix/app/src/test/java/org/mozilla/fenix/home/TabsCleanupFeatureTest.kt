@@ -22,6 +22,8 @@ import mozilla.components.browser.state.state.BrowserState
 import mozilla.components.browser.state.state.TabSessionState
 import mozilla.components.browser.state.state.createTab
 import mozilla.components.browser.state.store.BrowserStore
+import mozilla.components.feature.tab.settings.data.TabSettings
+import mozilla.components.feature.tabdata.coordinator.fakes.FakeTabDataCoordinator
 import mozilla.components.feature.tabs.TabsUseCases
 import mozilla.components.support.test.robolectric.testContext
 import org.junit.Before
@@ -45,7 +47,7 @@ class TabsCleanupFeatureTest {
 
     @RelaxedMockK private lateinit var viewModel: HomeScreenViewModel
 
-    @RelaxedMockK private lateinit var browserStore: BrowserStore
+    private var browserStore = BrowserStore()
 
     @RelaxedMockK private lateinit var browsingModeManager: BrowsingModeManager
 
@@ -57,16 +59,13 @@ class TabsCleanupFeatureTest {
 
     @RelaxedMockK private lateinit var settings: Settings
 
+    private val tabDataCoordinator =
+        FakeTabDataCoordinator(initialTabSettings = TabSettings(tabGroupsEnabled = true, inactiveTabsEnabled = true))
+
     private val snackbarHostState = SnackbarHostState()
 
-    private lateinit var feature: TabsCleanupFeature
-
-    @Before
-    fun setup() {
-        MockKAnnotations.init(this)
-
-        feature =
-            spyk(
+    private val feature by lazy {
+        spyk(
                 TabsCleanupFeature(
                     context = testContext,
                     viewModel = viewModel,
@@ -76,12 +75,17 @@ class TabsCleanupFeatureTest {
                     settings = settings,
                     tabsUseCases = tabsUseCases,
                     fenixBrowserUseCases = fenixBrowserUseCases,
+                    tabDataCoordinator = tabDataCoordinator,
                     snackbarHostState = snackbarHostState,
                     viewLifecycleScope = testCoroutineScope,
                 )
             )
+            .also { every { it.showUndoSnackbar(any(), any()) } just Runs }
+    }
 
-        every { feature.showUndoSnackbar(any(), any()) } just Runs
+    @Before
+    fun setup() {
+        MockKAnnotations.init(this)
     }
 
     @Test
@@ -118,8 +122,7 @@ class TabsCleanupFeatureTest {
                 ),
             )
 
-        every { settings.inactiveTabsAreEnabled } returns true
-        every { browserStore.state } returns BrowserState(tabs = tabs)
+        browserStore = BrowserStore(BrowserState(tabs = tabs))
         every { viewModel.sessionToDelete } returns ALL_ACTIVE_NORMAL_TABS
 
         feature.start()
@@ -143,12 +146,10 @@ class TabsCleanupFeatureTest {
         val tabsCount = 3
         val mockTabs =
             List(tabsCount) {
-                mockk<TabSessionState> {
-                    every { content.private } returns false
-                }
+                createTab(url = "https://mozilla.org", private = false)
             }
 
-        every { browserStore.state } returns BrowserState(tabs = mockTabs)
+        browserStore = BrowserStore(BrowserState(tabs = mockTabs))
         every { viewModel.sessionToDelete } returns ALL_NORMAL_TABS
 
         feature.start()
@@ -170,13 +171,11 @@ class TabsCleanupFeatureTest {
         val tabsCount = 4
         val mockTabs =
             List(tabsCount) {
-                mockk<TabSessionState> {
-                    every { content.private } returns true
-                }
+                createTab(url = "https://mozilla.org", private = true)
             }
 
         every { viewModel.sessionToDelete } returns ALL_PRIVATE_TABS
-        every { browserStore.state } returns BrowserState(tabs = mockTabs)
+        browserStore = BrowserStore(BrowserState(tabs = mockTabs))
 
         feature.start()
 
@@ -197,11 +196,11 @@ class TabsCleanupFeatureTest {
         every { settings.enableHomepageAsNewTab } returns true
         every { viewModel.sessionToDelete } returns ALL_NORMAL_TABS
 
-        val tab1 = mockk<TabSessionState> { every { content.private } returns false }
-        val tab2 = mockk<TabSessionState> { every { content.private } returns false }
+        val tab1 = createTab(url = "https://mozilla.org", private = false)
+        val tab2 = createTab(url = "https://mozilla.org", private = false)
         val mockTabs = listOf(tab1, tab2)
 
-        every { browserStore.state } returns BrowserState(tabs = mockTabs, selectedTabId = null)
+        browserStore = BrowserStore(BrowserState(tabs = mockTabs, selectedTabId = null))
 
         feature.start()
 
@@ -227,12 +226,10 @@ class TabsCleanupFeatureTest {
         val tabsCount = 3
         val mockTabs =
             List(tabsCount) {
-                mockk<TabSessionState> {
-                    every { content.private } returns true
-                }
+                createTab(url = "https://mozilla.org", private = true)
             }
 
-        every { browserStore.state } returns BrowserState(tabs = mockTabs)
+        browserStore = BrowserStore(BrowserState(tabs = mockTabs))
         every { browsingModeManager.mode.isPrivate } returns true
 
         feature.start()
@@ -256,13 +253,11 @@ class TabsCleanupFeatureTest {
         val tabsCount = 5
         val mockTabs =
             List(tabsCount) {
-                mockk<TabSessionState> {
-                    every { content.private } returns true
-                }
+                createTab(url = "https://mozilla.org", private = true)
             }
 
         every { viewModel.sessionToDelete } returns ALL_PRIVATE_TABS
-        every { browserStore.state } returns BrowserState(tabs = mockTabs)
+        browserStore = BrowserStore(BrowserState(tabs = mockTabs))
 
         feature.start()
 
@@ -289,7 +284,7 @@ class TabsCleanupFeatureTest {
             every { id } returns sessionId
         }
 
-        every { browserStore.state.tabs } returns listOf(tab)
+        browserStore = BrowserStore(BrowserState(tabs = listOf(tab)))
         every { viewModel.sessionToDelete } returns sessionId
 
         feature.start()
@@ -320,7 +315,7 @@ class TabsCleanupFeatureTest {
         every { browsingModeManager.mode.isPrivate } returns private
         every { viewModel.sessionToDelete } returns sessionId
 
-        every { browserStore.state.tabs } returns listOf(tab)
+        browserStore = BrowserStore(BrowserState(tabs = listOf(tab)))
 
         feature.start()
 
@@ -358,7 +353,7 @@ class TabsCleanupFeatureTest {
         every { browsingModeManager.mode.isPrivate } returns private
         every { viewModel.sessionToDelete } returns sessionId
 
-        every { browserStore.state.tabs } returns listOf(tab, secondTab)
+        browserStore = BrowserStore(BrowserState(tabs = listOf(tab, secondTab)))
 
         feature.start()
 
@@ -434,15 +429,13 @@ class TabsCleanupFeatureTest {
                 createdAt = 0L,
             )
 
-        every { browserStore.state } returns BrowserState(tabs = listOf(activeTab, inactiveTab))
+        browserStore = BrowserStore(BrowserState(tabs = listOf(activeTab, inactiveTab)))
         every { viewModel.sessionToDelete } returns "1"
-
-        every { settings.inactiveTabsAreEnabled } returns true
 
         feature.start()
 
         verify {
-            tabsUseCases.removeTab(tabId = "1", excludedTabIds = setOf("99"))
+            tabsUseCases.removeTab(tabId = "1", excludedFallbackTabIds = setOf("99"))
 
             feature.showUndoSnackbar(testContext.getString(R.string.snackbar_tab_closed), any())
 
@@ -461,14 +454,14 @@ class TabsCleanupFeatureTest {
                 createdAt = System.currentTimeMillis(),
             )
 
-        every { browserStore.state } returns BrowserState(tabs = listOf(activeTab))
+        browserStore = BrowserStore(BrowserState(tabs = listOf(activeTab)))
 
         every { viewModel.sessionToDelete } returns "1"
 
         feature.start()
 
         verify {
-            tabsUseCases.removeTab(tabId = "1", excludedTabIds = emptySet())
+            tabsUseCases.removeTab(tabId = "1", excludedFallbackTabIds = emptySet())
 
             feature.showUndoSnackbar(testContext.getString(R.string.snackbar_tab_closed), any())
 

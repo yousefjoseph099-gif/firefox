@@ -1053,7 +1053,6 @@ class Toolbox extends EventEmitter {
       this.#buildInitialPanelDefinitions();
       this.#setDebugTargetData();
 
-      this.#addWindowListeners();
       this.#addChromeEventHandlerEvents();
 
       // Get the tab bar of the ToolboxController to attach the "keypress" event listener to.
@@ -1158,6 +1157,10 @@ class Toolbox extends EventEmitter {
       if (this.#descriptorFront.isLocalTab) {
         await lazy.LocalModeMappings.setup(this);
       }
+
+      // The requestIdleCallback in this method may not have run yet, and
+      // consumers expect a usable toolbar once the toolbox is open.
+      this.component?.setCanRender();
 
       this.emit("ready");
       this.#resolveIsOpen();
@@ -1291,12 +1294,11 @@ class Toolbox extends EventEmitter {
   #addShortcuts() {
     // Create shortcuts instance for the toolbox
     if (!this.shortcuts) {
-      this.shortcuts = new KeyShortcuts({
-        window: this.doc.defaultView,
+      this.shortcuts = new KeyShortcuts(
         // The toolbox key shortcuts should be triggered from any frame in DevTools.
         // Use the chromeEventHandler as the target to catch events from all frames.
-        target: this.getChromeEventHandler(),
-      });
+        this.getChromeEventHandler()
+      );
     }
 
     // Listen for the shortcut key to show the frame list
@@ -1413,12 +1415,11 @@ class Toolbox extends EventEmitter {
     }
 
     if (!this.#windowHostShortcuts) {
-      this.#windowHostShortcuts = new KeyShortcuts({
-        window: this.win,
+      this.#windowHostShortcuts = new KeyShortcuts(
         // The window host key shortcuts should be triggered from any frame in DevTools.
         // Use the chromeEventHandler as the target to catch events from all frames.
-        target: this.getChromeEventHandler(),
-      });
+        this.getChromeEventHandler()
+      );
     }
 
     const shortcuts = this.#windowHostShortcuts;
@@ -2000,12 +2001,14 @@ class Toolbox extends EventEmitter {
   postMessage(msg) {
     // We sometime try to send messages in middle of destroy(), where the
     // toolbox iframe may already be detached.
-    if (!this.#destroyer) {
-      // Toolbox document is still chrome and disallow identifying message
-      // origin via event.source as it is null. So use a custom id.
-      msg.frameId = this.frameId;
-      this.topWindow.postMessage(msg, "*");
+    if (this.#destroyer) {
+      return;
     }
+
+    // Toolbox document is still chrome and disallow identifying message
+    // origin via event.source as it is null. So use a custom id.
+    msg.frameId = this.frameId;
+    this.topWindow.postMessage(msg, "*");
   }
 
   /**
@@ -2077,6 +2080,10 @@ class Toolbox extends EventEmitter {
         this.#URL
       );
     });
+
+    // We have to wait for the document to be loaded, otherwise we may receive
+    // unexpected "unload" events.
+    this.#addWindowListeners();
 
     // Setup the Toolbox Browser Loader, used to load React component modules
     // which expect to be loaded with toolbox.xhtml document as global scope.
@@ -3782,6 +3789,9 @@ class Toolbox extends EventEmitter {
     if (frameInfo.targetFront) {
       const inspectorFront = await frameInfo.targetFront.getFront("inspector");
       nodeFront = await inspectorFront.walker.documentElement();
+      if (!nodeFront) {
+        return null;
+      }
     } else {
       const inspectorFront = await this.target.getFront("inspector");
       nodeFront = await inspectorFront.walker.getNodeActorFromWindowID(
@@ -4741,7 +4751,7 @@ class Toolbox extends EventEmitter {
       Glean.devtoolsDebuggerStylesheets.linksOpenedInDebuggerCount.add(1);
       return viewSource.viewSourceInDebugger(this, url, line, column, null);
     }
-
+    Glean.devtoolsStyleeditorStylesheets.linksOpenedInStyleEditorCount.add(1);
     return viewSource.viewSourceInStyleEditor(this, url, line, column);
   }
 
@@ -4767,7 +4777,12 @@ class Toolbox extends EventEmitter {
     }
 
     // Instead view the stylesheet in the debugger since the pref is enabled
-    if (Services.prefs.getBoolPref(DEVTOOLS_STYLESHEETS_IN_DEBUGGER)) {
+    // TODO: Viewing inline styles in debugger is not currently supported (See Bug 2037006)
+    // Lets fallback to showing inline styles in the style editor until Bug 2037006 lands.
+    if (
+      Services.prefs.getBoolPref(DEVTOOLS_STYLESHEETS_IN_DEBUGGER) &&
+      stylesheetResource.href
+    ) {
       Glean.devtoolsDebuggerStylesheets.linksOpenedInDebuggerCount.add(1);
       return viewSource.viewSourceInDebugger(
         this,
@@ -4777,7 +4792,7 @@ class Toolbox extends EventEmitter {
         stylesheetResource.resourceId
       );
     }
-
+    Glean.devtoolsStyleeditorStylesheets.linksOpenedInStyleEditorCount.add(1);
     return viewSource.viewSourceInStyleEditor(
       this,
       stylesheetResource,
@@ -4887,10 +4902,13 @@ class Toolbox extends EventEmitter {
 
   /**
    * Returns data (HAR) collected by the Network panel.
+   *
+   * @param {WebExtensionPolicy} [extensionPolicy]
+   *        If set, only requests that the extension may access are included.
    */
-  async getHARFromNetMonitor() {
+  async getHARFromNetMonitor(extensionPolicy) {
     const netMonitor = await this.getNetMonitorAPI();
-    let har = await netMonitor.getHar();
+    let har = await netMonitor.getHar(extensionPolicy);
 
     // Return default empty HAR file if needed.
     har = har || buildHarLog(Services.appinfo);
@@ -4907,10 +4925,12 @@ class Toolbox extends EventEmitter {
    *        The listener to be called it's expected to be
    *        a function that takes ({harEntry, requestId})
    *        as first argument.
+   * @param {WebExtensionPolicy} extensionPolicy
+   *        Extension listening for events, used for access checks.
    */
-  async addRequestFinishedListener(listener) {
+  async addRequestFinishedListener(listener, extensionPolicy) {
     const netMonitor = await this.getNetMonitorAPI();
-    netMonitor.addRequestFinishedListener(listener);
+    netMonitor.addRequestFinishedListener(listener, extensionPolicy);
   }
 
   async removeRequestFinishedListener(listener) {
@@ -4937,10 +4957,14 @@ class Toolbox extends EventEmitter {
    * @param {string} requestId
    *        Id of the request for which the response content
    *        should be fetched.
+   * @param {WebExtensionPolicy} extensionPolicy
+   *        Extension requesting the content, used for access checks.
+   * @returns {Promise<object|null>}
+   *        null if the request is unknown or inaccessible.
    */
-  async fetchResponseContent(requestId) {
+  async fetchResponseContent(requestId, extensionPolicy) {
     const netMonitor = await this.getNetMonitorAPI();
-    return netMonitor.fetchResponseContent(requestId);
+    return netMonitor.fetchResponseContent(requestId, extensionPolicy);
   }
 
   // Support management of installed WebExtensions that provide a devtools_page.
@@ -4953,10 +4977,10 @@ class Toolbox extends EventEmitter {
    * @see devtools/client/framework/toolbox-options.js
    */
   listWebExtensions() {
-    // Return the array of the enabled webextensions (we can't use the prefs list here,
+    // Return an iterator of the enabled webextensions (we can't use the prefs list here,
     // because some of them may be disabled by the Addon Manager and still have a devtools
     // preference).
-    return Array.from(this.#webExtensions).map(([uuid, { name, pref }]) => {
+    return this.#webExtensions.entries().map(([uuid, { name, pref }]) => {
       return { uuid, name, pref };
     });
   }

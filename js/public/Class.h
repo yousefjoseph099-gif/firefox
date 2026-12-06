@@ -31,9 +31,9 @@ namespace js {
 
 class PropertyResult;
 
-// These are equal to js::FunctionClass / js::ExtendedFunctionClass.
-extern JS_PUBLIC_DATA const JSClass* const FunctionClassPtr;
-extern JS_PUBLIC_DATA const JSClass* const FunctionExtendedClassPtr;
+// JSFunctions can have one of two classes.
+extern JS_PUBLIC_DATA const JSClass FunctionClass;
+extern JS_PUBLIC_DATA const JSClass ExtendedFunctionClass;
 
 }  // namespace js
 
@@ -487,10 +487,17 @@ static constexpr const js::ObjectOps* JS_NULL_OBJECT_OPS = nullptr;
 
 // Classes, objects, and properties.
 
-// Must call a callback when the first property is added to an object of this
-// class. If this is set, the object must store a pointer at
-// JS_OBJECT_WRAPPER_SLOT to the C++ wrapper as a PrivateValue or
-// UndefinedValue() if the object does not have a wrapper.
+// Objects of this class are reflectors (wrappers) for native C++ DOM objects.
+// Unless the reflector is preserved (kept alive as long as the native object),
+// it can be collected and later recreated by the DOM. This is only safe if JS
+// can't observe the difference.
+//
+// The engine calls the preserve-wrapper callback when the object is used as a
+// WeakMap key, when the first property is added to a native object, etc.
+//
+// If this is set, the object must store a pointer at JS_OBJECT_WRAPPER_SLOT to
+// the native C++ object as a PrivateValue, or UndefinedValue() if the object
+// does not wrap a native object.
 static const uint32_t JSCLASS_PRESERVES_WRAPPER = 1 << 0;
 
 // Class's initialization code will call `SetNewObjectMetadata` itself.
@@ -691,7 +698,7 @@ struct alignas(js::gc::JSClassAlignBytes) JSClass {
   bool emulatesUndefined() const { return flags & JSCLASS_EMULATES_UNDEFINED; }
 
   bool isJSFunction() const {
-    return this == js::FunctionClassPtr || this == js::FunctionExtendedClassPtr;
+    return this == &js::FunctionClass || this == &js::ExtendedFunctionClass;
   }
 
   bool nonProxyCallable() const {

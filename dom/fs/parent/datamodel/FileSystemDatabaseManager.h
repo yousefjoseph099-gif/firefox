@@ -110,7 +110,8 @@ class FileSystemDatabaseManager {
   virtual nsresult GetFile(const EntryId& aEntryId, const FileId& aFileId,
                            const FileMode& aMode, ContentType& aType,
                            TimeStamp& lastModifiedMilliSeconds, Path& aPath,
-                           nsCOMPtr<nsIFile>& aFile) const = 0;
+                           nsCOMPtr<nsIFile>& aFile,
+                           bool aCreate = true) const = 0;
 
   virtual Result<FileSystemDirectoryListing, QMResult> GetDirectoryEntries(
       const EntryId& aParent, PageNumber aPage) const = 0;
@@ -216,6 +217,14 @@ class FileSystemDatabaseManager {
    */
   virtual nsresult MergeFileId(const EntryId& aEntryId, const FileId& aFileId,
                                bool aAbort) = 0;
+
+  /**
+   * @brief Removes files which are not the main file of any entry, along with
+   * their file ids and usage. Such files are temporary files left behind by a
+   * crash; they can only be removed safely while nothing can reference them,
+   * i.e. right after the database has been opened.
+   */
+  virtual nsresult RemoveFileIdsWithoutMainFile() = 0;
 
   /**
    * @brief Close database connection.

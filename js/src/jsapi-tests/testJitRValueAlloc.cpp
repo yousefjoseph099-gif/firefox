@@ -53,11 +53,7 @@ class Fibonacci {
       return *this;
     }
 
-    bool operator==(const Iterator& other) const {
-      return value_ == other.value_ && last_ == other.last_;
-    }
-
-    bool operator!=(const Iterator& other) const { return !(*this == other); }
+    bool operator==(const Iterator& other) const = default;
 
     auto operator*() const { return static_cast<int32_t>(value_); }
   };
@@ -250,6 +246,16 @@ BEGIN_TEST(testJitRValueAlloc_ConstantPool) {
   return true;
 }
 END_TEST(testJitRValueAlloc_ConstantPool)
+
+BEGIN_TEST(testJitRValueAlloc_NurseryObject) {
+  RValueAllocation s;
+  for (auto i : Fibonacci{}) {
+    s = RValueAllocation::NurseryObject(i);
+    CHECK(s == Read(s));
+  }
+  return true;
+}
+END_TEST(testJitRValueAlloc_NurseryObject)
 
 BEGIN_TEST(testJitRValueAlloc_Int64Cst) {
   for (auto i : Fibonacci{}) {

@@ -6,6 +6,7 @@
 #include "mozilla/dom/SpeculationRulesManager.h"
 
 #include "mozilla/Maybe.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/PrefetchIPCTypes.h"
 #include "mozilla/dom/PrefetchLog.h"
@@ -29,6 +30,15 @@ void SpeculationRulesManager::StartPrefetch(Document* aDocument,
     return;
   }
 
+  // Extensions flip `network.prefetch-next` through
+  // `browser.privacy.network.networkPredictionEnabled` to disable all
+  // prefetching; speculation rules prefetch must honour the same kill-switch.
+  if (!Preferences::GetBool("network.prefetch-next", true)) {
+    LOG_SPECRULES(("StartPrefetch: network.prefetch-next is false, skipping %s",
+                   aCand.url.get()));
+    return;
+  }
+
   nsCOMPtr<nsIURI> uri;
   if (NS_FAILED(NS_NewURI(getter_AddRefs(uri), aCand.url))) {
     LOG_SPECRULES_WARN(
@@ -36,9 +46,24 @@ void SpeculationRulesManager::StartPrefetch(Document* aDocument,
     return;
   }
 
+  // A candidate can be enacted repeatedly, for instance every time the user
+  // hovers a moderate eagerness link, so don't prefetch a URL that this
+  // document is already prefetching.
+  for (const RefPtr<PrefetchRecordChild>& record : mPrefetchRecords) {
+    bool equals = false;
+    if (record->URL() && NS_SUCCEEDED(record->URL()->Equals(uri, &equals)) &&
+        equals) {
+      LOG_SPECRULES(("StartPrefetch: already prefetching %s", aCand.url.get()));
+      return;
+    }
+  }
+
+  auto referrerPolicy = static_cast<ReferrerPolicy>(aCand.referrer_policy);
+  if (referrerPolicy == ReferrerPolicy::_empty) {
+    referrerPolicy = aDocument->GetReferrerPolicy();
+  }
   nsCOMPtr<nsIReferrerInfo> referrerInfo =
-      new ReferrerInfo(aDocument->GetDocumentURIAsReferrer(),
-                       static_cast<ReferrerPolicy>(aCand.referrer_policy));
+      new ReferrerInfo(aDocument->GetDocumentURIAsReferrer(), referrerPolicy);
 
   nsString noVarySearchHint;
   if (!aCand.no_vary_search_hint.IsVoid()) {

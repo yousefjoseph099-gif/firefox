@@ -140,6 +140,16 @@ a11y-activated = Activated
 a11y-force-disabled = Prevent Accessibility
 a11y-handler-used = Accessible Handler Used
 a11y-instantiator = Accessibility Instantiator
+pdfjs-title = PDF Viewer
+# PDF.js is the name of the project, leave it unchanged.
+pdfjs-version = PDF.js Version
+pdfjs-enabled = Enabled
+# The annotation editor is the set of PDF editing tools (draw, add image, add
+# text, signature).
+pdfjs-enabled-annotation-editor = Annotation Editor Enabled
+# XFA (XML Form Architecture) refers to Adobe’s technology for forms.
+pdfjs-enabled-xfa = XFA Forms Enabled
+pdfjs-open-attachments-inline = Open PDF Attachments Inline
 library-version-title = Library Versions
 copy-text-to-clipboard-label = Copy text to clipboard
 copy-raw-data-to-clipboard-label = Copy raw data to clipboard
@@ -276,9 +286,6 @@ pending-reports =
        *[other] All Crash Reports (including { $reports } pending crashes in the given time range)
     }
 
-raw-data-copied = Raw data copied to clipboard
-text-copied = Text copied to clipboard
-
 ## The verb "blocked" here refers to a graphics feature such as "Direct2D" or "OpenGL layers".
 
 blocked-driver = Blocked for your graphics driver version.
@@ -300,7 +307,6 @@ main-thread-no-omtc = main thread, no OMTC
 yes = Yes
 no = No
 unknown = Unknown
-virtual-monitor-disp = Virtual Monitor Display
 
 ## The following strings indicate if an API key has been found.
 ## In some development versions, it's expected for some API keys that they are
@@ -350,10 +356,6 @@ reset-on-next-restart = Reset on Next Restart
 gpu-process-kill-button = Terminate GPU Process
 gpu-device-reset = Device Reset
 gpu-device-reset-button = Trigger Device Reset
-uses-tiling = Uses Tiling
-content-uses-tiling = Uses Tiling (Content)
-off-main-thread-paint-enabled = Off Main Thread Painting Enabled
-off-main-thread-paint-worker-count = Off Main Thread Painting Worker Count
 target-frame-rate = Target Frame Rate
 
 min-lib-versions = Expected minimum version
@@ -414,12 +416,6 @@ drag-enabled = scrollbar drag enabled
 keyboard-enabled = keyboard enabled
 autoscroll-enabled = autoscroll enabled
 zooming-enabled = smooth pinch-zoom enabled
-
-## Variables
-## $preferenceKey (string) - String ID of preference
-
-wheel-warning = async wheel input disabled due to unsupported pref: { $preferenceKey }
-touch-warning = async touch input disabled due to unsupported pref: { $preferenceKey }
 
 ## Strings representing the status of the Enterprise Policies engine.
 

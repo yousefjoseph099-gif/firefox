@@ -33,6 +33,7 @@ MOCHITEST_MANIFESTS += [
     "test/crash/mochitest.toml",
     "test/crossorigin/mochitest.toml",
     "test/mochitest.toml",
+    "test/webgl-mochitest/mochitest-no-angle.toml",
     "test/webgl-mochitest/mochitest.toml",
 ]
 
@@ -59,7 +60,6 @@ EXPORTS.mozilla.dom += [
     "ImageBitmapRenderingContext.h",
     "ImageBitmapSource.h",
     "ImageData.h",
-    "ImageUtils.h",
     "OffscreenCanvas.h",
     "OffscreenCanvasDisplayHelper.h",
     "OffscreenCanvasRenderingContext2D.h",
@@ -80,11 +80,6 @@ EXPORTS.mozilla.gfx += [
 ]
 
 # Canvas 2D and common sources
-#
-# Due to bug 1745384, and the associated clang mingw cross compile crash, we
-# must be careful about disturbing the unified file combinations.
-# nsICanvasRenderingContextInternal.cpp cannot be built standalone until this
-# is resolved, so new files may need to be added to SOURCES for the time being.
 UNIFIED_SOURCES += [
     "CanvasGradient.cpp",
     "CanvasImageCache.cpp",
@@ -97,15 +92,14 @@ UNIFIED_SOURCES += [
     "ImageData.cpp",
     "nsICanvasRenderingContextInternal.cpp",
     "OffscreenCanvas.cpp",
+    "OffscreenCanvasDisplayHelper.cpp",
+    "OffscreenCanvasRenderingContext2D.cpp",
     "XRWebGLLayer.cpp",
 ]
 
 SOURCES += [
     "DrawTargetWebgl.cpp",  # Isolate Skia
     "FilterNodeWebgl.cpp",
-    "ImageUtils.cpp",
-    "OffscreenCanvasDisplayHelper.cpp",  # See bug 1745384
-    "OffscreenCanvasRenderingContext2D.cpp",  # See bug 1745384
     "SourceSurfaceWebgl.cpp",
 ]
 
@@ -196,7 +190,6 @@ LOCAL_INCLUDES += [
     "/dom/svg",
     "/dom/workers",
     "/dom/xul",
-    "/gfx/cairo/cairo/src",
     "/gfx/gl",
     "/image",
     "/js/xpconnect/src",
@@ -224,3 +217,43 @@ if CONFIG["CC_TYPE"] == "gcc":
 
 # Add libFuzzer configuration directives
 include("/tools/fuzzing/libfuzzer-config.mozbuild")
+
+SOURCE_HEADERS += [
+    "CacheInvalidator.h",
+    "CanvasImageCache.h",
+    "ClientWebGLContext.h",
+    "ClientWebGLExtensions.h",
+    "DrawTargetWebglInternal.h",
+    "FilterNodeWebgl.h",
+    "HostWebGLContext.h",
+    "MurmurHash3.h",
+    "SourceSurfaceWebgl.h",
+    "TexUnpackBlob.h",
+    "WebGL2Context.h",
+    "WebGLBuffer.h",
+    "WebGLContext.h",
+    "WebGLContextLossHandler.h",
+    "WebGLExtensions.h",
+    "WebGLFormats.h",
+    "WebGLFramebuffer.h",
+    "WebGLInternalFormatsTable.h",
+    "WebGLMemoryTracker.h",
+    "WebGLMethodDispatcher.h",
+    "WebGLObjectModel.h",
+    "WebGLProgram.h",
+    "WebGLQuery.h",
+    "WebGLQueueParamTraits.h",
+    "WebGLRenderbuffer.h",
+    "WebGLSampler.h",
+    "WebGLShader.h",
+    "WebGLShaderValidator.h",
+    "WebGLStrongTypes.h",
+    "WebGLSync.h",
+    "WebGLTexture.h",
+    "WebGLTextureUpload.h",
+    "WebGLTransformFeedback.h",
+    "WebGLValidateStrings.h",
+    "WebGLVertexArray.h",
+    "WebGLVertexArrayFake.h",
+    "WebGLVertexArrayGL.h",
+]

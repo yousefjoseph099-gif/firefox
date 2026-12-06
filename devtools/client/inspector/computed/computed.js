@@ -9,6 +9,10 @@ const ToolDefinitions =
   require("resource://devtools/client/definitions.js").Tools;
 const CssLogic = require("resource://devtools/shared/inspector/css-logic.js");
 const {
+  longSource,
+  shortSource,
+} = require("resource://devtools/client/shared/stylesheet-utils.js");
+const {
   style: { ELEMENT_STYLE, PRES_HINTS },
 } = require("resource://devtools/shared/constants.js");
 const OutputParser = require("resource://devtools/client/shared/output-parser.js");
@@ -205,7 +209,7 @@ class CssComputedView {
     this.#abortController = new AbortController();
     const opts = { signal: this.#abortController.signal };
 
-    this.shortcuts = new KeyShortcuts({ window: this.styleWindow });
+    this.shortcuts = new KeyShortcuts(this.styleWindow);
     this.shortcuts.on(
       "CmdOrCtrl+F",
       event => this.#onShortcut("CmdOrCtrl+F", event),
@@ -1200,10 +1204,7 @@ class PropertyView {
 
     // Make it keyboard navigable
     this.element.setAttribute("tabindex", "0");
-    this.shortcuts = new KeyShortcuts({
-      window: this.#tree.styleWindow,
-      target: this.element,
-    });
+    this.shortcuts = new KeyShortcuts(this.element);
     this.shortcuts.on("F1", event => {
       this.mdnLinkClick(event);
       // Prevent opening the options panel
@@ -1425,10 +1426,7 @@ class PropertyView {
           textContent: selector.source,
         });
         link.addEventListener("click", selector.openStyleEditor);
-        const shortcuts = new KeyShortcuts({
-          window: this.#tree.styleWindow,
-          target: link,
-        });
+        const shortcuts = new KeyShortcuts(link);
         shortcuts.on("Return", () => selector.openStyleEditor());
       }
 
@@ -1635,8 +1633,8 @@ class SelectorView {
       // This always refers to the generated location.
       const sheet = rule.parentStyleSheet;
       const sourceSuffix = rule.line > 0 ? ":" + rule.line : "";
-      this.source = CssLogic.shortSource(sheet) + sourceSuffix;
-      this.longSource = CssLogic.longSource(sheet) + sourceSuffix;
+      this.source = shortSource(sheet) + sourceSuffix;
+      this.longSource = longSource(sheet) + sourceSuffix;
 
       this.#generatedLocation = {
         sheet,
@@ -1749,8 +1747,7 @@ class SelectorView {
     const selector = '[sourcelocation="' + this.source + '"]';
     const link = this.#tree.element.querySelector(selector);
     if (link) {
-      const text =
-        CssLogic.shortSource(currentLocation) + ":" + currentLocation.line;
+      const text = shortSource(currentLocation) + ":" + currentLocation.line;
       link.textContent = text;
     }
 
@@ -1847,7 +1844,7 @@ class ComputedViewTool {
       this.onPanelSelected,
       opts
     );
-    this.inspector.styleChangeTracker.on(
+    this.inspector.on(
       "style-changed",
       () => {
         // `refresh` may not actually update the styles if the computed panel is hidden

@@ -3,20 +3,21 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import contextlib
+import json
 import os
 import pathlib
-import shutil
-import tempfile
 from unittest import mock
 
 import mozunit
 import pytest
+from tryselect import push
 from tryselect.selectors import perf as perf_selector
 from tryselect.selectors.perf import (
     MAX_PERF_TASKS,
     InvalidCategoryException,
     InvalidRegressionDetectorQuery,
     PerfParser,
+    UnsupportedRepoException,
     run,
 )
 from tryselect.selectors.perf_preview import plain_display
@@ -93,11 +94,10 @@ class Suites(ClassificationEnum):
 
 
 class Variants(ClassificationEnum):
-    FISSION = {"value": "fission", "index": 0}
-    BYTECODE_CACHED = {"value": "bytecode-cached", "index": 1}
-    LIVE_SITES = {"value": "live-sites", "index": 2}
-    PROFILING = {"value": "profiling", "index": 3}
-    SWR = {"value": "swr", "index": 4}
+    BYTECODE_CACHED = {"value": "bytecode-cached", "index": 0}
+    LIVE_SITES = {"value": "live-sites", "index": 1}
+    PROFILING = {"value": "profiling", "index": 2}
+    SWR = {"value": "swr", "index": 3}
 
 
 # Patch at a global level since we shouldn't need any other settings
@@ -126,7 +126,7 @@ TEST_PLATFORMS = {
     Platforms.WINDOWS.value: {
         "query": {
             Suites.PERFTEST.value: "'windows",
-            "default": "!-32 !10-64 'windows 'shippable",
+            "default": "!-32 !10-64 ^test-windows 'shippable",
         },
         "platform": Platforms.DESKTOP.value,
     },
@@ -215,7 +215,6 @@ TEST_SUITES = {
         "apps": list(TEST_APPS.keys()),
         "platforms": list(TEST_PLATFORMS.keys()),
         "variants": [
-            Variants.FISSION.value,
             Variants.LIVE_SITES.value,
             Variants.PROFILING.value,
             Variants.BYTECODE_CACHED.value,
@@ -254,14 +253,6 @@ TEST_SUITES = {
 }
 
 TEST_VARIANTS = {
-    # Bug 1837058 - Switch this back to Variants.NO_FISSION when
-    # the default flips to fission on android
-    Variants.FISSION.value: {
-        "query": "'nofis",
-        "negation": "!nofis",
-        "platforms": [Platforms.ANDROID.value],
-        "apps": [Apps.FENIX.value, Apps.GECKOVIEW.value],
-    },
     Variants.BYTECODE_CACHED.value: {
         "query": "'bytecode",
         "negation": "!bytecode",
@@ -303,7 +294,7 @@ TEST_CATEGORIES = {
         "query": {
             Suites.RAPTOR.value: ["'browsertime 'tp6 'essential"],
         },
-        "variant-restrictions": {Suites.RAPTOR.value: [Variants.FISSION.value]},
+        "variant-restrictions": {Suites.RAPTOR.value: []},
         "suites": [Suites.RAPTOR.value],
         "tasks": [],
         "description": "",
@@ -368,7 +359,7 @@ TEST_CATEGORIES = {
             Suites.RAPTOR.value: ["'browsertime 'youtube-playback"],
         },
         "suites": [Suites.TALOS.value, Suites.RAPTOR.value],
-        "variant-restrictions": {Suites.RAPTOR.value: [Variants.FISSION.value]},
+        "variant-restrictions": {Suites.RAPTOR.value: []},
         "tasks": [],
         "description": "",
     },
@@ -666,7 +657,6 @@ def setup_perfparser():
                         "'browsertime 'responsive",
                         "'android 'a55 'shippable 'aarch64",
                         "'geckoview",
-                        "!nofis",
                         "!live",
                         "!profil",
                     ],
@@ -698,7 +688,6 @@ def setup_perfparser():
                         "'browsertime 'responsive",
                         "'android 'a55 'shippable 'aarch64",
                         "'chrome-m",
-                        "!nofis",
                         "!live",
                         "!profil",
                     ],
@@ -744,7 +733,6 @@ def setup_perfparser():
                     "raptor": [
                         "'browsertime 'tp6",
                         "'android 'a55 'shippable 'aarch64",
-                        "!nofis",
                         "!live",
                         "!profil",
                         "!chrom",
@@ -758,7 +746,6 @@ def setup_perfparser():
                         "'browsertime 'tp6",
                         "'android 'a55 'shippable 'aarch64",
                         "'fenix",
-                        "!nofis",
                         "!live",
                         "!profil",
                     ]
@@ -779,7 +766,7 @@ def setup_perfparser():
                 "Benchmarks windows firefox": {
                     "raptor": [
                         "'browsertime 'benchmark",
-                        "!-32 !10-64 'windows 'shippable",
+                        "!-32 !10-64 ^test-windows 'shippable",
                         "!chrom !geckoview !fenix !safari !m-car !safari-tp",
                         "!bytecode",
                         "!live",
@@ -814,7 +801,6 @@ def setup_perfparser():
                         "'browsertime 'tp6",
                         "'android 'a55 'shippable 'aarch64",
                         "'fenix",
-                        "!nofis",
                         "!live",
                         "!profil",
                     ],
@@ -836,7 +822,6 @@ def setup_perfparser():
                         "'browsertime 'benchmark",
                         "'android 'a55 'shippable 'aarch64",
                         "'geckoview",
-                        "!nofis",
                         "!live",
                         "!profil",
                     ],
@@ -846,7 +831,6 @@ def setup_perfparser():
                         "'browsertime 'tp6",
                         "'android 'a55 'shippable 'aarch64",
                         "'fenix",
-                        "!nofis",
                         "!live",
                         "!profil",
                     ],
@@ -854,7 +838,6 @@ def setup_perfparser():
             },
             [
                 "Benchmarks desktop",
-                "Pageload android no-fission",
                 "Pageload android fenix live-sites",
             ],
         ),
@@ -862,73 +845,17 @@ def setup_perfparser():
         # base here for fenix
         (
             {
-                "requested_variants": ["fission"],
+                "requested_variants": ["live-sites"],
                 "requested_apps": ["fenix"],
                 "android": True,
             },
-            32,
+            24,
             {
                 "Pageload android-a55 fenix": {
                     "raptor": [
                         "'browsertime 'tp6",
                         "'android 'a55 'shippable 'aarch64",
                         "'fenix",
-                        "!live",
-                        "!profil",
-                    ],
-                },
-                "Pageload android-a55 fenix fission": {
-                    "raptor": [
-                        "'browsertime 'tp6",
-                        "'android 'a55 'shippable 'aarch64",
-                        "'fenix",
-                        "'nofis",
-                        "!live",
-                        "!profil",
-                    ],
-                },
-                "Pageload (essential) android fenix fission": {
-                    "raptor": [
-                        "'browsertime 'tp6 'essential",
-                        "'android 'a55 'shippable 'aarch64",
-                        "'fenix",
-                        "'nofis",
-                        "!live",
-                        "!profil",
-                    ],
-                },
-            },
-            [
-                "Benchmarks desktop",
-                "Pageload (live) android",
-                "Pageload android-p2 fenix live-sites",
-            ],
-        ),
-        # With multiple variants, we'll see the base variant (with no combinations)
-        # for each of them
-        (
-            {
-                "requested_variants": ["fission", "live-sites"],
-                "requested_apps": ["fenix"],
-                "android": True,
-            },
-            40,
-            {
-                "Pageload android-a55 fenix": {
-                    "raptor": [
-                        "'browsertime 'tp6",
-                        "'android 'a55 'shippable 'aarch64",
-                        "'fenix",
-                        "!profil",
-                    ],
-                },
-                "Pageload android-a55 fenix fission": {
-                    "raptor": [
-                        "'browsertime 'tp6",
-                        "'android 'a55 'shippable 'aarch64",
-                        "'fenix",
-                        "'nofis",
-                        "!live",
                         "!profil",
                     ],
                 },
@@ -938,27 +865,6 @@ def setup_perfparser():
                         "'android 'a55 'shippable 'aarch64",
                         "'fenix",
                         "'live",
-                        "!nofis",
-                        "!profil",
-                    ],
-                },
-                "Pageload (essential) android fenix fission": {
-                    "raptor": [
-                        "'browsertime 'tp6 'essential",
-                        "'android 'a55 'shippable 'aarch64",
-                        "'fenix",
-                        "'nofis",
-                        "!live",
-                        "!profil",
-                    ],
-                },
-                "Pageload android fenix fission+live-sites": {
-                    "raptor": [
-                        "'browsertime 'tp6",
-                        "'android 'a55 'shippable 'aarch64",
-                        "'fenix",
-                        "'nofis",
-                        "'live",
                         "!profil",
                     ],
                 },
@@ -967,35 +873,12 @@ def setup_perfparser():
                 "Benchmarks desktop",
                 "Pageload (live) android",
                 "Pageload android-p2 fenix live-sites",
-                "Pageload (essential) android fenix no-fission+live-sites",
             ],
-        ),
-        # Make sure that no no-fission tasks are selected when a variant cannot
-        # run on a requested platform
-        (
-            {
-                "requested_variants": ["no-fission"],
-                "requested_platforms": ["windows"],
-            },
-            16,
-            {
-                "Responsiveness windows firefox": {
-                    "raptor": [
-                        "'browsertime 'responsive",
-                        "!-32 !10-64 'windows 'shippable",
-                        "!chrom !geckoview !fenix !safari !m-car !safari-tp",
-                        "!bytecode",
-                        "!live",
-                        "!profil",
-                    ],
-                },
-            },
-            ["Benchmarks desktop", "Responsiveness windows firefox no-fisson"],
         ),
         # We should only see the base and the live-site variants here for windows
         (
             {
-                "requested_variants": ["no-fission", "live-sites"],
+                "requested_variants": ["live-sites"],
                 "requested_platforms": ["windows"],
                 "android": True,
             },
@@ -1004,7 +887,7 @@ def setup_perfparser():
                 "Responsiveness windows firefox": {
                     "raptor": [
                         "'browsertime 'responsive",
-                        "!-32 !10-64 'windows 'shippable",
+                        "!-32 !10-64 ^test-windows 'shippable",
                         "!chrom !geckoview !fenix !safari !m-car !safari-tp",
                         "!bytecode",
                         "!profil",
@@ -1013,7 +896,7 @@ def setup_perfparser():
                 "Pageload windows live-sites": {
                     "raptor": [
                         "'browsertime 'tp6",
-                        "!-32 !10-64 'windows 'shippable",
+                        "!-32 !10-64 ^test-windows 'shippable",
                         "'live",
                         "!bytecode",
                         "!profil",
@@ -1026,7 +909,7 @@ def setup_perfparser():
                 "Graphics, & Media Playback windows": {
                     "raptor": [
                         "'browsertime 'youtube-playback",
-                        "!-32 !10-64 'windows 'shippable",
+                        "!-32 !10-64 ^test-windows 'shippable",
                         "!bytecode",
                         "!profil",
                         "!chrom",
@@ -1036,7 +919,7 @@ def setup_perfparser():
                     ],
                     "talos": [
                         "'talos 'svgr | 'bcv | 'webgl",
-                        "!-32 !10-64 'windows 'shippable",
+                        "!-32 !10-64 ^test-windows 'shippable",
                         "!profil",
                         "!swr",
                     ],
@@ -1054,12 +937,10 @@ def setup_perfparser():
             },
             [
                 "Benchmarks desktop",
-                "Responsiveness windows firefox no-fisson",
                 "Pageload (live) android",
                 "Talos desktop live-sites",
                 "Talos android",
                 "Graphics, & Media Playback windows live-sites",
-                "Graphics, & Media Playback android no-fission",
             ],
         ),
     ],
@@ -1330,6 +1211,7 @@ def test_full_run(options, call_counts, log_ind, expected_log_message):
 
         fzf.side_effect = fzf_side_effects
         ccr.return_value = options.get("cached_revision", None)
+        ptt.return_value = None
 
         options["push_to_vcs"] = True
         with category_reset():
@@ -1342,6 +1224,14 @@ def test_full_run(options, call_counts, log_ind, expected_log_message):
         assert ccr.call_count == call_counts[4]
         assert srt.call_count == call_counts[5]
         assert perf_print.call_args_list[log_ind][0][0] == expected_log_message
+
+        base_revision = options.get("cached_revision", "revision")
+        new_commit_message = ptt.call_args[0][1]
+        has_base_push = not (options.get("dry_run") or options.get("single_run"))
+        assert (
+            f"\n\nPerf base revision={base_revision}\nPerf framework="
+            in new_commit_message
+        ) == has_base_push
 
 
 @pytest.mark.parametrize(
@@ -1367,8 +1257,11 @@ def test_full_run_lando(
     mock_push_to_lando_try, options, call_counts, log_ind, expected_log_message
 ):
     with mock_push_to_lando_try as ptt_lando, mock.patch(
-        "tryselect.selectors.perf.push_to_try"
-    ) as ptt, mock.patch("tryselect.selectors.perf.run_fzf") as fzf, mock.patch(
+        "tryselect.selectors.perf.should_push_to_vcs",
+        return_value=False,
+    ), mock.patch("tryselect.selectors.perf.push_to_try") as ptt, mock.patch(
+        "tryselect.selectors.perf.run_fzf"
+    ) as fzf, mock.patch(
         "tryselect.selectors.perf.get_repository_object", new=mock.MagicMock()
     ), mock.patch(
         "tryselect.selectors.perf.LogProcessor.revision",
@@ -1468,6 +1361,50 @@ def test_full_run_lando(
         assert ccr.call_count == call_counts[4]
         assert srt.call_count == call_counts[5]
         assert perf_print.call_args_list[log_ind][0][0] == expected_log_message
+        assert ptt.call_args[0][1].endswith(
+            "\n\nPerf base lando job=lando-test/42\nPerf framework=1"
+        )
+
+
+@pytest.mark.parametrize(
+    "push_info, push_to_vcs, expected",
+    [
+        ({}, True, ""),
+        ({}, False, ""),
+        (
+            {"base_revision": "2b04563b5", "framework": 13},
+            True,
+            "\n\nPerf base revision=2b04563b5\nPerf framework=13",
+        ),
+        (
+            {"base_lando_commit_id": 42, "lando_instance": "lando-test"},
+            True,
+            "",
+        ),
+        (
+            {
+                "base_lando_commit_id": 42,
+                "lando_instance": "lando-test",
+                "framework": 1,
+            },
+            False,
+            "\n\nPerf base lando job=lando-test/42\nPerf framework=1",
+        ),
+        # With a cached base push, nothing was pushed yet to learn the instance from.
+        (
+            {"base_lando_commit_id": 42, "framework": 1},
+            False,
+            "\n\nPerf base lando job=lando-current/42\nPerf framework=1",
+        ),
+        ({"base_revision": "2b04563b5"}, False, ""),
+    ],
+)
+def test_get_base_push_info(push_info, push_to_vcs, expected):
+    with mock.patch(
+        "tryselect.selectors.perf.PerfParser.determine_lando_instance",
+        return_value="lando-current",
+    ), mock.patch.object(PerfParser, "push_info", PerfPushInfo(**push_info)):
+        assert PerfParser.get_base_push_info(push_to_vcs) == expected
 
 
 @pytest.mark.parametrize(
@@ -1545,7 +1482,7 @@ def test_change_detection_task_injection_failure(
                 "query": {
                     # Raptor has all variants available so it
                     # should fail on this category
-                    "raptor": ["browsertime 'live 'no-fission"],
+                    "raptor": ["browsertime 'live"],
                 }
             },
             True,
@@ -1555,7 +1492,7 @@ def test_change_detection_task_injection_failure(
                 "query": {
                     # Awsy has no variants defined so it shouldn't fail
                     # on a query like this
-                    "awsy": ["browsertime 'live 'no-fission"],
+                    "awsy": ["browsertime 'live"],
                 }
             },
             False,
@@ -1576,41 +1513,6 @@ def test_category_rules(query, should_fail):
     # Reset the categories, and variants to expand
     PerfParser.categories = TEST_CATEGORIES
     PerfParser.variants = TEST_VARIANTS
-
-
-@pytest.mark.parametrize(
-    "apk_name, apk_content, should_fail, failure_message",
-    [
-        (
-            "real-file",
-            "file-content",
-            False,
-            None,
-        ),
-        ("bad-file", None, True, "Path does not exist:"),
-    ],
-)
-def test_apk_upload(apk_name, apk_content, should_fail, failure_message):
-    with mock.patch("tryselect.selectors.perf.subprocess") as _, mock.patch(
-        "tryselect.selectors.perf.shutil"
-    ) as _:
-        temp_dir = None
-        try:
-            temp_dir = tempfile.mkdtemp()
-            sample_apk = pathlib.Path(temp_dir, apk_name)
-            if apk_content is not None:
-                with sample_apk.open("w") as f:
-                    f.write(apk_content)
-
-            if should_fail:
-                with pytest.raises(Exception) as exc_info:
-                    PerfParser.setup_apk_upload("browsertime", str(sample_apk))
-                assert failure_message in str(exc_info)
-            else:
-                PerfParser.setup_apk_upload("browsertime", str(sample_apk))
-        finally:
-            if temp_dir is not None:
-                shutil.rmtree(temp_dir)
 
 
 @pytest.mark.parametrize(
@@ -1933,38 +1835,6 @@ def test_show_all_unions_multiple_queries():
         assert perf_push_to_try_mock.call_args.args[0] == {"task-a", "task-b"}
 
 
-@pytest.mark.parametrize(
-    "try_config, selected_tasks, expected_try_config",
-    [
-        (
-            {"use-artifact-builds": True, "disable-pgo": True},
-            ["some-android-task"],
-            {"use-artifact-builds": False},
-        ),
-        (
-            {"use-artifact-builds": True},
-            ["some-desktop-task"],
-            {"use-artifact-builds": True},
-        ),
-        (
-            {"use-artifact-builds": False},
-            ["some-android-task"],
-            {"use-artifact-builds": False},
-        ),
-        (
-            {"use-artifact-builds": True, "disable-pgo": True},
-            ["some-desktop-task", "some-android-task"],
-            {"use-artifact-builds": False},
-        ),
-    ],
-)
-def test_artifact_mode_autodisable(try_config, selected_tasks, expected_try_config):
-    PerfParser.setup_try_config({"try_task_config": try_config}, [], selected_tasks)
-    assert (
-        try_config["use-artifact-builds"] == expected_try_config["use-artifact-builds"]
-    )
-
-
 def test_build_category_description():
     base_cmd = ["--preview", '-t "{+f}"']
 
@@ -2179,6 +2049,274 @@ def test_category_default_rebuild(
             task_config = (actual_try_config or {}).get("try_task_config", {})
             actual_rebuild = task_config.get("rebuild", 1)
             assert actual_rebuild == expected_rebuild
+
+
+def test_worker_override_argument():
+    parser = PerfParser()
+    args = parser.parse_args([
+        "--worker-override",
+        "t-linux-netperf-1804=releng-hardware/test-pool",
+    ])
+    assert args.worker_overrides == ["t-linux-netperf-1804=releng-hardware/test-pool"]
+
+    with mock.patch(
+        "gecko_taskgraph.util.workertypes.get_worker_type",
+        return_value=("releng-hardware", "gecko-t-linux-netperf-1804"),
+    ):
+        try_config = parser.task_configs["worker-overrides"].try_config(**vars(args))
+    assert try_config == {
+        "worker-overrides": {
+            "t-linux-netperf-1804": "releng-hardware/test-pool",
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "worker_types, expected_tasks",
+    [
+        ([], ["task-netperf", "task-talos"]),
+        (["t-linux-netperf-1804"], ["task-netperf"]),
+    ],
+)
+def test_worker_type_filters_perf_tasks(tmp_path, worker_types, expected_tasks):
+    (tmp_path / "full_task_set").write_text(
+        json.dumps({
+            "task-netperf": {"task": {"workerType": "t-linux-netperf-1804"}},
+            "task-talos": {"task": {"workerType": "t-linux-talos-1804"}},
+        })
+    )
+    try_config_params = {"try_task_config": {}}
+    if worker_types:
+        try_config_params["try_task_config"]["worker-types"] = worker_types
+
+    with mock.patch("tryselect.selectors.perf.PerfParser.perf_push_to_try"), mock.patch(
+        "tryselect.selectors.perf.fzf_bootstrap"
+    ), mock.patch(
+        "tryselect.selectors.perf.setup_tasks_for_fzf",
+        return_value=(["task-netperf", "task-talos"], str(tmp_path)),
+    ), mock.patch(
+        "tryselect.selectors.perf.PerfParser.get_tasks", return_value=[]
+    ) as get_tasks:
+        run(show_all=True, try_config_params=try_config_params)
+
+    assert list(get_tasks.call_args[0][3]) == expected_tasks
+
+
+def test_worker_type_without_matching_tasks(tmp_path):
+    (tmp_path / "full_task_set").write_text(
+        json.dumps({"task-talos": {"task": {"workerType": "t-linux-talos-1804"}}})
+    )
+    with mock.patch(
+        "tryselect.selectors.perf.PerfParser.perf_push_to_try"
+    ) as push, mock.patch("tryselect.selectors.perf.fzf_bootstrap"), mock.patch(
+        "tryselect.selectors.perf.setup_tasks_for_fzf",
+        return_value=(["task-talos"], str(tmp_path)),
+    ), mock.patch("tryselect.selectors.perf.PerfParser.get_tasks") as get_tasks:
+        run(
+            show_all=True,
+            try_config_params={"try_task_config": {"worker-types": ["other-worker"]}},
+        )
+
+    assert get_tasks.call_count == 0
+    assert push.call_count == 0
+
+
+def test_worker_override_new_only_argument():
+    args = PerfParser().parse_args([
+        "--worker-override",
+        "t-linux-talos-1804=releng-hardware/talos-pool",
+        "--worker-override-new-only",
+        "t-linux-netperf-1804=releng-hardware/test-pool",
+    ])
+    assert args.worker_overrides == [
+        "t-linux-talos-1804=releng-hardware/talos-pool",
+        "t-linux-netperf-1804=releng-hardware/test-pool",
+    ]
+    assert args.worker_override_new_only == [
+        "t-linux-netperf-1804=releng-hardware/test-pool"
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides, new_only, expected_base_overrides, expected_cache_calls",
+    [
+        ({}, [], None, 1),
+        (
+            {"t-linux-netperf-1804": "test-pool"},
+            [],
+            {"t-linux-netperf-1804": "test-pool"},
+            0,
+        ),
+        (
+            {"t-linux-netperf-1804": "test-pool"},
+            ["t-linux-netperf-1804=test-pool"],
+            None,
+            0,
+        ),
+        (
+            {"t-linux-netperf-1804": "test-pool", "t-linux-talos-1804": "talos-pool"},
+            ["t-linux-netperf-1804=test-pool"],
+            {"t-linux-talos-1804": "talos-pool"},
+            0,
+        ),
+    ],
+)
+def test_worker_override_new_only(
+    overrides, new_only, expected_base_overrides, expected_cache_calls
+):
+    task_config = {"worker-overrides": dict(overrides)} if overrides else {}
+    with mock.patch("tryselect.selectors.perf.get_repository_object"), mock.patch(
+        "tryselect.selectors.perf.PerfParser.get_revisions_to_run",
+        return_value=("base", "new"),
+    ), mock.patch(
+        "tryselect.selectors.perf.PerfParser.check_cached_revision", return_value=None
+    ) as check_cache, mock.patch(
+        "tryselect.selectors.perf.PerfParser.save_revision_treeherder"
+    ) as save_cache, mock.patch(
+        "tryselect.selectors.perf.push_to_try",
+        return_value={"lando_instance": "lando", "lando_job_id": 1},
+    ), mock.patch("tryselect.selectors.perf.generate_try_task_config") as gttc:
+        PerfParser.perf_push_to_try(
+            ["task"],
+            [],
+            [],
+            {"try_task_config": task_config},
+            False,
+            False,
+            [],
+            "BasePerfComparator",
+            [],
+            None,
+            False,
+            None,
+            new_only,
+        )
+
+    base_config, new_config = (
+        call.kwargs["params"]["try_task_config"] for call in gttc.call_args_list
+    )
+    assert new_config.get("worker-overrides") == (overrides or None)
+    assert base_config.get("worker-overrides") == expected_base_overrides
+    assert check_cache.call_count == expected_cache_calls
+    assert save_cache.call_count == expected_cache_calls
+
+
+def test_perf_push_to_try_uses_returned_revisions():
+    with mock.patch("tryselect.selectors.perf.get_repository_object"), mock.patch(
+        "tryselect.selectors.perf.PerfParser.get_revisions_to_run",
+        return_value=("base", "new"),
+    ), mock.patch(
+        "tryselect.selectors.perf.PerfParser.check_cached_revision", return_value=None
+    ), mock.patch(
+        "tryselect.selectors.perf.PerfParser.save_revision_treeherder"
+    ), mock.patch(
+        "tryselect.selectors.perf.push_to_try",
+        side_effect=[{"revision": "basesha"}, {"revision": "newsha"}],
+    ) as ptt, mock.patch(
+        "tryselect.selectors.perf.generate_try_task_config"
+    ), mock.patch.object(PerfParser, "push_info", PerfPushInfo(framework=1)):
+        PerfParser.perf_push_to_try(
+            ["task"],
+            [],
+            [],
+            {"try_task_config": {}},
+            False,
+            False,
+            [],
+            "BasePerfComparator",
+            [],
+            None,
+            True,
+            None,
+        )
+
+        assert ptt.call_count == 2
+        assert PerfParser.push_info.base_revision == "basesha"
+        assert PerfParser.push_info.new_revision == "newsha"
+        assert "Perf base revision=basesha" in ptt.call_args[0][1]
+
+
+@pytest.mark.parametrize(
+    "remote, push_to_vcs, expected_push_to_vcs, expected_repo, expected_try_run",
+    [
+        pytest.param(
+            "https://github.com/mozilla-firefox/firefox-dev",
+            False,
+            True,
+            "firefox-dev",
+            "https://treeherder.mozilla.org/jobs?repo=firefox-dev&revision=newsha",
+            id="firefox-dev",
+        ),
+        pytest.param(
+            "ssh://hg.mozilla.org/try",
+            False,
+            False,
+            "try",
+            "https://treeherder.mozilla.org/jobs?repo=try&landoInstance=lando&landoCommitID=2",
+            id="hg-lando",
+        ),
+        pytest.param(
+            "ssh://hg.mozilla.org/try",
+            True,
+            True,
+            "try",
+            "https://treeherder.mozilla.org/jobs?repo=try&revision=newsha",
+            id="hg-direct",
+        ),
+    ],
+)
+def test_run_resolves_try_remote(
+    remote, push_to_vcs, expected_push_to_vcs, expected_repo, expected_try_run
+):
+    def fake_run(**kwargs):
+        PerfParser.push_info.base_revision = "basesha"
+        PerfParser.push_info.new_revision = "newsha"
+        PerfParser.push_info.lando_instance = "lando"
+        PerfParser.push_info.base_lando_commit_id = 1
+        PerfParser.push_info.new_lando_commit_id = 2
+
+    push.vcs.get_remote_url.return_value = None
+    push._is_hg_try.cache_clear()
+    with mock.patch("tryselect.push.MACH_TRY_PUSH_TO_VCS", False), mock.patch(
+        "tryselect.selectors.perf.get_try_remote", return_value=remote
+    ), mock.patch(
+        "tryselect.selectors.perf.PerfParser.run", side_effect=fake_run
+    ) as perf_run, mock.patch(
+        "tryselect.selectors.perf.PerfParser.check_cached_revision"
+    ), mock.patch("tryselect.selectors.perf.print") as perf_print, mock.patch.object(
+        PerfParser, "push_info", PerfPushInfo(framework=1)
+    ):
+        run(push_to_vcs=push_to_vcs)
+
+        assert perf_run.call_args.kwargs["push_to_vcs"] == expected_push_to_vcs
+        assert PerfParser.push_info.repo == expected_repo
+    push._is_hg_try.cache_clear()
+
+    output = "".join(c.args[0] for c in perf_print.call_args_list)
+    if expected_push_to_vcs:
+        assert (
+            "https://perf.compare/compare-results?baseRev=basesha&newRev=newsha&"
+            f"baseRepo={expected_repo}&newRepo={expected_repo}&framework=1"
+        ) in output
+    assert f"Local revision's try run: {expected_try_run}\n" in output
+
+
+def test_run_rejects_unsupported_try_remote():
+    push.vcs.get_remote_url.return_value = None
+    push._is_hg_try.cache_clear()
+    with mock.patch("tryselect.push.MACH_TRY_PUSH_TO_VCS", False), mock.patch(
+        "tryselect.selectors.perf.get_try_remote",
+        return_value="https://github.com/someone/firefox",
+    ), mock.patch(
+        "tryselect.selectors.perf.PerfParser.run"
+    ) as perf_run, mock.patch.object(
+        PerfParser, "push_info", PerfPushInfo(framework=1)
+    ):
+        with pytest.raises(UnsupportedRepoException):
+            run()
+    push._is_hg_try.cache_clear()
+
+    perf_run.assert_not_called()
 
 
 if __name__ == "__main__":

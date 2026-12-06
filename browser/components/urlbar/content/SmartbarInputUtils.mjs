@@ -5,23 +5,38 @@
 import { MultilineEditor } from "chrome://browser/content/multilineeditor/multiline-editor.mjs";
 import { createMentionsPlugin } from "chrome://browser/content/multilineeditor/plugins/MentionsPlugin.mjs";
 import { createCommandsPlugin } from "chrome://browser/content/multilineeditor/plugins/CommandsPlugin.mjs";
+import {
+  AGENT_COMMAND_ITEMS,
+  getAgentCommandKeyword,
+  matchAgentCommands,
+  parseAgentCommand,
+} from "chrome://browser/content/aiwindow/modules/AgentCommands.mjs";
 import UrlbarPrefs from "chrome://browser/content/urlbar/UrlbarContentPrefs.mjs";
 import { UrlbarShared } from "chrome://browser/content/urlbar/UrlbarShared.mjs";
+import {
+  CONTEXT_MENTION_TYPE,
+  getTabGroupMentionId,
+  parseTabGroupMentionId,
+} from "chrome://browser/content/urlbar/SmartbarMentionUtils.mjs";
 
 /**
  * @import {SmartbarInput} from "chrome://browser/content/urlbar/SmartbarInput.mjs"
+ * @import {ContextMentionType} from "chrome://browser/content/urlbar/SmartbarMentionUtils.mjs"
+ * @import {TabGroupColor} from "chrome://browser/content/tabbrowser/tabgroup.mjs"
  * @typedef {import("../../aiwindow/ui/components/smartwindow-panel-list/smartwindow-panel-list.mjs").SmartwindowPanelList} SmartwindowPanelList
  */
 
-const lazy = {};
+const { XPCOMUtils } = ChromeUtils.importESModule(
+  "resource://gre/modules/XPCOMUtils.sys.mjs"
+);
 
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   AIWindowUI:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindowUI.sys.mjs",
   MENTION_TYPE:
     "moz-src:///browser/components/urlbar/SmartbarMentionsPanelSearch.sys.mjs",
-  MonitorUIUtils:
-    "moz-src:///browser/components/aiwindow/ui/modules/MonitorUIUtils.sys.mjs",
+  SmartWindowAvailability:
+    "moz-src:///browser/components/aiwindow/ui/modules/SmartWindowAvailability.sys.mjs",
   SkippableTimer: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
   SmartbarMentionsPanelSearch:
     "moz-src:///browser/components/urlbar/SmartbarMentionsPanelSearch.sys.mjs",
@@ -30,20 +45,11 @@ ChromeUtils.defineESModuleGetters(lazy, {
 const logger = () =>
   UrlbarShared.getLogger({
     prefix: "SmartbarMentionsPanel",
-    maxLogLevelPref: "browser.smartwindow.smartbarMentions.loglevel",
+    maxLogLevelPref: "browser.smartwindow.smartbarMentions.logLevel",
   });
 
 // Debounce delay for the mention suggestions query.
 const MENTION_QUERY_DEBOUNCE_MS = 150;
-
-const AGENT_COMMAND_ITEMS = [
-  {
-    id: "watch",
-    l10nId: "smartbar-command-watch-label",
-    descriptionL10nId: "smartbar-command-watch-description",
-    icon: "chrome://browser/content/aiwindow/assets/agent-watch.svg",
-  },
-];
 
 // Marks the shared panel as showing "/" command results, so the mention and
 // command selection handlers don't cross fire on the same panel
@@ -55,10 +61,7 @@ const COMMAND_TRIGGER = "inline-command";
  * @returns {boolean}
  */
 function isAgentCommandAvailable() {
-  return (
-    UrlbarPrefs.get("browser.smartwindow.agent.enabled") &&
-    lazy.MonitorUIUtils.isMonitorRegionSupported()
-  );
+  return lazy.SmartWindowAvailability.isAvailable("agent");
 }
 
 /**
@@ -68,18 +71,28 @@ function isAgentCommandAvailable() {
  * @returns {boolean}
  */
 export function isAgentCommand(value) {
-  if (!isAgentCommandAvailable()) {
-    return false;
-  }
-  const match = /^\/(\w{1,20})/.exec(String(value ?? "").trimStart());
-  return (
-    !!match &&
-    AGENT_COMMAND_ITEMS.some(command => command.id === match[1].toLowerCase())
-  );
+  return getAgentCommandId(value) !== null;
 }
 
 /**
- * Command suggestions whose id starts with the typed query
+ * The leading agent command id in the input, e.g. "watch", or null when the
+ * input does not begin with a known command.
+ *
+ * @param {string} value - Raw smartbar input
+ * @returns {?string}
+ */
+export function getAgentCommandId(value) {
+  if (!isAgentCommandAvailable()) {
+    return null;
+  }
+  const parsed = parseAgentCommand(value);
+  return parsed && AGENT_COMMAND_ITEMS.has(parsed.command)
+    ? parsed.command
+    : null;
+}
+
+/**
+ * Command suggestions with a keyword starting with the typed query
  *
  * @param {string} query - Text typed after the "/" trigger
  * @returns {Array<{headerL10nId: string, items: Array}>} Panel groups, empty when nothing matches
@@ -88,10 +101,15 @@ function getCommandSuggestions(query) {
   if (!isAgentCommandAvailable()) {
     return [];
   }
-  const normalized = query.trim().toLowerCase();
-  const items = AGENT_COMMAND_ITEMS.filter(command =>
-    command.id.startsWith(normalized)
-  );
+  const items = matchAgentCommands(query).map(id => {
+    const { descriptionL10nId, icon } = AGENT_COMMAND_ITEMS.get(id);
+    return {
+      id,
+      label: `/${getAgentCommandKeyword(id)}`,
+      descriptionL10nId,
+      icon,
+    };
+  });
   return items.length
     ? [{ headerL10nId: "smartbar-command-tasks-header", items }]
     : [];
@@ -106,9 +124,11 @@ const PLACEHOLDER_HINT_L10N_IDS = [
 
 /**
  * @typedef {object} TabMention
- * @property {string} id - Mention ID
- * @property {string} [label] - Tab title
+ * @property {string} id - Mention ID: a tab URL or `group:<groupId>`
+ * @property {ContextMentionType} [type] - Mention type
+ * @property {string} [label] - Tab title or tab group label
  * @property {string} [icon] - Tab icon
+ * @property {TabGroupColor} [color] - Tab group color
  * @property {string} [l10nId] - Fluent l10n ID for localized items
  * @property {object} [l10nArgs] - Arguments for l10n
  */
@@ -134,7 +154,8 @@ const PLACEHOLDER_HINT_L10N_IDS = [
  */
 function getMentionSuggestions(mentionSearch, searchString) {
   try {
-    // Deduplicate by URL, keeping first occurrence (prioritizes open tabs, then most recent)
+    // Deduplicate by mention id, keeping the first occurrence
+    // (prioritizes open tabs, then most recent)
     const seen = new Set();
     const deduplicated = mentionSearch
       .startQuery(searchString)
@@ -160,13 +181,32 @@ function getMentionSuggestions(mentionSearch, searchString) {
         icon,
       }));
 
+    let tabGroupItems = mentionSearch
+      .getTabGroups()
+      .map(({ id, label, color }) => ({
+        id: getTabGroupMentionId(id),
+        type: CONTEXT_MENTION_TYPE.TAB_GROUP,
+        label,
+        color,
+      }))
+      .filter(item => !seen.has(item.id) && seen.add(item.id))
+      .slice(0, UrlbarPrefs.get("mentions.maxGroupResults"));
+
+    /** @type {TabMentionGroup[]} */
+    let groups = [];
+    if (tabGroupItems.length) {
+      groups.push({
+        headerL10nId: "smartbar-mentions-list-tab-groups-label",
+        items: tabGroupItems,
+      });
+    }
+    groups.push({
+      headerL10nId: "smartbar-mentions-list-recent-tabs-label",
+      items: deduplicated,
+    });
+
     return {
-      groups: [
-        {
-          headerL10nId: "smartbar-mentions-list-recent-tabs-label",
-          items: deduplicated,
-        },
-      ],
+      groups,
       totalCount: deduplicated.length,
     };
   } catch (e) {
@@ -317,10 +357,14 @@ function setupMentionsPlugin(editorElement, panelList) {
       node.attrs.label,
     ],
     nodeView: node => [
-      "ai-website-chip",
+      "smartwindow-chip",
       {
-        href: node.attrs.id,
-        iconSrc: `page-icon:${node.attrs.id}`,
+        ...(node.attrs.type == CONTEXT_MENTION_TYPE.TAB_GROUP
+          ? { isTabGroup: true, tabGroupColor: node.attrs.color ?? "" }
+          : {
+              href: node.attrs.id,
+              iconSrc: `page-icon:${node.attrs.id}`,
+            }),
         label: node.attrs.label,
         type: "in-line",
       },
@@ -397,7 +441,10 @@ function setupMentionsPlugin(editorElement, panelList) {
     if (panelList.getAttribute("data-triggered-by") === COMMAND_TRIGGER) {
       return;
     }
-    const { id, label, icon } = e.detail;
+    let { id, type, label, icon, color } = e.detail;
+    let isTabGroup = type == CONTEXT_MENTION_TYPE.TAB_GROUP;
+    // The labels match the mention_type metric.
+    let mentionType = isTabGroup ? "tab_group" : "tab";
 
     // TODO: Bug 2064550 - use dataset instead
     const isContextButtonTrigger =
@@ -409,15 +456,25 @@ function setupMentionsPlugin(editorElement, panelList) {
     // add the mention to the context header.
     if (isContextButtonTrigger) {
       const tabsPreselected = smartbarInput.contextWebsitesCount;
-      smartbarInput.addContextMention({
-        type: "tab",
-        url: id,
-        label,
-        iconSrc: icon,
-      });
+      smartbarInput.addContextMention(
+        isTabGroup
+          ? {
+              type: CONTEXT_MENTION_TYPE.TAB_GROUP,
+              groupId: parseTabGroupMentionId(id),
+              label,
+              color,
+            }
+          : {
+              type: CONTEXT_MENTION_TYPE.TAB,
+              url: id,
+              label,
+              iconSrc: icon,
+            }
+      );
       Glean.smartWindow.addTabsSelection.record({
         chat_id,
         location: smartbarInput.sapLocation,
+        mention_type: mentionType,
         message_seq: String(message_seq),
         tabs_available: String(
           panelList.groups.reduce((sum, group) => sum + group.items.length, 0)
@@ -432,6 +489,7 @@ function setupMentionsPlugin(editorElement, panelList) {
         chat_id,
         length: label.length,
         location: smartbarInput.sapLocation,
+        mention_type: mentionType,
         mentions_available: panelList.groups.reduce(
           (sum, group) => sum + group.items.length,
           0
@@ -440,9 +498,12 @@ function setupMentionsPlugin(editorElement, panelList) {
       });
       plugin.mentions.insert(
         {
-          type: "tab",
+          type: isTabGroup
+            ? CONTEXT_MENTION_TYPE.TAB_GROUP
+            : CONTEXT_MENTION_TYPE.TAB,
           id,
           label,
+          color,
         },
         latestMentionData?.range.from ?? 0,
         latestMentionData?.range.to ?? 1
@@ -463,7 +524,7 @@ function setupMentionsPlugin(editorElement, panelList) {
     capture: true,
   });
   editorElement.addEventListener(
-    "ai-website-chip:disconnected",
+    "smartwindow-chip:disconnected",
     handleChipDisconnected
   );
 
@@ -550,8 +611,25 @@ function setupCommandsPlugin(editorElement, panelList) {
     if (!latestCommandData) {
       return;
     }
+
+    const { chat_id, message_seq } = smartbarInput.conversationTelemetryInfo;
+    Glean.smartWindow.agentCommandSelect.record({
+      agent: id,
+      chat_id,
+      commands_available: String(
+        panelList.groups.reduce((sum, group) => sum + group.items.length, 0)
+      ),
+      location: smartbarInput.sapLocation,
+      message_seq: String(message_seq),
+      source: "manual",
+    });
+
     onExitPalette();
-    smartbarInput.submitChat(null, `/${id}`, submitType);
+    smartbarInput.submitChat(
+      null,
+      `/${getAgentCommandKeyword(id)}`,
+      submitType
+    );
   };
 
   const handleItemSelected = e => {
@@ -633,9 +711,22 @@ function setupCommandsPlugin(editorElement, panelList) {
       if (!isLeadingCommand()) {
         return;
       }
-      // TODO: Bug 2060584 - record command telemetry
       latestCommandData = data;
       isHandlingCommands = updatePanel(data.text.substring(1));
+
+      if (isHandlingCommands) {
+        const { chat_id, message_seq } =
+          smartbarInput.conversationTelemetryInfo;
+        Glean.smartWindow.agentCommandStart.record({
+          chat_id,
+          commands_available: String(
+            panelList.groups.reduce((sum, group) => sum + group.items.length, 0)
+          ),
+          location: smartbarInput.sapLocation,
+          message_seq: String(message_seq),
+          source: "manual",
+        });
+      }
     },
     onChange: data => {
       if (!isLeadingCommand()) {

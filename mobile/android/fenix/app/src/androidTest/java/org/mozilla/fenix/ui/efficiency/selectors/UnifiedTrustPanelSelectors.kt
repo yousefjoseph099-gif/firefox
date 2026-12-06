@@ -6,20 +6,27 @@ package org.mozilla.fenix.ui.efficiency.selectors
 
 import androidx.core.text.HtmlCompat
 import org.mozilla.fenix.R
+import org.mozilla.fenix.components.menu.MenuTestTag
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
 import org.mozilla.fenix.helpers.TestHelper.appName
 import org.mozilla.fenix.helpers.TestHelper.shortAppName
+import org.mozilla.fenix.ui.efficiency.helpers.PageReadinessProfiles
 import org.mozilla.fenix.ui.efficiency.helpers.Selector
+import org.mozilla.fenix.ui.efficiency.helpers.SelectorContainer
+import org.mozilla.fenix.ui.efficiency.helpers.SelectorGroup
 import org.mozilla.fenix.ui.efficiency.helpers.SelectorStrategy
 
-object UnifiedTrustPanelSelectors {
+object UnifiedTrustPanelSelectors : SelectorContainer {
+    enum class Group : SelectorGroup {
+        CLEAR_COOKIES_AND_SITE_DATA_DIALOG
+    }
 
     val CLEAR_COOKIES_AND_SITE_DATA_BUTTON =
         Selector(
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.clear_site_data),
             description = "Unified trust panel clear cookies and site button",
-            groups = listOf("requiredForPage"),
+            readiness = PageReadinessProfiles.IDENTITY_ANCHOR,
         )
 
     val CLEAR_COOKIES_AND_SITE_DATA_DIALOG_TITLE =
@@ -27,7 +34,7 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.clear_site_data),
             description = "Unified trust panel clear site data dialog title",
-            groups = listOf("clearCookiesAndSiteDataDialog"),
+            groups = setOf(Group.CLEAR_COOKIES_AND_SITE_DATA_DIALOG),
         )
 
     @Suppress("FunctionName")
@@ -41,7 +48,7 @@ object UnifiedTrustPanelSelectors {
                     )
                     .toString(),
             description = "Unified trust panel clear cookies and site data dialog description",
-            groups = listOf("clearCookiesAndSiteDataDialog"),
+            groups = setOf(Group.CLEAR_COOKIES_AND_SITE_DATA_DIALOG),
         )
 
     val CLEAR_COOKIES_AND_SITE_DATA_DIALOG_CLEAR_BUTTON =
@@ -49,7 +56,7 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.clear_site_data_dialog_positive_button_text),
             description = "Unified trust panel clear site data dialog clear button",
-            groups = listOf("clearCookiesAndSiteDataDialog"),
+            groups = setOf(Group.CLEAR_COOKIES_AND_SITE_DATA_DIALOG),
         )
 
     val CLEAR_COOKIES_AND_SITE_DATA_DIALOG_CANCEL_BUTTON =
@@ -57,7 +64,7 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.clear_site_data_dialog_negative_button_text),
             description = "Unified trust panel clear site data dialog cancel button",
-            groups = listOf("clearCookiesAndSiteDataDialog"),
+            groups = setOf(Group.CLEAR_COOKIES_AND_SITE_DATA_DIALOG),
         )
 
     // ── Site identity ───────────────────────────────────────────────────────
@@ -70,7 +77,6 @@ object UnifiedTrustPanelSelectors {
             value = "unified.trust.panel.website",
             secondaryValue = webSite,
             description = "Unified trust panel website title: $webSite",
-            groups = listOf(),
         )
 
     @Suppress("FunctionName")
@@ -80,7 +86,6 @@ object UnifiedTrustPanelSelectors {
             value = "unified.trust.panel.website.url",
             secondaryValue = webSiteURL,
             description = "Unified trust panel website url: $webSiteURL",
-            groups = listOf(),
         )
 
     // ── Enhanced Tracking Protection banner (content-description, substring) ──
@@ -89,7 +94,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_CONTENT_DESCRIPTION_SUBSTRING,
             value = getStringResource(R.string.protection_panel_banner_protected_title, argument = shortAppName),
             description = "ETP banner: protected title",
-            groups = listOf(),
         )
 
     val ETP_BANNER_NOT_SECURE_TITLE =
@@ -97,7 +101,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_CONTENT_DESCRIPTION_SUBSTRING,
             value = getStringResource(R.string.protection_panel_banner_not_secure_title, argument = appName),
             description = "ETP banner: not-secure title",
-            groups = listOf(),
         )
 
     val ETP_BANNER_NOT_SECURE_DESCRIPTION =
@@ -105,7 +108,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_CONTENT_DESCRIPTION_SUBSTRING,
             value = getStringResource(R.string.protection_panel_banner_not_secure_description),
             description = "ETP banner: not-secure description",
-            groups = listOf(),
         )
 
     val ETP_BANNER_NOT_PROTECTED_TITLE =
@@ -113,7 +115,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_CONTENT_DESCRIPTION_SUBSTRING,
             value = getStringResource(R.string.protection_panel_banner_not_protected_title),
             description = "ETP banner: not-protected title",
-            groups = listOf(),
         )
 
     val ETP_BANNER_NOT_PROTECTED_DESCRIPTION =
@@ -122,7 +123,6 @@ object UnifiedTrustPanelSelectors {
             value =
                 getStringResource(R.string.protection_panel_banner_not_protected_description, argument = shortAppName),
             description = "ETP banner: not-protected description",
-            groups = listOf(),
         )
 
     // ── ETP toggle row ───────────────────────────────────────────────────────
@@ -131,7 +131,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.protection_panel_etp_toggle_label),
             description = "ETP toggle label",
-            groups = listOf(),
         )
 
     val ETP_TOGGLE_ENABLED_DESCRIPTION =
@@ -139,7 +138,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.protection_panel_etp_toggle_enabled_description_2),
             description = "ETP toggle enabled description",
-            groups = listOf(),
         )
 
     val ETP_TOGGLE_DISABLED_DESCRIPTION =
@@ -147,7 +145,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.protection_panel_etp_toggle_disabled_description_2),
             description = "ETP toggle disabled description",
-            groups = listOf(),
         )
 
     val ETP_TOGGLE_ON =
@@ -155,7 +152,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.protection_panel_etp_toggle_on),
             description = "ETP toggle ON state",
-            groups = listOf(),
         )
 
     val ETP_TOGGLE_OFF =
@@ -163,7 +159,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.protection_panel_etp_toggle_off),
             description = "ETP toggle OFF state",
-            groups = listOf(),
         )
 
     // ── Trackers-blocked option ──────────────────────────────────────────────
@@ -172,7 +167,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.protection_panel_etp_disabled_no_trackers_blocked),
             description = "Trackers: ETP disabled, none blocked",
-            groups = listOf(),
         )
 
     val TRACKERS_BLOCKED_ON_SITE =
@@ -180,7 +174,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_CONTENT_DESCRIPTION_SUBSTRING,
             value = "blocked on this site",
             description = "Trackers: blocked on this site",
-            groups = listOf(),
         )
 
     val TRACKERS_PROTECTED_NONE_BLOCKED =
@@ -188,7 +181,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_CONTENT_DESCRIPTION_SUBSTRING,
             value = getStringResource(R.string.protection_panel_banner_protected_no_blocked_trackers_description),
             description = "Trackers: protected, none blocked",
-            groups = listOf(),
         )
 
     // ── Connection / site security ───────────────────────────────────────────
@@ -197,15 +189,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.connection_security_panel_secure),
             description = "Connection: secure",
-            groups = listOf(),
-        )
-
-    val CONNECTION_VERIFIED_BY =
-        Selector(
-            strategy = SelectorStrategy.COMPOSE_BY_TEXT_SUBSTRING,
-            value = "Verified by",
-            description = "Connection: verified-by line",
-            groups = listOf(),
         )
 
     val CONNECTION_NOT_SECURE =
@@ -213,7 +196,6 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_TEXT,
             value = getStringResource(R.string.connection_security_panel_not_secure),
             description = "Connection: not secure",
-            groups = listOf(),
         )
 
     // ── Panel chrome ─────────────────────────────────────────────────────────
@@ -222,34 +204,150 @@ object UnifiedTrustPanelSelectors {
             strategy = SelectorStrategy.COMPOSE_BY_CONTENT_DESCRIPTION,
             value = "Privacy Settings Links available",
             description = "Privacy settings hyperlink",
-            groups = listOf(),
         )
 
-    val all =
-        listOf(
-            CLEAR_COOKIES_AND_SITE_DATA_BUTTON,
-            CLEAR_COOKIES_AND_SITE_DATA_DIALOG_TITLE,
-            CLEAR_COOKIES_AND_SITE_DATA_DIALOG_DESCRIPTION(),
-            CLEAR_COOKIES_AND_SITE_DATA_DIALOG_CLEAR_BUTTON,
-            CLEAR_COOKIES_AND_SITE_DATA_DIALOG_CANCEL_BUTTON,
-            WEBSITE_TITLE(),
-            WEBSITE_URL(),
-            ETP_BANNER_PROTECTED_TITLE,
-            ETP_BANNER_NOT_SECURE_TITLE,
-            ETP_BANNER_NOT_SECURE_DESCRIPTION,
-            ETP_BANNER_NOT_PROTECTED_TITLE,
-            ETP_BANNER_NOT_PROTECTED_DESCRIPTION,
-            ETP_TOGGLE_LABEL,
-            ETP_TOGGLE_ENABLED_DESCRIPTION,
-            ETP_TOGGLE_DISABLED_DESCRIPTION,
-            ETP_TOGGLE_ON,
-            ETP_TOGGLE_OFF,
-            TRACKERS_DISABLED_NONE_BLOCKED,
-            TRACKERS_BLOCKED_ON_SITE,
-            TRACKERS_PROTECTED_NONE_BLOCKED,
-            CONNECTION_SECURE,
-            CONNECTION_VERIFIED_BY,
-            CONNECTION_NOT_SECURE,
-            PRIVACY_SETTINGS_LINK,
+    // ── Trackers-blocked details sub-panel ─────────────────────────────────────
+    // Opened by clicking the banner (TRACKERS_BLOCKED_ON_SITE) when trackers were blocked. Each category row is a
+    // MenuItem whose label is a count-prefixed plural ("3 cryptominers"), so match the distinctive, count-free
+    // substring. Only categories with at least one blocked tracker are rendered.
+    val TRACKERS_DETAILS_SOCIAL_MEDIA =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT_SUBSTRING,
+            value = "social media tracker",
+            description = "Trackers details: social media trackers category row",
+        )
+
+    val TRACKERS_DETAILS_CROSS_SITE_COOKIES =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT_SUBSTRING,
+            value = "cross-site tracking cookie",
+            description = "Trackers details: cross-site cookies category row",
+        )
+
+    val TRACKERS_DETAILS_CRYPTOMINERS =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT_SUBSTRING,
+            value = "cryptominer",
+            description = "Trackers details: cryptominers category row",
+        )
+
+    val TRACKERS_DETAILS_FINGERPRINTERS =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT_SUBSTRING,
+            value = "fingerprinter",
+            description = "Trackers details: fingerprinters category row",
+        )
+
+    val TRACKERS_DETAILS_TRACKING_CONTENT =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT_SUBSTRING,
+            value = "tracking content",
+            description = "Trackers details: tracking content category row",
+        )
+
+    // ── Individual tracker-category detail panel ───────────────────────────────
+    // Reached by clicking a category row above; shows the category title, a description and a "Blocked" list of
+    // tracker hostnames. We assert the title and the "Blocked" header (hostnames are data-dependent).
+    val CATEGORY_DETAIL_SOCIAL_MEDIA_TITLE =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.etp_social_media_trackers_title),
+            description = "Category detail: Social Media Trackers title",
+        )
+
+    val CATEGORY_DETAIL_CROSS_SITE_COOKIES_TITLE =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.etp_cookies_title_2),
+            description = "Category detail: Cross-Site Cookies title",
+        )
+
+    val CATEGORY_DETAIL_CRYPTOMINERS_TITLE =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.etp_cryptominers_title),
+            description = "Category detail: Cryptominers title",
+        )
+
+    val CATEGORY_DETAIL_FINGERPRINTERS_TITLE =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.etp_known_fingerprinters_title),
+            description = "Category detail: Known Fingerprinters title",
+        )
+
+    val CATEGORY_DETAIL_TRACKING_CONTENT_TITLE =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.etp_tracking_content_title),
+            description = "Category detail: Tracking Content title",
+        )
+
+    val CATEGORY_DETAIL_BLOCKED_HEADER =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.enhanced_tracking_protection_blocked),
+            description = "Category detail: Blocked header",
+        )
+
+    val CATEGORY_DETAIL_SOCIAL_MEDIA_DESCRIPTION =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.etp_social_media_trackers_description),
+            description = "Category detail: Social Media Trackers description",
+        )
+
+    val CATEGORY_DETAIL_CRYPTOMINERS_DESCRIPTION =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.etp_cryptominers_description),
+            description = "Category detail: Cryptominers description",
+        )
+
+    val CATEGORY_DETAIL_FINGERPRINTERS_DESCRIPTION =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.etp_known_fingerprinters_description),
+            description = "Category detail: Known Fingerprinters description",
+        )
+
+    val CATEGORY_DETAIL_TRACKING_CONTENT_DESCRIPTION =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT,
+            value = getStringResource(R.string.etp_tracking_content_description),
+            description = "Category detail: Tracking Content description",
+        )
+
+    // SubmenuHeader title/host has no testTag or content-description; match the host text (shown in every state).
+    @Suppress("FunctionName")
+    fun SUBMENU_HEADER_SITE(host: String) =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT_SUBSTRING,
+            value = host,
+            description = "Trackers sub-panel header site: $host",
+        )
+
+    // Count-prefixed plural Text ("N trackers blocked on this site"); match the count-free substring.
+    val TRACKERS_PANEL_BLOCKED_ON_SITE_HEADER =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT_SUBSTRING,
+            value = "blocked on this site",
+            description = "Trackers panel: 'N trackers blocked on this site' header",
+        )
+
+    // Count-prefixed plural row that opens the weekly dashboard ("N trackers blocked this week"); match the substring.
+    val TRACKERS_BLOCKED_THIS_WEEK_ROW =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TEXT_SUBSTRING,
+            value = "blocked this week",
+            description = "Trackers panel: 'N trackers blocked this week' row (opens the weekly dashboard)",
+        )
+
+    // The sub-panel back arrow (shared SubmenuHeader IconButton) has no visible text, so it carries a testTag.
+    val SUBMENU_BACK_BUTTON =
+        Selector(
+            strategy = SelectorStrategy.COMPOSE_BY_TAG,
+            value = MenuTestTag.SUBMENU_HEADER_BACK_BUTTON,
+            description = "Trackers sub-panel back arrow",
         )
 }

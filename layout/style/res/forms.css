@@ -51,6 +51,9 @@
   align-items: inherit;
   justify-content: inherit;
   justify-items: inherit;
+  /* Text box */
+  text-box-trim: inherit;
+  text-box-edge: inherit;
 }
 
 /* Miscellaneous form elements */
@@ -160,13 +163,11 @@ button,
   margin-inline-start: -100%;
 }
 
-input::placeholder,
-input::-moz-text-control-preview {
-  overflow-inline: clip;
-}
-
 ::-moz-text-control-preview {
   font-family: system-ui;
+  /* Prevent the preview from causing overflow in either axis */
+  white-space: nowrap;
+  overflow-inline: clip;
 }
 
 ::placeholder {
@@ -177,6 +178,11 @@ input::-moz-text-control-preview {
 :placeholder-shown:not(:-moz-autofill-preview)::placeholder,
 :-moz-autofill-preview::-moz-text-control-preview {
   display: inline-block;
+}
+
+input::placeholder {
+  /* Prevent the placeholder from being scrollable on text inputs */
+  overflow-inline: clip;
 }
 
 input::placeholder,
@@ -200,15 +206,6 @@ input[type="password"]::-moz-text-control-preview {
    * text is unmasked.
    */
   unicode-bidi: bidi-override;
-}
-
-@media -moz-pref("layout.forms.button-input-align-content-block.enabled") {
-  /* https://github.com/w3c/csswg-drafts/issues/14190
-   * We use :where() because otherwise the button rules would need more
-   * specificity, or be in a separate rule.  */
-  input:where(:not([type="file" i], [type="range" i], [type="checkbox" i], [type="radio" i])) {
-    align-content: unsafe center;
-  }
 }
 
 select {
@@ -236,9 +233,6 @@ select {
   vertical-align: baseline;
   appearance: auto;
   -moz-default-appearance: menulist;
-  @media -moz-pref("layout.forms.button-input-align-content-block.enabled") {
-    align-content: center;
-  }
 }
 
 select::-moz-select-content {
@@ -361,7 +355,7 @@ option:read-write {
   user-select: text;
 }
 
-select > option {
+select option:where(:not(optgroup option)) {
   padding-inline: 4px;
 }
 
@@ -387,15 +381,19 @@ optgroup {
   word-wrap: normal !important;
 }
 
-optgroup > option {
+optgroup option {
   padding-inline-start: 20px;
   font-style: normal;
   font-weight: normal;
 }
 
-optgroup:before {
+optgroup::-moz-optgroup-label {
+  display: none;
+}
+
+optgroup[label]::-moz-optgroup-label {
   display: block;
-  content: "\200b" attr(label);
+  min-block-size: 1lh;
 }
 
 @media (-moz-platform: android) {
@@ -526,9 +524,6 @@ input:where([type="color"], [type="reset"], [type="button"], [type="submit"]) {
   cursor: default;
   box-sizing: border-box;
   break-inside: avoid;
-  @media -moz-pref("layout.forms.button-input-align-content-block.enabled") {
-    align-content: center;
-  }
 }
 
 /* Disable text-selection by default, for button-flavored input elements
@@ -647,14 +642,14 @@ input[type="file"] {
  *  which is a (direct or indirect) child of the text control.
  *
  * <select>:
- *  inherit into the label and the <optgroup>'s ':before' pseudo-element,
- *  which is where the label of the <optgroup> gets displayed. The <option>s
- *  don't use anonymous boxes, so they need no special rules.
+ *  inherit into the label and the <optgroup>'s '::-moz-optgroup-label'
+ *  pseudo-element, which is where the label of the <optgroup> gets displayed.
+ *  The <option>s don't use anonymous boxes, so they need no special rules.
  */
 ::placeholder,
 ::-moz-text-control-editing-root,
 ::-moz-select-content,
-optgroup::before {
+::-moz-optgroup-label {
   unicode-bidi: inherit;
   text-overflow: inherit;
 }
@@ -933,6 +928,8 @@ textarea:autofill {
   background-color: -moz-autofill-background !important;
   background-image: none !important;
   color: FieldText !important;
+  /* TODO(bug 2081328): Probably need appearance: auto as well or so? */
+  field-sizing: fixed !important;
 }
 
 @media -moz-pref("layout.css.appearance-base.enabled") {
@@ -1023,6 +1020,60 @@ textarea:autofill {
     input:is([type="color"], [type="button"], [type="reset"], [type="submit"]):disabled,
     input[type="file"]:disabled::file-selector-button {
       color: color-mix(currentColor 50%, transparent);
+    }
+
+    /* https://html.spec.whatwg.org/#the-select-element-2 */
+    select {
+      letter-spacing: unset;
+      word-spacing: unset;
+      text-shadow: unset;
+    }
+
+    select:disabled {
+      background-color: transparent;
+    }
+
+    select option {
+      /* These min-size rules ensure accessibility by following WCAG rules:
+       * https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html */
+      min-inline-size: 24px;
+      min-block-size: max(24px, 1lh);
+      padding-inline: 0.5em;
+      /* The spec only resets padding-block-end, but the legacy option rule
+       * above sets padding-block: 2px on both sides. */
+      padding-block: 0;
+      display: flex;
+      align-items: center;
+      gap: 0.5em;
+    }
+
+    select option:enabled:hover {
+      background-color: color-mix(currentColor 10%, transparent);
+    }
+
+    select option:enabled:active {
+      background-color: color-mix(currentColor 20%, transparent);
+    }
+
+    select option:disabled {
+      color: color-mix(currentColor 50%, transparent);
+    }
+
+    select optgroup {
+      font-weight: bolder;
+      font-style: unset;
+    }
+
+    select optgroup option {
+      font-style: unset;
+    }
+
+    /* The spec renders the label attribute in an anonymous label element,
+     * which is what ::-moz-optgroup-label is for us. */
+    select optgroup legend,
+    select optgroup::-moz-optgroup-label {
+      padding-inline: 0.5em;
+      min-block-size: 1lh;
     }
 
     /* stylelint-disable-next-line selector-pseudo-element-no-unknown */

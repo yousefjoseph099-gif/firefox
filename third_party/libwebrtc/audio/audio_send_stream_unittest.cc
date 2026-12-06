@@ -32,6 +32,7 @@
 #include "api/rtp_header_extension_id.h"
 #include "api/rtp_parameters.h"
 #include "api/scoped_refptr.h"
+#include "api/sframe/sframe_types.h"
 #include "api/test/mock_frame_encryptor.h"
 #include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
@@ -43,6 +44,7 @@
 #include "audio/mock_voe_channel_proxy.h"
 #include "call/audio_state.h"
 #include "call/bitrate_allocator.h"
+#include "call/sframe_options.h"
 #include "call/test/mock_bitrate_allocator.h"
 #include "call/test/mock_rtp_transport_controller_send.h"
 #include "modules/audio_device/include/mock_audio_device.h"
@@ -53,6 +55,9 @@
 #include "modules/rtp_rtcp/mocks/mock_network_link_rtcp_observer.h"
 #include "modules/rtp_rtcp/mocks/mock_rtp_rtcp.h"
 #include "modules/rtp_rtcp/source/rtp_header_extensions.h"
+#include "modules/rtp_rtcp/source/sframe_descriptor.h"
+#include "modules/sframe/mock_sframe_media_encryptor.h"
+#include "modules/sframe/sframe_encryption_config.h"
 #include "test/create_test_field_trials.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
@@ -211,7 +216,6 @@ class ConfigHelper {
         CreateEnvironment(&field_trials_, time_controller_.GetClock(),
                           time_controller_.GetTaskQueueFactory()),
         stream_config_, audio_state_, &rtp_transport_, &bitrate_allocator_,
-        std::nullopt,
         std::unique_ptr<voe::ChannelSendInterface>(channel_send_));
   }
 
@@ -234,6 +238,7 @@ class ConfigHelper {
     EXPECT_CALL(rtp_rtcp_, SSRC).WillRepeatedly(Return(kSsrc));
     EXPECT_CALL(*channel_send_, SetRTCP_CNAME(StrEq(kCName))).Times(1);
     EXPECT_CALL(*channel_send_, SetFrameEncryptor(_)).Times(1);
+    EXPECT_CALL(*channel_send_, SetSframeOptions).Times(1);
     EXPECT_CALL(*channel_send_, SetEncoderToPacketizerFrameTransformer(_))
         .Times(1);
     EXPECT_CALL(rtp_rtcp_, SetExtmapAllowMixed(false)).Times(1);
@@ -282,10 +287,6 @@ class ConfigHelper {
   }
 
   void SetupMockForGetStats(bool use_null_audio_processing) {
-    using ::testing::DoAll;
-    using ::testing::SetArgPointee;
-    using ::testing::SetArgReferee;
-
     std::vector<ReportBlockData> report_blocks;
     ReportBlockData block;
     block.set_source_ssrc(780);
@@ -390,7 +391,7 @@ TEST(AudioSendStreamTest, ConfigToString) {
       "enable_non_sender_rtt: false, cng_payload_type: 42, "
       "red_payload_type: 43, payload_type: 103, "
       "format: {name: isac, clockrate_hz: 16000, num_channels: 1, "
-      "parameters: {}}}}",
+      "parameters: {}}}, sframe_required: false}",
       config.ToString());
 }
 
@@ -626,6 +627,18 @@ TEST(AudioSendStreamTest, SendCodecCanApplyVad) {
     // ReclaimContainedEncoders, though.
     ASSERT_TRUE(stolen_encoder);
     EXPECT_FALSE(stolen_encoder->ReclaimContainedEncoders().empty());
+  }
+}
+
+TEST(AudioSendStreamTest, SendCodecRegistersRedClockRate) {
+  for (bool use_null_audio_processing : {false, true}) {
+    ConfigHelper helper(false, true, use_null_audio_processing);
+    helper.config().send_codec_spec =
+        AudioSendStream::Config::SendCodecSpec(111, kOpusFormat);
+    helper.config().send_codec_spec->red_payload_type = 63;
+    EXPECT_CALL(*helper.channel_send(), RegisterRedPayloadType(63, 48000));
+
+    auto send_stream = helper.CreateAudioSendStream();
   }
 }
 
@@ -880,6 +893,73 @@ TEST(AudioSendStreamTest, OnTransportOverheadChanged) {
   }
 }
 
+constexpr size_t kSframeOverhead = 20;
+
+// Returns options that require Sframe, with an encryptor that adds
+// `kSframeOverhead` bytes to each frame.
+SframeSendOptions RequiredSframeOptions() {
+  auto encryptor = make_ref_counted<NiceMock<MockSframeMediaEncryptor>>();
+  ON_CALL(*encryptor, GetMaxCiphertextByteSize)
+      .WillByDefault(
+          [](size_t frame_size) { return frame_size + kSframeOverhead; });
+  return {.required = true,
+          .encryption_config = SframeEncryptionConfig{
+              .mode = SframeMode::kPerFrame, .encryptor = encryptor}};
+}
+
+TEST(AudioSendStreamTest, IncludesSframeOverheadWhileSframeIsRequired) {
+  ConfigHelper helper(/*audio_bwe_enabled=*/false,
+                      /*expect_set_encoder_call=*/true,
+                      /*use_null_audio_processing=*/false);
+  ON_CALL(*helper.rtp_rtcp(), ExpectedPerPacketOverhead)
+      .WillByDefault(Return(kOverheadPerPacket.bytes<size_t>()));
+  EXPECT_CALL(*helper.channel_send(), RegisterPacketOverhead);
+  helper.config().sframe_options = RequiredSframeOptions();
+
+  std::unique_ptr<internal::AudioSendStream> send_stream =
+      helper.CreateAudioSendStream();
+
+  EXPECT_EQ(send_stream->TestOnlyGetPerPacketOverheadBytes(),
+            kOverheadPerPacket.bytes<size_t>() + SframeDescriptor::kSize +
+                kSframeOverhead);
+}
+
+TEST(AudioSendStreamTest, ExcludesSframeOverheadOnceSframeIsNoLongerRequired) {
+  ConfigHelper helper(/*audio_bwe_enabled=*/false,
+                      /*expect_set_encoder_call=*/true,
+                      /*use_null_audio_processing=*/false);
+  ON_CALL(*helper.rtp_rtcp(), ExpectedPerPacketOverhead)
+      .WillByDefault(Return(kOverheadPerPacket.bytes<size_t>()));
+  EXPECT_CALL(*helper.channel_send(), RegisterPacketOverhead).Times(2);
+  helper.config().sframe_options = RequiredSframeOptions();
+  std::unique_ptr<internal::AudioSendStream> send_stream =
+      helper.CreateAudioSendStream();
+  EXPECT_CALL(*helper.channel_send(), SetSframeOptions);
+  AudioSendStream::Config new_config = helper.config();
+  new_config.sframe_options.required = false;
+
+  send_stream->Reconfigure(new_config, nullptr);
+
+  EXPECT_EQ(send_stream->TestOnlyGetPerPacketOverheadBytes(),
+            kOverheadPerPacket.bytes<size_t>());
+}
+
+TEST(AudioSendStreamTest, ExcludesSframeOverheadWithoutSframeEncryptor) {
+  ConfigHelper helper(/*audio_bwe_enabled=*/false,
+                      /*expect_set_encoder_call=*/true,
+                      /*use_null_audio_processing=*/false);
+  ON_CALL(*helper.rtp_rtcp(), ExpectedPerPacketOverhead)
+      .WillByDefault(Return(kOverheadPerPacket.bytes<size_t>()));
+  EXPECT_CALL(*helper.channel_send(), RegisterPacketOverhead);
+  helper.config().sframe_options = {.required = true};
+
+  std::unique_ptr<internal::AudioSendStream> send_stream =
+      helper.CreateAudioSendStream();
+
+  EXPECT_EQ(send_stream->TestOnlyGetPerPacketOverheadBytes(),
+            kOverheadPerPacket.bytes<size_t>());
+}
+
 TEST(AudioSendStreamTest, DoesntCallEncoderWhenOverheadUnchanged) {
   for (bool use_null_audio_processing : {false, true}) {
     ConfigHelper helper(false, true, use_null_audio_processing);
@@ -995,6 +1075,23 @@ TEST(AudioSendStreamTest, ReconfigureWithFrameEncryptor) {
         .Times(1);
     send_stream->Reconfigure(new_config, nullptr);
   }
+}
+
+TEST(AudioSendStreamTest, ReconfigureWithSframeOptions) {
+  ConfigHelper helper(/*audio_bwe_enabled=*/false,
+                      /*expect_set_encoder_call=*/true,
+                      /*use_null_audio_processing=*/false);
+  std::unique_ptr<internal::AudioSendStream> send_stream =
+      helper.CreateAudioSendStream();
+  AudioSendStream::Config new_config = helper.config();
+  const SframeSendOptions options = {.required = true};
+  new_config.sframe_options = options;
+
+  EXPECT_CALL(*helper.channel_send(), SetSframeOptions(Eq(options))).Times(1);
+  send_stream->Reconfigure(new_config, nullptr);
+
+  EXPECT_CALL(*helper.channel_send(), SetSframeOptions).Times(0);
+  send_stream->Reconfigure(new_config, nullptr);
 }
 
 TEST(AudioSendStreamTest, DefaultsHonorsPriorityBitrate) {

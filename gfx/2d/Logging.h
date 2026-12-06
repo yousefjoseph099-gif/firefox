@@ -628,12 +628,6 @@ class Log final {
         case SurfaceType::DATA:
           mMessage << "SurfaceType::DATA";
           break;
-        case SurfaceType::CAIRO:
-          mMessage << "SurfaceType::CAIRO";
-          break;
-        case SurfaceType::CAIRO_IMAGE:
-          mMessage << "SurfaceType::CAIRO_IMAGE";
-          break;
         case SurfaceType::COREGRAPHICS_IMAGE:
           mMessage << "SurfaceType::COREGRAPHICS_IMAGE";
           break;
@@ -742,6 +736,9 @@ class Log final {
           break;
         case DeviceResetDetectPlace::CANVAS_TRANSLATOR:
           mMessage << "DeviceResetDetectPlace::CANVAS_TRANSLATOR";
+          break;
+        case DeviceResetDetectPlace::WR_CREATE_COMPOSITOR:
+          mMessage << "DeviceResetDetectPlace::WR_CREATE_COMPOSITOR";
           break;
         default:
           mMessage << "DeviceResetDetectPlace::UNKNOWN_REASON";

@@ -18,6 +18,7 @@
 
 import { Preferences } from "chrome://global/content/preferences/Preferences.mjs";
 import { SettingGroupManager } from "chrome://browser/content/preferences/config/SettingGroupManager.mjs";
+import { createDefaultBrowserConfig } from "chrome://browser/content/preferences/config/default-browser.mjs";
 
 const { SCOPE_APP_SYNC } = ChromeUtils.importESModule(
   "resource://gre/modules/FxAccountsCommon.sys.mjs"
@@ -26,10 +27,10 @@ const XPCOMUtils = ChromeUtils.importESModule(
   "resource://gre/modules/XPCOMUtils.sys.mjs"
 ).XPCOMUtils;
 const { Referrals } = ChromeUtils.importESModule(
-  "resource:///modules/referrals/Referrals.sys.mjs"
+  "moz-src:///browser/components/referrals/Referrals.sys.mjs"
 );
 const lazy = XPCOMUtils.declareLazy({
-  BackupService: "resource:///modules/backup/BackupService.sys.mjs",
+  BackupService: "moz-src:///browser/components/backup/BackupService.sys.mjs",
   Weave: "resource://services-sync/main.sys.mjs",
 
   SelectableProfileService:
@@ -46,6 +47,8 @@ Preferences.addAll([
   { id: "services.sync.engine.creditcards", type: "bool" },
   { id: "services.sync.engine.addons", type: "bool" },
   { id: "services.sync.engine.prefs", type: "bool" },
+  // Dismissable Migration Notification
+  { id: "services.sync.cwtsMigrationNotification.dismissed", type: "bool" },
 ]);
 
 /**
@@ -521,6 +524,38 @@ Preferences.addSetting({
 Preferences.addSetting({
   id: "syncStatus",
 });
+
+Preferences.addSetting({
+  id: "syncCwtsMigrationNotification",
+  pref: "services.sync.cwtsMigrationNotification.dismissed",
+  deps: ["uiStateUpdate"],
+  _shownTelemetrySent: false,
+  visible(_deps, setting) {
+    const visible = perDeviceSyncEnabled && !setting.value;
+    if (visible && !this._shownTelemetrySent) {
+      this._shownTelemetrySent = true;
+      Glean.syncSettings.cwtsUpgradeNoticeShown.record({
+        surface: "settingsPage",
+      });
+    }
+    return visible;
+  },
+  onUserClick: event => {
+    const learnMoreLink = event?.target?.shadowRoot?.querySelector(
+      "[is='moz-support-link']"
+    );
+    if (learnMoreLink?.contains(event?.originalTarget)) {
+      Glean.syncSettings.cwtsUpgradeNoticeLinkClicked.record({
+        surface: "settingsPage",
+      });
+    }
+  },
+  onMessageBarDismiss: (_event, _deps, setting) => {
+    setting.value = true;
+    Glean.syncSettings.cwtsUpgradeNoticeDismissed.record();
+  },
+});
+
 Preferences.addSetting({
   id: "syncNow",
   deps: ["uiStateUpdate"],
@@ -834,15 +869,17 @@ Preferences.addSetting({
 });
 
 let accountsEnabled = Services.prefs.getBoolPref("identity.fxaccounts.enabled");
+let perDeviceSyncEnabled = Services.prefs.getBoolPref(
+  "services.sync.perDeviceEngineChoices",
+  false
+);
 
 SettingGroupManager.registerGroups({
-  defaultBrowserSync: window.createDefaultBrowserConfig({
+  defaultBrowserSync: createDefaultBrowserConfig({
     includeIsDefaultPane: false,
-    inProgress: true,
     hiddenFromSearch: true,
   }),
   accountDisabled: {
-    inProgress: true,
     hidden: accountsEnabled,
     items: [
       {
@@ -851,14 +888,11 @@ SettingGroupManager.registerGroups({
         l10nId: "account-disabled-group",
         iconSrc: "chrome://browser/skin/preferences/mozilla-logo.svg",
         supportPage: "managed-browser-firefox",
-        controlAttrs: {
-          headinglevel: 2,
-        },
+        headingLevel: 2,
       },
     ],
   },
   account: {
-    inProgress: true,
     l10nId: "account-group-label2",
     headingLevel: 2,
     iconSrc: "chrome://browser/skin/preferences/mozilla-logo.svg",
@@ -956,12 +990,22 @@ SettingGroupManager.registerGroups({
     ],
   },
   sync: {
-    inProgress: true,
     l10nId: "sync-group-label",
     headingLevel: 2,
     iconSrc: "chrome://browser/skin/sync.svg",
     hidden: !accountsEnabled,
+    subcategory: "sync",
     items: [
+      {
+        id: "syncCwtsMigrationNotification",
+        l10nId: "sync-cwts-migration-notification",
+        control: "moz-message-bar",
+        supportPage: "how-sync-choices-work-across-your-devices",
+        controlAttrs: {
+          dismissable: true,
+          role: "status",
+        },
+      },
       {
         id: "syncNoFxaSignIn",
         l10nId: "sync-signedout-account-signin-4",
@@ -1013,7 +1057,9 @@ SettingGroupManager.registerGroups({
       },
       {
         id: "syncNotConfigured",
-        l10nId: "prefs-syncing-off-2",
+        l10nId: perDeviceSyncEnabled
+          ? "prefs-syncing-off-3"
+          : "prefs-syncing-off-2",
         control: "moz-box-item",
         iconSrc: "chrome://global/skin/icons/warning.svg",
         items: [
@@ -1029,9 +1075,7 @@ SettingGroupManager.registerGroups({
         id: "fxaDeviceNameSection",
         l10nId: "sync-device-name-header-2",
         control: "moz-fieldset",
-        controlAttrs: {
-          ".headingLevel": 3,
-        },
+        headingLevel: 3,
         items: [
           {
             id: "fxaDeviceNameGroup",
@@ -1061,6 +1105,7 @@ SettingGroupManager.registerGroups({
     l10nId: "preferences-data-migration-group",
     headingLevel: 2,
     iconSrc: "chrome://browser/skin/import.svg",
+    subcategory: "importBrowserData",
     items: [
       {
         id: "data-migration",
@@ -1142,6 +1187,7 @@ SettingGroupManager.registerGroups({
   referrals: {
     l10nId: "referrals-section-header2",
     headingLevel: 2,
+    iconSrc: "chrome://browser/content/logos/share-firefox.svg",
     hidden: !Referrals.isEnabled,
     items: [
       {
@@ -1163,10 +1209,16 @@ document.addEventListener(
       return;
     }
     let { subcategory } = event.detail;
+    let entrypoint = window.gMainPane.getMigrationEntrypoint();
     if (subcategory == "migrate") {
-      window.gMainPane.showMigrationWizardDialog();
+      window.gMainPane.showMigrationWizardDialog({
+        entrypoint,
+      });
     } else if (subcategory == "migrate-autoclose") {
-      window.gMainPane.showMigrationWizardDialog({ closeTabWhenDone: true });
+      window.gMainPane.showMigrationWizardDialog({
+        closeTabWhenDone: true,
+        entrypoint,
+      });
     }
   }
 );

@@ -43,14 +43,13 @@ function channelOpenPromise(chan, flags) {
 let pps = Cc["@mozilla.org/network/protocol-proxy-service;1"].getService();
 let proxyHost;
 let proxyPort;
-let noResponsePort;
 let proxyAuth;
 let proxyFilter;
 
 /**
  * Sets up proxy filter to MASQUE H3 proxy
  */
-async function setup_http3_proxy() {
+async function setup_http3_proxy(env = {}) {
   Services.prefs.setBoolPref("network.proxy.allow_hijacking_localhost", true);
   Services.prefs.setBoolPref("network.dns.disableIPv6", true);
   Services.prefs.setIntPref("network.webtransport.datagram_size", 1500);
@@ -63,8 +62,7 @@ async function setup_http3_proxy() {
   addCertFromFile(certdb, "proxy-ca.pem", "CTu,u,u");
 
   proxyHost = "foo.example.com";
-  ({ masqueProxyPort: proxyPort, noResponsePort } =
-    await create_masque_proxy_server());
+  ({ masqueProxyPort: proxyPort } = await create_masque_proxy_server(env));
   proxyAuth = "";
 
   Assert.notEqual(proxyPort, null);
@@ -92,6 +90,14 @@ async function setup_http3_proxy() {
  * Tests HTTP connect through H3 proxy to HTTP, HTTPS and H2 servers
  * Makes multiple requests. Expects success.
  */
+function checkProxyType(req, expected) {
+  Assert.equal(
+    req.QueryInterface(Ci.nsIHttpChannelInternal).proxyType,
+    expected,
+    "The proxy type of the connection the response came from"
+  );
+}
+
 async function test_http_connect() {
   info("Running test_http_connect");
   await with_node_servers(
@@ -119,6 +125,7 @@ async function test_http_connect() {
       );
       Assert.equal(req.status, Cr.NS_OK);
       Assert.equal(buf, "first");
+      checkProxyType(req, Ci.nsIHttpChannelInternal.PROXY_TYPE_MASQUE);
       chan = makeChan(
         `${server.protocol()}://alt1.example.com:${server.port()}/second`
       );
@@ -347,7 +354,43 @@ async function test_connect_udp() {
     Assert.equal(req.protocolVersion, "h3");
     Assert.equal(req.status, Cr.NS_OK);
     Assert.equal(req.responseStatus, 200);
+    checkProxyType(req, Ci.nsIHttpChannelInternal.PROXY_TYPE_MASQUE);
   }
+}
+
+/**
+ * CONNECT-UDP refused by the proxy. The request fails, and the h3 inner
+ * connection the attempt opened must not survive it: the xpcshell leak check
+ * at the end of the run catches an HttpConnectionUDP kept alive by its own
+ * handshake callback.
+ */
+async function test_connect_udp_refused() {
+  info("Running test_connect_udp_refused");
+  let h3Port = Services.env.get("MOZHTTP3_PORT");
+
+  // The inner connection path this exercises is only on by default in
+  // Nightly.
+  Services.prefs.setBoolPref(
+    "network.http.happy_eyeballs_tunnel_enabled",
+    true
+  );
+  Services.prefs.setCharPref(
+    "network.http.http3.alt-svc-mapping-for-testing",
+    `refused.example.com;h3=:${h3Port}`
+  );
+
+  let chan = makeChan(`https://refused.example.com:${h3Port}/no_body`);
+  let [req] = await channelOpenPromise(chan, CL_EXPECT_FAILURE);
+  Assert.equal(
+    req.status,
+    Cr.NS_ERROR_PROXY_FORBIDDEN,
+    "the proxy's 403 to the CONNECT-UDP is what the channel reports"
+  );
+
+  Services.prefs.clearUserPref(
+    "network.http.http3.alt-svc-mapping-for-testing"
+  );
+  Services.prefs.clearUserPref("network.http.happy_eyeballs_tunnel_enabled");
 }
 
 async function test_http_connect_fallback() {
@@ -359,10 +402,8 @@ async function test_http_connect_fallback() {
     ""
   );
 
-  let proxyPort = noResponsePort;
   let proxy = new NodeHTTP2ProxyServer();
-  await proxy.startWithoutProxyFilter(proxyPort);
-  Assert.equal(proxyPort, proxy.port());
+  await proxy.startWithNoResponseUdpPort(() => proxy.startWithoutProxyFilter());
   dump(`proxy port=${proxy.port()}\n`);
 
   let server = new NodeHTTP2Server();
@@ -412,6 +453,8 @@ async function test_http_connect_fallback() {
     const [req, buf] = results[i];
     Assert.equal(req.status, Cr.NS_OK);
     Assert.equal(buf, `response${i + 1}`);
+    // The proxy is reached over HTTP/2 instead of HTTP/3.
+    checkProxyType(req, Ci.nsIHttpChannelInternal.PROXY_TYPE_HTTPS);
   }
 
   let h3Port = server.port();
@@ -501,17 +544,15 @@ async function test_http_connect_websocket() {
 
 async function test_inner_connection_fallback(ServerClass) {
   info("Running test_inner_connection_fallback");
-  let h3Port = Services.env.get("MOZHTTP3_PORT_NO_RESPONSE");
-  info(`h3Port = ${h3Port}`);
 
   // Register the connect-udp proxy.
   pps.registerFilter(proxyFilter, 10);
 
-  let httpsProxy = new NodeHTTP2ProxyServer();
-  await httpsProxy.startWithoutProxyFilter(proxyPort);
-
+  // The H3 attempt must get no response while the TCP fallback reaches server.
   let server = new ServerClass();
-  await server.start(h3Port);
+  await server.startWithNoResponseUdpPort();
+  let h3Port = server.port();
+  info(`h3Port = ${h3Port}`);
 
   // Register multiple endpoints
   await server.registerPathHandler("/concurrent1", (req, resp) => {
@@ -528,7 +569,6 @@ async function test_inner_connection_fallback(ServerClass) {
   });
   registerCleanupFunction(async () => {
     await server.stop();
-    await httpsProxy.stop();
   });
 
   Services.prefs.setCharPref(
@@ -554,7 +594,6 @@ async function test_inner_connection_fallback(ServerClass) {
     Assert.equal(buf, `fallback${i + 1}`);
   }
   await server.stop();
-  await httpsProxy.stop();
 
   pps.unregisterFilter(proxyFilter);
 }

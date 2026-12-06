@@ -12,74 +12,96 @@ navbar-tooltip-instruction =
 
 # Variables
 #   $shortcut (String) - A keyboard shortcut for the Go Back command.
-main-context-menu-back-2 =
+main-context-menu-back-3 =
     .tooltiptext = Go back one page ({ $shortcut })
     .aria-label = Back
-    .accesskey = B
 
 # This menuitem is only visible on macOS
 main-context-menu-back-mac =
     .label = Back
     .accesskey = B
 
-navbar-tooltip-back-2 =
-    .value = { main-context-menu-back-2.tooltiptext }
+# Variables
+#   $shortcut (String) - A keyboard shortcut for the Go Back command.
+navbar-tooltip-back-3 =
+    .value = Go back one page ({ $shortcut })
 
-toolbar-button-back-2 =
-    .label = { main-context-menu-back-2.aria-label }
+toolbar-button-back-3 =
+    .label = Back
+
+# Used instead of main-context-menu-back-3 while the Go Back command has no
+# keyboard shortcut, for example after it was removed in about:keyboard.
+main-context-menu-back-without-shortcut =
+    .tooltiptext = Go back one page
+    .aria-label = Back
+
+# Used instead of navbar-tooltip-back-3 while the Go Back command has no
+# keyboard shortcut.
+navbar-tooltip-back-without-shortcut =
+    .value = Go back one page
 
 ## Forward
 
 # Variables
 #   $shortcut (String) - A keyboard shortcut for the Go Forward command.
-main-context-menu-forward-2 =
+main-context-menu-forward-3 =
     .tooltiptext = Go forward one page ({ $shortcut })
     .aria-label = Forward
-    .accesskey = F
 
 # This menuitem is only visible on macOS
 main-context-menu-forward-mac =
     .label = Forward
     .accesskey = F
 
-navbar-tooltip-forward-2 =
-    .value = { main-context-menu-forward-2.tooltiptext }
+# Variables
+#   $shortcut (String) - A keyboard shortcut for the Go Forward command.
+navbar-tooltip-forward-3 =
+    .value = Go forward one page ({ $shortcut })
 
-toolbar-button-forward-2 =
-    .label = { main-context-menu-forward-2.aria-label }
+toolbar-button-forward-3 =
+    .label = Forward
+
+# Used instead of main-context-menu-forward-3 while the Go Forward command has
+# no keyboard shortcut, for example after it was removed in about:keyboard.
+main-context-menu-forward-without-shortcut =
+    .tooltiptext = Go forward one page
+    .aria-label = Forward
+
+# Used instead of navbar-tooltip-forward-3 while the Go Forward command has no
+# keyboard shortcut.
+navbar-tooltip-forward-without-shortcut =
+    .value = Go forward one page
 
 ## Reload
 
-main-context-menu-reload =
+main-context-menu-reload-2 =
     .aria-label = Reload
-    .accesskey = R
 
 # This menuitem is only visible on macOS
 main-context-menu-reload-mac =
     .label = Reload
     .accesskey = R
 
-toolbar-button-reload =
-    .label = { main-context-menu-reload.aria-label }
+toolbar-button-reload-2 =
+    .label = Reload
 
 ## Stop
 
-main-context-menu-stop =
+main-context-menu-stop-2 =
     .aria-label = Stop
-    .accesskey = S
 
 # This menuitem is only visible on macOS
 main-context-menu-stop-mac =
     .label = Stop
     .accesskey = S
 
-toolbar-button-stop =
-    .label = { main-context-menu-stop.aria-label }
+toolbar-button-stop-2 =
+    .label = Stop
 
 ## Stop-Reload Button
 
-toolbar-button-stop-reload =
-    .title = { main-context-menu-reload.aria-label }
+toolbar-button-stop-reload-2 =
+    .title = Reload
 
 ## Account toolbar Button
 
@@ -95,9 +117,8 @@ main-context-menu-page-save =
 
 ## Simple menu items
 
-main-context-menu-bookmark-page =
+main-context-menu-bookmark-page-2 =
     .aria-label = Bookmark Page…
-    .accesskey = m
     .tooltiptext = Bookmark page
 
 # This menuitem is only visible on macOS
@@ -116,49 +137,50 @@ main-context-menu-edit-bookmark-mac =
 
 # Variables
 #   $shortcut (String) - A keyboard shortcut for the add bookmark command.
-main-context-menu-bookmark-page-with-shortcut =
+main-context-menu-bookmark-page-with-shortcut-2 =
     .aria-label = Bookmark Page…
-    .accesskey = m
     .tooltiptext = Bookmark page ({ $shortcut })
 
-main-context-menu-edit-bookmark =
+main-context-menu-edit-bookmark-2 =
     .aria-label = Edit Bookmark…
-    .accesskey = m
     .tooltiptext = Edit bookmark
 
 # Variables
 #   $shortcut (String) - A keyboard shortcut for the edit bookmark command.
-main-context-menu-edit-bookmark-with-shortcut =
+main-context-menu-edit-bookmark-with-shortcut-2 =
     .aria-label = Edit Bookmark…
-    .accesskey = m
     .tooltiptext = Edit bookmark ({ $shortcut })
 
-main-context-menu-open-link =
-    .label = Open Link
+main-context-menu-open-link-2 =
+    .label = Open
     .accesskey = O
 
-main-context-menu-open-link-new-tab =
-    .label = Open Link in New Tab
+main-context-menu-open-link-new-tab-2 =
+    .label = Open in New Tab
     .accesskey = T
 
-main-context-menu-open-link-split-view =
-    .label = Open Link in Split View
+main-context-menu-open-link-split-view-2 =
+    .label = Open in Split View
     .accesskey = M
 
-main-context-menu-open-link-container-tab =
-    .label = Open Link in New Container Tab
+main-context-menu-open-link-container-tab-2 =
+    .label = Open in New Container Tab
     .accesskey = w
 
-main-context-menu-open-link-new-window =
-    .label = Open Link in New Window
+main-context-menu-open-link-new-window-2 =
+    .label = Open in New Window
     .accesskey = d
 
-main-context-menu-open-link-new-private-window =
-    .label = Open Link in New Private Window
+main-context-menu-open-link-mini-window =
+    .label = Open in Mini Window
+    .accesskey = M
+
+main-context-menu-open-link-new-private-window-2 =
+    .label = Open in New Private Window
     .accesskey = P
 
-main-context-menu-bookmark-link-2 =
-    .label = Bookmark Link…
+main-context-menu-bookmark-link-3 =
+    .label = Bookmark…
     .accesskey = B
 
 main-context-menu-save-link =
@@ -178,6 +200,13 @@ main-context-menu-copy-link-simple =
     .accesskey = L
 
 ##
+
+# Replaces the "Copy" command and is shown next to "Copy Link" when the
+# selected text includes a link. Copies the selected text rather than the
+# link's URL.
+main-context-menu-copy-selection =
+    .label = Copy Selection
+    .accesskey = C
 
 main-context-menu-copy-phone =
     .label = Copy Phone Number
@@ -392,12 +421,21 @@ main-context-menu-add-engine =
     .label = Add Search Engine
     .accesskey = S
 
-main-context-menu-link-send-to-device =
-    .label = Send Link to Device
-    .accesskey = n
+# Only shown on macOS. Opens the system dictionary popover for the selected
+# text. "Look Up" is the name macOS uses for this command, so it should match
+# the macOS translation of "Look Up “…”" where possible.
+# Variables
+#   $text (String) - The selected text, shortened if it is long.
+main-context-menu-look-up =
+    .label = Look Up “{ $text }”
 
-main-context-menu-link-send-to-mobile =
-    .label = Send Link to Mobile
+# Actions menu that appears when selecting text with actions like Ask AI, Search, or Copy.
+main-context-menu-turn-on-actions-menu =
+    .label = Turn On Actions Menu
+    .accesskey = A
+
+main-context-menu-link-send-to-your-devices =
+    .label = Send to Your Devices
     .accesskey = n
 
 main-context-menu-frame =
@@ -468,8 +506,11 @@ main-context-menu-inspect =
     .label = Inspect
     .accesskey = Q
 
-main-context-menu-inspect-a11y-properties =
+# This item only shows for DevTools users, so its access key may be the same
+# as another item's, such as "Copy Image".
+main-context-menu-inspect-a11y-properties2 =
     .label = Inspect Accessibility Properties
+    .accesskey = y
 
 main-context-menu-eme-learn-more =
     .label = Learn more about DRM…
@@ -477,8 +518,8 @@ main-context-menu-eme-learn-more =
 
 # Variables
 #   $containerName (String): The name of the current container
-main-context-menu-open-link-in-container-tab =
-    .label = Open Link in New { $containerName } Tab
+main-context-menu-open-link-in-container-tab-2 =
+    .label = Open in New { $containerName } Tab
     .accesskey = T
 
 main-context-menu-reveal-password =
@@ -488,14 +529,21 @@ main-context-menu-reveal-password =
 # The label of a badge shown in menu items to call out new features.
 main-context-menu-new-feature-badge = New
 
-main-context-menu-pdfjs-copy-page =
+# The label of a badge shown in menu items to call out features that are in beta.
+main-context-menu-beta-feature-badge = Beta
+
+main-context-menu-pdfjs-copy-page2 =
     .label = Copy page
+    .accesskey = o
 
-main-context-menu-pdfjs-cut-page =
+main-context-menu-pdfjs-cut-page2 =
     .label = Cut page
+    .accesskey = g
 
-main-context-menu-pdfjs-delete-page =
+main-context-menu-pdfjs-delete-page2 =
     .label = Delete page
+    .accesskey = l
 
-main-context-menu-pdfjs-save-page =
+main-context-menu-pdfjs-save-page2 =
     .label = Save selection as…
+    .accesskey = S

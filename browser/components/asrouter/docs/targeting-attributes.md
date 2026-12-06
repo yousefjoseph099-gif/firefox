@@ -13,6 +13,25 @@ Please note that some targeting attributes require stricter controls on the tele
 :depth: 1
 ```
 
+### `activeWebPushSubscriptionCount`
+
+The number of unexpired web push subscriptions. System subscriptions, such as the one held by Firefox Accounts, are not counted.
+
+The value is 0 when push is disabled. Until the push service starts, the value is the count saved the last time this attribute was evaluated while push was running, which may be out of date, or 0 if no count has been saved yet.
+
+Nimbus recipes that target on this attribute should also include the `includeForWebPush` feature, so that they are re-evaluated with the current count once the push service starts.
+
+#### Examples
+* Does the user have any active web push subscription?
+```java
+activeWebPushSubscriptionCount > 0
+```
+
+#### Definition
+```ts
+declare const activeWebPushSubscriptionCount: number;
+```
+
 ### `addonsInfo`
 Provides information about the add-ons the user has installed.
 
@@ -59,6 +78,28 @@ interface AddonsInfoResponse {
   hasInstalledAddons: boolean;
 }
 ```
+### `allowedNotificationOrigins`
+
+The number of origins the user has allowed to send web notifications. Origins the
+user has explicitly blocked are not counted. A count rather than a boolean, so it
+can also be used to distinguish users with a single allowed site from those with
+many.
+
+#### Examples
+* Has the user allowed any site to send notifications?
+```java
+allowedNotificationOrigins > 0
+```
+* Has the user allowed five or more sites?
+```java
+allowedNotificationOrigins >= 5
+```
+
+#### Definition
+```ts
+declare const allowedNotificationOrigins: number;
+```
+
 ### `attributionData`
 
 An object containing information on exactly how Firefox was downloaded
@@ -165,6 +206,66 @@ declare const currentDate; ECMA262DateString;
 type ECMA262DateString = string;
 ```
 
+### `currentTabPageCategory`
+
+Category of the page in the selected tab of the most recent non-private
+window, or `null` if it doesn't match any category. With multiple windows
+open, this isn't necessarily the window the message is evaluated for, or the
+tab that fired the trigger.
+
+* `"product-detail"`: a product page on a supported retailer, which differs by
+  market: Amazon, Walmart, Best Buy and Sephora in the US, and Amazon, Argos,
+  Currys and Boots in the UK.
+* `"shopping-home"`: the home page of a US, Canadian or UK retailer.
+* `"news-home"`: the home page of a US, Canadian or UK news site.
+
+Matching is done on the URL only, against a list of hosts and paths. Page
+content isn't read. Every market shares one list, so use `region` if you only
+want users in one of them.
+
+```{note}
+  Only the category is exposed, never the URL, and it must not be recorded in
+  telemetry. Always `null` in private windows, including permanent private
+  browsing.
+```
+
+The host lists live in
+`browser/components/aiwindow/ui/modules/AgentPageDetector.sys.mjs` and ship
+with the build. They can't be changed through Nimbus or Remote Settings, so
+adding or fixing a site needs a patch on the trains.
+
+#### Triggers
+
+Targeting is only evaluated when a message is requested, so this needs a
+trigger. Use `openURL` with `params`, `patterns` or `regexPatterns` covering
+the same sites. `openURL` also exposes `url` and `host` for the tab that fired
+it, if you need the exact page.
+
+#### Examples
+* Is the selected tab on a shopping home page?
+```java
+currentTabPageCategory == "shopping-home"
+```
+* Is the selected tab on a news home page, in Canada?
+```java
+currentTabPageCategory == "news-home" && region == "CA"
+```
+* A site serving several markets is matched in all of them, so a UK retailer
+  page can match for a user elsewhere. Pair the category with `region` when the
+  message is meant for one market.
+```java
+currentTabPageCategory == "shopping-home" && region == "GB"
+```
+
+#### Definition
+```ts
+declare const currentTabPageCategory:
+  | "product-detail"
+  | "shopping-home"
+  | "news-home"
+  | null;
+```
+
 ### `devToolsOpenedCount`
 Number of usages of the web console.
 
@@ -177,6 +278,32 @@ devToolsOpenedCount > 10
 #### Definition
 ```ts
 declare const devToolsOpenedCount: number;
+```
+
+### `recentSearchCount`
+
+Number of distinct search terms submitted from a Search Access Point (SAP) in the last 28 days based on form history. Excludes private-browsing searches.
+
+#### Definition
+
+```ts
+declare const recentSearchCount: Promise<number>;
+```
+
+#### Examples
+* Has the user performed more than one SAP search in the last 28 days?
+```ts
+recentSearchCount > 1
+```
+
+* Has the user performed no SAP searches in the last 28 days?
+```ts
+recentSearchCount == 0
+```
+
+* Has the user performed between 1 to 10 SAP searches in the last 28 days?
+```ts
+recentSearchCount >= 1 && recentSearchCount <= 10
 ```
 
 ### `isDefaultBrowser`
@@ -192,6 +319,17 @@ declare const isDefaultBrowser: boolean;
 ### `isDefaultBrowserUncached`
 
 Behaves the same as `isDefaultBrowser`, but retrieves the current value directly from shell service instead of using the cached value. This may not be as performant.
+
+### `hasAttemptedSetDefault`
+
+Has the user asked Firefox to make itself the default browser during this session. True as soon as the request is made, whether or not the OS honours it.
+Does not persist across restarts.
+
+#### Definition
+
+```ts
+declare const hasAttemptedSetDefault: boolean;
+```
 
 ### `isOneClickSetDefaultEnabled`
 
@@ -472,6 +610,25 @@ declare const profileAgeReset: undefined | UnixEpochNumber;
 type UnixEpochNumber = number;
 ```
 
+### `profileLastUse`
+
+The date the profile was last used before the current session, as a UNIX Epoch
+timestamp. This is the more recent of the previous session's lock file time and
+the `prefs.js` modification time, and is `0` when neither is available.
+
+#### Examples
+* Has the profile been unused for at least 60 days?
+```java
+profileLastUse && currentDate|date - profileLastUse >= 5184000000
+```
+
+#### Definition
+```ts
+declare const profileLastUse: UnixEpochNumber;
+// UnixEpochNumber is UNIX Epoch timestamp, e.g. 1522843725924
+type UnixEpochNumber = number;
+```
+
 ### `providerCohorts`
 
 Information about cohort settings (from prefs, including shield studies) for each provider.
@@ -654,6 +811,16 @@ Is the user signed in to a Firefox Account?
 
 ```ts
 declare const isFxASignedIn: Promise<boolean>
+```
+
+### `isFxASignedInMozilla`
+
+Is the user signed in to a Firefox Account with an @mozilla.com email?
+
+#### Definition
+
+```ts
+declare const isFxASignedInMozilla: Promise<boolean>
 ```
 
 ### `creditCardsSaved`
@@ -994,6 +1161,22 @@ actually emit from tabs, this is always true. For other triggers, like
 declare const browserIsSelected: boolean;
 ```
 
+### `hasBrowserWindow`
+
+Whether a browser window is open. This can be false if all browser windows have
+been closed. On macOS, the app does not automatically exit when all windows are
+closed. On Windows, the app will remain open after the last browser window has
+been closed if other windows, such as the Library or the Browser Console, remain
+open.
+
+This should be used if your message's trigger does not depend on interaction
+with a browser window, but your message's rendering does require a browser
+window. For example, the `messagesLoaded` trigger might fire independently of
+any browser window. In that case, without this targeting condition, the message
+will be selected and will record exposure, but because there is no browser
+window, most message templates (e.g. `feature_callout` or `spotlight`) will not
+be able to actually render, leading to a spurious exposure event.
+
 ### `hasActiveAIWindow`
 
 Whether any currently open window is an active Smart Window. Unlike
@@ -1037,30 +1220,31 @@ or equivalently
 (isAIWindow || !isAIWindow)
 ```
 
-### `isSmartTabGroupingAllowed`
+### `isAutoTabGroupingAvailable`
 
-Whether Smart Tab Grouping is available to this user, delegating to
-`SmartTabGroupingManager.isAllowed`. Smart Tab Grouping is currently gated on an
-English application locale, but that rule lives in the feature itself, so prefer
-this attribute over a hand-written locale check: messages that depend on the
-feature then stay in sync when the gate changes.
+Whether Smart Window's Organize Tabs (Auto Tab Grouping) can run for this user,
+delegating to `AutoTabGroupingSuggestions.isAvailable`: the feature is enabled
+(`browser.smartwindow.autoTabGrouping.enabled`), on-device ML is allowed, the home
+region and app locale are covered by
+`browser.smartwindow.autoTabGrouping.supportedRegions`, and the machine has enough
+memory.
 
 #### Definition
 
 ```ts
-declare const isSmartTabGroupingAllowed: boolean;
+declare const isAutoTabGroupingAvailable: boolean;
 ```
 
 #### Examples
 
-* Only show a message when the feature can actually run:
+* Only show the Organize Tabs callout when the feature can run:
 ```javascript
-isSmartTabGroupingAllowed
+isAIWindow && isAutoTabGroupingAvailable
 ```
 
 ### `userId`
 
-A unique user id generated by Normandy (note that this is not clientId).
+The legacy randomization ID (previously the Normandy user ID). Note: this is not `clientId`.
 
 #### Definition
 
@@ -1071,7 +1255,7 @@ declare const userId: string;
 ### `profileRestartCount`
 
 A session counter that shows how many times the browser was started.
-More info about the details in [the telemetry docs](https://firefox-source-docs.mozilla.org/toolkit/components/telemetry/concepts/sessions.html).
+More info about the details in {doc}`the telemetry docs </toolkit/components/telemetry/concepts/sessions>`.
 
 #### Definition
 
@@ -1286,6 +1470,10 @@ A string of the name of the container where the Firefox View button is shown, nu
 
 A string of the name of the container where the Tab Overflow button (or All Tabs button) is shown, null if the button has been removed.
 
+### `forgetButtonAreaType`
+
+A string of the name of the container where the Forget button is shown, null if the button is not in the toolbar or overflow menu (it is in the customization palette by default).
+
 ### `hasMigratedBookmarks`
 
 A boolean. `true` if the user ever used the Migration Wizard to migrate bookmarks since Firefox 113 released. Available in Firefox 113+; will not be true if the user had only ever migrated bookmarks prior to Firefox 113 being released.
@@ -1318,6 +1506,21 @@ A boolean. `true` when the top window is in Private Browsing Mode; `false` other
 
 A boolean. `true` when the top window is a taskbar tab; `false` otherwise.
 
+### `isFullScreen`
+
+A boolean. `true` when the top browser window is in fullscreen mode, including DOM fullscreen such as fullscreen video; `false` otherwise.
+
+#### Examples
+* Is the user not in fullscreen?
+```
+!isFullScreen
+```
+
+#### Definition
+```ts
+declare const isFullScreen: boolean;
+```
+
 ### `canRestoreLastSession`
 
 A boolean. `true` when the user has a previous session saved that can be
@@ -1333,6 +1536,16 @@ restore the previous session on startup; `false` otherwise.
 ### `canCreateSelectableProfiles`
 
 A boolean. `true` when both the current install and current profile support creating additional profiles using the `SelectableProfileService`; `false` otherwise.
+
+### `canResetProfile`
+
+A boolean. `true` when the current profile can be refreshed.
+
+Any message using the `RESET_PROFILE` action should include this in its targeting.
+
+### `isFirefoxReinstalled`
+
+Windows-only. A boolean. `true` when Firefox was uninstalled and then reinstalled over an existing profile since the previous run; `false` otherwise.
 
 ### `hasSelectableProfiles`
 
@@ -1356,7 +1569,7 @@ An array that maps about:welcome screen IDs to their most recent impression time
 #### Definition
 
 ```
-declare const screenImpressions: { [key: string]: Array<UnixEpochNumber> };
+declare const screenImpressions: { [key: string]: UnixEpochNumber };
 ```
 
 ### `systemArch`
@@ -1411,9 +1624,11 @@ declare const backupsInfo: {
   // True if multiple backups were found.
   multipleBackupsFound: boolean;
 
-  // Absolute path to the selected backup to restore when `found` is true.
-  // Null when no single file is selected (none or multiple).
-  backupFileToRestore: string | null;
+  // If a valid backup exists, it will have an absolute path. We don't want to
+  // expose this path to the targeting environment, but we may want to confirm
+  // that a path exists, since a successful restoration will rely on it. So we
+  // expose a boolean to allow checking that a restorable backup will be found.
+  backupFileToRestore: boolean;
 };
 ```
 
@@ -1433,30 +1648,11 @@ Indicates whether a user has selected an encrypted or non-encrypted backup metho
 
 A boolean. `true` when a user downloads Firefox from a Smart Window marketing campaign (ie. `attributionData.campaign == "smart_window"`), `false` otherwise.
 
-### `isFirstRun`
-
-`true` on the first time Normandy runs on a new profile. Normandy sets the
-`app.normandy.first_run` pref to `false` after its first run, so this will be
-`true` exactly once per profile regardless of installation mechanism.
-
-> ⚠ **NOTE:** This targeting attribute is only available for the JEXL expressions
-> of experiments' advanced targeting configs, which are defined in the
-> [experimenter repository](https://experimenter.info). Targeting expressions for
-> messages do not have access to this attribute.
-
-#### Definition
-
-```ts
-declare const isFirstRun: boolean;
-```
-
-[Source](https://searchfox.org/mozilla-central/source/toolkit/components/normandy/lib/ClientEnvironment.sys.mjs#121)
-
 ### `isFirstStartup`
 
 `true` while Firefox is running through its first-startup sequence (i.e., when
-`FirstStartup` is in the `IN_PROGRESS` state). Unlike `isFirstRun`, which tracks
-the first Normandy run, this tracks the first startup of the browser itself.
+`FirstStartup` is in the `IN_PROGRESS` state). This tracks the first startup
+of the browser itself.
 
 > ⚠ **NOTE:** This targeting attribute is only available for the JEXL expressions
 > of experiments' advanced targeting configs, which are defined in the

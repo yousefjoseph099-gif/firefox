@@ -6,6 +6,7 @@
 
 #include "AndroidDataEncoder.h"
 #include "mozilla/Logging.h"
+#include "mozilla/gfx/gfxVars.h"
 #include "mozilla/java/HardwareCodecCapabilityUtilsWrappers.h"
 
 using mozilla::media::EncodeSupport;
@@ -23,17 +24,17 @@ EncodeSupportSet AndroidEncoderModule::SupportsCodec(CodecType aCodec) const {
   switch (aCodec) {
     case CodecType::H264:
       supports += EncodeSupport::SoftwareEncode;
-      if (java::HardwareCodecCapabilityUtils::HasHWH264(true /* encoder */)) {
+      if (gfx::gfxVars::UseH264HwEncode()) {
         supports += EncodeSupport::HardwareEncode;
       }
       break;
     case CodecType::VP8:
-      if (java::HardwareCodecCapabilityUtils::HasHWVP8(true /* encoder */)) {
+      if (gfx::gfxVars::UseVP8HwEncode()) {
         supports += EncodeSupport::HardwareEncode;
       }
       break;
     case CodecType::VP9:
-      if (java::HardwareCodecCapabilityUtils::HasHWVP9(true /* encoder */)) {
+      if (gfx::gfxVars::UseVP9HwEncode()) {
         supports += EncodeSupport::HardwareEncode;
       }
       break;
@@ -41,6 +42,18 @@ EncodeSupportSet AndroidEncoderModule::SupportsCodec(CodecType aCodec) const {
       break;
   }
   return supports;
+}
+
+Maybe<uint32_t> AndroidEncoderModule::MaxPixelsPerFrame(
+    CodecType aCodec) const {
+  int32_t pixels = java::HardwareCodecCapabilityUtils::GetMaxEncoderPixels(
+      nsDependentCString(AndroidEncoderMimeType(aCodec)));
+  if (pixels <= 0) {
+    return Nothing();
+  }
+  AND_PEM_LOG("Codec {} max pixels per frame: {}", static_cast<int>(aCodec),
+              pixels);
+  return Some(static_cast<uint32_t>(pixels));
 }
 
 EncodeSupportSet AndroidEncoderModule::Supports(

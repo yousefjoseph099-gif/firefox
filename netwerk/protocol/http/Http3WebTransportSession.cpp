@@ -5,6 +5,8 @@
 // HttpLog.h should generally be included first
 #include "Http3WebTransportSession.h"
 
+#include <utility>
+
 #include "Http3Session.h"
 #include "Http3Stream.h"
 #include "Http3WebTransportStream.h"
@@ -74,7 +76,7 @@ nsresult Http3TunnelStreamBase::ReadSegments() {
   LOG(("Http3TunnelStreamBase::ReadSegments %p mSendState=%d mRecvState=%d",
        this, mSendState, mRecvState));
   if (mSendState == PROCESSING_DATAGRAM) {
-    return OnProcessDatagram();
+    return NS_OK;
   }
 
   if ((mRecvState == RECV_DONE) || (mRecvState == ACTIVE) ||
@@ -167,15 +169,33 @@ nsresult Http3TunnelStreamBase::WriteSegments() {
     return NS_OK;
   }
 
+  // Closed from its own side, so there is nothing left to deliver to.
+  if (!mTransaction) {
+    return NS_OK;
+  }
+
   do {
     mSocketInCondition = NS_OK;
     countWrittenSingle = 0;
-    rv = mTransaction->WriteSegmentsAgain(
-        this, nsIOService::gDefaultSegmentSize, &countWrittenSingle, &again);
+    // Delivering a CONNECT response can close this stream from inside the
+    // call: a refused CONNECT-UDP fails its InnerConnectionEstablisher, which
+    // closes the inner connection and with it this stream, dropping
+    // mTransaction. Keep the transaction alive across the call and stop once
+    // the stream has been closed under us.
+    RefPtr<nsAHttpTransaction> transaction = mTransaction;
+    rv = transaction->WriteSegmentsAgain(this, nsIOService::gDefaultSegmentSize,
+                                         &countWrittenSingle, &again);
     LOG(("Http3TunnelStreamBase::WriteSegments rv=0x%" PRIx32
          " countWrittenSingle=%" PRIu32 " socketin=%" PRIx32 " [this=%p]",
          static_cast<uint32_t>(rv), countWrittenSingle,
          static_cast<uint32_t>(mSocketInCondition), this));
+    if (!mTransaction) {
+      LOG(
+          ("Http3TunnelStreamBase::WriteSegments closed during delivery "
+           "[this=%p]",
+           this));
+      return NS_OK;
+    }
     if (mTransaction->IsDone()) {
       // An HTTP transaction used for setting up a  WebTransport session will
       // receive only response headers and afterward, it will be marked as
@@ -211,6 +231,9 @@ void Http3TunnelStreamBase::SetResponseHeaders(
   MOZ_ASSERT(mRecvState == BEFORE_HEADERS ||
              mRecvState == READING_INTERIM_HEADERS);
   mFlatResponseHeaders.AppendElements(aResponseHeaders);
+  if (!interim) {
+    mSavedFlatResponseHeaders.AppendElements(aResponseHeaders);
+  }
   mRecvState = (interim) ? READING_INTERIM_HEADERS : READING_HEADERS;
 }
 
@@ -314,6 +337,10 @@ nsresult Http3TunnelStreamBase::OnReadSegment(const char* buf, uint32_t count,
 }
 
 void Http3TunnelStreamBase::TransactionIsDone(nsresult aResult) {
+  // Already closed, possibly from inside WriteSegments (see there).
+  if (!mTransaction) {
+    return;
+  }
   mTransaction->Close(aResult);
   mTransaction = nullptr;
 }
@@ -322,8 +349,8 @@ void Http3TunnelStreamBase::TransactionIsDone(nsresult aResult) {
 // Http3WebTransportSession
 //-----------------------------------------------------------------------------
 
-Http3WebTransportSession::Http3WebTransportSession(nsAHttpTransaction* trans,
-                                                   Http3Session* aHttp3Session)
+Http3WebTransportSession::Http3WebTransportSession(
+    nsAHttpTransaction* trans, Http3SessionBase* aHttp3Session)
     : Http3TunnelStreamBase(trans, aHttp3Session) {
   LOG(("Http3WebTransportSession ctor %p", this));
 }
@@ -337,7 +364,10 @@ uint64_t Http3WebTransportSession::GetStreamId() const {
 void Http3WebTransportSession::Close(nsresult aResult) {
   LOG(("Http3WebTransportSession::Close %p", this));
   if (RefPtr<WebTransportSessionEventListener> listener = TakeListener()) {
-    listener->OnSessionClosed(NS_SUCCEEDED(aResult), 0, ""_ns);
+    mozilla::dom::WebTransportStatsData emptyStats;
+    nsCOMPtr<nsIWebTransportSessionStats> statsWrapper =
+        new WebTransportSessionStatsWrapper(emptyStats);
+    listener->OnSessionClosed(NS_SUCCEEDED(aResult), 0, ""_ns, statsWrapper);
   }
   if (mTransaction) {
     mTransaction->Close(aResult);
@@ -353,7 +383,21 @@ void Http3WebTransportSession::Close(nsresult aResult) {
 }
 
 void Http3WebTransportSession::OnClosePending() {
-  mSession->CloseWebTransport(mStreamId, mStatus, mReason);
+  // Capture stats at the moment of close
+  mozilla::dom::WebTransportStatsData stats;
+  if (mSession->CloseWebTransport(mStreamId, mStatus, mReason, stats)) {
+    mCachedStats = stats;
+  }
+}
+
+void Http3WebTransportSession::OnSessionClosedWithStats(
+    bool aCleanly, uint32_t aStatus, const nsACString& aReason,
+    const mozilla::dom::WebTransportStatsData& aStats) {
+  // Cache stats for server-initiated close
+  mCachedStats = aStats;
+
+  // Call the existing OnSessionClosed which uses cached stats
+  OnSessionClosed(aCleanly, aStatus, aReason);
 }
 
 void Http3WebTransportSession::OnSessionClosed(bool aCleanly, uint32_t aStatus,
@@ -363,7 +407,10 @@ void Http3WebTransportSession::OnSessionClosed(bool aCleanly, uint32_t aStatus,
     mTransaction = nullptr;
   }
   if (RefPtr<WebTransportSessionEventListener> listener = TakeListener()) {
-    listener->OnSessionClosed(aCleanly, aStatus, aReason);
+    // Use cached stats captured at close time
+    nsCOMPtr<nsIWebTransportSessionStats> statsWrapper =
+        new WebTransportSessionStatsWrapper(mCachedStats);
+    listener->OnSessionClosed(aCleanly, aStatus, aReason, statsWrapper);
   }
   mRecvState = RECV_DONE;
   mSendState = SEND_DONE;
@@ -384,12 +431,64 @@ void Http3WebTransportSession::CloseSession(uint32_t aStatus,
   if ((mRecvState != CLOSE_PENDING) && (mRecvState != RECV_DONE)) {
     mStatus = aStatus;
     mReason = aReason;
+
+    // Capture stats before clearing the listener (client-initiated close)
+    if (mSession->CloseWebTransport(mStreamId, mStatus, mReason,
+                                    mCachedStats)) {
+      // Stats captured successfully
+    }
+
+    // Notify listener with cached stats before clearing it
+    RefPtr<WebTransportSessionEventListener> listener = GetListener();
+    if (listener) {
+      nsCOMPtr<nsIWebTransportSessionStats> statsWrapper =
+          new WebTransportSessionStatsWrapper(mCachedStats);
+      listener->OnSessionClosed(true, mStatus, mReason, statsWrapper);
+    }
+
     mSession->ConnectSlowConsumer(this);
     mRecvState = CLOSE_PENDING;
     mSendState = SEND_DONE;
   }
   RefPtr<WebTransportSessionEventListener> listener = TakeListener();
   // let it drop
+}
+
+bool Http3WebTransportSession::CloseSessionAndGetStats(
+    uint32_t aStatus, const nsACString& aReason,
+    mozilla::dom::WebTransportStatsData& aStats) {
+  LOG(("Http3WebTransportSession::CloseSessionAndGetStats stream=%llu",
+       (unsigned long long)mStreamId));
+  if ((mRecvState != CLOSE_PENDING) && (mRecvState != RECV_DONE)) {
+    // Match CloseSession()'s state-transition contract: mStatus/mReason must
+    // be set before entering CLOSE_PENDING, since OnClosePending() (invoked
+    // from WriteSegments() once ConnectSlowConsumer() schedules a revisit)
+    // uses them for its own CloseWebTransport() call that drives mRecvState
+    // to RECV_DONE. Without this, that call used stale (default) mStatus/
+    // mReason, and without ConnectSlowConsumer() the stream was never
+    // revisited at all, leaving it stuck at CLOSE_PENDING (Done() never
+    // becomes true, so Http3Session::CloseStreamInternal() never removes it).
+    mStatus = aStatus;
+    mReason = aReason;
+
+    // Get stats from neqo before closing
+    if (mSession->CloseWebTransport(mStreamId, mStatus, mReason, aStats)) {
+      LOG(("  Got stats: bytesSent=%llu, bytesReceived=%llu",
+           (unsigned long long)aStats.bytesSent(),
+           (unsigned long long)aStats.bytesReceived()));
+      mCachedStats = aStats;
+      RefPtr<WebTransportSessionEventListener> listener =
+          TakeListener();  // drop it
+      mSession->ConnectSlowConsumer(this);
+      mRecvState = CLOSE_PENDING;
+      mSendState = SEND_DONE;
+      return true;
+    }
+    LOG(("  CloseWebTransport failed"));
+  } else {
+    LOG(("  Wrong state: mRecvState=%d", mRecvState));
+  }
+  return false;
 }
 
 void Http3WebTransportSession::CreateOutgoingBidirectionalStream(
@@ -478,31 +577,32 @@ Http3WebTransportSession::OnIncomingWebTransportStream(
 }
 
 void Http3WebTransportSession::SendDatagram(nsTArray<uint8_t>&& aData,
-                                            uint64_t aTrackingId,
                                             uint64_t aSendGroupId,
-                                            int64_t aSendOrder) {
+                                            int64_t aSendOrder,
+                                            TimeStamp aTimestamp) {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
   LOG(("Http3WebTransportSession::SendDatagram this=%p, sendGroup=%" PRIu64
        ", sendOrder=%" PRId64,
        this, aSendGroupId, aSendOrder));
+  // Any other state means the session has either not activated yet or is
+  // tearing down, and discarding the datagram without reporting an outcome is
+  // safe in both cases. Content cannot reach the first: it only sends once
+  // WebTransport has resolved [[Ready]] and handed the datagram algorithms its
+  // actor, which is later than the activation that gets us here. For the
+  // second, every transition to SEND_DONE reports the close to the listener,
+  // or drops it because content closed the session itself; either way content
+  // runs WebTransportDatagramDuplexStream::Cleanup(), which settles the
+  // write() promise this datagram belongs to.
   if (mSendState != PROCESSING_DATAGRAM) {
     return;
   }
 
-  // SendDatagram() enqueues the datagram into neqo's per-session queue but
-  // does not send it immediately. The datagram is moved to the QUIC send
-  // queue during process_output() (called from ProcessOutput() in
-  // Http3Session::SendData()).
-  //
-  // StreamHasDataToWrite() triggers the chain:
-  //   StreamReadyToWrite() -> ForceSend() -> HttpConnectionUDP::ForceSend()
-  //     -> MaybeForceSendIO() -> [async dispatch] -> SendData()
-  //     -> ProcessOutput() -> neqo process_output()
-  //
-  // This means the datagram is actually transmitted after one event loop
-  // cycle (the async dispatch in ForceSend/MaybeForceSendIO).
-  mSession->SendDatagram(this, aData, aTrackingId, aSendGroupId, aSendOrder);
-  mSession->StreamHasDataToWrite(this);
+  // Enqueues into neqo's per-session queue and schedules a SendData(), which
+  // runs neqo's process_output(), for the next event loop turn.
+  if (NS_FAILED(mSession->SendDatagram(this, aData, aSendGroupId, aSendOrder,
+                                       aTimestamp))) {
+    mFailedOutgoingDatagrams++;
+  }
 }
 
 void Http3WebTransportSession::OnDatagramReceived(nsTArray<uint8_t>&& aData) {
@@ -532,13 +632,99 @@ void Http3WebTransportSession::GetMaxDatagramSize() {
 
 nsresult Http3WebTransportSession::ExportKeyingMaterial(
     const nsTArray<uint8_t>& aLabel, const nsTArray<uint8_t>& aContext,
-    nsTArray<uint8_t>& aKeyingMaterial) {
+    uint32_t aOutputLength, nsTArray<uint8_t>& aKeyingMaterial) {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
   if (mRecvState != ACTIVE) {
     return NS_ERROR_NOT_CONNECTED;
   }
-  return mSession->ExportWebTransportKeyingMaterial(mStreamId, aLabel, aContext,
-                                                    aKeyingMaterial);
+  return mSession->ExportWebTransportKeyingMaterial(
+      mStreamId, aLabel, aContext, aOutputLength, aKeyingMaterial);
+}
+
+void Http3WebTransportSession::SetDatagramMaxBufferedDatagrams(
+    uint32_t aMaxBufferedDatagrams) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  LOG(
+      ("Http3WebTransportSession::SetDatagramMaxBufferedDatagrams this=%p "
+       "max=%" PRIu32,
+       this, aMaxBufferedDatagrams));
+  if (mRecvState != ACTIVE) {
+    return;
+  }
+
+  mSession->SetDatagramMaxBufferedDatagrams(mStreamId, aMaxBufferedDatagrams);
+}
+
+void Http3WebTransportSession::SetDatagramMaxAge(double aMaxAge) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  LOG(("Http3WebTransportSession::SetDatagramMaxAge this=%p age=%f", this,
+       aMaxAge));
+  if (mRecvState != ACTIVE) {
+    return;
+  }
+
+  mSession->SetDatagramMaxAge(mStreamId, aMaxAge);
+}
+
+bool Http3WebTransportSession::GetDatagramQueueCapacity(
+    size_t* aRemainingBytes, size_t* aQueuedDatagrams,
+    size_t* aMaxQueuedBytes) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  if (mRecvState != ACTIVE) {
+    return false;
+  }
+
+  return mSession->GetDatagramQueueCapacity(mStreamId, aRemainingBytes,
+                                            aQueuedDatagrams, aMaxQueuedBytes);
+}
+
+bool Http3WebTransportSession::GetDatagramSessionStats(uint64_t* aSent,
+                                                       uint64_t* aExpired,
+                                                       uint64_t* aDropped) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  if (mRecvState != ACTIVE) {
+    return false;
+  }
+
+  if (!mSession->GetDatagramSessionStats(mStreamId, aSent, aExpired,
+                                         aDropped)) {
+    return false;
+  }
+  *aDropped += mFailedOutgoingDatagrams;
+  return true;
+}
+
+void Http3WebTransportSession::RequestOutgoingDatagramProgress() {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  mOutgoingDatagramProgressRequested = true;
+  mSession->RequestOutgoingDatagramProgress();
+}
+
+bool Http3WebTransportSession::TakeOutgoingDatagramProgressRequest() {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  return std::exchange(mOutgoingDatagramProgressRequested, false);
+}
+
+void Http3WebTransportSession::GetStats() {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  RefPtr<WebTransportSessionEventListener> listener = GetListener();
+  if (!listener) {
+    // No one to report to either way.
+    return;
+  }
+
+  mozilla::dom::WebTransportStatsData stats;
+  if (mRecvState != ACTIVE ||
+      !mSession->GetWebTransportSessionStats(mStreamId, stats)) {
+    // Report the failure explicitly, so a pending getStats() request doesn't
+    // hang forever waiting for a callback that will never come.
+    listener->OnStatsAvailable(nullptr);
+    return;
+  }
+
+  nsCOMPtr<nsIWebTransportSessionStats> statsWrapper =
+      new WebTransportSessionStatsWrapper(stats);
+  listener->OnStatsAvailable(statsWrapper);
 }
 
 void Http3WebTransportSession::GetNegotiatedProtocol(nsACString& aProtocol) {
@@ -550,6 +736,57 @@ void Http3WebTransportSession::GetNegotiatedProtocol(nsACString& aProtocol) {
   mSession->GetWebTransportSessionProtocol(mStreamId, aProtocol);
 }
 
+void ParseFlatWebTransportResponseHeaders(const nsTArray<uint8_t>& aFlatHeaders,
+                                          nsTArray<nsCString>& aNames,
+                                          nsTArray<nsCString>& aValues) {
+  // Format: "HTTP/3 200\r\nname: value\r\n\r\n"
+  const char* data = reinterpret_cast<const char*>(aFlatHeaders.Elements());
+  uint32_t len = aFlatHeaders.Length();
+  uint32_t pos = 0;
+
+  // Skip status line
+  while (pos + 1 < len && !(data[pos] == '\r' && data[pos + 1] == '\n')) {
+    ++pos;
+  }
+  pos += 2;
+
+  // Parse header lines
+  while (pos < len) {
+    uint32_t lineStart = pos;
+    while (pos + 1 < len && !(data[pos] == '\r' && data[pos + 1] == '\n')) {
+      ++pos;
+    }
+    uint32_t lineLen = pos - lineStart;
+    pos += 2;
+
+    if (lineLen == 0) break;
+
+    const char* line = data + lineStart;
+    uint32_t sep = 0;
+    while (sep + 1 < lineLen && !(line[sep] == ':' && line[sep + 1] == ' ')) {
+      ++sep;
+    }
+    if (sep + 1 >= lineLen) continue;
+
+    nsCString name(line, sep);
+    // https://w3c.github.io/webtransport/#process-a-webtransport-fetch-response
+    // Step 6: Delete "wt-protocol" from responseHeaders before exposing them
+    // to script; it is a negotiation-only header (see .protocol instead).
+    if (name.LowerCaseEqualsLiteral("wt-protocol")) {
+      continue;
+    }
+
+    aNames.AppendElement(name);
+    aValues.AppendElement(nsCString(line + sep + 2, lineLen - sep - 2));
+  }
+}
+
+void Http3WebTransportSession::GetResponseHeaders(
+    nsTArray<nsCString>& aNames, nsTArray<nsCString>& aValues) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  ParseFlatWebTransportResponseHeaders(mSavedFlatResponseHeaders, aNames,
+                                       aValues);
+}
 nsresult Http3WebTransportSession::RegisterSendGroup(uint64_t aGroupId) {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
   if (mRecvState != ACTIVE) {
@@ -558,39 +795,41 @@ nsresult Http3WebTransportSession::RegisterSendGroup(uint64_t aGroupId) {
   return mSession->RegisterWebTransportSendGroup(mStreamId, aGroupId);
 }
 
-void Http3WebTransportSession::OnOutgoingDatagramOutCome(
-    uint64_t aId, WebTransportSessionEventListener::DatagramOutcome aOutCome) {
+void Http3WebTransportSession::
+    SetAnticipatedConcurrentIncomingUnidirectionalStreams(uint16_t aValue) {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
-  LOG(("Http3WebTransportSession::OnOutgoingDatagramOutCome this=%p id=%" PRIx64
-       ", outCome=%d mRecvState=%d",
-       this, aId, static_cast<uint32_t>(aOutCome), mRecvState));
-  RefPtr<WebTransportSessionEventListener> listener = GetListener();
-  if (mRecvState != ACTIVE || !listener || !aId) {
-    return;
-  }
+  mSession->SetWebTransportAnticipatedConcurrentIncomingUnidirectionalStreams(
+      mStreamId, aValue);
+}
 
-  listener->OnOutgoingDatagramOutCome(aId, aOutCome);
+void Http3WebTransportSession::
+    SetAnticipatedConcurrentIncomingBidirectionalStreams(uint16_t aValue) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  mSession->SetWebTransportAnticipatedConcurrentIncomingBidirectionalStreams(
+      mStreamId, aValue);
 }
 
 void Http3WebTransportSession::OnStreamStopSending(uint64_t aId,
-                                                   nsresult aError) {
-  LOG(("OnStreamStopSending id:%" PRId64, aId));
+                                                   uint64_t aErrorCode) {
+  LOG(("OnStreamStopSending id:%" PRId64 " errorCode:%" PRIu64, aId,
+       aErrorCode));
   RefPtr<WebTransportSessionEventListener> listener = GetListener();
   if (!listener) {
     return;
   }
 
-  listener->OnStopSending(aId, aError);
+  listener->OnStopSending(aId, aErrorCode);
 }
 
-void Http3WebTransportSession::OnStreamReset(uint64_t aId, nsresult aError) {
-  LOG(("OnStreamReset id:%" PRId64, aId));
+void Http3WebTransportSession::OnStreamReset(uint64_t aId,
+                                             uint64_t aErrorCode) {
+  LOG(("OnStreamReset id:%" PRId64 " errorCode:%" PRIu64, aId, aErrorCode));
   RefPtr<WebTransportSessionEventListener> listener = GetListener();
   if (!listener) {
     return;
   }
 
-  listener->OnResetReceived(aId, aError);
+  listener->OnResetReceived(aId, aErrorCode);
 }
 
 }  // namespace mozilla::net

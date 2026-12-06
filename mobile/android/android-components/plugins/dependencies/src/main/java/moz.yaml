@@ -31,11 +31,11 @@ origin:
 
   # Human-readable identifier for this version/release
   # Generally "version NNN", "tag SSS", "bookmark SSS"
-  release: 7c34b8930543e702230ed26e1e932929a737f7f6 (2026-08-20T05:02:31).
+  release: 20c63517519de782fc5a5187780d6aa7fa6eb334 (2026-12-05T05:02:17).
 
   # Revision to pull in
   # Must be a long or short commit SHA (long preferred)
-  revision: 7c34b8930543e702230ed26e1e932929a737f7f6
+  revision: 20c63517519de782fc5a5187780d6aa7fa6eb334
 
   # The package's license, where possible using the mnemonic from
   # https://spdx.org/licenses/
@@ -52,6 +52,7 @@ updatebot:
         enabled: true
         frequency: every
     try-preset: android-frontend
+    artifact-build: true
 
 vendoring:
   url: https://github.com/mozilla/application-services
@@ -59,16 +60,14 @@ vendoring:
   source-host-path: appservices_version_bump.ASHost
   tracking: tag
 
-  skip-vendoring-steps:
+  skip-steps:
     - fetch
-    - keep
-    - include
-    - exclude
-    - move-contents
     - update-moz-build
 
-  update-actions:
-    - action: run-script
-      script: '{yaml_dir}/appservices_version_bump.py'
-      cwd: '.'
-      args: ['{revision}']
+  stages:
+    - name: import
+      actions:
+        - action: run-script
+          script: '{yaml_dir}/appservices_version_bump.py'
+          cwd: '.'
+          args: ['{revision}']

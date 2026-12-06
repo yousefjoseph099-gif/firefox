@@ -10,16 +10,17 @@
 use std::{
     cell::RefCell,
     cmp::{max, min},
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     fmt::Debug,
     mem,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
-use neqo_common::{Buffer, Role, expect_usize, qtrace, to_u64};
+use neqo_common::{Buffer, Role, expect_usize, to_u64};
 use smallvec::SmallVec;
 use strum::Display;
+use tracing::{trace, warn};
 
 use crate::{
     AppError, Error, Res,
@@ -33,15 +34,26 @@ use crate::{
     stream_id::StreamId,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RecvStreams {
     streams: BTreeMap<StreamId, RecvStream>,
     keep_alive: Weak<()>,
     /// Set when any stream has ended; cleared by `remove_ended`.
     has_ended: bool,
+    role: Role,
 }
 
 impl RecvStreams {
+    #[must_use]
+    pub const fn new(role: Role) -> Self {
+        Self {
+            streams: BTreeMap::new(),
+            keep_alive: Weak::new(),
+            has_ended: false,
+            role,
+        }
+    }
+
     pub fn write_frames<B: Buffer>(
         &mut self,
         builder: &mut packet::Builder<B>,
@@ -154,7 +166,7 @@ impl RecvStreams {
         }
     }
 
-    pub fn remove_ended(&mut self, send_streams: &SendStreams, role: Role) -> (u64, u64) {
+    pub fn remove_ended(&mut self, send_streams: &SendStreams) -> (u64, u64) {
         if !self.has_ended {
             return (0, 0);
         }
@@ -165,7 +177,7 @@ impl RecvStreams {
         let mut removed_uni = 0;
         self.streams.retain(|id, s| {
             let dead = s.is_ended() && (id.is_uni() || !send_streams.exists(*id));
-            if dead && id.is_remote_initiated(role) {
+            if dead && id.is_remote_initiated(self.role) {
                 if id.is_bidi() {
                     removed_bidi += 1;
                 } else {
@@ -198,19 +210,78 @@ impl RxStreamOrderer {
     /// extended chunk can end up slightly larger than `RANGE_TARGET` (by up to one frame's worth).
     const RANGE_TARGET: usize = 4096;
 
+    /// Maximum number of gaps allowed in the data a stream holds.
+    pub(crate) const MAX_GAPS: usize = 4096;
+
+    /// Limit the entries a stream can be made to hold, which flow control does not.
+    ///
+    /// Adjacent data is coalesced up to `RANGE_TARGET`, so the data itself accounts for one entry
+    /// per `RANGE_TARGET` bytes of the span from `retired` to `end`. Every entry in excess of that
+    /// exists because of a gap, so capping the excess at `MAX_GAPS` bounds the entries, no matter
+    /// how the peer fragments what it sends.
+    ///
+    /// The span is the input rather than a count of buffered bytes because flow control bounds it.
+    /// `received` will not do: it counts overlapping data once per copy, so a peer could grow the
+    /// allowance for as long as the connection lasts.
+    fn check_gap_limit(&self) -> Res<()> {
+        let span = self.end - self.retired;
+        let needed = expect_usize(span / to_u64(Self::RANGE_TARGET));
+        if self.data_ranges.len() > Self::MAX_GAPS + needed {
+            warn!("Too many gaps in the reassembly buffer, closing connection");
+            return Err(Error::ProtocolViolation);
+        }
+        Ok(())
+    }
+
+    /// Add a range, which is the only thing that can take the entry count over the limit.
+    fn insert_range(&mut self, start: u64, data: Vec<u8>) -> Res<()> {
+        self.data_ranges.insert(start, data);
+        self.check_gap_limit()
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Whether every byte of `[offset, offset + len)` has already been received or read.
+    /// Call this before [`Self::inbound_frame`], which wipes the ability to determine this.
+    #[must_use]
+    pub(crate) fn already_received(&self, offset: u64, len: usize) -> bool {
+        let end = offset + to_u64(len);
+        if end > self.end {
+            return false;
+        }
+        let mut covered = max(offset, self.retired);
+        if covered >= end {
+            return true;
+        }
+        // Ranges never overlap, so only the last one starting at or below `covered` can extend it.
+        let first = self
+            .data_ranges
+            .range(..=covered)
+            .next_back()
+            .map_or(covered, |(&start, _)| start);
+        for (&start, data) in self.data_ranges.range(first..end) {
+            if start > covered {
+                return false;
+            }
+            covered = start + to_u64(data.len());
+        }
+        covered >= end
+    }
+
     /// Process an incoming stream frame off the wire. This may result in data
     /// being available to upper layers if frame is not out of order (ooo) or
     /// if the frame fills a gap.
+    /// # Errors
+    /// `ProtocolViolation` if this leaves the stream holding data with more than `MAX_GAPS` gaps.
     /// # Panics
     /// Only when `u64` values cannot be converted to `usize`, which only
     /// happens on 32-bit machines that hold far too much data at the same time.
-    pub fn inbound_frame(&mut self, mut new_start: u64, mut new_data: &[u8]) {
-        qtrace!("Inbound data offset={new_start} len={}", new_data.len());
+    #[expect(clippy::too_many_lines, reason = "Yeah, but splitting it reads worse.")]
+    pub fn inbound_frame(&mut self, mut new_start: u64, mut new_data: &[u8]) -> Res<()> {
+        trace!("Inbound data offset={new_start} len={}", new_data.len());
 
         // Get entry before where new entry would go, so we can see if we already
         // have the new bytes.
@@ -219,7 +290,7 @@ impl RxStreamOrderer {
 
         if new_end <= self.retired {
             // Range already read by application, this frame is very late and unneeded.
-            return;
+            return Ok(());
         }
 
         if new_start < self.retired {
@@ -230,7 +301,7 @@ impl RxStreamOrderer {
 
         if new_data.is_empty() {
             // No data to insert
-            return;
+            return Ok(());
         }
 
         // Common case: new_start >= end
@@ -246,33 +317,35 @@ impl RxStreamOrderer {
             // Adjacent: extend the last entry to avoid a BTreeMap insert, if small enough.
             // Checks existing length, so the stored chunk may grow slightly past RANGE_TARGET
             // (by up to one frame). Gap (new_start > end): falls through to insert.
-            if new_start == self.end
+            let adjacent = new_start == self.end;
+            // new_end > new_start >= end, so direct assignment is correct.
+            self.end = new_end;
+            return if adjacent
                 && let Some(mut e) = self
                     .data_ranges
                     .last_entry()
                     .filter(|e| e.get().len() < Self::RANGE_TARGET)
             {
                 e.get_mut().extend_from_slice(new_data);
+                Ok(())
             } else {
-                self.data_ranges.insert(new_start, new_data.to_vec());
-            }
-            // new_end > new_start >= end, so direct assignment is correct.
-            self.end = new_end;
-            return;
+                self.insert_range(new_start, new_data.to_vec())
+            };
         }
 
         // Retransmission/overlap: new_start < end
         let extend = if let Some((&prev_start, prev_vec)) =
             self.data_ranges.range_mut(..=new_start).next_back()
         {
-            let prev_end = prev_start + to_u64(prev_vec.len());
+            let prev_len = prev_vec.len();
+            let prev_end = prev_start + to_u64(prev_len);
             if new_end > prev_end {
                 // PPPPPP    ->  PPPPPP
                 //   NNNNNN            NN
                 // NNNNNNNN            NN
                 // Add a range containing only new data
                 let overlap = prev_end.saturating_sub(new_start);
-                qtrace!("New frame {new_start}-{new_end} received, overlap: {overlap}");
+                trace!("New frame {new_start}-{new_end} received, overlap: {overlap}");
                 new_start += overlap;
                 // This conversion is guaranteed to work because the overlap cannot exceed
                 // the size of the new data, which has to fit in usize.
@@ -281,18 +354,19 @@ impl RxStreamOrderer {
                 // Checks existing length, so the chunk may grow slightly past RANGE_TARGET (by up
                 // to one frame). This can't always extend, because otherwise the
                 // buffer could end up growing indefinitely without being released.
-                prev_vec.len() < Self::RANGE_TARGET && prev_end == new_start
+                (prev_len < Self::RANGE_TARGET && prev_end == new_start)
+                    .then_some((prev_start, prev_len))
             } else {
                 // PPPPPP    ->  PPPPPP
                 //   NNNN
                 // NNNN
                 // Do nothing
-                qtrace!("Dropping frame with already-received range {new_start}-{new_end}");
-                return;
+                trace!("Dropping frame with already-received range {new_start}-{new_end}");
+                return Ok(());
             }
         } else {
-            qtrace!("New frame {new_start}-{new_end} received");
-            false
+            trace!("New frame {new_start}-{new_end} received");
+            None
         };
 
         let mut to_add = new_data;
@@ -328,7 +402,7 @@ impl RxStreamOrderer {
                     // Fills in the hole, exactly (probably common)
                     break;
                 } else if next_end >= new_end {
-                    qtrace!(
+                    trace!(
                         "New frame {new_start}-{new_end} overlaps with next frame by {overlap}, truncating"
                     );
                     // Safe conversion because any overlap has to be held in a buffer.
@@ -336,7 +410,7 @@ impl RxStreamOrderer {
                     to_add = &new_data[..truncate_to];
                     break;
                 }
-                qtrace!(
+                trace!(
                     "New frame {new_start}-{new_end} spans entire next frame {next_start}-{next_end}, replacing"
                 );
                 to_remove.push(next_start);
@@ -350,18 +424,45 @@ impl RxStreamOrderer {
 
         if !to_add.is_empty() {
             self.received += to_u64(to_add.len());
-            if extend {
-                if let Some((_, buf)) = self.data_ranges.range_mut(..=new_start).next_back() {
-                    buf.extend_from_slice(to_add);
-                }
-            } else {
-                self.data_ranges.insert(new_start, to_add.to_vec());
-            }
             // new_start was advanced by overlap, so new_end is still the real end.
             // When to_add is empty, a surviving forward entry with next_end >= new_end
             // exists, so self.end is already correct — the max() is a no-op in that case.
             self.end = max(self.end, new_end);
+            if let Some((prev_start, prev_len)) = extend {
+                // Absorb the range that follows, now that nothing separates them: remove it, then
+                // append its data to the range before it.
+                let add_end = new_start + to_u64(to_add.len());
+                let next = match self.data_ranges.entry(add_end) {
+                    Entry::Occupied(n)
+                        if prev_len + to_add.len() + n.get().len() <= Self::RANGE_TARGET =>
+                    {
+                        Some(n.remove())
+                    }
+                    _ => None,
+                };
+                if let Some(buf) = self.data_ranges.get_mut(&prev_start) {
+                    buf.extend_from_slice(to_add);
+                    buf.extend_from_slice(next.as_deref().unwrap_or_default());
+                }
+            } else {
+                return self.insert_range(new_start, to_add.to_vec());
+            }
         }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn count_runs(&self) -> usize {
+        let mut runs = 0;
+        let mut prev_end = None;
+        for (&start, data) in &self.data_ranges {
+            if prev_end != Some(start) {
+                runs += 1;
+            }
+            prev_end = Some(start + to_u64(data.len()));
+        }
+        runs
     }
 
     /// Are any bytes readable?
@@ -450,43 +551,26 @@ impl RxStreamOrderer {
 
     /// Copy received data (if any) into the buffer. Returns bytes copied.
     fn read(&mut self, buf: &mut [u8]) -> usize {
-        qtrace!("Reading {} bytes, {} available", buf.len(), self.buffered());
+        trace!("Reading {} bytes, {} available", buf.len(), self.buffered());
         let mut copied = 0;
 
-        for (&range_start, range_data) in &mut self.data_ranges {
-            let mut keep = false;
-            if self.retired >= range_start {
-                // Frame data has new contiguous bytes.
-                // Conversion OK because this is what is held in this buffer.
-                let copy_offset = expect_usize(self.retired.saturating_sub(range_start));
-                assert!(range_data.len() >= copy_offset);
-                let available = range_data.len() - copy_offset;
-                let space = buf.len() - copied;
-                let copy_bytes = if available > space {
-                    keep = true;
-                    space
-                } else {
-                    available
-                };
-
-                if copy_bytes > 0 {
-                    let copy_slc = &range_data[copy_offset..copy_offset + copy_bytes];
-                    buf[copied..copied + copy_bytes].copy_from_slice(copy_slc);
-                    copied += copy_bytes;
-                    self.retired += to_u64(copy_bytes);
-                }
-            } else {
-                // The data in the buffer isn't contiguous.
-                keep = true;
+        while let Some(range) = self.data_ranges.first_entry() {
+            let start = *range.key();
+            if start > self.retired {
+                return copied; // A gap precedes this range.
             }
-            if keep {
-                let mut keep = self.data_ranges.split_off(&range_start);
-                mem::swap(&mut self.data_ranges, &mut keep);
-                return copied;
+            // Conversion OK because the offset is within this range's data.
+            let data = &range.get()[expect_usize(self.retired - start)..];
+            let len = min(data.len(), buf.len() - copied);
+            buf[copied..copied + len].copy_from_slice(&data[..len]);
+            copied += len;
+            self.retired += to_u64(len);
+            if len < data.len() {
+                return copied; // `buf` is full.
             }
+            range.remove();
         }
 
-        self.data_ranges.clear();
         self.end = self.retired; // All entries were consumed.
         copied
     }
@@ -688,7 +772,7 @@ impl RecvStream {
             mem::discriminant(&self.state),
             mem::discriminant(&new_state)
         );
-        qtrace!(
+        trace!(
             "RecvStream {} state {} -> {new_state}",
             self.stream_id.as_u64(),
             self.state
@@ -749,7 +833,8 @@ impl RecvStream {
     }
 
     /// # Errors
-    /// When the incoming data violates flow control limits.
+    /// When the incoming data violates flow control limits, or `ProtocolViolation` when it leaves
+    /// the reassembly buffer with excessively many ranges.
     /// # Panics
     /// Only when `u64` values are so big that they can't fit in a `usize`, which
     /// only happens on a 32-bit machine that has far too much unread data.
@@ -767,7 +852,7 @@ impl RecvStream {
                 fc,
                 session_fc,
             } => {
-                recv_buf.inbound_frame(offset, data);
+                recv_buf.inbound_frame(offset, data)?;
                 if fin {
                     let all_recv =
                         fc.consumed() == recv_buf.retired() + to_u64(recv_buf.bytes_ready());
@@ -794,7 +879,7 @@ impl RecvStream {
                 fc,
                 session_fc,
             } => {
-                recv_buf.inbound_frame(offset, data);
+                recv_buf.inbound_frame(offset, data)?;
                 if fc.consumed() == recv_buf.retired() + to_u64(recv_buf.bytes_ready()) {
                     let buf = mem::replace(recv_buf, RxStreamOrderer::new());
                     let fc_copy = mem::take(fc);
@@ -816,7 +901,7 @@ impl RecvStream {
                 let keep = reliable_size.saturating_sub(offset);
                 if keep > 0 {
                     let keep = min(data.len(), usize::try_from(keep)?);
-                    recv_buf.inbound_frame(offset, &data[..keep]);
+                    recv_buf.inbound_frame(offset, &data[..keep])?;
                 }
             }
             RecvStreamState::DataRecvd { .. }
@@ -824,7 +909,7 @@ impl RecvStream {
             | RecvStreamState::AbortReading { .. }
             | RecvStreamState::WaitForReset { .. }
             | RecvStreamState::ResetRecvd { .. } => {
-                qtrace!("data received when we are in state {}", self.state);
+                trace!("data received when we are in state {}", self.state);
             }
         }
 
@@ -1086,8 +1171,8 @@ impl RecvStream {
             } => {
                 let bytes_read = recv_buf.read(buf);
                 Self::flow_control_retire_data(u64::try_from(bytes_read)?, fc, session_fc);
-                let fin_read = if data_recvd_state {
-                    if recv_buf.buffered() == 0 {
+                let fin_read = data_recvd_state
+                    && if recv_buf.buffered() == 0 {
                         let received = recv_buf.received();
                         let read = recv_buf.retired();
                         self.set_state(RecvStreamState::DataRead {
@@ -1097,10 +1182,7 @@ impl RecvStream {
                         true
                     } else {
                         false
-                    }
-                } else {
-                    false
-                };
+                    };
                 Ok((bytes_read, fin_read))
             }
             RecvStreamState::SizeKnownAt {
@@ -1129,7 +1211,7 @@ impl RecvStream {
     /// in a terminal or aborting state.
     #[must_use]
     pub fn stop_sending(&mut self, err: AppError) -> bool {
-        qtrace!("stop_sending called when in state {}", self.state);
+        trace!("stop_sending called when in state {}", self.state);
         match &mut self.state {
             RecvStreamState::Recv {
                 fc,
@@ -1304,9 +1386,9 @@ impl RecvStream {
 mod tests {
     use std::{cell::RefCell, fmt::Debug, ops::Range, rc::Rc, time::Duration};
 
-    use neqo_common::{Encoder, event::Provider as _, expect_usize, qtrace, to_u64};
-    use static_assertions::const_assert;
+    use neqo_common::{Encoder, event::Provider as _, expect_usize, to_u64};
     use test_fixture::now;
+    use tracing::trace;
 
     use super::{RecvStream, RecvStreamState};
     use crate::{
@@ -1322,19 +1404,19 @@ mod tests {
 
     fn recv_ranges(ranges: &[Range<u64>], available: usize) {
         const ZEROES: &[u8] = &[0; 100];
-        qtrace!("recv_ranges {ranges:?}");
+        trace!("recv_ranges {ranges:?}");
 
         let mut s = RxStreamOrderer::default();
         for r in ranges {
             let data = &ZEROES[..expect_usize(r.end - r.start)];
-            s.inbound_frame(r.start, data);
+            s.inbound_frame(r.start, data).unwrap();
         }
 
         let mut buf = [0xff; 100];
         let mut total_recvd = 0;
         loop {
             let recvd = s.read(&mut buf[..]);
-            qtrace!("recv_ranges read {recvd}");
+            trace!("recv_ranges read {recvd}");
             total_recvd += recvd;
             if recvd == 0 {
                 assert_eq!(total_recvd, available);
@@ -1348,10 +1430,10 @@ mod tests {
     fn inbound_frame_no_extend_at_4096() {
         let mut s = RxStreamOrderer::default();
         // Fill to the extend threshold.
-        s.inbound_frame(0, &[0u8; 4096]);
+        s.inbound_frame(0, &[0u8; 4096]).unwrap();
         assert_eq!(s.data_ranges[&0].len(), 4096);
         // The next byte must not be merged; the threshold has been reached.
-        s.inbound_frame(4096, &[1u8]);
+        s.inbound_frame(4096, &[1u8]).unwrap();
         assert_eq!(
             s.data_ranges.len(),
             2,
@@ -1359,12 +1441,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn already_received_across_chunks() {
+        const CHUNK: usize = RxStreamOrderer::RANGE_TARGET;
+        const TARGET: u64 = to_u64(CHUNK);
+        const LEN: usize = 2 * CHUNK + 10;
+        let mut s = RxStreamOrderer::default();
+        s.inbound_frame(0, &[0u8; CHUNK]).unwrap();
+        s.inbound_frame(TARGET, &[1u8; CHUNK]).unwrap();
+        s.inbound_frame(2 * TARGET, &[2u8; 10]).unwrap();
+        assert_eq!(s.data_ranges.len(), 3);
+
+        assert!(s.already_received(0, LEN));
+        assert!(s.already_received(TARGET - 6, 16), "spans chunks");
+        assert!(!s.already_received(0, LEN + 1), "one byte past the end");
+
+        // The same duplicate frame grows `received`, which is why `already_received` exists.
+        let received = s.received();
+        s.inbound_frame(0, &[0u8; LEN]).unwrap();
+        assert!(s.received() > received);
+    }
+
+    /// Many gapped ranges, the shape a peer can create with one-byte CRYPTO frames.
+    #[test]
+    fn already_received_fragmented() {
+        const COUNT: u64 = 1000;
+        let mut s = RxStreamOrderer::default();
+        for i in 0..COUNT {
+            s.inbound_frame(i * 4, &[0u8; 1]).unwrap();
+        }
+        assert_eq!(s.data_ranges.len(), usize::try_from(COUNT).unwrap());
+
+        let last = (COUNT - 1) * 4;
+        assert!(s.already_received(last, 1), "the last byte received");
+        assert!(s.already_received(0, 1));
+        assert!(!s.already_received(last + 1, 1), "past the end");
+        assert!(!s.already_received(0, 4), "spans a gap");
+    }
+
+    /// Data already read still counts as received; a gap never does.
+    #[test]
+    fn already_received_includes_read_data() {
+        let mut s = RxStreamOrderer::default();
+        s.inbound_frame(0, &[0u8; 10]).unwrap();
+        s.inbound_frame(20, &[1u8; 10]).unwrap();
+
+        let mut buf = [0u8; 10];
+        assert_eq!(s.read(&mut buf), 10);
+        assert!(s.already_received(0, 10), "already read");
+        assert!(s.already_received(25, 5));
+        assert!(!s.already_received(10, 10), "the gap");
+        assert!(!s.already_received(5, 10), "spans into the gap");
+        assert!(s.already_received(15, 0), "an empty range is covered");
+    }
+
     /// A buffer of 4095 bytes IS extended when the next frame is contiguous.
     #[test]
     fn inbound_frame_extends_below_4096() {
         let mut s = RxStreamOrderer::default();
-        s.inbound_frame(0, &[0u8; 4095]);
-        s.inbound_frame(4095, &[1u8]);
+        s.inbound_frame(0, &[0u8; 4095]).unwrap();
+        s.inbound_frame(4095, &[1u8]).unwrap();
         assert_eq!(s.data_ranges.len(), 1);
         assert_eq!(s.data_ranges[&0].len(), 4096);
     }
@@ -1373,8 +1509,8 @@ mod tests {
     #[test]
     fn read_exact_available_removes_range() {
         let mut s = RxStreamOrderer::default();
-        s.inbound_frame(0, &[1u8; 5]);
-        s.inbound_frame(5, &[2u8; 5]);
+        s.inbound_frame(0, &[1u8; 5]).unwrap();
+        s.inbound_frame(5, &[2u8; 5]).unwrap();
 
         let mut buf = [0u8; 5];
         assert_eq!(s.read(&mut buf), 5);
@@ -1499,11 +1635,11 @@ mod tests {
         let mut s = RxStreamOrderer::new();
 
         // Add three chunks.
-        s.inbound_frame(0, &[0; CHUNK_SIZE]);
+        s.inbound_frame(0, &[0; CHUNK_SIZE]).unwrap();
         let offset = to_u64(CHUNK_SIZE);
-        s.inbound_frame(offset, &[0; EXTRA_SIZE]);
+        s.inbound_frame(offset, &[0; EXTRA_SIZE]).unwrap();
         let offset = to_u64(CHUNK_SIZE + EXTRA_SIZE);
-        s.inbound_frame(offset, &[0; EXTRA_SIZE]);
+        s.inbound_frame(offset, &[0; EXTRA_SIZE]).unwrap();
 
         // Read, providing only enough space for the first.
         let mut buf = [0; 100];
@@ -1518,7 +1654,7 @@ mod tests {
         let mut s = RxStreamOrderer::new();
 
         // Add a chunk
-        s.inbound_frame(0, &[0; 150]);
+        s.inbound_frame(0, &[0; 150]).unwrap();
         assert_eq!(s.data_ranges[&0].len(), 150);
         // Read, providing only enough space for the first 100.
         let mut buf = [0; 100];
@@ -1529,7 +1665,7 @@ mod tests {
         // Add a second frame that overlaps.
         // This shouldn't truncate the first frame, as we're already
         // Reading from it.
-        s.inbound_frame(120, &[0; 60]);
+        s.inbound_frame(120, &[0; 60]).unwrap();
         assert_eq!(s.data_ranges[&0].len(), 180);
         // Read second part of first frame and all of the second frame
         let count = s.read(&mut buf[..]);
@@ -1544,9 +1680,9 @@ mod tests {
         let mut s = RxStreamOrderer::new();
 
         // Add three chunks.
-        s.inbound_frame(0, &[0; CHUNK_SIZE]);
+        s.inbound_frame(0, &[0; CHUNK_SIZE]).unwrap();
         let offset = to_u64(CHUNK_SIZE + EXTRA_SIZE);
-        s.inbound_frame(offset, &[0; EXTRA_SIZE]);
+        s.inbound_frame(offset, &[0; EXTRA_SIZE]).unwrap();
 
         // Read, providing only enough space for the first chunk.
         let mut buf = [0; 100];
@@ -1555,7 +1691,7 @@ mod tests {
 
         // Now fill the gap and ensure that everything can be read.
         let offset = to_u64(CHUNK_SIZE);
-        s.inbound_frame(offset, &[0; EXTRA_SIZE]);
+        s.inbound_frame(offset, &[0; EXTRA_SIZE]).unwrap();
         let count = s.read(&mut buf[..]);
         assert_eq!(count, EXTRA_SIZE * 2);
     }
@@ -1568,9 +1704,9 @@ mod tests {
         let mut s = RxStreamOrderer::new();
 
         // Add two chunks.
-        s.inbound_frame(0, &[0; CHUNK_SIZE]);
+        s.inbound_frame(0, &[0; CHUNK_SIZE]).unwrap();
         let offset = to_u64(CHUNK_SIZE);
-        s.inbound_frame(offset, &[0; EXTRA_SIZE]);
+        s.inbound_frame(offset, &[0; EXTRA_SIZE]).unwrap();
 
         // Read, providing only enough space for some of the first chunk.
         let mut buf = [0; 100];
@@ -1589,9 +1725,9 @@ mod tests {
         let mut s = RxStreamOrderer::new();
 
         // Add two chunks.
-        s.inbound_frame(0, &[0; CHUNK_SIZE]);
+        s.inbound_frame(0, &[0; CHUNK_SIZE]).unwrap();
         let offset = to_u64(CHUNK_SIZE);
-        s.inbound_frame(offset, &[0; EXTRA_SIZE]);
+        s.inbound_frame(offset, &[0; EXTRA_SIZE]).unwrap();
 
         let mut buf = [0; 1];
         for _ in 0..CHUNK_SIZE + EXTRA_SIZE {
@@ -1689,27 +1825,27 @@ mod tests {
     fn stream_rx_dedupe_tail() {
         let mut s = RxStreamOrderer::new();
 
-        s.inbound_frame(0, &[1; 6]);
+        s.inbound_frame(0, &[1; 6]).unwrap();
         check_chunks(&s, &[(0, 6)]);
 
         // New data that overlaps entirely (starting from the head), is ignored.
-        s.inbound_frame(0, &[2; 3]);
+        s.inbound_frame(0, &[2; 3]).unwrap();
         check_chunks(&s, &[(0, 6)]);
 
         // New data that overlaps at the tail has any new data appended.
-        s.inbound_frame(2, &[3; 6]);
+        s.inbound_frame(2, &[3; 6]).unwrap();
         check_chunks(&s, &[(0, 8)]);
 
         // New data that overlaps entirely (up to the tail), is ignored.
-        s.inbound_frame(4, &[4; 4]);
+        s.inbound_frame(4, &[4; 4]).unwrap();
         check_chunks(&s, &[(0, 8)]);
 
         // New data that overlaps, starting from the beginning is appended too.
-        s.inbound_frame(0, &[5; 10]);
+        s.inbound_frame(0, &[5; 10]).unwrap();
         check_chunks(&s, &[(0, 10)]);
 
         // New data that is entirely subsumed is ignored.
-        s.inbound_frame(2, &[6; 2]);
+        s.inbound_frame(2, &[6; 2]).unwrap();
         check_chunks(&s, &[(0, 10)]);
 
         let mut buf = [0; 16];
@@ -1722,15 +1858,15 @@ mod tests {
     fn stream_rx_dedupe_head() {
         let mut s = RxStreamOrderer::new();
 
-        s.inbound_frame(1, &[6; 6]);
+        s.inbound_frame(1, &[6; 6]).unwrap();
         check_chunks(&s, &[(1, 6)]);
 
         // Insertion before an existing chunk causes truncation of the new chunk.
-        s.inbound_frame(0, &[7; 6]);
+        s.inbound_frame(0, &[7; 6]).unwrap();
         check_chunks(&s, &[(0, 1), (1, 6)]);
 
         // Perfect overlap with existing slices has no effect.
-        s.inbound_frame(0, &[8; 7]);
+        s.inbound_frame(0, &[8; 7]).unwrap();
         check_chunks(&s, &[(0, 1), (1, 6)]);
 
         let mut buf = [0; 16];
@@ -1742,16 +1878,16 @@ mod tests {
     fn stream_rx_dedupe_new_tail() {
         let mut s = RxStreamOrderer::new();
 
-        s.inbound_frame(1, &[6; 6]);
+        s.inbound_frame(1, &[6; 6]).unwrap();
         check_chunks(&s, &[(1, 6)]);
 
         // Insertion before an existing chunk causes truncation of the new chunk.
-        s.inbound_frame(0, &[7; 6]);
+        s.inbound_frame(0, &[7; 6]).unwrap();
         check_chunks(&s, &[(0, 1), (1, 6)]);
 
         // New data at the end causes the tail to be added to the first chunk,
         // replacing later chunks entirely.
-        s.inbound_frame(0, &[9; 8]);
+        s.inbound_frame(0, &[9; 8]).unwrap();
         check_chunks(&s, &[(0, 8)]);
 
         let mut buf = [0; 16];
@@ -1763,15 +1899,15 @@ mod tests {
     fn stream_rx_dedupe_replace() {
         let mut s = RxStreamOrderer::new();
 
-        s.inbound_frame(2, &[6; 6]);
+        s.inbound_frame(2, &[6; 6]).unwrap();
         check_chunks(&s, &[(2, 6)]);
 
         // Insertion before an existing chunk causes truncation of the new chunk.
-        s.inbound_frame(1, &[7; 6]);
+        s.inbound_frame(1, &[7; 6]).unwrap();
         check_chunks(&s, &[(1, 1), (2, 6)]);
 
         // New data at the start and end replaces all the slices.
-        s.inbound_frame(0, &[9; 10]);
+        s.inbound_frame(0, &[9; 10]).unwrap();
         check_chunks(&s, &[(0, 10)]);
 
         let mut buf = [0; 16];
@@ -1784,14 +1920,14 @@ mod tests {
         let mut s = RxStreamOrderer::new();
 
         let mut buf = [0; 18];
-        s.inbound_frame(0, &[1; 10]);
+        s.inbound_frame(0, &[1; 10]).unwrap();
 
         // Partially read slices are retained.
         assert_eq!(s.read(&mut buf[..6]), 6);
         check_chunks(&s, &[(0, 10)]);
 
         // Partially read slices are kept and so are added to.
-        s.inbound_frame(3, &buf[..10]);
+        s.inbound_frame(3, &buf[..10]).unwrap();
         check_chunks(&s, &[(0, 13)]);
 
         // Wholly read pieces are dropped.
@@ -1799,7 +1935,7 @@ mod tests {
         assert!(s.data_ranges.is_empty());
 
         // New data that overlaps with retired data is trimmed.
-        s.inbound_frame(0, &buf[..]);
+        s.inbound_frame(0, &buf[..]).unwrap();
         check_chunks(&s, &[(13, 5)]);
     }
 
@@ -1858,10 +1994,75 @@ mod tests {
     }
 
     #[test]
+    fn reject_unbounded_fragmentation() {
+        for descending in [false, true] {
+            let mut s = create_stream(1024 * to_u64(INITIAL_LOCAL_MAX_STREAM_DATA));
+            let count = to_u64(RxStreamOrderer::MAX_GAPS) * 4;
+            let rejected = (0..count).find_map(|i| {
+                let offset = if descending {
+                    2 * (count - i)
+                } else {
+                    2 * i + 1
+                };
+                s.inbound_stream_frame(false, offset, &[0u8; 1]).err()
+            });
+            assert_eq!(rejected, Some(Error::ProtocolViolation));
+            let buf = s.state.recv_buf().unwrap();
+            let span =
+                expect_usize((buf.end - buf.retired) / to_u64(RxStreamOrderer::RANGE_TARGET));
+            assert_eq!(buf.data_ranges.len(), RxStreamOrderer::MAX_GAPS + span + 1);
+        }
+    }
+
+    #[test]
+    fn overlap_does_not_inflate_allowance() {
+        let mut s = RxStreamOrderer::new();
+        s.inbound_frame(0, &[1; 1]).unwrap();
+        s.inbound_frame(2, &[2; 1]).unwrap();
+        // Spans both of the above, so their bytes are counted a second time.
+        s.inbound_frame(0, &[3; 4]).unwrap();
+
+        let mut buf = [0; 4];
+        assert_eq!(s.read(&mut buf), 4);
+        assert!(s.data_ranges.is_empty());
+        assert_eq!(s.end - s.retired, 0, "nothing held, so no allowance");
+        assert_eq!(s.received - s.retired, 1);
+    }
+
+    #[test]
+    fn accept_all_adjacent_data() {
+        const TARGET: usize = RxStreamOrderer::RANGE_TARGET;
+        let mut s = RxStreamOrderer::new();
+        let payload = vec![0u8; TARGET];
+        for i in 0..RxStreamOrderer::MAX_GAPS + 2 {
+            s.inbound_frame(to_u64(i * TARGET), &payload).unwrap();
+        }
+        // Each frame is already at `RANGE_TARGET`, so none of them extend the one before.
+        assert_eq!(s.data_ranges.len(), RxStreamOrderer::MAX_GAPS + 2);
+        assert_eq!(s.count_runs(), 1);
+    }
+
+    #[test]
+    fn gap_fills_are_coalesced() {
+        let mut s = RxStreamOrderer::new();
+        for i in 0..to_u64(RxStreamOrderer::MAX_GAPS) * 2 {
+            s.inbound_frame(2 * i + 1, &[0u8; 1]).unwrap();
+            s.inbound_frame(2 * i, &[0u8; 1]).unwrap();
+        }
+        assert_eq!(s.count_runs(), 1, "all of it is one contiguous run");
+        // Each fill absorbs the range that follows it, so a run grows to exactly `RANGE_TARGET`
+        // before the next one starts. That is 16384 bytes in 5 entries, not one entry per gap.
+        check_chunks(
+            &s,
+            &[(0, 1), (1, 4096), (4097, 4096), (8193, 4096), (12289, 4095)],
+        );
+    }
+
+    #[test]
     fn stream_orderer_bytes_ready() {
         let mut rx_ord = RxStreamOrderer::new();
 
-        rx_ord.inbound_frame(0, &[1; 6]);
+        rx_ord.inbound_frame(0, &[1; 6]).unwrap();
         assert_eq!(rx_ord.bytes_ready(), 6);
         assert_eq!(rx_ord.buffered(), 6);
         assert_eq!(rx_ord.retired(), 0);
@@ -1874,19 +2075,19 @@ mod tests {
         assert_eq!(rx_ord.retired(), 2);
 
         // an overlapping frame
-        rx_ord.inbound_frame(5, &[2; 6]);
+        rx_ord.inbound_frame(5, &[2; 6]).unwrap();
         assert_eq!(rx_ord.bytes_ready(), 9);
         assert_eq!(rx_ord.buffered(), 9);
         assert_eq!(rx_ord.retired(), 2);
 
         // a noncontig frame
-        rx_ord.inbound_frame(20, &[3; 6]);
+        rx_ord.inbound_frame(20, &[3; 6]).unwrap();
         assert_eq!(rx_ord.bytes_ready(), 9);
         assert_eq!(rx_ord.buffered(), 15);
         assert_eq!(rx_ord.retired(), 2);
 
         // an old frame
-        rx_ord.inbound_frame(0, &[4; 2]);
+        rx_ord.inbound_frame(0, &[4; 2]).unwrap();
         assert_eq!(rx_ord.bytes_ready(), 9);
         assert_eq!(rx_ord.buffered(), 15);
         assert_eq!(rx_ord.retired(), 2);
@@ -1919,7 +2120,7 @@ mod tests {
     }
 
     fn create_stream_session_flow_control() -> (RecvStream, Rc<RefCell<ReceiverFlowControl<()>>>) {
-        static_assertions::const_assert!(INITIAL_LOCAL_MAX_STREAM_DATA > SESSION_WINDOW);
+        const _: () = assert!(INITIAL_LOCAL_MAX_STREAM_DATA > SESSION_WINDOW);
         let session_fc = Rc::new(RefCell::new(ReceiverFlowControl::new(
             (),
             to_u64(SESSION_WINDOW),
@@ -2182,7 +2383,7 @@ mod tests {
         const STREAM_WINDOW_US: usize = CONNECTION_WINDOW_US / 2;
         const STREAM_WINDOW: u64 = to_u64(STREAM_WINDOW_US);
 
-        const_assert!(WINDOW_UPDATE_FRACTION <= to_u64(usize::MAX));
+        const _: () = assert!(WINDOW_UPDATE_FRACTION <= to_u64(usize::MAX));
         #[expect(
             clippy::cast_possible_truncation,
             reason = "value is statically checked"
@@ -2649,7 +2850,7 @@ mod tests {
     #[test]
     fn orderer_discard_after() {
         let mut o = RxStreamOrderer::new();
-        o.inbound_frame(0, &[1; 10]);
+        o.inbound_frame(0, &[1; 10]).unwrap();
         o.discard_after(4);
         // Only `[0, 4)` remains readable.
         let mut buf = [0; 16];
@@ -2657,19 +2858,19 @@ mod tests {
 
         // A later frame entirely beyond the discard point still slots in correctly.
         let mut o = RxStreamOrderer::new();
-        o.inbound_frame(0, &[1; 4]);
-        o.inbound_frame(8, &[2; 4]); // gap at [4,8)
+        o.inbound_frame(0, &[1; 4]).unwrap();
+        o.inbound_frame(8, &[2; 4]).unwrap(); // gap at [4,8)
         o.discard_after(6); // drops [8,12), keeps [0,4)
-        o.inbound_frame(4, &[3; 2]); // fills [4,6)
+        o.inbound_frame(4, &[3; 2]).unwrap(); // fills [4,6)
         assert_eq!(o.read(&mut buf), 6);
 
         // The end marker is correctly maintained when the discard empties it out.
         let mut o = RxStreamOrderer::new();
-        o.inbound_frame(0, &[1; 4]);
+        o.inbound_frame(0, &[1; 4]).unwrap();
         assert_eq!(o.read(&mut buf), 4);
-        o.inbound_frame(8, &[2; 4]); // gap at [4,8)
+        o.inbound_frame(8, &[2; 4]).unwrap(); // gap at [4,8)
         o.discard_after(6); // drops [8,12), keeps [0,4)
-        o.inbound_frame(4, &[3; 2]); // fills [4,6)
+        o.inbound_frame(4, &[3; 2]).unwrap(); // fills [4,6)
         assert_eq!(o.read(&mut buf), 2);
     }
 

@@ -75,8 +75,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "api/adaptation/resource.h"
 #include "api/async_dns_resolver.h"
@@ -153,6 +155,12 @@ namespace webrtc {
 // IWYU pragma: begin_keep
 // MediaFactory class definition is not part of the api.
 class MediaFactory;
+
+// Forward-declared so PeerConnectionDependencies can hold a
+// std::unique_ptr<PeerConnectionTracerInterface> without including
+// api/peer_connection_tracer_interface.h (which itself includes this
+// header).
+class PeerConnectionTracerInterface;
 
 // IWYU pragma: end_keep
 // MediaStream container interface.
@@ -732,6 +740,11 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
     bool voice_activity_detection = true;
     bool ice_restart = false;
 
+    // JSEP allows generating an offer in any non-closed signaling state, but
+    // the WebRTC-PC createOffer() API only allows "stable" and
+    // "have-local-offer". Browser implementations should set this to true.
+    bool restrict_offer_to_stable_or_have_local_offer = false;
+
     // If true, will offer to BUNDLE audio/video/data together. Not to be
     // confused with RTCP mux (multiplexing RTP and RTCP together).
     bool use_rtp_mux = true;
@@ -770,18 +783,6 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
     kStatsOutputLevelDebug,
   };
 
-  // Accessor methods to active local streams.
-  // This method is not supported with kUnifiedPlan semantics. Please use
-  // GetSenders() instead.
-  PLAN_B_ONLY virtual scoped_refptr<StreamCollectionInterface>
-  local_streams() = 0;
-
-  // Accessor methods to remote streams.
-  // This method is not supported with kUnifiedPlan semantics. Please use
-  // GetReceivers() instead.
-  PLAN_B_ONLY virtual scoped_refptr<StreamCollectionInterface>
-  remote_streams() = 0;
-
   // Add a new MediaStream to be sent on this PeerConnection.
   // Note that a SessionDescription negotiation is needed before the
   // remote peer can receive the stream.
@@ -794,7 +795,9 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
   //
   // This method is not supported with kUnifiedPlan semantics. Please use
   // AddTrack instead.
-  PLAN_B_ONLY virtual bool AddStream(MediaStreamInterface* stream) = 0;
+  PLAN_B_ONLY virtual bool AddStream(MediaStreamInterface* stream) {
+    return false;
+  }
 
   // Remove a MediaStream from this PeerConnection.
   // Note that a SessionDescription negotiation is needed before the
@@ -802,7 +805,7 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
   //
   // This method is not supported with kUnifiedPlan semantics. Please use
   // RemoveTrack instead.
-  PLAN_B_ONLY virtual void RemoveStream(MediaStreamInterface* stream) = 0;
+  PLAN_B_ONLY virtual void RemoveStream(MediaStreamInterface* stream) {}
 
   // Add a new MediaStreamTrack to be sent on this PeerConnection, and return
   // the newly created RtpSender. The RtpSender will be associated with the
@@ -864,6 +867,7 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
   //
   // Common errors:
   // - INTERNAL_ERROR: The configuration does not have Unified Plan enabled.
+  // - INVALID_STATE: The PeerConnection is closed.
 
   // Adds a transceiver with a sender set to transmit the given track. The kind
   // of the transceiver (and sender/receiver) will be derived from the kind of
@@ -902,7 +906,9 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
   // AddTransceiver instead.
   PLAN_B_ONLY virtual scoped_refptr<RtpSenderInterface> CreateSender(
       const std::string& kind,
-      const std::string& stream_id) = 0;
+      const std::string& stream_id) {
+    return nullptr;
+  }
 
   // If Plan B semantics are specified, gets all RtpSenders, created either
   // through AddStream, AddTrack, or CreateSender. All senders of a specific
@@ -1123,6 +1129,24 @@ class RTC_EXPORT PeerConnectionInterface : public RefCountInterface {
   // projects.
   virtual void AddIceCandidate(std::unique_ptr<IceCandidate> candidate,
                                std::function<void(RTCError)> callback) {}
+  // Unlike the callback-only overload above, this overload also passes an
+  // operation-completion callback with the result. An embedding that delivers
+  // the result asynchronously may defer invoking the completion callback until
+  // the result has reached its API consumer. It must be invoked exactly once on
+  // the operation's sequence.
+  virtual void AddIceCandidate(
+      std::unique_ptr<IceCandidate> candidate,
+      absl::AnyInvocable<void(RTCError, absl::AnyInvocable<void() &&>) &&>
+          callback) {
+    auto shared_callback =
+        std::make_shared<decltype(callback)>(std::move(callback));
+    AddIceCandidate(std::move(candidate),
+                    [shared_callback =
+                         std::move(shared_callback)](RTCError result) mutable {
+                      auto callback = std::move(*shared_callback);
+                      std::move(callback)(std::move(result), [] {});
+                    });
+  }
   virtual bool RemoveIceCandidate(const IceCandidate* candidate) = 0;
 
   // SetBitrate limits the bandwidth allocated for all RTP streams sent by
@@ -1256,6 +1280,12 @@ void AbslStringify(Sink& sink,
 
 // PeerConnection callback interface, used for RTCPeerConnection events.
 // Application should implement these methods.
+//
+// The PeerConnection may still be running the operation that triggered a
+// callback when the callback is made. Calling PeerConnection::Close() from
+// within a callback is supported, and no further callbacks are made once it
+// returns. Releasing the last reference to the PeerConnection from within a
+// callback is not supported; release it from a separate task instead.
 class PeerConnectionObserver {
  public:
   virtual ~PeerConnectionObserver() = default;
@@ -1415,6 +1445,14 @@ struct RTC_EXPORT PeerConnectionDependencies final {
   // Optional field trials to use.
   // Overrides those from PeerConnectionFactoryDependencies.
   std::unique_ptr<FieldTrialsView> trials;
+
+  // Optional passive observer of PeerConnection lifecycle and operation
+  // events, intended for diagnostics / trace surfaces such as
+  // chrome://webrtc-internals. See api/peer_connection_tracer_interface.h.
+  // Convention: set once at construction; the PeerConnection owns the tracer
+  // for its entire lifetime. Not intended to be shared across multiple
+  // PeerConnections.
+  std::unique_ptr<PeerConnectionTracerInterface> tracer;
 };
 
 // PeerConnectionFactoryDependencies holds all of the PeerConnectionFactory
@@ -1423,6 +1461,8 @@ struct RTC_EXPORT PeerConnectionDependencies final {
 // clear which are mandatory and optional. If possible please allow the peer
 // connection factory to take ownership of the dependency by adding a unique_ptr
 // to this structure.
+// TODO(bugs.webrtc.org/558821261): Remove when downstream projects are updated.
+#define WEBRTC_REMOVED_WORKER_THREAD 1
 struct RTC_EXPORT PeerConnectionFactoryDependencies final {
   PeerConnectionFactoryDependencies();
   // This object is not copyable or assignable.
@@ -1437,8 +1477,10 @@ struct RTC_EXPORT PeerConnectionFactoryDependencies final {
   ~PeerConnectionFactoryDependencies();
 
   // Optional dependencies
+  // The network thread is also used as the worker thread. Support for a
+  // separate worker thread has been removed, see
+  // https://groups.google.com/g/discuss-webrtc/c/Fs_Hd5XNJh0
   Thread* network_thread = nullptr;
-  Thread* worker_thread = nullptr;
   Thread* signaling_thread = nullptr;
   SocketFactory* socket_factory = nullptr;
 
@@ -1465,9 +1507,9 @@ struct RTC_EXPORT PeerConnectionFactoryDependencies final {
   // manage video frame timing for rendering.
   std::unique_ptr<VideoJitterTimingFactory> video_jitter_timing_factory;
   std::unique_ptr<SctpTransportFactoryInterface> sctp_factory;
-  // Metronome used for decoding, must be called on the worker thread.
+  // Metronome used for decoding, must be called on the network thread.
   std::unique_ptr<Metronome> decode_metronome;
-  // Metronome used for encoding, must be called on the worker thread.
+  // Metronome used for encoding, must be called on the network thread.
   // TODO(b/304158952): Consider merging into a single metronome for all codec
   // usage.
   std::unique_ptr<Metronome> encode_metronome;

@@ -1,3 +1,5 @@
+let newScriptCount = 0;
+
 function testDebuggerHooksNX(dbg, g, testHook) {
   function testDebuggerHook(hookName, trigger) {
     var hit = false;
@@ -23,19 +25,15 @@ function testDebuggerHooksNX(dbg, g, testHook) {
                      }
                    });
 
+  // Use a distinct source each time to avoid the eval cache.
   testDebuggerHook("onNewScript",
-                   () => { g.eval("42"); });
+                   () => { g.eval("42+" + newScriptCount++); });
 
   testDebuggerHook("onEnterFrame",
                    () => { g.eval("(() => {})()"); });
 
   testDebuggerHook("onNewGlobalObject",
                    () => { newGlobal(); });
-
-  if ('Promise' in g) {
-      testDebuggerHook("onNewPromise",
-                       () => { new g.Promise(()=>{}); });
-  }
 
   // Hooks on frames.
   var onStepHit = false;
@@ -67,8 +65,8 @@ function testDebuggerHooksNX(dbg, g, testHook) {
   var breakpointHits = 0;
   dbg.onDebuggerStatement = (frame) => {
     dbg.onDebuggerStatement = undefined;
-    var line0 = frame.script.getOffsetLocation(frame.offset).lineNumber;
-    var offs = frame.script.getLineOffsets(line0 + 1);
+    var line0 = frame.script.getOffsetMetadata(frame.offset).lineNumber;
+    var offs = frame.script.getPossibleBreakpointOffsets({ line: line0 + 1 });
     for (let i = 0; i < offs.length; i++) {
       frame.script.setBreakpoint(offs[i], {
         hit: () => {

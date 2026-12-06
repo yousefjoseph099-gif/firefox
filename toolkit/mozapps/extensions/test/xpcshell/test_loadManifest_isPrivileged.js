@@ -16,9 +16,6 @@ const {
   },
 } = XPIExports;
 
-AddonTestUtils.init(this);
-AddonTestUtils.overrideCertDB();
-
 // Disable "xpc::IsInAutomation()", since it would override the behavior
 // we're testing for.
 Services.prefs.setBoolPref(
@@ -56,7 +53,7 @@ function getInstallLocation({
         KEY_APP_SYSTEM_BUILTINS
       );
     } else {
-      // Normandy installations. Signatures will be verified.
+      // System add-ons installed in the profile. Signatures will be verified.
       location = XPIExports.XPIInternal.XPIStates.getLocation(
         KEY_APP_SYSTEM_PROFILE
       );

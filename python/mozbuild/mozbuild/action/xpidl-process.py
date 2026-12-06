@@ -13,7 +13,7 @@ import sys
 
 from buildconfig import topsrcdir
 from mozpack import path as mozpath
-from xpidl import jsonxpt, typescript
+from xpidl import jsonxpt
 from xpidl.header import print_header
 from xpidl.rust import print_rust_bindings
 from xpidl.rust_macros import print_rust_macros_bindings
@@ -38,7 +38,6 @@ def process(
     p = IDLParser()
 
     xpts = []
-    ts_data = []
 
     mk = Makefile()
     rule = mk.create_rule()
@@ -50,6 +49,7 @@ def process(
     # Write out dependencies for Python modules we import. If this list isn't
     # up to date, we will not re-process XPIDL files if the processor changes.
     rule.add_dependencies(s for s in iter_modules_in_path(topsrcdir))
+    rule.add_dependencies([bindings_conf])
 
     for path in idl_files:
         basename = os.path.basename(path)
@@ -59,12 +59,11 @@ def process(
         idl = p.parse(idl_data, filename=path)
         idl.resolve(inc_paths, p, webidlconfig)
 
-        header_path = os.path.join(header_dir, "%s.h" % stem)
-        rs_rt_path = os.path.join(xpcrs_dir, "rt", "%s.rs" % stem)
-        rs_bt_path = os.path.join(xpcrs_dir, "bt", "%s.rs" % stem)
+        header_path = os.path.join(header_dir, f"{stem}.h")
+        rs_rt_path = os.path.join(xpcrs_dir, "rt", f"{stem}.rs")
+        rs_bt_path = os.path.join(xpcrs_dir, "bt", f"{stem}.rs")
 
         xpts.append(jsonxpt.build_typelib(idl))
-        ts_data.append(typescript.ts_source(idl))
 
         rule.add_dependencies(idl.deps)
 
@@ -92,26 +91,19 @@ def process(
     # files to be changed in any way. This means that make will re-run us every
     # time a build is run whether or not anything changed. To fix this we
     # unconditionally write out the file.
-    xpt_path = os.path.join(xpt_dir, "%s.xpt" % module)
+    xpt_path = os.path.join(xpt_dir, f"{module}.xpt")
     with open(xpt_path, "w", encoding="utf-8", newline="\n") as fh:
         jsonxpt.write(jsonxpt.link(xpts), fh)
 
-    # NOTE: Make doesn't know about .d.json files, but we can piggy-back
-    # on XPT generation for now, as conceptually they contain the same
-    # information, and should be built together in all cases.
-    ts_path = os.path.join(xpt_dir, f"{module}.d.json")
-    with open(ts_path, "w", encoding="utf-8", newline="\n") as fh:
-        typescript.write(ts_data, fh)
-
     rule.add_targets([xpt_path])
     if deps_dir:
-        deps_path = os.path.join(deps_dir, "%s.pp" % module)
+        deps_path = os.path.join(deps_dir, f"{module}.pp")
         with FileAvoidWrite(deps_path) as fh:
             mk.dump(fh)
 
 
 def main(argv):
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(fromfile_prefix_chars="@")
     parser.add_argument(
         "--depsdir", help="Directory in which to write dependency files."
     )

@@ -75,12 +75,30 @@ var StarUI = {
     element.addEventListener("input", this);
     element.addEventListener("popuphidden", this);
     element.addEventListener("popupshown", this);
+
+    this._element("editBookmarkPanelDoneButton").addEventListener(
+      "click",
+      this
+    );
+    this._element("editBookmarkPanelRemoveButton").addEventListener(
+      "click",
+      this
+    );
     return (this.panel = element);
   },
 
   // nsIDOMEventListener
   handleEvent(aEvent) {
     switch (aEvent.type) {
+      case "click":
+        if (aEvent.currentTarget.id === "editBookmarkPanelDoneButton") {
+          this.panel.hidePopup();
+        } else if (
+          aEvent.currentTarget.id === "editBookmarkPanelRemoveButton"
+        ) {
+          this.removeBookmarkButtonCommand();
+        }
+        break;
       case "mousemove":
         clearTimeout(this._autoCloseTimer);
         // The autoclose timer is not disabled on generic mouseout
@@ -366,6 +384,8 @@ var StarUI = {
   },
 
   showConfirmation() {
+    BookmarkingUI.animateStar();
+
     // Show the "Saved to bookmarks" hint for the first three times
     const HINT_COUNT_PREF =
       "browser.bookmarks.editDialog.confirmationHintShowCount";
@@ -393,7 +413,12 @@ var StarUI = {
     if (!anchor) {
       anchor = document.getElementById("PanelUI-menu-button");
     }
-    ConfirmationHint.show(anchor, "confirmation-hint-page-bookmarked");
+    // Delay the hint until after the star animation, so that multiple
+    // animations are not happening at the same time.
+    setTimeout(
+      () => ConfirmationHint.show(anchor, "confirmation-hint-page-bookmarked"),
+      ConfirmationHint.getMotionDuration("delay")
+    );
   },
 };
 
@@ -582,6 +607,16 @@ var PlacesCommandHook = {
     });
   },
 
+  async searchTabs(searchModeEntry) {
+    let win =
+      BrowserWindowTracker.getTopWindow() ??
+      (await BrowserWindowTracker.promiseOpenWindow());
+    win.focus();
+    win.gURLBar.search(UrlbarShared.RESTRICT_TOKENS.OPENPAGE, {
+      searchModeEntry,
+    });
+  },
+
   async searchHistory() {
     let win =
       BrowserWindowTracker.getTopWindow() ??
@@ -747,14 +782,7 @@ class HistoryMenu extends PlacesMenu {
     aEvent = BrowserUtils.getRootEvent(aEvent);
     let placesNode = aEvent.target._placesNode;
     if (placesNode) {
-      if (!PrivateBrowsingUtils.isWindowPrivate(window)) {
-        PlacesUIUtils.markPageAsTyped(placesNode.uri);
-      }
-      openUILink(placesNode.uri, aEvent, {
-        ignoreAlt: true,
-        triggeringPrincipal:
-          Services.scriptSecurityManager.getSystemPrincipal(),
-      });
+      PlacesUIUtils.openNodeWithEvent(placesNode, aEvent);
     }
   }
 }
@@ -1463,6 +1491,31 @@ var BookmarkingUI = {
       : this.STATUS_UNSTARRED;
   },
 
+  /**
+   * Plays the gradient sweep and bloom animation on the star button.
+   */
+  animateStar() {
+    let star = this.star;
+    if (!star || gReduceMotion || !star.checkVisibility()) {
+      return;
+    }
+    let starBox = this.starBox;
+    if (star.hasAttribute("animating")) {
+      for (let animation of starBox.getAnimations({ subtree: true })) {
+        animation.currentTime = 0;
+      }
+      return;
+    }
+    if (!this._hasStarAnimationListeners) {
+      starBox.addEventListener("animationend", this);
+      starBox.addEventListener("animationcancel", this);
+      this._hasStarAnimationListeners = true;
+    }
+    star.setAttribute("animating", "true");
+  },
+
+  _hasStarAnimationListeners: false,
+
   onPopupShowing: function BUI_onPopupShowing(event) {
     // Don't handle events for submenus.
     if (event.target.id != "BMB_bookmarksPopup") {
@@ -1933,14 +1986,20 @@ var BookmarkingUI = {
 
     // Update the tooltip for elements that require it.
     let shortcut = document.getElementById(this.BOOKMARK_BUTTON_SHORTCUT);
-    let l10nArgs = {
-      shortcut: ShortcutUtils.prettifyShortcut(shortcut),
-    };
-    document.l10n.setAttributes(
-      this.starBox,
-      starred ? "urlbar-star-edit-bookmark" : "urlbar-star-add-bookmark",
-      l10nArgs
-    );
+    if (ShortcutUtils.hasShortcut(shortcut)) {
+      document.l10n.setAttributes(
+        this.starBox,
+        starred ? "urlbar-star-edit-bookmark" : "urlbar-star-add-bookmark",
+        { shortcut: ShortcutUtils.prettifyShortcut(shortcut) }
+      );
+    } else {
+      document.l10n.setAttributes(
+        this.starBox,
+        starred
+          ? "urlbar-star-edit-bookmark-without-shortcut"
+          : "urlbar-star-add-bookmark-without-shortcut"
+      );
+    }
 
     // Update the Bookmark Page menuitem when bookmarked state changes.
     this.updateBookmarkPageMenuItem();
@@ -1994,17 +2053,17 @@ var BookmarkingUI = {
         let shortcutElem = document.getElementById(
           this.BOOKMARK_BUTTON_SHORTCUT
         );
-        if (shortcutElem) {
+        if (shortcutElem && ShortcutUtils.hasShortcut(shortcutElem)) {
           let shortcut = ShortcutUtils.prettifyShortcut(shortcutElem);
           let contextItemL10nId = isStarred
-            ? "main-context-menu-edit-bookmark-with-shortcut"
-            : "main-context-menu-bookmark-page-with-shortcut";
+            ? "main-context-menu-edit-bookmark-with-shortcut-2"
+            : "main-context-menu-bookmark-page-with-shortcut-2";
           let l10nArgs = { shortcut };
           document.l10n.setAttributes(contextItem, contextItemL10nId, l10nArgs);
         } else {
           let contextItemL10nId = isStarred
-            ? "main-context-menu-edit-bookmark"
-            : "main-context-menu-bookmark-page";
+            ? "main-context-menu-edit-bookmark-2"
+            : "main-context-menu-bookmark-page-2";
           document.l10n.setAttributes(contextItem, contextItemL10nId);
         }
       }
@@ -2115,6 +2174,14 @@ var BookmarkingUI = {
         } else if (aEvent.target.id == "panelMenu_viewBookmarksToolbar") {
           this.toggleBookmarksToolbar("bookmark-tools");
         }
+        break;
+      case "animationend":
+        if (aEvent.animationName == "bookmark-star-sweep") {
+          this.star.removeAttribute("animating");
+        }
+        break;
+      case "animationcancel":
+        this.star.removeAttribute("animating");
         break;
     }
   },

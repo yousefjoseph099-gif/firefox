@@ -64,7 +64,7 @@ def fetch(
         repo,
         version,
     )
-    print("Downloaded conditioned profile can be found at: %s" % target_dir)
+    print(f"Downloaded conditioned profile can be found at: {target_dir}")
 
 
 @Command("run-condprofile", category="testing")
@@ -86,7 +86,7 @@ def fetch(
 )
 @CommandArgument(
     "--strict",
-    help="Errors out immediatly on a scenario failure",
+    help="Currently has no effect; scenario failures are reported at the end",
     action="store_true",
     default=True,
 )
@@ -117,5 +117,7 @@ def run(command_context, **kw):
             return 1
 
     from condprof.runner import run
+    from mozrunner.devices.android_device import prepend_adb_dir_to_path
 
+    prepend_adb_dir_to_path(command_context)
     run(**kw)

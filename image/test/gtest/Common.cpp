@@ -414,6 +414,21 @@ ImageTestCase GreenJPGTestCase() {
                        TEST_CASE_IS_FUZZY);
 }
 
+ImageTestCase LosslessNonInterleavedJPGTestCase() {
+  // Lossless (SOF3), non-interleaved: one scan per component. Exercises the
+  // coef_bits == null buffered-image path (bug 2067971) with complete input;
+  // we only check it decodes fully, not the exact (gray) pixels.
+  return ImageTestCase("lossless_noninterleaved.jpg", "image/jpeg",
+                       IntSize(16, 16), TEST_CASE_IGNORE_OUTPUT);
+}
+
+ImageTestCase TruncatedLosslessNonInterleavedJPGTestCase() {
+  // The same image cut off right after the third component's SOS marker, with
+  // no scan data and no EOI (bug 2067971).
+  return ImageTestCase("lossless_noninterleaved_truncated.jpg", "image/jpeg",
+                       IntSize(16, 16));
+}
+
 ImageTestCase GreenBMPTestCase() {
   return ImageTestCase("green.bmp", "image/bmp", IntSize(100, 100));
 }
@@ -950,6 +965,11 @@ ImageTestCase DownscaledWebPTestCase() {
                        IntSize(20, 20));
 }
 
+ImageTestCase DownscaledLossyWebPTestCase() {
+  return ImageTestCase("downscaled-lossy.webp", "image/webp", IntSize(100, 100),
+                       IntSize(20, 20));
+}
+
 ImageTestCase DownscaledAVIFTestCase() {
   return ImageTestCase("downscaled.avif", "image/avif", IntSize(100, 100),
                        IntSize(20, 20));
@@ -1055,6 +1075,16 @@ ImageTestCase DownscaledJXLTestCase() {
 ImageTestCase LargeJXLTestCase() {
   return ImageTestCase("large.jxl", "image/jxl", IntSize(1200, 660),
                        TEST_CASE_IGNORE_OUTPUT);
+}
+
+// The pixels of large.jxl, as a known good jxl-rs decodes them, in a lossless
+// format some other decoder can read back exactly. Matches libjxl's decode to
+// within 1 per channel, the two dithering 8-bit output differently. Regenerate
+// with `jxl_cli --data-type u8 large.jxl ref.png` and `cwebp -z 9 ref.png -o
+// large-jxl-reference.webp`.
+ImageTestCase LargeJXLReferenceWebPTestCase() {
+  return ImageTestCase("large-jxl-reference.webp", "image/webp",
+                       IntSize(1200, 660), TEST_CASE_IGNORE_OUTPUT);
 }
 
 ImageTestCase TransparentJXLTestCase() {

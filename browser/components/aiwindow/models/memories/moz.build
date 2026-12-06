@@ -5,7 +5,13 @@
 with Files("**"):
     BUG_COMPONENT = ("Core", "Machine Learning: General")
 
+DIRS += [
+    "digests",
+    "journeys",
+]
+
 MOZ_SRC_FILES += [
+    "JSONFileStoreBase.sys.mjs",
     "Memories.sys.mjs",
     "MemoriesChatSource.sys.mjs",
     "MemoriesConstants.sys.mjs",
@@ -14,5 +20,7 @@ MOZ_SRC_FILES += [
     "MemoriesSchedulers.sys.mjs",
     "MemoriesSessionGate.sys.mjs",
     "MemoriesSessions.sys.mjs",
+    "MemoryStore.sys.mjs",
+    "MemoryStoreConstants.sys.mjs",
     "SensitiveInfoDetector.sys.mjs",
 ]

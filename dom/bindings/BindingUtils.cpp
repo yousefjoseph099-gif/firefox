@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 
 #include "AccessCheck.h"
 #include "WorkerPrivate.h"
@@ -36,7 +37,6 @@
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Sprintf.h"
 #include "mozilla/StaticPrefs_dom.h"
-#include "mozilla/UniquePtr.h"
 #include "mozilla/UseCounter.h"
 #include "mozilla/dom/CustomElementRegistry.h"
 #include "mozilla/dom/DOMException.h"
@@ -371,7 +371,8 @@ void TErrorResult<CleanupPolicy>::SerializeErrorResult(
         "Cannot serialize an ErrorResult representing a Javascript exception");
   }
 
-  WriteParam(aWriter, mResult);
+  // Bypass ParamTraits<nsresult>, which rejects our internal error codes.
+  aWriter->WriteUInt32(static_cast<uint32_t>(mResult));
   if (IsErrorWithMessage()) {
     MOZ_ASSERT(mResult == NS_ERROR_INTERNAL_ERRORRESULT_TYPEERROR ||
                mResult == NS_ERROR_INTERNAL_ERRORRESULT_RANGEERROR);
@@ -399,8 +400,14 @@ bool TErrorResult<CleanupPolicy>::DeserializeErrorResult(
   AssertInOwningThread();
 
   nsresult result;
-  if (!ReadParam(aReader, &result)) {
+  if (!aReader->ReadUInt32(reinterpret_cast<uint32_t*>(&result))) {
     return false;
+  }
+
+  if (NS_ERROR_GET_MODULE(result) != NS_ERROR_MODULE_ERRORRESULT) {
+    ClearUnionData();
+    AssignErrorCode(result);
+    return true;
   }
 
   switch (result) {
@@ -452,9 +459,8 @@ bool TErrorResult<CleanupPolicy>::DeserializeErrorResult(
     }
 
     default:
-      ClearUnionData();
-      AssignErrorCode(result);
-      return true;
+      // Unknown NS_ERROR_MODULE_ERRORRESULT error.
+      return false;
   }
 }
 
@@ -640,16 +646,6 @@ void TErrorResult<CleanupPolicy>::CloneTo(TErrorResult& aRv) const {
 }
 
 template <typename CleanupPolicy>
-void TErrorResult<CleanupPolicy>::SuppressException() {
-  AssertInOwningThread();
-  WouldReportJSException();
-  ClearUnionData();
-  // We don't use AssignErrorCode, because we want to override existing error
-  // states, which AssignErrorCode is not allowed to do.
-  mResult = NS_OK;
-}
-
-template <typename CleanupPolicy>
 void TErrorResult<CleanupPolicy>::SetPendingException(JSContext* cx,
                                                       const char* context) {
   AssertInOwningThread();
@@ -743,12 +739,28 @@ bool DefineConstants(JSContext* cx, JS::Handle<JSObject*> obj,
   return true;
 }
 
+// The instanceof fast path for Xrays to DOM interface objects assumes that no
+// interface object or interface prototype object natively has an
+// @@hasInstance property. See TryDOMInterfaceXrayInstanceOf.
+template <typename Spec>
+static inline void AssertNoHasInstance(const Spec* spec) {
+#ifdef DEBUG
+  for (; spec->name; spec++) {
+    MOZ_ASSERT(!spec->name.isSymbol() ||
+                   spec->name.symbol() != JS::SymbolCode::hasInstance,
+               "DOM interfaces must not define @@hasInstance");
+  }
+#endif
+}
+
 static inline bool Define(JSContext* cx, JS::Handle<JSObject*> obj,
                           const JSFunctionSpec* spec) {
+  AssertNoHasInstance(spec);
   return JS_DefineFunctions(cx, obj, spec);
 }
 static inline bool Define(JSContext* cx, JS::Handle<JSObject*> obj,
                           const JSPropertySpec* spec) {
+  AssertNoHasInstance(spec);
   return JS_DefineProperties(cx, obj, spec);
 }
 static inline bool Define(JSContext* cx, JS::Handle<JSObject*> obj,
@@ -1305,38 +1317,22 @@ size_t binding_detail::NeedsQIToWrapperCache::ObjectMoved(JSObject* aObj,
 
 void TryPreserveWrapper(JS::Handle<JSObject*> obj) {
   MOZ_ASSERT(IsDOMObject(obj));
+  MOZ_ASSERT(JS::GetClass(obj)->preservesWrapper());
 
-  // nsISupports objects are special cased because DOM proxies are nsISupports
-  // and have addProperty hooks that do more than wrapper preservation (so we
-  // don't want to call them).
-  if (nsISupports* native = UnwrapDOMObjectToISupports(obj)) {
-    nsWrapperCache* cache = nullptr;
-    CallQueryInterface(native, &cache);
-    if (cache) {
-      cache->PreserveWrapper(native);
-    }
-    return;
-  }
+  const DOMJSClass* domClass = GetDOMClass(obj);
+  MOZ_ASSERT(domClass->mWrapperCacheGetter);
+  nsWrapperCache* cache = domClass->mWrapperCacheGetter(obj);
 
-  const JSClass* clasp = JS::GetClass(obj);
-  const DOMJSClass* domClass = GetDOMClass(clasp);
-
-  // We expect all proxies to be nsISupports.
-  MOZ_RELEASE_ASSERT(clasp->isNativeObject(),
-                     "Should not call addProperty for proxies.");
-
-  if (!clasp->preservesWrapper()) {
-    return;
-  }
-
-  WrapperCacheGetter getter = domClass->mWrapperCacheGetter;
-  MOZ_RELEASE_ASSERT(getter);
-
-  nsWrapperCache* cache = getter(obj);
   // We obviously can't preserve if we're not initialized, we don't want
   // to preserve if we don't have a wrapper or if the object is in the
   // process of being finalized.
-  if (cache && cache->GetWrapperPreserveColor()) {
+  if (!cache || !cache->GetWrapperPreserveColor()) {
+    return;
+  }
+
+  if (domClass->mDOMObjectIsISupports) {
+    cache->PreserveWrapper(UnwrapDOMObject<nsISupports>(obj));
+  } else {
     cache->PreserveWrapper(
         cache, reinterpret_cast<nsScriptObjectTracer*>(domClass->mParticipant));
   }
@@ -1345,27 +1341,11 @@ void TryPreserveWrapper(JS::Handle<JSObject*> obj) {
 bool HasReleasedWrapper(JS::Handle<JSObject*> obj) {
   MOZ_ASSERT(obj);
   MOZ_ASSERT(IsDOMObject(obj));
+  MOZ_ASSERT(JS::GetClass(obj)->preservesWrapper());
 
-  nsWrapperCache* cache = nullptr;
-  if (nsISupports* native = UnwrapDOMObjectToISupports(obj)) {
-    CallQueryInterface(native, &cache);
-  } else {
-    const JSClass* clasp = JS::GetClass(obj);
-    const DOMJSClass* domClass = GetDOMClass(clasp);
-
-    // We expect all proxies to be nsISupports.
-    MOZ_RELEASE_ASSERT(clasp->isNativeObject(),
-                       "Should not call getWrapperCache for proxies.");
-
-    WrapperCacheGetter getter = domClass->mWrapperCacheGetter;
-
-    if (getter) {
-      // If the class has a wrapper cache getter it must be a CC participant.
-      MOZ_RELEASE_ASSERT(domClass->mParticipant);
-
-      cache = getter(obj);
-    }
-  }
+  const DOMJSClass* domClass = GetDOMClass(obj);
+  MOZ_ASSERT(domClass->mWrapperCacheGetter);
+  nsWrapperCache* cache = domClass->mWrapperCacheGetter(obj);
 
   return cache && !cache->PreservingWrapper();
 }
@@ -2475,10 +2455,6 @@ nsISupports* GlobalObject::GetAsSupports() const {
 }
 
 nsIPrincipal* GlobalObject::GetSubjectPrincipal() const {
-  if (!NS_IsMainThread()) {
-    return nullptr;
-  }
-
   JS::Realm* realm = js::GetContextRealm(mCx);
   MOZ_ASSERT(realm);
   JSPrincipals* principals = JS::GetRealmPrincipals(realm);
@@ -3291,7 +3267,8 @@ void CreateGlobalOptionsWithXPConnect::TraceGlobal(JSTracer* aTrc,
 
 /* static */
 bool CreateGlobalOptionsWithXPConnect::PostCreateGlobal(
-    JSContext* aCx, JS::Handle<JSObject*> aGlobal) {
+    JSContext* aCx, JS::Handle<JSObject*> aGlobal, void* aNative,
+    nsWrapperCache* aCache) {
   JSPrincipals* principals =
       JS::GetRealmPrincipals(js::GetNonCCWObjectRealm(aGlobal));
   nsIPrincipal* principal = nsJSPrincipals::get(principals);
@@ -3882,7 +3859,7 @@ bool HTMLConstructor(JSContext* aCx, unsigned aArgc, JS::Value* aVp,
 
     // 9.7. "Set element's custom element state to "custom"."
     // 9.8. "Set element's custom element definition to definition."
-    element->SetCustomElementData(MakeUnique<CustomElementData>(
+    element->SetCustomElementData(std::make_unique<CustomElementData>(
         definition->mType, CustomElementData::State::eCustom));
 
     element->SetCustomElementDefinition(definition);
@@ -4049,7 +4026,7 @@ void DeprecationWarning(JSContext* aCx, JSObject* aObject,
       do_QueryInterface(global.GetAsSupports());
   MOZ_ASSERT(globalObject);
 
-  nsContentUtils::ReportDeprecation(globalObject, nullptr, uri, aOperation,
+  nsContentUtils::ReportDeprecation(globalObject, uri, aOperation,
                                     JSCallingLocation::Get(global.Context()));
 }
 

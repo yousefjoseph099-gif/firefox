@@ -4,22 +4,16 @@
 
 import { actionTypes as at } from "resource://newtab/common/Actions.mjs";
 import { Dedupe } from "resource:///modules/Dedupe.sys.mjs";
-// Namespace import: a named import of an export missing on older train-hop
-// platforms is a link error; a namespace member is just undefined.
-import * as PlatformTopSitesConstants from "resource:///modules/topsites/constants.mjs";
 
-export {
-  TOP_SITES_DEFAULT_ROWS,
-  TOP_SITES_MAX_SITES_PER_ROW,
-} from "resource:///modules/topsites/constants.mjs";
-
-// @backward-compat { version 154 }
-// TOP_SITES_MAX_ROWS lands in platform constants.mjs in 154; until that reaches
-// Release it's absent on train-hop, so fall back to 4. At 154-Release: drop the
-// namespace import above, delete this shim, and add TOP_SITES_MAX_ROWS to the
-// re-export block above.
-export const TOP_SITES_MAX_ROWS =
-  PlatformTopSitesConstants.TOP_SITES_MAX_ROWS ?? 4;
+/**
+ * @backward-compat { version 162 }
+ *
+ * Switch back to re-exporting these from
+ * moz-src:///browser/components/topsites/constants.mjs once 162 hits release.
+ */
+export const TOP_SITES_DEFAULT_ROWS = 1;
+export const TOP_SITES_MAX_SITES_PER_ROW = 8;
+export const TOP_SITES_MAX_ROWS = 4;
 
 const dedupe = new Dedupe(site => site && site.url);
 
@@ -40,6 +34,7 @@ export const INITIAL_STATE = {
     // specific wallpaper category (e.g. "firefox"), this holds that category id
     // so WallpaperCategories can open it. Cleared when the panel closes.
     customizePanelWallpaperCategory: null,
+    customizePanelSource: null,
   },
   Ads: {
     initialized: false,
@@ -64,13 +59,13 @@ export const INITIAL_STATE = {
       ready: false,
       positions: [
         // {position: 0, assignedPartner: "amp"},
-        // {position: 1, assignedPartner: "moz-sales"},
+        // {position: 1, assignedPartner: "frec-boost"},
       ],
     },
   },
   Prefs: {
     initialized: false,
-    values: { featureConfig: {} },
+    values: { featureConfig: {}, lockedPrefs: [] },
   },
   Dialog: {
     visible: false,
@@ -152,6 +147,8 @@ export const INITIAL_STATE = {
     inferredInterests: {},
     coarseInferredInterests: {},
     coarsePrivateInferredInterests: {},
+    locationPrivateInferredInterests: null,
+    shouldUseLocationVector: false,
     debugFeatures: null,
     inferredTelemetrySettingsOverrides: {},
   },
@@ -169,6 +166,9 @@ export const INITIAL_STATE = {
     highlightSeenCounter: 0,
     categories: [],
     uploadedWallpaper: "",
+    uploadResult: null,
+    // The images someone has saved, newest first. Shown as "Your images".
+    customWallpapers: [],
   },
   SectionsLayout: {
     configs: {},
@@ -201,17 +201,6 @@ export const INITIAL_STATE = {
     suggestedLocations: [],
   },
   // Widgets
-  Stocks: {
-    tickers: [],
-    lastUpdated: null,
-    error: false,
-    watchlistTickers: [],
-    watchlistReconciledSymbols: [],
-    searchResults: [],
-    searchStatus: "idle",
-    activeRequestId: null,
-    submittedQuery: "",
-  },
   PictureOfTheDay: {
     initialized: false,
     lastUpdated: null,
@@ -224,6 +213,7 @@ export const INITIAL_STATE = {
     author: "",
     licenseLabel: "",
     licenseUrl: "",
+    previous: null,
     error: null,
   },
   ListsWidget: {
@@ -262,39 +252,8 @@ export const INITIAL_STATE = {
   ExternalComponents: {
     components: [],
   },
-  SportsWidget: {
-    data: null,
-    initialized: false,
-    widgetState: "sports-intro",
-    selectedTeams: [],
-    matchesTab: "upcoming",
-    // Per-tab "Only followed teams" filter toggle. Defaults to on so users
-    // who follow teams see the filtered list right away.
-    followedOnly: { results: true, upcoming: true },
-    watchLive: {
-      loaded: false,
-      data: null,
-    },
-    // Timestamp (ms since epoch) of the last successful live update.
-    // Kept at root so it survives WIDGETS_SPORTS_WIDGET_SET wholesale-replaces
-    // of `data` (e.g. post-match resync).
-    lastLiveUpdated: null,
-    // Index into the live matches list for the Now tab's single-card pager.
-    liveIndex: 0,
-    // End-of-match celebration bookkeeping (set by the feed): `endedAt` maps a
-    // just-ended match's global_event_id to the ms timestamp it left /live;
-    // `celebrated` lists ids that have already triggered a celebration.
-    celebrations: { endedAt: {}, celebrated: [] },
-    // Session-only state for infinite-scroll load-more on the Upcoming and
-    // Results expanded "View all" lists. Each direction tracks its own
-    // in-flight flag, end-of-data flag, and the most recently requested
-    // date. Fetched windows are NOT persisted — they re-fetch on next
-    // session start.
-    loadMore: {
-      upcoming: { loading: false, exhausted: false, lastFetchedDate: null },
-      results: { loading: false, exhausted: false, lastFetchedDate: null },
-    },
-  },
+  ExtensionWidgets: {},
+  ExtensionWidgetAbout: null,
   PrivacyWidget: {
     initialized: false,
     // Count of trackers blocked today, fetched by PrivacyFeed.
@@ -303,6 +262,10 @@ export const INITIAL_STATE = {
     // "sites where we blocked something"; see PrivacyFeed).
     sitesToday: 0,
     lastUpdated: null,
+    // True when the user has turned off every Enhanced Tracking Protection
+    // blocking option, so nothing is being counted (Bug 2063525). The widget
+    // shows a warning card instead of the readout.
+    etpOff: false,
     // Secondary-message decision chosen by PrivacyFeed's selector
     // (Bug 2050954). variant: empty | blank | streak | tip. `category` is the
     // message family (CATEGORY) so the UI can tell a celebration from an
@@ -315,6 +278,8 @@ export const INITIAL_STATE = {
     countArg: null,
     // SpecialMessageAction for the message's CTA button (null → no button).
     cta: null,
+    // Fluent id for that button's label.
+    ctaL10nId: null,
     // When set, the count readout shows "{countCeiling}+" (the daily-cap render).
     countCeiling: null,
     // Pending count-up celebration awarded by PrivacyFeed, or null. Shaped
@@ -324,9 +289,32 @@ export const INITIAL_STATE = {
   },
   RecentSearches: {
     initialized: false,
-    // Recent search strings, newest first.
+    /**
+     * @type {Array<{value: string, lastUsed: number}>}
+     *   Recent searches, newest first, as { value, lastUsed } where lastUsed is
+     *   a ms epoch.
+     */
     searches: [],
+    /**
+     * @type {?Array<string>}
+     *   Trending search strings for the default engine. Null until a user opens
+     *   the Trending tab and the engine answers, so an empty list means the
+     *   engine had nothing rather than that nothing has been asked for yet.
+     */
+    trending: null,
+    /**
+     * Name of the default engine, for the Trending tab attribution. Empty until
+     * the first update arrives, and for a profile with no default engine.
+     */
+    engineName: "",
   },
+  Travel: {
+    initialized: false,
+    results: [],
+  },
+  // Framed widget documents from the Merino framed widgets manifest, keyed by
+  // widget id: { url, status }. See resolveWidgetFrame.
+  FramedWidgets: {},
 };
 
 function App(prevState = INITIAL_STATE.App, action) {
@@ -370,11 +358,13 @@ function App(prevState = INITIAL_STATE.App, action) {
       return Object.assign({}, prevState, {
         customizeMenuVisible: true,
         customizePanelWallpaperCategory: action.data?.wallpaperCategory ?? null,
+        customizePanelSource: action.data?.source ?? null,
       });
     case at.HIDE_PERSONALIZE:
       return Object.assign({}, prevState, {
         customizeMenuVisible: false,
         customizePanelWallpaperCategory: null,
+        customizePanelSource: null,
       });
     default:
       return prevState;
@@ -763,6 +753,9 @@ function InferredPersonalization(
         coarseInferredInterests: action.data.coarseInferredInterests,
         coarsePrivateInferredInterests:
           action.data.coarsePrivateInferredInterests,
+        locationPrivateInferredInterests:
+          action.data.locationPrivateInferredInterests ?? null,
+        shouldUseLocationVector: action.data.shouldUseLocationVector ?? false,
         inferredTelemetrySettingsOverrides:
           action.data.inferredTelemetrySettingsOverrides,
         lastUpdated: action.data.lastUpdated,
@@ -824,12 +817,13 @@ function DiscoveryStream(prevState = INITIAL_STATE.DiscoveryStream, action) {
       ...prevState.feeds,
       data: Object.keys(prevState.feeds.data).reduce(
         (accumulator, feed_url) => {
+          const feedData = prevState.feeds.data[feed_url].data;
           accumulator[feed_url] = {
             data: {
-              ...prevState.feeds.data[feed_url].data,
-              recommendations: handleSites(
-                prevState.feeds.data[feed_url].data.recommendations
-              ),
+              ...feedData,
+              recommendations: Array.isArray(feedData.recommendations)
+                ? handleSites(feedData.recommendations)
+                : feedData.recommendations,
             },
           };
           return accumulator;
@@ -1061,7 +1055,9 @@ function DiscoveryStream(prevState = INITIAL_STATE.DiscoveryStream, action) {
         ...prevState,
         report: {
           ...prevState.report,
+          block_key: action.data?.block_key,
           card_type: action.data?.card_type,
+          isSponsoredTopSite: action.data?.isSponsoredTopSite,
           position: action.data?.position,
           placement_id: action.data?.placement_id,
           reporting_url: action.data?.reporting_url,
@@ -1074,8 +1070,10 @@ function DiscoveryStream(prevState = INITIAL_STATE.DiscoveryStream, action) {
         ...prevState,
         report: {
           ...prevState.report,
+          block_key: undefined,
           card_type: action.data?.card_type,
           corpus_item_id: action.data?.corpus_item_id,
+          isSponsoredTopSite: undefined,
           scheduled_corpus_item_id: action.data?.scheduled_corpus_item_id,
           section_position: action.data?.section_position,
           section: action.data?.section,
@@ -1129,6 +1127,10 @@ function Wallpapers(prevState = INITIAL_STATE.Wallpapers, action) {
       return { ...prevState, categories: action.data };
     case at.WALLPAPERS_CUSTOM_SET:
       return { ...prevState, uploadedWallpaper: action.data };
+    case at.WALLPAPERS_CUSTOM_LIBRARY_SET:
+      return { ...prevState, customWallpapers: action.data };
+    case at.WALLPAPER_UPLOAD_RESULT:
+      return { ...prevState, uploadResult: action.data };
     default:
       return prevState;
   }
@@ -1269,6 +1271,7 @@ const PictureOfTheDay = (prevState = INITIAL_STATE.PictureOfTheDay, action) => {
         author: action.data.author ?? "",
         licenseLabel: action.data.licenseLabel ?? "",
         licenseUrl: action.data.licenseUrl ?? "",
+        previous: action.data.previous ?? null,
         lastUpdated: action.data.lastUpdated ?? null,
         error: action.data.error ?? null,
         initialized: true,
@@ -1297,6 +1300,33 @@ function PrivacyWidget(prevState = INITIAL_STATE.PrivacyWidget, action) {
 function RecentSearches(prevState = INITIAL_STATE.RecentSearches, action) {
   switch (action.type) {
     case at.WIDGETS_RECENT_SEARCHES_UPDATE:
+      return {
+        ...prevState,
+        ...action.data,
+        initialized: prevState.initialized || "searches" in action.data,
+      };
+    default:
+      return prevState;
+  }
+}
+
+function FramedWidgets(prevState = INITIAL_STATE.FramedWidgets, action) {
+  switch (action.type) {
+    case at.FRAMED_WIDGETS_UPDATE:
+      return action.data;
+    // Dispatched in content when a widget's document fails to load. The
+    // marker hides the widget in that tab, even with a trainhop URL override,
+    // until the next manifest update replaces the state.
+    case at.FRAMED_WIDGET_UNAVAILABLE:
+      return { ...prevState, [action.data.id]: { unavailable: true } };
+    default:
+      return prevState;
+  }
+}
+
+function Travel(prevState = INITIAL_STATE.Travel, action) {
+  switch (action.type) {
+    case at.WIDGETS_TRAVEL_UPDATE:
       return {
         ...prevState,
         ...action.data,
@@ -1408,51 +1438,6 @@ function TimerWidget(prevState = INITIAL_STATE.TimerWidget, action) {
   }
 }
 
-function Stocks(prevState = INITIAL_STATE.Stocks, action) {
-  switch (action.type) {
-    case at.WIDGETS_STOCKS_UPDATE:
-      return {
-        ...prevState,
-        tickers: action.data.tickers,
-        lastUpdated: action.data.lastUpdated,
-        error: action.data.error ?? false,
-      };
-    case at.WIDGETS_STOCKS_WATCHLIST_UPDATE:
-      return {
-        ...prevState,
-        watchlistTickers: action.data.watchlistTickers,
-        watchlistReconciledSymbols: action.data.reconciledSymbols,
-      };
-    case at.WIDGETS_STOCKS_SEARCH_STARTED:
-      return {
-        ...prevState,
-        searchStatus: "loading",
-        searchResults: [],
-        activeRequestId: action.data.requestId,
-        submittedQuery: action.data.query,
-      };
-    case at.WIDGETS_STOCKS_SEARCH_RESPONSE:
-      if (action.data.requestId !== prevState.activeRequestId) {
-        return prevState;
-      }
-      return {
-        ...prevState,
-        searchStatus: action.data.status,
-        searchResults: action.data.values || [],
-      };
-    case at.WIDGETS_STOCKS_SEARCH_CLEAR:
-      return {
-        ...prevState,
-        searchStatus: "idle",
-        searchResults: [],
-        activeRequestId: null,
-        submittedQuery: "",
-      };
-    default:
-      return prevState;
-  }
-}
-
 function ListsWidget(prevState = INITIAL_STATE.ListsWidget, action) {
   switch (action.type) {
     case at.WIDGETS_LISTS_SET:
@@ -1476,112 +1461,22 @@ function ExternalComponents(
   }
 }
 
-function SportsWidget(prevState = INITIAL_STATE.SportsWidget, action) {
+function ExtensionWidgets(prevState = INITIAL_STATE.ExtensionWidgets, action) {
   switch (action.type) {
-    case at.WIDGETS_SPORTS_SET_WIDGET_STATE:
-      return { ...prevState, widgetState: action.data };
-    case at.WIDGETS_SPORTS_SET_SELECTED_TEAMS:
-      return { ...prevState, selectedTeams: action.data };
-    case at.WIDGETS_SPORTS_SET_MATCHES_TAB:
-      return { ...prevState, matchesTab: action.data };
-    case at.WIDGETS_SPORTS_SET_FOLLOWED_ONLY:
-      return {
-        ...prevState,
-        followedOnly: { ...prevState.followedOnly, ...action.data },
-      };
-    case at.WIDGETS_SPORTS_WATCH_LIVE_REQUEST: {
-      // Preserve any previously-fetched payload so a re-request (e.g. the modal
-      // refreshing links on open) doesn't drop the data the "Watch live" entry
-      // point is gated on. Only show the loading state when nothing is cached.
-      const existingWatchLiveData = prevState.watchLive?.data ?? null;
-      return {
-        ...prevState,
-        watchLive: {
-          loaded: !!existingWatchLiveData,
-          data: existingWatchLiveData,
-        },
-      };
-    }
-    case at.WIDGETS_SPORTS_WATCH_LIVE_SET:
-      return {
-        ...prevState,
-        watchLive: { loaded: true, data: action.data },
-      };
-    case at.WIDGETS_SPORTS_LIVE_UPDATE: {
-      return {
-        ...prevState,
-        lastLiveUpdated: action.data?.lastLiveUpdated ?? null,
-        data: {
-          ...prevState.data,
-          live: action.data?.live ?? [],
-        },
-      };
-    }
-    case at.WIDGETS_SPORTS_SET_LIVE_INDEX:
-      return { ...prevState, liveIndex: action.data };
-    case at.WIDGETS_SPORTS_SET_CELEBRATIONS:
-      return { ...prevState, celebrations: action.data };
-    case at.WIDGETS_SPORTS_SET_LOAD_MORE: {
-      const {
-        direction,
-        matches: newMatches,
-        ...loadMoreUpdates
-      } = action.data || {};
-      if (direction !== "upcoming" && direction !== "results") {
-        return prevState;
-      }
-      // Upcoming appends to data.matches.next; results appends to
-      // data.matches.previous. The key used to skip duplicates is the same
-      // in both cases.
-      const targetField = direction === "upcoming" ? "next" : "previous";
-      const nextState = {
-        ...prevState,
-        loadMore: {
-          ...prevState.loadMore,
-          [direction]: {
-            ...prevState.loadMore[direction],
-            ...loadMoreUpdates,
-          },
-        },
-      };
-      if (Array.isArray(newMatches) && newMatches.length && prevState.data) {
-        const existing = prevState.data.matches?.[targetField] ?? [];
-        // Build a stable key for each match so we can skip ones already in
-        // the list. Prefer global_event_id; fall back to a composite that
-        // mirrors the React row key used in the list view.
-        const matchKey = match =>
-          match?.global_event_id ??
-          `${match?.home_team?.key}-${match?.away_team?.key}-${match?.date}`;
-        const existingKeys = new Set(existing.map(matchKey));
-        const additions = newMatches.filter(
-          m => !existingKeys.has(matchKey(m))
-        );
-        if (additions.length) {
-          nextState.data = {
-            ...prevState.data,
-            matches: {
-              ...(prevState.data.matches || {
-                previous: [],
-                current: [],
-                next: [],
-              }),
-              [targetField]: [...existing, ...additions],
-            },
-          };
-        }
-      }
-      return nextState;
-    }
-    case at.WIDGETS_SPORTS_WIDGET_SET:
-      // A wholesale-replace of `data` (initial load / post-match resync) also
-      // resets the session-only load-more state so we don't keep stale
-      // lastFetchedDate / exhausted flags from a previous fetch round.
-      return {
-        ...prevState,
-        data: action.data,
-        initialized: true,
-        loadMore: { ...INITIAL_STATE.SportsWidget.loadMore },
-      };
+    case at.WIDGETS_EXTENSIONS_UPDATE:
+      return action.data;
+    default:
+      return prevState;
+  }
+}
+
+function ExtensionWidgetAbout(
+  prevState = INITIAL_STATE.ExtensionWidgetAbout,
+  action
+) {
+  switch (action.type) {
+    case at.WIDGETS_EXTENSIONS_ABOUT_RESPONSE:
+      return action.data;
     default:
       return prevState;
   }
@@ -1606,10 +1501,12 @@ export const reducers = {
   SectionsLayout,
   WebNotifications,
   Weather,
-  Stocks,
   ExternalComponents,
-  SportsWidget,
+  ExtensionWidgets,
+  ExtensionWidgetAbout,
   PrivacyWidget,
   PictureOfTheDay,
   RecentSearches,
+  Travel,
+  FramedWidgets,
 };

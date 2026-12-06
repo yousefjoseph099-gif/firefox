@@ -12,6 +12,7 @@
 
 #include "DrawMode.h"
 #include "ImgDrawResult.h"
+#include "Units.h"
 #include "gfx2DGlue.h"
 #include "gfxMatrix.h"
 #include "gfxPoint.h"
@@ -55,8 +56,6 @@ class DrawTarget;
 class GeneralPattern;
 }  // namespace gfx
 }  // namespace mozilla
-
-bool NS_SVGNewGetBBoxEnabled();
 
 namespace mozilla {
 
@@ -343,7 +342,7 @@ class SVGUtils final {
    * This function returns the offset one needs to add to something in frame
    * space in order to get its coordinates in user space.
    */
-  static gfxPoint FrameSpaceInCSSPxToUserSpaceOffset(const nsIFrame* aFrame);
+  static CSSPoint FrameSpaceInCSSPxToUserSpaceOffset(const nsIFrame* aFrame);
 
   /**
    * Convert a userSpaceOnUse/objectBoundingBoxUnits rectangle that's specified
@@ -517,6 +516,16 @@ class SVGUtils final {
   static MaskUsage DetermineMaskUsage(const nsIFrame* aFrame,
                                       bool aHandleOpacity);
 
+  // Try to compute a clip rect to bound the contents of the mask item
+  // that will be built for |aMaskedFrame|, whose offset to its reference
+  // frame is aToReferenceFrame. If we're not able to compute one, return an
+  // empty Maybe. aFirstFrameToReferenceFrame is the offset of the first
+  // continuation (or IB split sibling) to its reference frame.
+  // The returned clip rect, if there is one, is relative to |aMaskedFrame|.
+  static Maybe<nsRect> ComputeClipForMaskItem(
+      nsIFrame* aMaskedFrame, const nsPoint& aToReferenceFrame,
+      const MaskUsage& aMaskUsage, const nsPoint& aFirstFrameToReferenceFrame);
+
   struct MOZ_STACK_CLASS MaskUsage {
     friend MaskUsage SVGUtils::DetermineMaskUsage(const nsIFrame* aFrame,
                                                   bool aHandleOpacity);
@@ -577,6 +586,9 @@ class SVGUtils final {
   };
 
   static float ComputeOpacity(const nsIFrame* aFrame, bool aHandleOpacity);
+
+  // Whether clip paths can be rendered with WebRender path clips.
+  static bool UseWebRenderPaths();
 
   /**
    * SVG frames expect to paint in SVG user units, which are equal to CSS px

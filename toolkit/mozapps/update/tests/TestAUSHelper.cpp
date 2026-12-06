@@ -3,6 +3,7 @@
  */
 
 #include "updatedefines.h"
+#include "updatecommon.h"
 
 #ifdef XP_WIN
 #  include "commonupdatedir.h"
@@ -221,10 +222,11 @@ int NS_main(int argc, NS_tchar** argv) {
         "Usage: WORKINGDIR INFILE OUTFILE -s SECONDS [FILETOLOCK]\n"
         "   or: WORKINGDIR LOGFILE [ARG2 ARG3...]\n"
         "   or: signature-check filepath\n"
-        "   or: setup-symlink dir1 dir2 file symlink\n"
-        "   or: remove-symlink dir1 dir2 file symlink\n"
+        "   or: setup-symlink basedir dir1 dir2 file symlink\n"
+        "   or: remove-symlink basedir dir1 dir2 file symlink\n"
         "   or: check-symlink symlink\n"
         "   or: check-umask existing-umask\n"
+        "   or: create-and-open-file path contents\n"
         "   or: post-update-sync\n"
         "   or: post-update-async\n"
         "   or: post-update-environment\n"
@@ -258,6 +260,25 @@ int NS_main(int argc, NS_tchar** argv) {
     return 1;
   }
 
+  if (!NS_tstrcmp(argv[1], NS_T("create-and-open-file"))) {
+#ifdef XP_UNIX
+    // Writes the contents to the path through the updater's CreateAndOpenFile.
+    if (argc < 4) {
+      return 1;
+    }
+    FILE* file = CreateAndOpenFile(argv[2], /* binary = */ true);
+    if (!file) {
+      return 2;
+    }
+    fputs(argv[3], file);
+    fclose(file);
+    return 0;
+#else
+    // Not implemented on non-Unix platforms
+    return 1;
+#endif
+  }
+
   if (!NS_tstrcmp(argv[1], NS_T("check-signature"))) {
 #if defined(XP_WIN) && defined(MOZ_MAINTENANCE_SERVICE)
     if (ERROR_SUCCESS == VerifyCertificateTrustForFile(argv[2])) {
@@ -275,22 +296,22 @@ int NS_main(int argc, NS_tchar** argv) {
 #ifdef XP_UNIX
     NS_tchar path[MAXPATHLEN];
     if (!NS_tvsnprintf(path, sizeof(path) / sizeof(path[0]), NS_T("%s/%s"),
-                       NS_T("/tmp"), argv[2])) {
+                       argv[2], argv[3])) {
       return 1;
     }
     if (mkdir(path, 0755)) {
       return 1;
     }
     if (!NS_tvsnprintf(path, sizeof(path) / sizeof(path[0]), NS_T("%s/%s/%s"),
-                       NS_T("/tmp"), argv[2], argv[3])) {
+                       argv[2], argv[3], argv[4])) {
       return 1;
     }
     if (mkdir(path, 0755)) {
       return 1;
     }
     if (!NS_tvsnprintf(path, sizeof(path) / sizeof(path[0]),
-                       NS_T("%s/%s/%s/%s"), NS_T("/tmp"), argv[2], argv[3],
-                       argv[4])) {
+                       NS_T("%s/%s/%s/%s"), argv[2], argv[3], argv[4],
+                       argv[5])) {
       return 1;
     }
     FILE* file = NS_tfopen(path, NS_T("w"));
@@ -298,14 +319,14 @@ int NS_main(int argc, NS_tchar** argv) {
       fputs(NS_T("test"), file);
       fclose(file);
     }
-    if (symlink(path, argv[5]) != 0) {
+    if (symlink(path, argv[6]) != 0) {
       return 1;
     }
     if (!NS_tvsnprintf(path, sizeof(path) / sizeof(path[0]), NS_T("%s/%s"),
-                       NS_T("/tmp"), argv[2])) {
+                       argv[2], argv[3])) {
       return 1;
     }
-    if (argc > 6 && !NS_tstrcmp(argv[6], NS_T("change-perm"))) {
+    if (argc > 7 && !NS_tstrcmp(argv[7], NS_T("change-perm"))) {
       if (chmod(path, 0644)) {
         return 1;
       }
@@ -325,29 +346,29 @@ int NS_main(int argc, NS_tchar** argv) {
     // errors.
     NS_tchar path[MAXPATHLEN];
     if (!NS_tvsnprintf(path, sizeof(path) / sizeof(path[0]), NS_T("%s/%s"),
-                       NS_T("/tmp"), argv[2])) {
+                       argv[2], argv[3])) {
       return 1;
     }
     if (chmod(path, 0755) && errno != ENOENT) {
       return 1;
     }
     if (!NS_tvsnprintf(path, sizeof(path) / sizeof(path[0]),
-                       NS_T("%s/%s/%s/%s"), NS_T("/tmp"), argv[2], argv[3],
-                       argv[4])) {
+                       NS_T("%s/%s/%s/%s"), argv[2], argv[3], argv[4],
+                       argv[5])) {
       return 1;
     }
     if (unlink(path) && errno != ENOENT) {
       return 1;
     }
     if (!NS_tvsnprintf(path, sizeof(path) / sizeof(path[0]), NS_T("%s/%s/%s"),
-                       NS_T("/tmp"), argv[2], argv[3])) {
+                       argv[2], argv[3], argv[4])) {
       return 1;
     }
     if (rmdir(path) && errno != ENOENT) {
       return 1;
     }
     if (!NS_tvsnprintf(path, sizeof(path) / sizeof(path[0]), NS_T("%s/%s"),
-                       NS_T("/tmp"), argv[2])) {
+                       argv[2], argv[3])) {
       return 1;
     }
     if (rmdir(path) && errno != ENOENT) {

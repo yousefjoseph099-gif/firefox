@@ -65,6 +65,25 @@
  *  as argument may hold `nsIURI` or `string` values for property `referrer`,
  *  but `VisitInfo` objects returned by this module always hold `URL`
  *  values.
+ * @property {number} [userContextId]
+ *  The userContextId of the visit. Missing or 0 means the default container.
+ */
+
+/**
+ * @typedef HostAndDateFilter
+ * A filter on the host and the time of visits. At least one property is
+ * required. The methods using this filter may normalize `host` in place.
+ *
+ * @property {string} [host]
+ *  A hostname with or without subhost. Examples:
+ *  - "mozilla.org" matches mozilla.org but not its subdomains
+ *  - ".mozilla.org" matches mozilla.org and its subdomains
+ *  - "." matches local files
+ *  - "::1" matches an IPv6 address, ignoring any wildcard
+ * @property {Date} [beginDate]
+ *  The first time of the visits to match (inclusive).
+ * @property {Date} [endDate]
+ *  The last time of the visits to match (inclusive).
  */
 
 /**
@@ -411,10 +430,12 @@ export var History = Object.freeze({
    *   Remove visits that have been added before this date (inclusive).
    * @param {number} filter.limit
    *   Limit the number of visits we remove to this number.
-   * @param {string|nsIURI|URL} filter.url
-   *   Only remove visits to this URL.
+   * @param {string|nsIURI|URL|Array<string|nsIURI|URL>} filter.url
+   *   Only remove visits to this URL, or to any of these URLs.
    * @param {nsINavHistoryService.TransitionType} filter.transition
    *   The type of the transition (see TRANSITIONS below).
+   * @param {number} filter.userContextId
+   *   Only remove visits made in this container, 0 for the default one.
    * @param {(visit: VisitInfo) => void} [onResult]
    *   A callback invoked for each visit found and removed. Note that the
    *   referrer property of `VisitInfo` is NOT populated.
@@ -434,6 +455,7 @@ export var History = Object.freeze({
     let hasURL = "url" in filter;
     let hasLimit = "limit" in filter;
     let hasTransition = "transition" in filter;
+    let hasUserContextId = "userContextId" in filter;
     if (hasBeginDate) {
       this.ensureDate(filter.beginDate);
     }
@@ -451,18 +473,32 @@ export var History = Object.freeze({
       !hasEndDate &&
       !hasURL &&
       !hasLimit &&
-      !hasTransition
+      !hasTransition &&
+      !hasUserContextId
     ) {
       throw new TypeError("Expected a non-empty filter");
     }
 
     if (
-      hasURL &&
-      !URL.isInstance(filter.url) &&
-      typeof filter.url != "string" &&
-      !(filter.url instanceof Ci.nsIURI)
+      hasUserContextId &&
+      (!Number.isInteger(filter.userContextId) || filter.userContextId < 0)
     ) {
-      throw new TypeError("Expected a valid URL for `url`");
+      throw new TypeError("Expected a non-negative integer as a userContextId");
+    }
+
+    if (hasURL) {
+      let urls = Array.isArray(filter.url) ? filter.url : [filter.url];
+      if (
+        !urls.length ||
+        urls.some(
+          url =>
+            !URL.isInstance(url) &&
+            typeof url != "string" &&
+            !(url instanceof Ci.nsIURI)
+        )
+      ) {
+        throw new TypeError("Expected a valid URL for `url`");
+      }
     }
 
     if (
@@ -492,17 +528,8 @@ export var History = Object.freeze({
    * Note: This removes pages with at least one visit inside the timeframe.
    * Any visits outside the timeframe will also be removed with the page.
    *
-   * @param {object} filter
-   *   An object containing details of the filter wen removing pages.
-   * @param {string} filter.host
-   *   A hostname with or without subhost. Examples:
-   *   - "mozilla.org" removes pages from mozilla.org but not its subdomains
-   *   - ".mozilla.org" removes pages from mozilla.org and its subdomains
-   *   - "." removes local files
-   * @param {Date} filter.beginDate
-   *   The first time the page was visited (inclusive).
-   * @param {Date} filter.endDate
-   *   The last time the page was visited (inclusive)
+   * @param {HostAndDateFilter} filter
+   *   The filter on the pages to remove.
    * @param {(info: PageInfo) => void} [onResult]
    *   A callback invoked for each page found.
    * @returns {Promise<boolean>}
@@ -512,56 +539,7 @@ export var History = Object.freeze({
    *   is empty, or its components do not satisfy the criteria given above.
    */
   removeByFilter(filter, onResult) {
-    if (!filter || typeof filter !== "object") {
-      throw new TypeError("Expected a filter object");
-    }
-
-    let hasHost = filter.host;
-    if (hasHost) {
-      if (typeof filter.host !== "string") {
-        throw new TypeError("`host` should be a string");
-      }
-      filter.host = filter.host.toLowerCase();
-      if (filter.host.length > 1 && filter.host.lastIndexOf(".") == 0) {
-        // The input contains only an initial period, thus it may be a
-        // wildcarded local host, like ".localhost". Ideally the consumer should
-        // pass just "localhost", because there is no concept of subhosts for
-        // it, but we are being more lenient to allow for simpler input.
-        // Anyway, in this case we remove the wildcard to avoid clearing too
-        // much if the consumer wrongly passes in things like ".com".
-        filter.host = filter.host.slice(1);
-      }
-    }
-
-    let hasBeginDate = "beginDate" in filter;
-    if (hasBeginDate) {
-      this.ensureDate(filter.beginDate);
-    }
-
-    let hasEndDate = "endDate" in filter;
-    if (hasEndDate) {
-      this.ensureDate(filter.endDate);
-    }
-
-    if (hasBeginDate && hasEndDate && filter.beginDate > filter.endDate) {
-      throw new TypeError("`beginDate` should be at least as old as `endDate`");
-    }
-
-    if (!hasBeginDate && !hasEndDate && !hasHost) {
-      throw new TypeError("Expected a non-empty filter");
-    }
-
-    // Check the host format.
-    // Either it has no dots, or has multiple dots, or it's a single dot char.
-    if (
-      hasHost &&
-      (!/^(\.?([.a-z0-9-]+\.[a-z0-9-]+)?|[a-z0-9-]+)\.?$/.test(filter.host) ||
-        filter.host.includes(".."))
-    ) {
-      throw new TypeError(
-        "Expected well formed hostname string for `host` with atmost 1 wildcard."
-      );
-    }
+    validateHostAndDateFilter(filter);
 
     if (onResult && typeof onResult != "function") {
       throw new TypeError("Invalid function: " + onResult);
@@ -609,6 +587,92 @@ export var History = Object.freeze({
       );
       return !!rows.length;
     });
+  },
+
+  /**
+   * Count the visits matching a filter, including visits to hidden pages.
+   *
+   * @param {HostAndDateFilter} filter
+   *   The filter on the visits to count.
+   * @returns {Promise<number>}
+   *   The number of visits.
+   * @throws (TypeError)
+   *   If `filter` does not have the expected type, in particular if the `object`
+   *   is empty, or its components do not satisfy the criteria given above.
+   */
+  countVisits(filter) {
+    validateHostAndDateFilter(filter);
+
+    let params = {};
+    let conditions = [];
+    if (filter.host) {
+      conditions.push(getHostFilterSQLFragment(filter.host, params));
+    }
+    if ("beginDate" in filter) {
+      conditions.push("v.visit_date >= :begin");
+      params.begin = lazy.PlacesUtils.toPRTime(filter.beginDate);
+    }
+    if ("endDate" in filter) {
+      conditions.push("v.visit_date <= :end");
+      params.end = lazy.PlacesUtils.toPRTime(filter.endDate);
+    }
+
+    return lazy.PlacesUtils.promiseDBConnection().then(async db => {
+      let rows = await db.executeCached(
+        `SELECT count(*) AS count
+         FROM moz_historyvisits v
+         ${filter.host ? "JOIN moz_places h ON h.id = v.place_id" : ""}
+         WHERE ${conditions.join(" AND ")}`,
+        params
+      );
+      return rows[0].getResultByName("count");
+    });
+  },
+
+  /**
+   * Count the distinct pages visited in a container, as shown in the history
+   * UI. Hidden pages, like redirect sources, are not counted.
+   *
+   * @param {number} userContextId
+   *   The container to count pages for. Must not be the default one.
+   * @returns {Promise<number>}
+   */
+  countPagesByUserContextId(userContextId) {
+    ensureNonDefaultUserContextId(userContextId);
+    return lazy.PlacesUtils.promiseDBConnection().then(async db => {
+      let rows = await db.executeCached(
+        `SELECT COUNT(DISTINCT v.place_id) AS count
+         FROM moz_historyvisits v
+         JOIN moz_places h ON h.id = v.place_id
+         WHERE v.userContextId = :userContextId AND v.userContextId <> 0
+           AND h.hidden = 0`,
+        { userContextId }
+      );
+      return rows[0].getResultByName("count");
+    });
+  },
+
+  /**
+   * Move all the visits made in a container to the default one.
+   *
+   * No Places notification is fired, so history views that are already open
+   * keep showing the moved visits in the container until they are refreshed.
+   *
+   * @param {number} userContextId
+   *   The container whose visits are moved. Must not be the default one.
+   * @returns {Promise<void>}
+   */
+  moveVisitsToDefaultUserContext(userContextId) {
+    ensureNonDefaultUserContextId(userContextId);
+    return lazy.PlacesUtils.withConnectionWrapper(
+      "History.sys.mjs: moveVisitsToDefaultUserContext",
+      db =>
+        db.executeCached(
+          `UPDATE moz_historyvisits SET userContextId = 0
+           WHERE userContextId = :userContextId AND userContextId <> 0`,
+          { userContextId }
+        )
+    );
   },
 
   /**
@@ -812,10 +876,17 @@ function convertForUpdatePlaces(pageInfo) {
       referrerURI: inVisit.referrer
         ? lazy.PlacesUtils.toURI(inVisit.referrer)
         : undefined,
+      userContextId: inVisit.userContextId,
     };
     info.visits.push(visit);
   }
   return info;
+}
+
+function ensureNonDefaultUserContextId(userContextId) {
+  if (!Number.isInteger(userContextId) || userContextId <= 0) {
+    throw new TypeError("Expected a non-default userContextId");
+  }
 }
 
 // Inner implementation of History.clear().
@@ -882,6 +953,17 @@ var cleanupPages = async function (db, pages) {
     return;
   }
 
+  // Collect the icons that may become orphans, before removing the pages they're
+  // related to.
+  let iconIds = [];
+  await db.executeCached(
+    `SELECT DISTINCT icon_id FROM moz_icons_to_pages
+     JOIN moz_pages_w_icons ON id = page_id
+     WHERE page_url_hash IN carray(:hashes)`,
+    { hashes: pagesToRemove.map(p => p.hash) },
+    row => iconIds.push(row.getResultByIndex(0))
+  );
+
   // Note, we are already in a transaction, since callers create it.
   // Check relations regardless, to avoid creating orphans in case of
   // async race conditions.
@@ -910,30 +992,76 @@ var cleanupPages = async function (db, pages) {
     { ids: pagesToRemove.map(p => p.id) }
   );
   // Hosts accumulated during the places delete are updated through a trigger
-  // (see nsPlacesTriggers.h).
+  // (see nsPlacesTriggers.h). Their root icons may become orphans.
+  let hosts = [];
+  await db.executeCached(
+    `SELECT DISTINCT fixup_url(host) FROM moz_updateoriginsdelete_temp`,
+    null,
+    row => hosts.push(row.getResultByIndex(0))
+  );
   await db.executeCached(`DELETE FROM moz_updateoriginsdelete_temp`);
 
-  await removeOrphanIcons(db);
+  await removeOrphanIconsByIds(db, iconIds);
+  await removeOrphanRootIconsByHosts(db, hosts);
 };
 
 /**
- * Remove icons whose origin is not in moz_origins, unless referenced.
+ * Remove the given icons if they're orphans, see moz_orphan_icons.
+ *
+ * @param {OpenedConnection} db
+ *   The database.
+ * @param {number[]} iconIds
+ *   Ids of icons that were related to removed pages.
+ */
+async function removeOrphanIconsByIds(db, iconIds) {
+  if (!iconIds.length) {
+    return;
+  }
+  await db.executeCached(
+    `DELETE FROM moz_icons WHERE id IN (
+       SELECT id FROM moz_orphan_icons WHERE id IN carray(:iconIds)
+     )`,
+    { iconIds }
+  );
+}
+
+/**
+ * Remove the root icons of the given hosts if they're orphans, see
+ * moz_orphan_icons.
+ *
+ * @param {OpenedConnection} db
+ *   The database.
+ * @param {string[]} hosts
+ *   Hosts of removed origins, as returned by fixup_url().
+ */
+async function removeOrphanRootIconsByHosts(db, hosts) {
+  if (!hosts.length) {
+    return;
+  }
+  await db.executeCached(
+    `DELETE FROM moz_icons WHERE id IN (
+       SELECT id FROM moz_orphan_icons WHERE id IN (
+         SELECT i.id FROM carray(:hosts) h
+         JOIN moz_icons i
+           ON i.fixed_icon_url_hash = hash(h.value || '/favicon.ico')
+          AND fixup_url(i.icon_url) = h.value || '/favicon.ico'
+         WHERE i.root = 1
+       )
+     )`,
+    { hosts }
+  );
+}
+
+/**
+ * Remove all the orphan icons, see moz_orphan_icons.
  *
  * @param {OpenedConnection} db
  *   The database.
  */
 function removeOrphanIcons(db) {
-  return db.executeCached(`
-    DELETE FROM moz_icons WHERE id IN (
-      SELECT id FROM moz_icons WHERE root = 0
-      UNION ALL
-      SELECT id FROM moz_icons
-      WHERE root = 1
-        AND get_host_and_port(icon_url) NOT IN (SELECT host FROM moz_origins)
-        AND fixup_url(get_host_and_port(icon_url)) NOT IN (SELECT host FROM moz_origins)
-      EXCEPT
-      SELECT icon_id FROM moz_icons_to_pages
-    )`);
+  return db.executeCached(
+    `DELETE FROM moz_icons WHERE id IN (SELECT id FROM moz_orphan_icons)`
+  );
 }
 
 /**
@@ -1214,18 +1342,22 @@ var removeVisitsByFilter = async function (db, filter, onResult = null) {
     args.transition = filter.transition;
     transition = filter.transition;
   }
+  if ("userContextId" in filter) {
+    conditions.push("v.userContextId = :userContextId");
+    args.userContextId = filter.userContextId;
+  }
 
   let optionalJoin = "";
   if ("url" in filter) {
-    let url = filter.url;
-    if (url instanceof Ci.nsIURI) {
-      url = filter.url.spec;
-    } else {
-      url = new URL(url).href;
-    }
+    let urls = Array.isArray(filter.url) ? filter.url : [filter.url];
     optionalJoin = `JOIN moz_places h ON h.id = v.place_id`;
-    conditions.push("h.url_hash = hash(:url)", "h.url = :url");
-    args.url = url;
+    conditions.push(
+      "h.url_hash IN (SELECT hash(value) FROM carray(:urls))",
+      "h.url IN carray(:urls)"
+    );
+    args.urls = urls.map(url =>
+      url instanceof Ci.nsIURI ? url.spec : new URL(url).href
+    );
   }
 
   let visitsToRemove = [];
@@ -1301,6 +1433,136 @@ var removeVisitsByFilter = async function (db, filter, onResult = null) {
   return !!visitsToRemove.length;
 };
 
+/**
+ * Removes all the visits to the given pages, and the pages that are not
+ * bookmarked, then cleans up their relations. The pages are removed before
+ * their visits, so the visits delete trigger doesn't have to update them.
+ *
+ * @param {OpenedConnection} db
+ *   The database.
+ * @param {object[]} pages
+ *   The pages to remove, as expected by cleanupPages.
+ */
+async function removePagesWithVisits(db, pages) {
+  let removableIds = pages.filter(p => !p.hasForeign).map(p => p.id);
+  if (removableIds.length) {
+    await db.executeCached(
+      `DELETE FROM moz_places
+       WHERE id IN carray(:ids) AND foreign_count = 0`,
+      { ids: removableIds }
+    );
+  }
+  await db.executeCached(
+    `DELETE FROM moz_historyvisits WHERE place_id IN carray(:ids)`,
+    { ids: pages.map(p => p.id) }
+  );
+  await cleanupPages(db, pages);
+}
+
+/**
+ * Validates and normalizes a filter for `History.removeByFilter` and
+ * `History.countVisits`.
+ *
+ * @param {HostAndDateFilter} filter
+ *   The filter to validate, its `host` is normalized in place.
+ * @throws (TypeError)
+ *   If `filter` is invalid.
+ */
+function validateHostAndDateFilter(filter) {
+  if (!filter || typeof filter !== "object") {
+    throw new TypeError("Expected a filter object");
+  }
+
+  let hasHost = filter.host;
+  let isIPv6 = false;
+  if (hasHost) {
+    if (typeof filter.host !== "string") {
+      throw new TypeError("`host` should be a string");
+    }
+    filter.host = filter.host.toLowerCase();
+    isIPv6 = filter.host.includes(":");
+    if (isIPv6) {
+      // IPv6 addresses have no subhosts, and are stored in canonical form.
+      let address = filter.host.replace(/^\./, "");
+      let url = URL.parse(`http://[${address}]`);
+      if (!url) {
+        throw new TypeError("Expected a valid IPv6 address for `host`.");
+      }
+      filter.host = url.hostname.slice(1, -1);
+    } else if (filter.host.length > 1 && filter.host.lastIndexOf(".") == 0) {
+      // The input contains only an initial period, thus it may be a
+      // wildcarded local host, like ".localhost". Ideally the consumer should
+      // pass just "localhost", because there is no concept of subhosts for
+      // it, but we are being more lenient to allow for simpler input.
+      // Anyway, in this case we remove the wildcard to avoid clearing too
+      // much if the consumer wrongly passes in things like ".com".
+      filter.host = filter.host.slice(1);
+    }
+  }
+
+  let hasBeginDate = "beginDate" in filter;
+  if (hasBeginDate) {
+    History.ensureDate(filter.beginDate);
+  }
+
+  let hasEndDate = "endDate" in filter;
+  if (hasEndDate) {
+    History.ensureDate(filter.endDate);
+  }
+
+  if (hasBeginDate && hasEndDate && filter.beginDate > filter.endDate) {
+    throw new TypeError("`beginDate` should be at least as old as `endDate`");
+  }
+
+  if (!hasBeginDate && !hasEndDate && !hasHost) {
+    throw new TypeError("Expected a non-empty filter");
+  }
+
+  // Check the host format, IPv6 addresses were already validated.
+  // Either it has no dots, or has multiple dots, or it's a single dot char.
+  if (
+    hasHost &&
+    !isIPv6 &&
+    (!/^(\.?([.a-z0-9_-]+\.[a-z0-9_-]+)?|[a-z0-9_-]+)\.?$/.test(filter.host) ||
+      filter.host.includes(".."))
+  ) {
+    throw new TypeError(
+      "Expected well formed hostname string for `host` with at most 1 wildcard."
+    );
+  }
+}
+
+/**
+ * Returns a SQL condition on `h.rev_host` for a host validated by
+ * `validateHostAndDateFilter`.
+ *
+ * @param {string} host
+ *   The host, see `HostAndDateFilter` for the supported formats.
+ * @param {{[name: string]: any}} params
+ *   The query parameters, where `revHost` is set.
+ * @returns {string}
+ *   The SQL condition, to be joined with other conditions.
+ */
+function getHostFilterSQLFragment(host, params) {
+  // There are four cases that we need to consider:
+  // mozilla.org, .mozilla.org, localhost, and local files
+  let revHost = host.split("").reverse().join("");
+  let fragment;
+  if (host == ".") {
+    // Local files.
+    fragment = `h.rev_host = :revHost`;
+  } else if (host.startsWith(".")) {
+    // Remove the subhost wildcard.
+    revHost = revHost.slice(0, -1);
+    fragment = `h.rev_host between :revHost || "." and :revHost || "/"`;
+  } else {
+    // This covers non-wildcarded hosts (e.g.: mozilla.org, localhost)
+    fragment = `h.rev_host = :revHost || "."`;
+  }
+  params.revHost = revHost;
+  return fragment;
+}
+
 // Inner implementation of History.removeByFilter
 var removeByFilter = async function (db, filter, onResult = null) {
   // 1. Create fragment for date filtration
@@ -1326,21 +1588,7 @@ var removeByFilter = async function (db, filter, onResult = null) {
   // 2. Create fragment for host and subhost filtering
   let hostFilterSQLFragment = "";
   if (filter.host) {
-    // There are four cases that we need to consider:
-    // mozilla.org, .mozilla.org, localhost, and local files
-    let revHost = filter.host.split("").reverse().join("");
-    if (filter.host == ".") {
-      // Local files.
-      hostFilterSQLFragment = `h.rev_host = :revHost`;
-    } else if (filter.host.startsWith(".")) {
-      // Remove the subhost wildcard.
-      revHost = revHost.slice(0, -1);
-      hostFilterSQLFragment = `h.rev_host between :revHost || "." and :revHost || "/"`;
-    } else {
-      // This covers non-wildcarded hosts (e.g.: mozilla.org, localhost)
-      hostFilterSQLFragment = `h.rev_host = :revHost || "."`;
-    }
-    params.revHost = revHost;
+    hostFilterSQLFragment = getHostFilterSQLFragment(filter.host, params);
   }
 
   // 3. Find out what needs to be removed
@@ -1385,15 +1633,8 @@ var removeByFilter = async function (db, filter, onResult = null) {
   }
 
   await db.executeTransaction(async function () {
-    // 4. Actually remove visits
-    let pageIds = pages.map(p => p.id);
-    await db.executeCached(
-      `DELETE FROM moz_historyvisits
-         WHERE place_id IN carray(:pageIds)`,
-      { pageIds }
-    );
-    // 5. Clean up and notify
-    await cleanupPages(db, pages);
+    // 4. Actually remove the pages and their visits.
+    await removePagesWithVisits(db, pages);
   });
 
   notifyCleanup(db, pages);
@@ -1460,15 +1701,8 @@ var remove = async function (db, { guids, urls }, onResult = null) {
   }
 
   await db.executeTransaction(async function () {
-    // 2. Remove all visits to these pages.
-    await db.execute(
-      `DELETE FROM moz_historyvisits
-       WHERE place_id IN carray(:ids)`,
-      { ids: pages.map(p => p.id) }
-    );
-
-    // 3. Clean up and notify
-    await cleanupPages(db, pages);
+    // 2. Remove the pages and all their visits.
+    await removePagesWithVisits(db, pages);
   });
 
   notifyCleanup(db, pages);

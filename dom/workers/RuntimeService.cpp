@@ -18,8 +18,10 @@
 #include "js/experimental/CTypes.h"  // JS::CTypesActivityType, JS::SetCTypesActivityCallback
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #include "jsfriendapi.h"
+#include "mozilla/AbstractThread.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/Attributes.h"
+#include "mozilla/CheckedInt.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/CycleCollectedJSRuntime.h"
 #include "mozilla/FlowMarkers.h"
@@ -407,6 +409,8 @@ void LoadJSGCMemoryOptions(const char* aPrefName, void* /* aClosure */) {
       PREF("gc_experimental_semispace_nursery", JSGC_SEMISPACE_NURSERY_ENABLED),
 #endif
       PREF("nursery_max_time_goal_ms", JSGC_NURSERY_MAX_TIME_GOAL_MS),
+      PREF("worker.nursery.min_kb", JSGC_MIN_NURSERY_BYTES),
+      PREF("worker.nursery.max_kb", JSGC_MAX_NURSERY_BYTES),
       // Note: Workers do not currently trigger eager minor GC, but if that is
       // desired the following parameters should be added:
       // javascript.options.mem.nursery_eager_collection_threshold_kb
@@ -456,6 +460,16 @@ void LoadJSGCMemoryOptions(const char* aPrefName, void* /* aClosure */) {
         Maybe<uint32_t> value = (prefValue <= 0 || prefValue >= 100000)
                                     ? Nothing()
                                     : Some(uint32_t(prefValue));
+        UpdateOtherJSGCMemoryOption(rts, pref->key, value);
+        break;
+      }
+      case JSGC_MIN_NURSERY_BYTES:
+      case JSGC_MAX_NURSERY_BYTES: {
+        int32_t prefValue = GetPref(pref->fullName, -1);
+        CheckedInt<uint32_t> bytes = CheckedInt<uint32_t>(prefValue) * 1024;
+        Maybe<uint32_t> value = (prefValue < 0 || !bytes.isValid())
+                                    ? Nothing()
+                                    : Some(bytes.value());
         UpdateOtherJSGCMemoryOption(rts, pref->key, value);
         break;
       }
@@ -1257,7 +1271,7 @@ bool RuntimeService::RegisterWorker(WorkerPrivate& aWorkerPrivate) {
                   NS_ASSERTION(!parent, "Shouldn't have a parent here!");
                   (void)parent;  // silence clang -Wunused-lambda-capture in
                                  // opt builds
-                  auto wdi = MakeUnique<WorkerDomainInfo>();
+                  auto wdi = std::make_unique<WorkerDomainInfo>();
                   wdi->mDomain = domain;
                   return wdi;
                 })
@@ -1749,12 +1763,12 @@ struct ActiveWorkerStats {
 
 }  // namespace
 
-void RuntimeService::CrashIfHanging() {
+Maybe<nsCString> RuntimeService::GetHangingWorkersInfo() {
   MutexAutoLock lock(mMutex);
 
   // If we never wanted to shut down we cannot hang.
   if (!mShuttingDown) {
-    return;
+    return Nothing();
   }
 
   ActiveWorkerStats activeStats;
@@ -1773,7 +1787,7 @@ void RuntimeService::CrashIfHanging() {
 
   if (activeStats.mWorkers + activeStats.mServiceWorkers + inactiveWorkers ==
       0) {
-    return;
+    return Nothing();
   }
 
   nsCString msg;
@@ -1784,8 +1798,7 @@ void RuntimeService::CrashIfHanging() {
                    inactiveWorkers);
   msg.Append(activeStats.mMessage);
 
-  // This string will be leaked.
-  MOZ_CRASH_UNSAFE(strdup(msg.get()));
+  return Some(std::move(msg));
 }
 
 // This spins the event loop until all workers are finished and their threads
@@ -2145,7 +2158,7 @@ uint32_t RuntimeService::ClampedHardwareConcurrency(bool aRFPHardcoded,
     return 4;
   }
 
-  return std::min(uint32_t(unclampedHardwareConcurrency),
+  return std::min(unclampedHardwareConcurrency.load(),
                   StaticPrefs::dom_maxHardwareConcurrency());
 }
 
@@ -2377,7 +2390,7 @@ WorkerThreadPrimaryRunnable::Run() {
     {
       nsCycleCollector_startup();
 
-      auto context = MakeUnique<WorkerJSContext>(mWorkerPrivate);
+      auto context = std::make_unique<WorkerJSContext>(mWorkerPrivate);
       nsresult rv = context->Initialize(mParentRuntime);
       if (NS_WARN_IF(NS_FAILED(rv))) {
         return rv;
@@ -2401,21 +2414,31 @@ WorkerThreadPrimaryRunnable::Run() {
         PROFILER_SET_JS_CONTEXT(context.get());
 
         {
-          // We're on the worker thread here, and WorkerPrivate's refcounting is
-          // non-threadsafe: you can only do it on the parent thread.  What that
-          // means in practice is that we're relying on it being kept alive
-          // while we run.  Hopefully.
-          MOZ_KnownLive(mWorkerPrivate)->DoRunLoop(cx);
-          // The AutoJSAPI in DoRunLoop should have reported any exceptions left
-          // on cx.
-          MOZ_ASSERT(!JS_IsExceptionPending(cx));
+          // Makes the worker thread an AbstractThread with tail dispatch while
+          // the worker runs, so that e.g. state mirroring works on it.
+          // Lifecycle matches the main thread, where
+          // AbstractThread::ShutdownMainThread() runs before
+          // PROFILER_CLEAR_JS_CONTEXT() and the final cycle collection.
+          AutoXPCOMThreadWrapper abstractThread(
+              TailDispatchPolicy::ConsistentOrdering);
+
+          {
+            // We're on the worker thread here, and WorkerPrivate's refcounting
+            // is non-threadsafe: you can only do it on the parent thread.  What
+            // that means in practice is that we're relying on it being kept
+            // alive while we run.  Hopefully.
+            MOZ_KnownLive(mWorkerPrivate)->DoRunLoop(cx);
+            // The AutoJSAPI in DoRunLoop should have reported any exceptions
+            // left on cx.
+            MOZ_ASSERT(!JS_IsExceptionPending(cx));
+          }
+
+          mWorkerPrivate->ShutdownModuleLoader();
+
+          mWorkerPrivate->RunShutdownTasks();
+
+          BackgroundChild::CloseForCurrentThread();
         }
-
-        mWorkerPrivate->ShutdownModuleLoader();
-
-        mWorkerPrivate->RunShutdownTasks();
-
-        BackgroundChild::CloseForCurrentThread();
 
         PROFILER_CLEAR_JS_CONTEXT();
       }

@@ -29,7 +29,6 @@ object Constants {
     }
 
     const val SPEECH_RECOGNITION = "android.speech.action.RECOGNIZE_SPEECH"
-    const val STORIES_UTM_PARAM = "utm_source=firefox-newtab-en-us"
     const val LONG_CLICK_DURATION: Long = 5000
     const val LISTS_MAXSWIPES: Int = 3
     const val RETRY_COUNT = 3
@@ -41,18 +40,17 @@ object Constants {
             "DuckDuckGo" to "t=fpas",
         )
 
-    val firstSponsoredShortcutTitle by lazy { getSponsoredShortcutTitle(2) }
-    val secondSponsoredShortcutTitle by lazy { getSponsoredShortcutTitle(3) }
+    private val firstSponsoredShortcutTitle by lazy { getSponsoredShortcutTitle(1) }
+    private val secondSponsoredShortcutTitle by lazy { getSponsoredShortcutTitle(2) }
 
-    // Expected for en-us defaults
-    val defaultTopSitesList by lazy {
-        mapOf(
-            "Google" to "Google",
-            "First sponsored shortcut" to firstSponsoredShortcutTitle,
-            "Second sponsored shortcut" to secondSponsoredShortcutTitle,
-            "Wikipedia" to "Wikipedia",
-        )
-    }
+    /**
+     * The shortcut titles, which are only present when [AppAndSystemHelper.isDefaultPinnedShortcutsOnHomepage] holds.
+     * Expected for en-us defaults.
+     */
+    val defaultPinnedShortcutTitles by lazy { listOf("Google", "Wikipedia") }
+
+    /** The sponsored shortcuts, which are present on every build type. */
+    val sponsoredShortcutTitles by lazy { listOf(firstSponsoredShortcutTitle, secondSponsoredShortcutTitle) }
 
     // Notes:
     // "Ghostery" - not included in the list because of the name discrepancy between the recommended list and the
@@ -68,7 +66,6 @@ object Constants {
             "uBlock Origin",
             "Privacy Badger",
             "Dark Reader",
-            "Bitwarden",
             "NoScript",
             "Search by Image",
             "ClearURLs",

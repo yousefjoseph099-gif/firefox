@@ -12,10 +12,11 @@
 #include "nsIClassOfService.h"
 
 namespace mozilla::net {
-struct NetworkMarker {
-  static constexpr Span<const char> MarkerTypeName() {
-    return MakeStringSpan("Network");
-  }
+struct NetworkMarker : public BaseMarkerType<NetworkMarker> {
+  static constexpr const char* Name = "Network";
+  static constexpr bool UseSpecialFrontendLocation = true;
+  static constexpr bool ETWStoreName = true;
+
   static void StreamJSONMarkerData(
       baseprofiler::SpliceableJSONWriter& aWriter, mozilla::TimeStamp aStart,
       mozilla::TimeStamp aEnd, int64_t aID, const ProfilerString8View& aURI,
@@ -87,9 +88,26 @@ struct NetworkMarker {
 
     aWriter.StringProperty("requestMethod", aRequestMethod);
     if (aHttpVersion) {
-      aWriter.StringProperty("httpVersion",
-                             ProfilerString8View::WrapNullTerminatedString(
-                                 nsHttp::GetProtocolVersion(*aHttpVersion)));
+      const char* version = nullptr;
+      // GetProtocolVersion's warning would re-enter the profiler's buffer lock.
+      switch (*aHttpVersion) {
+        case HttpVersion::v1_0:
+        case HttpVersion::v1_1:
+        case HttpVersion::v2_0:
+        case HttpVersion::v3_0:
+          version = nsHttp::GetProtocolVersion(*aHttpVersion);
+          break;
+        case HttpVersion::UNKNOWN:
+        case HttpVersion::v0_9:
+          version = "unknown";
+          break;
+      }
+      MOZ_ASSERT(version, "Unexpected HttpVersion");
+      if (version) {
+        aWriter.StringProperty(
+            "httpVersion",
+            ProfilerString8View::WrapNullTerminatedString(version));
+      }
     }
     if (aResponseStatus) {
       aWriter.IntProperty("responseStatus", *aResponseStatus);
@@ -127,9 +145,6 @@ struct NetworkMarker {
       aWriter.TimeProperty("responseStart", aTimings.responseStart);
       aWriter.TimeProperty("responseEnd", aTimings.responseEnd);
     }
-  }
-  static MarkerSchema MarkerTypeDisplay() {
-    return MarkerSchema::SpecialFrontendLocation{};
   }
 
   static Span<const char> GetNetworkState(NetworkLoadType aType) {

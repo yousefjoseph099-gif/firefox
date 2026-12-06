@@ -20,8 +20,20 @@ internal val hasUserDismissedTabGroupOnboardingKey = booleanPreferencesKey("hasU
 /** Datastore key for reading/writing the tab group onboarding impression count. */
 internal val tabGroupOnboardingImpressionCountKey = intPreferencesKey("tabGroupOnboardingImpressionCountKey")
 
+/** Datastore key for reading/writing the tab group menu impression count. */
+internal val tabGroupMenuItemImpressionCountKey = intPreferencesKey("tabGroupMenuItemImpressionCountKey")
+
+/** Datastore key for reading/writing the tab group toolbar (three dot) menu highlight impression count. */
+internal val tabGroupToolbarHighlightMenuOpenCountKey = intPreferencesKey("tabGroupToolbarHighlightMenuOpenCountKey")
+
 /** Datastore key for reading/writing whether the user has ever had at least one tab group. */
 internal val hasUserEverHadOneTabGroupKey = booleanPreferencesKey("hasUserEverHadOneTabGroupKey")
 
 /** Datastore key for reading/writing whether the user has viewed the Tab Groups page. */
 internal val hasViewedTabGroupsPageKey = booleanPreferencesKey("hasViewedTabGroupsPageKey")
+
+/** Datastore key for reading/writing whether the ungroup confirmation dialog should be skipped. */
+internal val skipUngroupConfirmationKey = booleanPreferencesKey("skipUngroupConfirmationKey")
+
+/** Datastore key for reading/writing whether the user has ever used the tab groups menu item. */
+internal val hasUserEverUsedTabGroupMenuItemKey = booleanPreferencesKey("hasUserEverUsedTabGroupMenuItemKey")

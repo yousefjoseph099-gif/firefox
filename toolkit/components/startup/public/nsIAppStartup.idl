@@ -12,7 +12,7 @@ interface nsIAppStartup : nsISupports
     /**
      * Create the hidden window.
      */
-    [noscript]
+    [can_run_script, noscript]
     void createHiddenWindow();
 
     /**
@@ -78,6 +78,12 @@ interface nsIAppStartup : nsISupports
      */
     void createInstanceWithProfile(in nsIToolkitProfile aProfile,
                                    [optional] in Array<AString> aArgs);
+
+    /**
+     * Run a new instance of this app with the given command line arguments.
+     * On macOS, an app inside a .app bundle is started through LaunchServices.
+     */
+    void launchNewInstance(in Array<AString> aArgs);
 
     /**
      * If the last startup crashed then increment a counter.
@@ -149,11 +155,21 @@ interface nsIAppStartup : nsISupports
      *        values 0-255 should generally be used. If not specified an exit
      *        code of 0 will be used.
      *
-     * @return false if the shutdown was cancelled due to the presence
-     *         of a hidden window or if the user disallowed a window
-     *         to be closed.
+     * The shutdown is cancelled if there is a hidden window or the user
+     * disallowed a window to be closed. Check attemptingQuit afterwards to
+     * see whether the shutdown started.
      */
-    boolean quit(in uint32_t aMode, [optional] in int32_t aExitCode);
+    void quit(in uint32_t aMode, [optional] in int32_t aExitCode);
+
+    /**
+     * Ask observers whether the application may quit, by notifying
+     * "quit-application-requested". Returns false if an observer vetoed.
+     *
+     * @param aReason
+     *        Passed through as the notification's aData. Used by some observers
+     *        to suppress the front end's "closing multiple tabs" warning.
+     */
+    boolean canQuit([optional] in AString aReason);
 
     /**
     * These values must match the xpcom/base/ShutdownPhase.h values.
@@ -168,7 +184,7 @@ interface nsIAppStartup : nsISupports
         SHUTDOWN_PHASE_APPSHUTDOWNTEARDOWN,
         SHUTDOWN_PHASE_APPSHUTDOWN,
         SHUTDOWN_PHASE_APPSHUTDOWNQM,
-        SHUTDOWN_PHASE_APPSHUTDOWNRELEMETRY,
+        SHUTDOWN_PHASE_APPSHUTDOWNTELEMETRY,
         SHUTDOWN_PHASE_XPCOMWILLSHUTDOWN,
         SHUTDOWN_PHASE_XPCOMSHUTDOWN
     };
@@ -202,6 +218,12 @@ interface nsIAppStartup : nsISupports
      * @return true if we are in or beyond the given phase.
      */
     boolean isInOrBeyondShutdownPhase(in nsIAppStartup_IDLShutdownPhase aPhase);
+
+    /**
+     * Refresh the shutdown-hang crash annotations just before a deliberate
+     * crash. See mozilla::CollectShutdownHangAnnotations.
+     */
+    void collectShutdownHangAnnotations();
 
     /**
      * True if the application is in the process of shutting down.

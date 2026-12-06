@@ -69,29 +69,6 @@ class ContextMenusTest {
 
     @get:Rule(order = 3) val memoryLeaksRule = DetectMemoryLeaksRule(composeTestRule = { composeTestRule })
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/243837
-    @Test
-    fun verifyOpenLinkNewTabContextMenuOptionTest() {
-        val pageLinks = mockWebServer.getGenericAsset(4)
-        val genericURL = mockWebServer.getGenericAsset(1)
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(pageLinks.url) {
-                mDevice.waitForIdle()
-                longClickPageObject(composeTestRule, itemWithText("Link 1"))
-                verifyContextMenuForLocalHostLinks(genericURL.url)
-                clickContextMenuItem("Open link in new tab")
-                verifySnackBarText("New tab opened")
-                clickSnackbarButton(composeTestRule, "SWITCH")
-                verifyUrl(genericURL.url.toString())
-            }
-            .openTabDrawer(composeTestRule) {
-                verifyNormalBrowsingButtonIsSelected()
-                verifyExistingOpenTabs("Test_Page_1")
-                verifyExistingOpenTabs("Test_Page_4")
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/244655
     @Test
     fun verifyOpenLinkInNewPrivateTabContextMenuOptionTest() {
@@ -226,27 +203,6 @@ class ContextMenusTest {
             clickSnackbarButton(composeTestRule = composeTestRule, "OPEN")
             verifyPhotosAppOpens()
         }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/352050
-    @Test
-    fun verifyContextMenuLinkVariationsTest() {
-        val pageLinks = mockWebServer.getGenericAsset(4)
-        val genericURL = mockWebServer.getGenericAsset(1)
-        val imageResource = mockWebServer.imageAsset
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(pageLinks.url) {
-                mDevice.waitForIdle()
-                longClickPageObject(composeTestRule, itemWithText("Link 1"))
-                verifyContextMenuForLocalHostLinks(genericURL.url)
-                dismissContentContextMenu()
-                longClickPageObject(composeTestRule, itemWithText("test_link_image"))
-                verifyLinkImageContextMenuItems(imageResource.url)
-                dismissContentContextMenu()
-                longClickPageObject(composeTestRule, itemWithText("test_no_link_image"))
-                verifyNoLinkImageContextMenuItems(imageResource.url)
-            }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2333840

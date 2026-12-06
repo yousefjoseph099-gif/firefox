@@ -28,6 +28,7 @@ add_task(async function testPolicyOverride() {
 
   Services.prefs.setBoolPref(prefs.ENABLED_PREF, true);
   await waitForStateTelemetry(["shutdown", "policyDisabled"]);
+  checkOffReason("policyDisabled");
   ok(
     !Services.prefs.prefHasUserValue(prefs.BREADCRUMB_PREF),
     "Breadcrumb not saved."
@@ -39,7 +40,7 @@ add_task(async function testPolicyOverride() {
   is(
     Services.prefs.getBoolPref(prefs.SKIP_HEURISTICS_PREF),
     true,
-    "Pref set to suppress CFR."
+    "Pref set to skip heuristics."
   );
   await ensureNoTRRSelectionTelemetry();
   await ensureNoTRRModeChange(undefined);

@@ -8,6 +8,7 @@ import mozilla.components.support.ktx.util.PromptAbuserDetector
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
+import org.mozilla.fenix.customannotations.Critical
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.helpers.TestAssetHelper.downloadPageAsset
 import org.mozilla.fenix.helpers.TestAssetHelper.getGenericAsset
@@ -24,13 +25,11 @@ import org.mozilla.fenix.ui.efficiency.selectors.NotificationSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.SettingsPasswordsSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.SettingsSavedPasswordsSelectors
 import org.mozilla.fenix.ui.efficiency.selectors.SettingsSelectors
+import org.mozilla.fenix.ui.efficiency.selectors.ShareOverlaySelectors
 import org.mozilla.fenix.ui.efficiency.selectors.TabHistorySelectors
 import org.mozilla.fenix.ui.efficiency.selectors.ToolbarSelectors
 
 class CustomTabsTest : BaseTest() {
-
-    private val mockWebServer
-        get() = fenixTestRule.mockWebServer
 
     // Required by verifyDownloadInACustomTabTest: without it the download prompt's Download button
     // resolves and the click reports success, but the click is dropped as prompt abuse, so the dialog
@@ -46,7 +45,6 @@ class CustomTabsTest : BaseTest() {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/249644
-    // Converted from legacy CustomTabsTest.verifyCustomTabMenuItemsTest
     @SmokeTest
     @Test
     fun verifyCustomTabMenuItemsTest() {
@@ -56,7 +54,7 @@ class CustomTabsTest : BaseTest() {
         on.customTabs.launchCustomTab(customTabPage.url.toString(), customMenuItem)
         on.customTabs.mozVerify(CustomTabsSelectors.CLOSE_BUTTON)
         on.customTabs.openMainMenu()
-        on.customTabs.mozVerifyElementsByGroup("customTabMainMenuItems")
+        on.customTabs.mozVerifyElementsByGroup(CustomTabsSelectors.Group.CUSTOM_TAB_MAIN_MENU_ITEMS)
         on.customTabs.mozVerify(CustomTabsSelectors.MENU_CUSTOM_ITEM(customMenuItem))
     }
 
@@ -69,15 +67,18 @@ class CustomTabsTest : BaseTest() {
 
         on.customTabs.launchCustomTab(customTabPage.url.toString())
         on.customTabs.mozVerify(CustomTabsSelectors.CLOSE_BUTTON)
-        on.customTabs.openMainMenu().mozClick(CustomTabsSelectors.MENU_OPEN_IN_APP)
-        // "Open in Firefox" sends the page to the full browser — re-sync confirms we landed there.
-        on.browserPage.navigateToPage()
+        // "Open in Firefox" hands the tab to the full browser; the CustomTabsPage -> BrowserPage edge drives the
+        // menu taps and its arrival poll absorbs the activity transition. forceNavigation because BrowserPage's
+        // identity anchor is the engineView, which the custom tab also has — without it navigateToPage() assumes
+        // we are already on BrowserPage and skips the edge.
+        on.browserPage.navigateToPage(forceNavigation = true)
         on.browserPage.verifyPageContent(customTabPage.content)
-        on.browserPage.mozVerify(ToolbarSelectors.TAB_COUNTER_WITH_COUNT("1"))
+        // The tab counter only exists in the full-browser toolbar (the custom tab has none), so it also proves the
+        // tab survived the hand-off; a generous timeout covers it lagging the toolbar after the activity switch.
+        on.browserPage.mozVerify(ToolbarSelectors.TAB_COUNTER_WITH_COUNT("1"), timeout = waitingTimeLong)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080096
-    // Converted from legacy MainMenuTest.verifyTheMainMenuBackButtonFromCustomTabTest
     @SmokeTest
     @Test
     fun verifyTheMainMenuBackButtonFromCustomTabTest() {
@@ -90,7 +91,6 @@ class CustomTabsTest : BaseTest() {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080097
-    // Converted from legacy MainMenuTest.verifyTheMainMenuForwardButtonFromCustomTabTest
     @SmokeTest
     @Test
     fun verifyTheMainMenuForwardButtonFromCustomTabTest() {
@@ -106,7 +106,6 @@ class CustomTabsTest : BaseTest() {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080101
-    // Converted from legacy MainMenuTest.verifyTheFindInPageMenuItemInACustomTabTest
     @SmokeTest
     @Test
     fun verifyTheFindInPageMenuItemInACustomTabTest() {
@@ -128,7 +127,6 @@ class CustomTabsTest : BaseTest() {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2334761
-    // Converted from legacy CustomTabsTest.verifyDownloadInACustomTabTest
     @SmokeTest
     @Test
     fun verifyDownloadInACustomTabTest() {
@@ -143,7 +141,7 @@ class CustomTabsTest : BaseTest() {
         on.customTabs.clickWebContent(downloadFile)
         on.downloads
             .mozVerify(DownloadsSelectors.DOWNLOAD_DIALOG_TITLE)
-            .mozVerifyElementsByGroup("downloadDialog")
+            .mozVerifyElementsByGroup(DownloadsSelectors.Group.DOWNLOAD_DIALOG)
             .mozClick(DownloadsSelectors.DOWNLOAD_DIALOG_CONFIRM_BUTTON)
             .mozVerify(DownloadsSelectors.DOWNLOAD_COMPLETE_SNACKBAR, timeout = 15_000)
         on.notification
@@ -153,7 +151,6 @@ class CustomTabsTest : BaseTest() {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/4245663
-    // Converted from legacy MainMenuTest.verifyTheMainMenuBackButtonLongClickFromCustomTabTest
     @SmokeTest
     @Test
     fun verifyTheMainMenuBackButtonLongClickFromCustomTabTest() {
@@ -173,9 +170,6 @@ class CustomTabsTest : BaseTest() {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080099
-    // Converted from legacy MainMenuTest.verifyTheMainMenuShareButtonFromCustomTabTest
-    // @SmokeTest even though the legacy test is a plain @Test: the case is in the TestRail smoke pool, as
-    // are its three already-converted custom-tab siblings, so the missing legacy annotation is an oversight.
     @SmokeTest
     @Test
     fun verifyTheMainMenuShareButtonFromCustomTabTest() {
@@ -187,11 +181,10 @@ class CustomTabsTest : BaseTest() {
         // the intended page instead of whatever the tab happened to be showing.
         on.customTabs.verifyWebContent(customTabPage.content)
         on.customTabs.openMainMenu().mozClick(CustomTabsSelectors.MENU_SHARE)
-        on.shareOverlay.mozVerifyElementsByGroup("shareTabLayout")
+        on.shareOverlay.mozVerifyElementsByGroup(ShareOverlaySelectors.Group.SHARE_TAB_LAYOUT)
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/249659
-    // Converted from legacy CustomTabsTest.verifyLoginSaveInCustomTabTest
     @SmokeTest
     @Test
     fun verifyLoginSaveInCustomTabTest() {
@@ -243,5 +236,32 @@ class CustomTabsTest : BaseTest() {
         const val LOGIN_FORM_URL = "https://mozilla-mobile.github.io/testapp/loginForm"
         const val LOGIN_USERNAME = "mozilla"
         const val LOGIN_PASSWORD = "firefox"
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2334762
+    @Critical
+    @Test
+    fun copyCustomTabToolbarUrlTest() {
+        val customTabPage = mockWebServer.getGenericAsset(1)
+        val defaultWebPage = mockWebServer.getGenericAsset(2)
+        val customTabUrl = customTabPage.url.toString()
+        val defaultWebPageUrl = defaultWebPage.url.toString()
+
+        on.customTabs.launchCustomTab(customTabUrl, "TestMenuItem")
+        on.customTabs.verifyUrl(customTabUrl)
+        on.customTabs.longClickAndCopyToolbarUrl()
+
+        // Re-enter through an external link, as legacy does; this lands in the full browser. Assert the browser
+        // loaded before driving the search bar: the external-link intent switches activities, so the toolbar is
+        // not immediately present. ENGINE_VIEW is the layout-invariant "browser is loaded" signal.
+        on.customTabs.openUrlFromExternalLink(defaultWebPageUrl)
+        on.browserPage.mozVerify(BrowserPageSelectors.ENGINE_VIEW, timeout = waitingTimeLong)
+
+        on.searchBar
+            .navigateToPage()
+            .clickClearButton()
+            .longClickToolbar()
+            .clickContextMenuItem("Paste")
+            .verifyTypedToolbarText(customTabUrl, exists = true)
     }
 }

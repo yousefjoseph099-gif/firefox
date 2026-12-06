@@ -5,6 +5,7 @@
 #ifndef IMContextWrapper_h_
 #define IMContextWrapper_h_
 
+#include <fmt/format.h>
 #include <gdk/gdk.h>
 #include <gtk/gtk.h>
 
@@ -20,10 +21,16 @@
 #include "nsString.h"
 #include "nsTArray.h"
 
+class nsIGtkIMContextEmulator;
+class nsIGtkIMETester;
 class nsWindow;
 
 namespace mozilla {
 namespace widget {
+
+class GtkIMContextProxy;
+class GtkIMETester;
+class PangoAttrIteratorProxy;
 
 /**
  * KeyHandlingState is result of IMContextWrapper::OnKeyEvent().
@@ -81,6 +88,8 @@ class IMContextWrapper final : public TextEventDispatcherListener {
   void OnFocusChangeInGecko(bool aFocus);
   // OnSelectionChange is a notification that selection (caret) is changed
   // in the focused editor.
+  // TODO: Convert this to MOZ_CAN_RUN_SCRIPT
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   void OnSelectionChange(nsWindow* aCaller,
                          const IMENotification& aIMENotification);
   // OnThemeChanged is called when desktop theme is changed.
@@ -103,7 +112,10 @@ class IMContextWrapper final : public TextEventDispatcherListener {
    *                                      dispatched.  In this case,
    *                                      this class doesn't dispatch
    *                                      keyboard event anymore.
+   *
+   * TODO: Convert this to MOZ_CAN_RUN_SCRIPT
    */
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   KeyHandlingState OnKeyEvent(nsWindow* aWindow, GdkEventKey* aEvent,
                               bool aKeyboardEventWasDispatched = false);
 
@@ -168,6 +180,11 @@ class IMContextWrapper final : public TextEventDispatcherListener {
     return aStream << format_as(aIMContextID);
   }
 
+  // Called to update mIMContextID and other members based on GetIMName().
+  // This is needed for testing, since the simulated IM name
+  // might change between tests.
+  void UpdateIMContextID();
+
   [[nodiscard]] static guint GetAsyncSynthesizedEventStateFlag(
       IMContextID aIMContextID) {
     switch (aIMContextID) {
@@ -204,6 +221,10 @@ class IMContextWrapper final : public TextEventDispatcherListener {
     return sWaitingSynthesizedKeyPressHardwareKeyCode;
   }
 
+  already_AddRefed<nsIGtkIMETester> AttachEmulator(
+      nsIGtkIMContextEmulator& aEmulator);
+  void DetachEmulator(nsIGtkIMContextEmulator& aEmulator);
+
  protected:
   ~IMContextWrapper();
 
@@ -225,23 +246,27 @@ class IMContextWrapper final : public TextEventDispatcherListener {
   nsWindow* mLastFocusedWindow;
 
   // Actual context. This is used for handling the user's input.
-  GtkIMContext* mContext;
+  RefPtr<GtkIMContextProxy> mMultiContext;
 
   // mSimpleContext is used for the password field and
   // the |ime-mode: disabled;| editors if sUseSimpleContext is true.
   // These editors disable IME.  But dead keys should work.  Fortunately,
   // the simple IM context of GTK2 support only them.
-  GtkIMContext* mSimpleContext;
+  RefPtr<GtkIMContextProxy> mSimpleContext;
 
   // mDummyContext is a dummy context and will be used in Focus()
   // when the state of mEnabled means disabled.  This context's IME state is
   // always "closed", so it closes IME forcedly.
-  GtkIMContext* mDummyContext;
+  RefPtr<GtkIMContextProxy> mDummyContext;
 
-  // mComposingContext is not nullptr while one of mContext, mSimpleContext
+  // mComposingContext is not nullptr while one of mMultiContext, mSimpleContext
   // and mDummyContext has composition.
   // XXX: We don't assume that two or more context have composition same time.
-  GtkIMContext* mComposingContext;
+  RefPtr<const GtkIMContextProxy> mComposingContext;
+
+  // mTester is a tester class instance for the instance.  This is set only
+  // while the instance is being tested by a mochitest.
+  RefPtr<GtkIMETester> mTester;
 
   // IME enabled state and other things defined in InputContext.
   // Use following helper methods if you don't need the detail of the status.
@@ -263,6 +288,54 @@ class IMContextWrapper final : public TextEventDispatcherListener {
 
   // If we're handling a key event, this is set to the event.
   GdkEventKey* mHandlingKeyEvent = nullptr;
+
+  // The reason of calling MaybeResetIME(). Currently, if the new reason is
+  // larger than the value, the reason of ResettingIMContextData will be
+  // overwritten. So, be careful about adding new value.
+  enum class ResetIMEReason : uint8_t {
+    // On focus change.
+    FocusChange,
+    // Requested by content or widget.
+    Request,
+    // On selection change caused not by composition.
+    SelectionChange,
+  };
+  friend auto format_as(ResetIMEReason aReason) {
+    switch (aReason) {
+      case ResetIMEReason::Request:
+        return "Reset";
+      case ResetIMEReason::SelectionChange:
+        return "SelectionChange";
+      case ResetIMEReason::FocusChange:
+        return "FocusChange";
+    }
+    return "<Illegal value>";
+  }
+  friend std::ostream& operator<<(std::ostream& aStream,
+                                  ResetIMEReason aReason) {
+    return aStream << format_as(aReason);
+  }
+
+  class ResettingIMContextData {
+   public:
+    ResettingIMContextData(const GtkIMContextProxy& aContext,
+                           ResetIMEReason aReason);
+    bool operator==(const GtkIMContextProxy* aContext) const {
+      return mContext == aContext;
+    }
+
+    ResetIMEReason Reason() const { return mReason; }
+    void MaybeSetNewReason(ResetIMEReason aNewReason) {
+      if (aNewReason > mReason) {
+        mReason = aNewReason;
+      }
+    }
+
+   private:
+    const OwningNonNull<const GtkIMContextProxy> mContext;
+    ResetIMEReason mReason;
+  };
+  nsTArray<ResettingIMContextData> mResettingIMContexts;
 
   /**
    * GdkEventKeyQueue stores *copy* of GdkEventKey instances.  However, this
@@ -524,8 +597,8 @@ class IMContextWrapper final : public TextEventDispatcherListener {
               NS_WARN_IF(event->state != (aEvent->state & GDK_MODIFIER_MASK))) {
             continue;
           }
+          return i;
         }
-        return i;
       }
       return GdkEventKeyQueue::NoIndex();
     }
@@ -563,6 +636,16 @@ class IMContextWrapper final : public TextEventDispatcherListener {
       mOffset = UINT32_MAX;
       mLength = UINT32_MAX;
     }
+
+    friend auto format_as(const Range& aRange) {
+      return aRange.IsValid() ? fmt::format("{{ mOffset={}, mLength={} }}",
+                                            aRange.mOffset, aRange.mLength)
+                              : "{ IsValid()=false }";
+    }
+    friend std::ostream& operator<<(std::ostream& aStream,
+                                    const Range& aRange) {
+      return aStream << format_as(aRange);
+    }
   };
 
   // current target offset and length of IME composition
@@ -580,12 +663,13 @@ class IMContextWrapper final : public TextEventDispatcherListener {
     return (mCompositionState != eCompositionState_NotComposing);
   }
 
-  bool IsComposingOn(GtkIMContext* aContext) const {
-    return IsComposing() && mComposingContext == aContext;
+  bool IsComposingOn(const GtkIMContextProxy& aContext) const {
+    return IsComposing() && mComposingContext == &aContext;
   }
 
   bool IsComposingOnCurrentContext() const {
-    return IsComposingOn(GetCurrentContext());
+    const GtkIMContextProxy* currentContext = GetCurrentContext();
+    return currentContext && IsComposingOn(*currentContext);
   }
 
   bool EditorHasCompositionString() {
@@ -601,7 +685,7 @@ class IMContextWrapper final : public TextEventDispatcherListener {
    * @return                  true if the context is valid context for
    *                          handling composition.  Otherwise, false.
    */
-  bool IsValidContext(GtkIMContext* aContext) const;
+  bool IsValidContext(const GtkIMContextProxy& aContext) const;
 
   const char* GetCompositionStateName() {
     switch (mCompositionState) {
@@ -638,18 +722,21 @@ class IMContextWrapper final : public TextEventDispatcherListener {
     // IME was blurred without a focus change
     BlurredWithoutFocusChange,
   };
-  friend std::ostream& operator<<(std::ostream& aStream, IMEFocusState aState) {
+  friend auto format_as(IMEFocusState aState) {
     switch (aState) {
       case IMEFocusState::Focused:
-        return aStream << "IMEFocusState::Focused";
+        return "Focused";
       case IMEFocusState::Blurred:
-        return aStream << "IMEFocusState::Blurred";
+        return "Blurred";
       case IMEFocusState::BlurredWithoutFocusChange:
-        return aStream << "IMEFocusState::BlurredWithoutFocusChange";
+        return "BlurredWithoutFocusChange";
       default:
         MOZ_ASSERT_UNREACHABLE("Invalid value");
-        return aStream << "<illegal value>";
+        return "<illegal value>";
     }
+  }
+  friend std::ostream& operator<<(std::ostream& aStream, IMEFocusState aState) {
+    return aStream << format_as(aState);
   }
   IMEFocusState mIMEFocusState = IMEFocusState::Blurred;
 
@@ -680,13 +767,12 @@ class IMContextWrapper final : public TextEventDispatcherListener {
   // with no composition.  If true, we update candidate window position
   // before key down
   bool mSetCursorPositionOnKeyEvent;
-  // mPendingResettingIMContext becomes true if selection change notification
-  // is received during composition but the selection change occurred before
-  // starting the composition.  In such case, we cannot notify IME of
-  // selection change during composition because we don't want to commit
-  // the composition in such case.  However, we should notify IME of the
-  // selection change after the composition is committed.
-  bool mPendingResettingIMContext;
+  // Set to true if selection change notification is received during composition
+  // but the selection change occurred before starting the composition.  In such
+  // case, we cannot notify IME of selection change during composition because
+  // we don't want to commit the composition in such case.  However, we should
+  // notify IME of the selection change after the composition is committed.
+  bool mResetIMContextAfterCompositionEnd = false;
   // mRetrieveSurroundingSignalReceived is true after "retrieve_surrounding"
   // signal is received until selection is changed in Gecko.
   bool mRetrieveSurroundingSignalReceived;
@@ -739,31 +825,20 @@ class IMContextWrapper final : public TextEventDispatcherListener {
   // If true, they use GtkIMContextSimple.  Otherwise, not.
   static bool sUseSimpleContext;
 
-  // Callback methods for native IME events.  These methods should call
-  // the related instance methods simply.
-  static gboolean OnRetrieveSurroundingCallback(GtkIMContext* aContext,
-                                                IMContextWrapper* aModule);
-  static gboolean OnDeleteSurroundingCallback(GtkIMContext* aContext,
-                                              gint aOffset, gint aNChars,
-                                              IMContextWrapper* aModule);
-  static void OnCommitCompositionCallback(GtkIMContext* aContext,
-                                          const gchar* aString,
-                                          IMContextWrapper* aModule);
-  static void OnChangeCompositionCallback(GtkIMContext* aContext,
-                                          IMContextWrapper* aModule);
-  static void OnStartCompositionCallback(GtkIMContext* aContext,
-                                         IMContextWrapper* aModule);
-  static void OnEndCompositionCallback(GtkIMContext* aContext,
-                                       IMContextWrapper* aModule);
-
   // The instance methods for the native IME events.
-  gboolean OnRetrieveSurroundingNative(GtkIMContext* aContext);
-  gboolean OnDeleteSurroundingNative(GtkIMContext* aContext, gint aOffset,
-                                     gint aNChars);
-  void OnCommitCompositionNative(GtkIMContext*, const gchar*);
-  void OnChangeCompositionNative(GtkIMContext* aContext);
-  void OnStartCompositionNative(GtkIMContext* aContext);
-  void OnEndCompositionNative(GtkIMContext* aContext);
+  MOZ_CAN_RUN_SCRIPT [[nodiscard]]
+  bool OnRetrieveSurroundingNative(const GtkIMContextProxy& aContext);
+  MOZ_CAN_RUN_SCRIPT [[nodiscard]]
+  bool OnDeleteSurroundingNative(const GtkIMContextProxy& aContext, int aOffset,
+                                 int aNChars);
+  MOZ_CAN_RUN_SCRIPT
+  void OnCommitCompositionNative(const GtkIMContextProxy&, const char*);
+  MOZ_CAN_RUN_SCRIPT
+  void OnChangeCompositionNative(const GtkIMContextProxy& aContext);
+  MOZ_CAN_RUN_SCRIPT
+  void OnStartCompositionNative(const GtkIMContextProxy& aContext);
+  MOZ_CAN_RUN_SCRIPT
+  void OnEndCompositionNative(const GtkIMContextProxy& aContext);
 
   /**
    * GetCurrentContext() returns current IM context which is chosen with the
@@ -773,43 +848,48 @@ class IMContextWrapper final : public TextEventDispatcherListener {
    *     is moved in Gecko, the result of this may be different from given
    *     context by the signals.
    */
-  GtkIMContext* GetCurrentContext() const;
+  const GtkIMContextProxy* GetCurrentContext() const;
 
   /**
    * GetActiveContext() returns a composing context or current context.
    */
-  GtkIMContext* GetActiveContext() const {
-    return mComposingContext ? mComposingContext : GetCurrentContext();
+  const GtkIMContextProxy* GetActiveContext() const {
+    return mComposingContext ? mComposingContext.get() : GetCurrentContext();
   }
 
   // If the owner window and IM context have been destroyed, returns TRUE.
   bool IsDestroyed() { return !mOwnerWindow; }
 
+  // TODO: Convert this to MOZ_CAN_RUN_SCRIPT
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   void NotifyIMEOfFocusChange(IMEFocusState aIMEFocusState);
 
   // Initializes the instance.
   void Init();
 
   /**
-   * Reset the active context, i.e., if there is mComposingContext, reset it.
-   * Otherwise, reset current context.  Note that all native composition
+   * Maybe reset the active context, i.e., if there is mComposingContext, reset
+   * it. Otherwise, reset current context.  Note that all native composition
    * events during calling this will be ignored.
+   *
+   * TODO: Convert this to MOZ_CAN_RUN_SCRIPT
    */
-  void ResetIME();
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
+  void MaybeResetIME(ResetIMEReason);
 
   // Gets the current composition string by the native APIs.
-  void GetCompositionString(GtkIMContext* aContext,
+  void GetCompositionString(const GtkIMContextProxy& aContext,
                             nsAString& aCompositionString);
 
   /**
    * Generates our text range array from current composition string.
    *
-   * @param aContext              A GtkIMContext which is being handled.
+   * @param aContext              A GtkIMContextProxy which is being handled.
    * @param aCompositionString    The data to be dispatched with
    *                              compositionchange event.
    */
   already_AddRefed<TextRangeArray> CreateTextRangeArray(
-      GtkIMContext* aContext, const nsAString& aCompositionString);
+      const GtkIMContextProxy& aContext, const nsAString& aCompositionString);
 
   /**
    * SetTextRange() initializes aTextRange with aPangoAttrIter.
@@ -823,21 +903,16 @@ class IMContextWrapper final : public TextEventDispatcherListener {
    * @return                          true if this initializes aTextRange.
    *                                  Otherwise, false.
    */
-  bool SetTextRange(PangoAttrIterator* aPangoAttrIter,
-                    const gchar* aUTF8CompositionString,
+  bool SetTextRange(const PangoAttrIteratorProxy& aPangoAttrIter,
+                    const nsACString& aUTF8CompositionString,
                     uint32_t aUTF16CaretOffset, TextRange& aTextRange) const;
-
-  /**
-   * ToNscolor() converts the PangoColor in aPangoAttrColor to nscolor.
-   */
-  static nscolor ToNscolor(PangoAttrColor* aPangoAttrColor);
 
   /**
    * Move the candidate window with "fake" cursor position.
    *
-   * @param aContext              A GtkIMContext which is being handled.
+   * @param aContext              A GtkIMContextProxy which is being handled.
    */
-  void SetCursorPosition(GtkIMContext* aContext);
+  void SetCursorPosition(const GtkIMContextProxy& aContext);
 
   // Queries the current selection offset of the window.
   uint32_t GetSelectionOffset(nsWindow* aWindow);
@@ -848,16 +923,16 @@ class IMContextWrapper final : public TextEventDispatcherListener {
   /**
    * Delete text portion
    *
-   * @param aContext              A GtkIMContext which is being handled.
+   * @param aContext              A GtkIMContextProxy which is being handled.
    * @param aOffset               Start offset of the range to delete.
    * @param aNChars               Count of characters to delete.  It depends
    *                              on |g_utf8_strlen()| what is one character.
    */
-  nsresult DeleteText(GtkIMContext* aContext, int32_t aOffset,
+  nsresult DeleteText(const GtkIMContextProxy& aContext, int32_t aOffset,
                       uint32_t aNChars);
 
   // Called before destroying the context to work around some platform bugs.
-  void PrepareToDestroyContext(GtkIMContext* aContext);
+  void PrepareToDestroyContext();
 
   /**
    *  WARNING:
@@ -903,27 +978,27 @@ class IMContextWrapper final : public TextEventDispatcherListener {
   /**
    * Dispatches a composition start event.
    *
-   * @param aContext              A GtkIMContext which is being handled.
+   * @param aContext              A GtkIMContextProxy which is being handled.
    * @return                      true if the focused widget is neither
    *                              destroyed nor changed.  Otherwise, false.
    */
-  bool DispatchCompositionStart(GtkIMContext* aContext);
+  bool DispatchCompositionStart(const GtkIMContextProxy& aContext);
 
   /**
    * Dispatches a compositionchange event.
    *
-   * @param aContext              A GtkIMContext which is being handled.
+   * @param aContext              A GtkIMContextProxy which is being handled.
    * @param aCompositionString    New composition string.
    * @return                      true if the focused widget is neither
    *                              destroyed nor changed.  Otherwise, false.
    */
-  bool DispatchCompositionChangeEvent(GtkIMContext* aContext,
+  bool DispatchCompositionChangeEvent(const GtkIMContextProxy& aContext,
                                       const nsAString& aCompositionString);
 
   /**
    * Dispatches a compositioncommit event or compositioncommitasis event.
    *
-   * @param aContext              A GtkIMContext which is being handled.
+   * @param aContext              A GtkIMContextProxy which is being handled.
    * @param aCommitString         If this is nullptr, the composition will
    *                              be committed with last dispatched data.
    *                              Otherwise, the composition will be
@@ -931,8 +1006,11 @@ class IMContextWrapper final : public TextEventDispatcherListener {
    * @return                      true if the focused widget is neither
    *                              destroyed nor changed.  Otherwise, false.
    */
-  bool DispatchCompositionCommitEvent(GtkIMContext* aContext,
+  bool DispatchCompositionCommitEvent(const GtkIMContextProxy& aContext,
                                       const nsAString* aCommitString = nullptr);
+
+  friend class GtkIMContextProxy;  // for On*Native() methods
+  friend class GtkIMETester;       // for accessing the current context
 };
 
 }  // namespace widget

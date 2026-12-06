@@ -30,8 +30,14 @@ printui-page-custom-range-input =
 printui-copies-label = Copies
 
 printui-orientation = Orientation
-printui-landscape = Landscape
-printui-portrait = Portrait
+printui-orientation-control =
+  .aria-label = Orientation
+printui-landscape-2 =
+  .label = Landscape
+  .title = Landscape
+printui-portrait-2 =
+  .label = Portrait
+  .title = Portrait
 
 # Section title for the printer or destination device to target
 printui-destination-label = Destination
@@ -125,9 +131,6 @@ printui-print-progress-indicator-saving = Saving…
 printui-paper-a5 = A5
 printui-paper-a4 = A4
 printui-paper-a3 = A3
-printui-paper-a2 = A2
-printui-paper-a1 = A1
-printui-paper-a0 = A0
 printui-paper-b5 = B5
 printui-paper-b4 = B4
 printui-paper-jis-b5 = JIS-B5

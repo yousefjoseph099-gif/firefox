@@ -227,7 +227,6 @@ class VisualStudioBackend(CommonBackend):
                 "MOZ_JPEG_CFLAGS",
                 "MOZ_PNG_CFLAGS",
                 "MOZ_ZLIB_CFLAGS",
-                "MOZ_PIXMAN_CFLAGS",
             ):
                 if not config:
                     break
@@ -680,9 +679,9 @@ class VisualStudioBackend(CommonBackend):
             n = pg.appendChild(doc.createElement("LocalDebuggerCommandArguments"))
             n.appendChild(doc.createTextNode(debugger[1]))
 
-        # Sets IntelliSense to use c++17 Language Standard
+        # Sets IntelliSense to use c++20 Language Standard
         n = pg.appendChild(doc.createElement("AdditionalOptions"))
-        n.appendChild(doc.createTextNode("/std:c++17"))
+        n.appendChild(doc.createTextNode("/std:c++20"))
 
         i = project.appendChild(doc.createElement("Import"))
         i.setAttribute("Project", "$(VCTargetsPath)\\Microsoft.Cpp.props")

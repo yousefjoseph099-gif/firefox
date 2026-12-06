@@ -7,11 +7,8 @@ const lazy = {};
 import { html, when } from "chrome://global/content/vendor/lit.all.mjs";
 
 import { SidebarPage } from "./sidebar-page.mjs";
-import {
-  navigateToLink,
-  escapeHtmlEntities,
-} from "chrome://browser/content/firefoxview/helpers.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+import { escapeHtmlEntities } from "chrome://browser/content/firefoxview/helpers.mjs";
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/sidebar/sidebar-bookmark-list.mjs";
 
 let XPCOMUtils;
@@ -295,7 +292,7 @@ export class SidebarBookmarks extends SidebarPage {
 
     this.treeView.resetSelection();
     list.dispatchEvent(anchorEvent);
-    navigateToLink(e, row.url, { forceNewTab: false });
+    this.navigateToPlacesLink(e, row.url);
     Glean.sidebar.link.bookmarks.add(1);
   }
 
@@ -314,6 +311,7 @@ export class SidebarBookmarks extends SidebarPage {
             folderEl.textContent?.trim() ??
             "";
           const folderKind = folderEl.dataset.folderKind;
+          const { targetFolderGuid } = folderEl;
           const children = folderEl.querySelector(
             "sidebar-bookmark-list"
           )?.tabItems;
@@ -321,11 +319,14 @@ export class SidebarBookmarks extends SidebarPage {
             guid: folderEl.guid,
             title,
             children,
+            targetFolderGuid,
+            uri: folderEl.uri,
             isFolder: true,
             isEmpty,
             isRootFolder: lazy.PlacesUtils.isRootItem(folderEl.guid),
             isPlaceContainer:
-              folderKind === "place-container" || folderKind === "tags-root",
+              !targetFolderGuid &&
+              (folderKind === "place-container" || folderKind === "tags-root"),
             isTagContainer: folderKind === "tag-container",
             isTagsRoot: folderKind === "tags-root",
           };
@@ -342,6 +343,7 @@ export class SidebarBookmarks extends SidebarPage {
     const isBookmark = !isFolder && !isSeparator;
     const isEmpty = !!this.triggerNode.isEmpty;
     const isRootFolder = !!this.triggerNode.isRootFolder;
+    const isFolderShortcut = !!this.triggerNode.targetFolderGuid;
 
     if (!this.#contextMenuItems) {
       this.#initContextMenuItems();
@@ -397,6 +399,7 @@ export class SidebarBookmarks extends SidebarPage {
     for (const el of disabledForRootItems) {
       el.disabled = isRootFolder;
     }
+    editBookmark.disabled ||= isFolderShortcut;
 
     openInContainerTab.hidden =
       !isBookmark ||
@@ -439,9 +442,9 @@ export class SidebarBookmarks extends SidebarPage {
     if (isFolder) {
       deleteLabelId = "places-delete-folder";
     } else if (isSeparator) {
-      deleteLabelId = "sidebar-bookmarks-context-menu-delete-separator";
+      deleteLabelId = "sidebar-bookmarks-context-menu-delete-separator2";
     } else {
-      deleteLabelId = "sidebar-bookmarks-context-menu-delete-bookmark";
+      deleteLabelId = "sidebar-bookmarks-context-menu-delete-bookmark2";
     }
     deleteBookmark.setAttribute("data-l10n-id", deleteLabelId);
     if (isFolder) {
@@ -456,7 +459,7 @@ export class SidebarBookmarks extends SidebarPage {
       "data-l10n-id",
       isFolder
         ? "places-edit-folder2"
-        : "sidebar-bookmarks-context-menu-edit-bookmark"
+        : "sidebar-bookmarks-context-menu-edit-bookmark2"
     );
   }
 
@@ -567,7 +570,7 @@ export class SidebarBookmarks extends SidebarPage {
     editBookmark.disabled = true;
     editBookmark.setAttribute(
       "data-l10n-id",
-      "sidebar-bookmarks-context-menu-edit-bookmark"
+      "sidebar-bookmarks-context-menu-edit-bookmark2"
     );
 
     deleteBookmark.hidden = false;
@@ -654,7 +657,11 @@ export class SidebarBookmarks extends SidebarPage {
         label = "sort_bookmarks_by_name";
         break;
       case "sidebar-bookmarks-context-open-in-tab":
-        this.topWindow.openTrustedLinkIn(this.triggerNode.url, "tab");
+        this.topWindow.openTrustedLinkIn(this.triggerNode.url, "tab", {
+          inBackground: Services.prefs.getBoolPref(
+            "browser.tabs.loadInBackground"
+          ),
+        });
         label = "open_in_new_tab";
         break;
       case "sidebar-bookmarks-context-open-in-window":
@@ -776,7 +783,32 @@ export class SidebarBookmarks extends SidebarPage {
     // ancestor folders expanded before we scroll to the row.
     this.requestUpdate();
     await this.updateComplete;
+    await this.#renderAncestorChain(fetchInfo, guid);
     await this.#scrollAndFocusBookmarkRow(guid);
+  }
+
+  /**
+   * Walk from the root list down to the target's parent, forcing each list to
+   * render the virtual-list chunk holding the next folder in the path. Without
+   * this, a folder or row far enough down a long list never renders and can't
+   * be found, selected or scrolled to.
+   *
+   * @param {object} fetchInfo A Places fetch result with `path` included.
+   * @param {string} guid The guid of the bookmark being revealed.
+   */
+  async #renderAncestorChain(fetchInfo, guid) {
+    // `path` runs from a folder the sidebar shows at top level down to and
+    // including the bookmark's parent.
+    let list = this.bookmarkList;
+    for (const ancestor of fetchInfo.path ?? []) {
+      // A folder Places reports can be missing from the rendered tree (see
+      // renderItemForGuid), leaving nothing deeper to descend into.
+      if (!(await list?.renderItemForGuid(ancestor.guid))) {
+        return;
+      }
+      list = list.findSublistForGuid(ancestor.guid);
+    }
+    await list?.renderItemForGuid(guid);
   }
 
   async #scrollAndFocusBookmarkRow(guid) {
@@ -848,8 +880,8 @@ export class SidebarBookmarks extends SidebarPage {
   }
 
   /**
-   * Builds the insertion point for a new item added from the context menu,
-   * based on the right-clicked node. Right-clicking a folder inserts at the
+   * Builds the insertion point for an item added or pasted from the context
+   * menu, based on the right-clicked node. Right-clicking a folder inserts at the
    * end of that folder, while right-clicking a bookmark or separator inserts
    * just before it. Returns undefined when the right-clicked bookmark can no
    * longer be fetched (e.g. it was removed between opening the menu and
@@ -861,7 +893,7 @@ export class SidebarBookmarks extends SidebarPage {
     const node = this.triggerNode;
     if (node.isFolder) {
       return {
-        guid: node.guid,
+        guid: this.#concreteGuid(node),
         getIndex: () => lazy.PlacesUtils.bookmarks.DEFAULT_INDEX,
       };
     }
@@ -878,15 +910,13 @@ export class SidebarBookmarks extends SidebarPage {
   }
 
   async #addSeparator() {
-    const fetchInfo = await lazy.PlacesUtils.bookmarks.fetch({
-      guid: this.triggerNode.guid,
-    });
-    if (!fetchInfo) {
+    const insertionPoint = await this.#getInsertionPoint();
+    if (!insertionPoint) {
       return;
     }
     await lazy.PlacesTransactions.NewSeparator({
-      parentGuid: fetchInfo.parentGuid,
-      index: fetchInfo.index,
+      parentGuid: insertionPoint.guid,
+      index: insertionPoint.getIndex(),
     }).transact();
   }
 
@@ -894,7 +924,9 @@ export class SidebarBookmarks extends SidebarPage {
     const urls = [];
     for (const item of bookmarks) {
       if (item.isFolder) {
-        const tree = await lazy.PlacesUtils.promiseBookmarksTree(item.guid);
+        const tree = await lazy.PlacesUtils.promiseBookmarksTree(
+          this.#concreteGuid(item)
+        );
         urls.push(...this.#collectBookmarkUrls(tree));
       } else if (item.url) {
         urls.push(item.url);
@@ -912,7 +944,7 @@ export class SidebarBookmarks extends SidebarPage {
   #collectBookmarkUrls(node) {
     const urls = [];
     for (const child of node.children ?? []) {
-      if (child.uri) {
+      if (child.uri && !child.uri.startsWith("place:")) {
         urls.push(child.uri);
       }
     }
@@ -920,7 +952,20 @@ export class SidebarBookmarks extends SidebarPage {
   }
 
   async #sortByName() {
-    await lazy.PlacesTransactions.SortByName(this.triggerNode.guid).transact();
+    await lazy.PlacesTransactions.SortByName(
+      this.#concreteGuid(this.triggerNode)
+    ).transact();
+  }
+
+  /**
+   * The guid of the folder whose contents a folder node shows: the target
+   * folder for a folder shortcut, or the folder itself otherwise.
+   *
+   * @param {object} node
+   * @returns {string}
+   */
+  #concreteGuid(node) {
+    return node.targetFolderGuid ?? node.guid;
   }
 
   #cutBookmarks(bookmarks) {
@@ -948,6 +993,18 @@ export class SidebarBookmarks extends SidebarPage {
       if (item.isSeparator) {
         return JSON.stringify({
           type: lazy.PlacesUtils.TYPE_X_MOZ_PLACE_SEPARATOR,
+          itemGuid: item.guid,
+          instanceId: lazy.PlacesUtils.instanceId,
+        });
+      }
+      if (item.targetFolderGuid) {
+        return JSON.stringify({
+          type: lazy.PlacesUtils.TYPE_X_MOZ_PLACE,
+          itemGuid: item.guid,
+          concreteGuid: item.targetFolderGuid,
+          instanceId: lazy.PlacesUtils.instanceId,
+          title: item.title,
+          uri: item.uri,
         });
       }
       if (item.isFolder) {
@@ -1034,10 +1091,8 @@ export class SidebarBookmarks extends SidebarPage {
   }
 
   async #paste() {
-    const fetchInfo = await lazy.PlacesUtils.bookmarks.fetch({
-      guid: this.triggerNode.guid,
-    });
-    if (!fetchInfo) {
+    const insertionPoint = await this.#getInsertionPoint();
+    if (!insertionPoint) {
       return;
     }
     const xferable = Cc["@mozilla.org/widget/transferable;1"].createInstance(
@@ -1092,19 +1147,6 @@ export class SidebarBookmarks extends SidebarPage {
     if (!validNodes.length) {
       return;
     }
-    // When the target is a folder, paste inside it and append at the end.
-    // Otherwise, paste as a sibling right after the target bookmark.
-    const insertionPoint = this.triggerNode.isFolder
-      ? {
-          guid: this.triggerNode.guid,
-          isTag: false,
-          getIndex: async () => lazy.PlacesUtils.bookmarks.DEFAULT_INDEX,
-        }
-      : {
-          guid: fetchInfo.parentGuid,
-          isTag: false,
-          getIndex: async () => fetchInfo.index + 1,
-        };
     await lazy.PlacesUIUtils.handleTransferItems(
       validNodes,
       insertionPoint,
@@ -1142,6 +1184,11 @@ export class SidebarBookmarks extends SidebarPage {
   #searchBookmarks(node, query) {
     const results = [];
     for (const child of node.children ?? []) {
+      // Smart bookmark (place:) results duplicate real bookmarks or include
+      // history entries, so don't search inside them.
+      if (child.isPlaceContainer) {
+        continue;
+      }
       if (child.children) {
         results.push(...this.#searchBookmarks(child, query));
       } else if (
@@ -1208,13 +1255,20 @@ export class SidebarBookmarks extends SidebarPage {
     return tree;
   }
 
-  async #normalizeBookmarkNode(node, guidToL10nId) {
-    if (node.iconUri && !node.iconUri.startsWith("fake-favicon-uri:")) {
-      node.icon = node.iconUri;
-    } else if (node.uri) {
-      node.icon = `page-icon:${node.uri}`;
-    }
+  /**
+   * @param {object} node
+   * @param {object} guidToL10nId
+   * @param {Set<string>} [shortcutTargets]
+   *   Guids of the folders that folder shortcuts above this node point to, used
+   *   to stop a shortcut from expanding a folder it is already nested in.
+   */
+  async #normalizeBookmarkNode(
+    node,
+    guidToL10nId,
+    shortcutTargets = new Set()
+  ) {
     if (node.uri) {
+      node.icon = `page-icon:${node.uri}`;
       node.url = node.uri;
     }
     if (node.type === lazy.PlacesUtils.TYPE_X_MOZ_PLACE_CONTAINER) {
@@ -1223,7 +1277,10 @@ export class SidebarBookmarks extends SidebarPage {
       node.type === lazy.PlacesUtils.TYPE_X_MOZ_PLACE &&
       node.uri?.startsWith("place:")
     ) {
-      await this.#expandPlaceQuery(node);
+      await this.#expandPlaceQuery(node, shortcutTargets);
+      if (node.targetFolderGuid) {
+        shortcutTargets = new Set(shortcutTargets).add(node.targetFolderGuid);
+      }
     }
     const l10nId = guidToL10nId?.[node.guid];
     if (l10nId) {
@@ -1237,24 +1294,30 @@ export class SidebarBookmarks extends SidebarPage {
     // whole tree; the worst case is an incomplete branch.
     await Promise.allSettled(
       (node.children ?? []).map(child =>
-        this.#normalizeBookmarkNode(child, guidToL10nId)
+        this.#normalizeBookmarkNode(child, guidToL10nId, shortcutTargets)
       )
     );
   }
 
   /**
-   * Execute a smart-bookmark (place:) query off the main thread and attach its
-   * results as children, so it renders as a folder like the legacy bookmarks
-   * sidebar.
+   * Attach children to a smart-bookmark (place:) node, so it renders as a
+   * folder like the legacy bookmarks sidebar.
    *
-   * Uses asyncExecuteLegacyQuery to avoid main-thread I/O. That API delivers
-   * flat result rows rather than a node tree, so the container/leaf structure
-   * is rebuilt here (see #runPlaceQueryAsync / #convertPlaceRow).
+   * A folder shortcut takes its children from the folder it points to, since
+   * the query would only return that folder's bookmarks, ordered by creation
+   * rather than by position.
+   *
+   * Other queries are run with asyncExecuteLegacyQuery to avoid main-thread
+   * I/O. That API delivers flat result rows rather than a node tree, so the
+   * container/leaf structure is rebuilt here (see #runPlaceQueryAsync /
+   * #convertPlaceRow).
    *
    * @param {object} node
    *   The bookmark tree node whose `uri` is a `place:` query.
+   * @param {Set<string>} shortcutTargets
+   *   See #normalizeBookmarkNode.
    */
-  async #expandPlaceQuery(node) {
+  async #expandPlaceQuery(node, shortcutTargets) {
     const queryRef = {};
     const optionsRef = {};
     try {
@@ -1281,6 +1344,21 @@ export class SidebarBookmarks extends SidebarPage {
       (optionsRef.value.resultType ===
         Ci.nsINavHistoryQueryOptions.RESULTS_AS_TAGS_ROOT ||
         queryRef.value.tags?.length === 1);
+    const { rootGuid, tagsGuid } = lazy.PlacesUtils.bookmarks;
+    if (targetGuid && targetGuid !== rootGuid && targetGuid !== tagsGuid) {
+      node.targetFolderGuid = targetGuid;
+      node.children = [];
+      if (!shortcutTargets.has(targetGuid)) {
+        try {
+          const folder =
+            await lazy.PlacesUtils.promiseBookmarksTree(targetGuid);
+          node.children = folder?.children ?? [];
+        } catch (e) {
+          console.error(e);
+        }
+      }
+      return;
+    }
     const ancestorKeys = targetGuid ? new Set([targetGuid]) : new Set();
     try {
       node.children = await this.#runPlaceQueryAsync(
@@ -1481,6 +1559,7 @@ export class SidebarBookmarks extends SidebarPage {
         data-l10n-args=${JSON.stringify({ count: this.searchResults.length })}
       ></span>
       <sidebar-bookmark-list
+        search-results
         maxTabsLength="-1"
         secondaryActionClass="delete-button"
         .tabItems=${this.searchResults}
@@ -1495,19 +1574,13 @@ export class SidebarBookmarks extends SidebarPage {
     return html`
       ${this.stylesheet()}
       <div class="sidebar-panel">
-        <sidebar-panel-header
-          data-l10n-id="sidebar-menu-bookmarks-header"
-          data-l10n-attrs="heading"
-          view="viewBookmarksSidebar"
-        >
-          <div class="options-container">
-            <moz-input-search
-              data-l10n-id="firefoxview-search-text-box-bookmarks"
-              data-l10n-attrs="placeholder"
-              @MozInputSearch:search=${this.onSearchQuery}
-            ></moz-input-search>
-          </div>
-        </sidebar-panel-header>
+        <div class="options-container">
+          <moz-input-search
+            data-l10n-id="firefoxview-search-text-box-bookmarks"
+            data-l10n-attrs="placeholder"
+            @MozInputSearch:search=${this.onSearchQuery}
+          ></moz-input-search>
+        </div>
         <div class="sidebar-panel-scrollable-content" tabindex="-1">
           ${when(
             this.searchQuery,

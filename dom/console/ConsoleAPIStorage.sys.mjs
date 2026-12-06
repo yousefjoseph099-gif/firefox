@@ -6,25 +6,29 @@ const STORAGE_MAX_EVENTS = 1000;
 
 var _consoleStorage = new Map();
 
+// The process type never changes, so read it once rather than paying an
+// XPConnect getter on every recorded console event.
+const _isParentProcess =
+  Services.appinfo.processType === Services.appinfo.PROCESS_TYPE_DEFAULT;
+
 /**
  * Check whether aId is the inner window ID of a window that no longer exists.
  *
  * @param string aId
  *        The inner window ID to check.
  * @returns boolean
- *          true if aId identifies a destroyed inner window. Always returns
- *          false in content processes.
+ *          true if aId identifies a destroyed inner window.
  */
 function _isDestroyedInnerWindow(aId) {
-  // Content processes rely on Nuking to sever references to destroyed-window
-  // globals, so this check is only meaningful in the parent process.
-  if (Services.appinfo.processType !== Services.appinfo.PROCESS_TYPE_DEFAULT) {
+  // Inner window IDs are positive; "" (a chrome call without a stack frame)
+  // would otherwise read as 0.
+  let innerId = Number(aId);
+  if (!Number.isInteger(innerId) || innerId <= 0) {
     return false;
   }
-  let innerId = Number(aId);
-  return (
-    Number.isInteger(innerId) && !WindowGlobalParent.getByInnerWindowId(innerId)
-  );
+  return _isParentProcess
+    ? !WindowGlobalParent.getByInnerWindowId(innerId)
+    : !WindowGlobalChild.getByInnerWindowId(innerId);
 }
 
 // NOTE: these listeners used to just be added as observers and notified via
@@ -178,13 +182,13 @@ ConsoleAPIStorageService.prototype = {
         _consoleStorage.set(aId, []);
       }
 
-      let storage = _consoleStorage.get(aId);
+      let events = _consoleStorage.get(aId);
 
-      storage.push(aEvent);
+      events.push(aEvent);
 
       // truncate
-      if (storage.length > STORAGE_MAX_EVENTS) {
-        storage.shift();
+      if (events.length > STORAGE_MAX_EVENTS) {
+        events.shift();
       }
     }
 

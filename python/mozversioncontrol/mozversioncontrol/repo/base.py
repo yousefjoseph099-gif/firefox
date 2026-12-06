@@ -2,6 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this,
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 import abc
 import os
 import re
@@ -145,6 +147,11 @@ class Repository(abc.ABC):
 
     @property
     @abc.abstractmethod
+    def is_shallow(self) -> bool:
+        """Whether this repo is a shallow clone."""
+
+    @property
+    @abc.abstractmethod
     def is_cinnabar_repo(self) -> bool:
         """True if the repo is a git cinnabar repo"""
 
@@ -206,7 +213,8 @@ class Repository(abc.ABC):
             D - Include files that were deleted
             M - Include files that were modified
 
-        By default, all three will be included.
+        By default, all three will be included. A renamed file counts as its
+        old path deleted and its new path added.
 
         ``mode`` can be one of 'unstaged', 'staged' or 'all'. Only has an
         effect on git. Defaults to 'unstaged'.
@@ -246,6 +254,27 @@ class Repository(abc.ABC):
         entire lifetime, so operations on the Finder will not track with, for
         example, commits to the repo during the Finder's lifetime.
         """
+
+    def get_tracked_files(self, patterns: list[str]) -> list[str]:
+        """Return the sorted paths, relative to the repository root, of the
+        managed files in the working directory that match any of the
+        ``patterns``. Each pattern selects files by name with the ``*`` and
+        ``**`` wildcards, such as ``**/*.idl`` or ``dom/webidl/*.webidl``. A
+        pattern that only matches directories, such as ``dom/*``, is not
+        supported."""
+        if unsupported := [p for p in patterns if any(c in p for c in '?[]\\"')]:
+            raise ValueError(
+                f"Unsupported character in tracked file patterns: {', '.join(unsupported)}"
+            )
+        if not patterns:
+            return []
+        return self._get_tracked_files(patterns)
+
+    def _get_tracked_files(self, patterns: list[str]) -> list[str]:
+        finder = self.get_tracked_files_finder(self.path)
+        return sorted({
+            path for pattern in patterns for path, _ in finder.find(pattern)
+        })
 
     @abc.abstractmethod
     def get_ignored_files_finder(self):
@@ -328,12 +357,18 @@ class Repository(abc.ABC):
             dest_branch = f"{global_prefix}{dest_branch}"
 
         with self.try_commit(message, changed_files) as head:
+            rev = self._try_head_to_commit(head)
             self.push(
                 remote,
-                ref=head,
+                ref=rev,
                 dest_branch=dest_branch,
                 force=True,
             )
+        return rev
+
+    def _try_head_to_commit(self, head: str) -> str:
+        """Return the commit SHA for the `head` yielded by `try_commit`."""
+        return head
 
     @abc.abstractmethod
     def _push_to_hg_try(self, message, changed_files, remote, allow_log_capture):
@@ -358,25 +393,35 @@ class Repository(abc.ABC):
 
         If `allow_log_capture` is set to `True`, then the push-to-try will be run using
         Popen instead of check_call so that the logs can be captured elsewhere.
+
+        Returns the pushed commit SHA when pushing to a git remote, otherwise None.
         """
         if HG_TRY_URL in remote:
             self._push_to_hg_try(message, changed_files, remote, allow_log_capture)
-        else:
-            self._push_to_git_try(message, changed_files, remote)
+            return None
+        return self._push_to_git_try(message, changed_files, remote)
 
     @abc.abstractmethod
     def update(self, ref):
         """Update the working directory to the specified reference."""
 
-    def commit(self, message, author=None, date=None, paths=None):
+    def commit(
+        self, message, author=None, date=None, paths=None, include_unstaged=False
+    ):
         """Create a commit using the provided commit message. The author, date,
         and files/paths to be included may also be optionally provided. The
         message, author and date arguments must be strings, and are passed as-is
         to the commit command. Multiline commit messages are supported. The
         paths argument must be None or an array of strings that represents the
         set of files and folders to include in the commit.
+
+        include_unstaged also commits changes to tracked files that haven't been
+        staged, as Mercurial and jj always do. It can't be used with paths.
         """
         args = ["commit", "-m", message]
+        if include_unstaged and self.name == "git":
+            assert paths is None, "include_unstaged can't be used with paths"
+            args.append("--all")
         if author is not None:
             if self.name == "hg":
                 args = args + ["--user", author]
@@ -474,6 +519,11 @@ class Repository(abc.ABC):
         pass
 
     @abc.abstractmethod
-    def configure(self, state_dir: Path, update_only: bool = False):
+    def configure(
+        self,
+        state_dir: Path,
+        update_only: bool = False,
+        no_system_changes: bool = False,
+    ):
         """Perform initial VCS setup, applying sensible defaults for configuration."""
         pass

@@ -100,8 +100,7 @@ static int read_mv_component_diff(MsacContext *const msac,
     }
 
     const int diff = ((up << 3) | (fp << 1) | hp) + 1;
-
-    return sign ? -diff : diff;
+    return apply_sign_bool(diff, sign);
 }
 
 static void read_mv_residual(Dav1dTileState *const ts, mv *const ref_mv,
@@ -342,73 +341,36 @@ static inline int findoddzero(const uint8_t *buf, int len) {
     return 0;
 }
 
-// meant to be SIMD'able, so that theoretical complexity of this function
-// times block size goes from w4*h4 to w4+h4-1
-// a and b are previous two lines containing (a) top/left entries or (b)
-// top/left entries, with a[0] being either the first top or first left entry,
-// depending on top_offset being 1 or 0, and b being the first top/left entry
-// for whichever has one. left_offset indicates whether the (len-1)th entry
-// has a left neighbour.
-// output is order[] and ctx for each member of this diagonal.
-static void order_palette(const uint8_t *pal_idx, const ptrdiff_t stride,
-                          const int i, const int first, const int last,
-                          uint8_t (*const order)[8], uint8_t *const ctx)
+// Resolve a decoded rank (color_idx) to a palette entry, given the ordered
+// priority candidates p[0..prio_count-1] and the bitmask of values already
+// used by those candidates. Ranks below prio_count select a priority
+// candidate directly; higher ranks select the (rank - prio_count)th value
+// (counting from 0) that is not present in mask, in ascending order.
+static inline int resolve_pal_color(const int color_idx, const uint8_t *const p,
+                                    const int prio_count, unsigned mask)
 {
-    int have_top = i > first;
-
-    assert(pal_idx);
-    pal_idx += first + (i - first) * stride;
-    for (int j = first, n = 0; j >= last; have_top = 1, j--, n++, pal_idx += stride - 1) {
-        const int have_left = j > 0;
-
-        assert(have_left || have_top);
-
-#define add(v_in) do { \
-        const int v = v_in; \
-        assert((unsigned)v < 8U); \
-        order[n][o_idx++] = v; \
-        mask |= 1 << v; \
-    } while (0)
-
-        unsigned mask = 0;
-        int o_idx = 0;
-        if (!have_left) {
-            ctx[n] = 0;
-            add(pal_idx[-stride]);
-        } else if (!have_top) {
-            ctx[n] = 0;
-            add(pal_idx[-1]);
-        } else {
-            const int l = pal_idx[-1], t = pal_idx[-stride], tl = pal_idx[-(stride + 1)];
-            const int same_t_l = t == l;
-            const int same_t_tl = t == tl;
-            const int same_l_tl = l == tl;
-            const int same_all = same_t_l & same_t_tl & same_l_tl;
-
-            if (same_all) {
-                ctx[n] = 4;
-                add(t);
-            } else if (same_t_l) {
-                ctx[n] = 3;
-                add(t);
-                add(tl);
-            } else if (same_t_tl | same_l_tl) {
-                ctx[n] = 2;
-                add(tl);
-                add(same_t_tl ? l : t);
-            } else {
-                ctx[n] = 1;
-                add(imin(t, l));
-                add(imax(t, l));
-                add(tl);
-            }
-        }
-        for (unsigned m = 1, bit = 0; m < 0x100; m <<= 1, bit++)
-            if (!(mask & m))
-                order[n][o_idx++] = bit;
-        assert(o_idx == 8);
-#undef add
-    }
+    if (color_idx < prio_count)
+        return p[color_idx];
+    unsigned rank = color_idx - prio_count + (mask & 1);
+    rank += ((mask >> 1) & 1) & (rank > 0);
+    // Unset-bit positions minus their ranks, packed in 2-bit fields.
+    // Mask bits 0 and 1 are cleared and compensated in rank.
+    // At most three priority colors keep each offset within 0..3.
+    static const uint8_t free_offsets2[] = {
+        0x00, 0x00, 0x50, 0x15, 0x40, 0x15, 0xa0, 0x0a, 0x00, 0x15, 0x90, 0x0a,
+        0x80, 0x0a, 0xf0, 0x03, 0x00, 0x14, 0x50, 0x0a, 0x40, 0x0a, 0xe0, 0x03,
+        0x00, 0x0a, 0xd0, 0x03, 0xc0, 0x03, 0x00, 0x00, 0x00, 0x10, 0x50, 0x09,
+        0x40, 0x09, 0xa0, 0x03, 0x00, 0x09, 0x90, 0x03, 0x80, 0x03, 0x00, 0x00,
+        0x00, 0x08, 0x50, 0x03, 0x40, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x05, 0x40, 0x05, 0xa0, 0x02,
+        0x00, 0x05, 0x90, 0x02, 0x80, 0x02, 0x00, 0x00, 0x00, 0x04, 0x50, 0x02,
+        0x40, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x50, 0x01, 0x40, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    const unsigned byte_idx = 2 * (mask >> 2) + (rank >> 2);
+    assert(byte_idx < sizeof(free_offsets2));
+    return rank + ((free_offsets2[byte_idx] >> (2 * (rank & 3))) & 3);
 }
 
 static void read_pal_indices(Dav1dTaskContext *const t,
@@ -424,17 +386,92 @@ static void read_pal_indices(Dav1dTaskContext *const t,
     pal_tmp[0] = dav1d_msac_decode_uniform(&ts->msac, pal_sz);
     uint16_t (*const color_map_cdf)[8] =
         ts->cdf.m.color_map[pl][pal_sz - 2];
-    uint8_t (*const order)[8] = t->scratch.pal_order;
-    uint8_t *const ctx = t->scratch.pal_ctx;
+
+    if (pal_sz == 2) {
+        // Binary palette: ctx 1 is unreachable (needs 3 distinct neighbours),
+        // and resolve always toggles the single priority value. Use a bool
+        // decode instead of a symbol decode. ctx formula collapses to:
+        // border -> 0, interior -> 2 + same_t_l + (same_t_l & same_t_tl)
+        for (int i = 1; i < 4 * (w4 + h4) - 1; i++) {
+            const int first = imin(i, w4 * 4 - 1);
+            const int last = imax(0, i - h4 * 4 + 1);
+            int have_top = i > first;
+            const uint8_t *pal_row = pal_tmp + first + (i - first) * stride;
+            for (int j = first; j >= last; have_top = 1, j--, pal_row += stride - 1) {
+                const int have_left = j > 0;
+                int ctx, p0;
+                if (!have_left) {
+                    ctx = 0;
+                    p0 = pal_row[-stride];
+                } else if (!have_top) {
+                    ctx = 0;
+                    p0 = pal_row[-1];
+                } else {
+                    const int l = pal_row[-1], tp = pal_row[-stride];
+                    const int tl = pal_row[-(stride + 1)];
+                    const int same_t_l = tp == l;
+                    const int same_t_tl = tp == tl;
+                    ctx = 2 + same_t_l + (same_t_l & same_t_tl);
+                    p0 = same_t_l ? tp : tl;
+                }
+                const int bit = dav1d_msac_decode_bool_adapt(
+                    &ts->msac, color_map_cdf[ctx]);
+                pal_tmp[(i - j) * stride + j] = bit ^ p0;
+            }
+        }
+        t->c->pal_dsp.pal_idx_finish(pal_idx, pal_tmp, bw4 * 4, bh4 * 4,
+                                     w4 * 4, h4 * 4);
+        return;
+    }
+
+    unsigned (*const symbol_adapt)(MsacContext *, uint16_t *, size_t) =
+        pal_sz <= 4 ? dav1d_msac_decode_symbol_adapt4 : dav1d_msac_decode_symbol_adapt8;
+
     for (int i = 1; i < 4 * (w4 + h4) - 1; i++) {
         // top/left-to-bottom/right diagonals ("wave-front")
         const int first = imin(i, w4 * 4 - 1);
         const int last = imax(0, i - h4 * 4 + 1);
-        order_palette(pal_tmp, stride, i, first, last, order, ctx);
-        for (int j = first, m = 0; j >= last; j--, m++) {
-            const int color_idx = dav1d_msac_decode_symbol_adapt8(&ts->msac,
-                                      color_map_cdf[ctx[m]], pal_sz - 1);
-            pal_tmp[(i - j) * stride + j] = order[m][color_idx];
+        int have_top = i > first;
+        const uint8_t *pal_row = pal_tmp + first + (i - first) * stride;
+        for (int j = first; j >= last; have_top = 1, j--, pal_row += stride - 1) {
+            const int have_left = j > 0;
+            uint8_t p[3];
+            unsigned mask;
+            int ctx, prio_count;
+            if (!have_left) {
+                ctx = 0; prio_count = 1;
+                p[0] = pal_row[-stride];
+                mask = 1u << p[0];
+            } else if (!have_top) {
+                ctx = 0; prio_count = 1;
+                p[0] = pal_row[-1];
+                mask = 1u << p[0];
+            } else {
+                const int l = pal_row[-1], tp = pal_row[-stride];
+                const int tl = pal_row[-(stride + 1)];
+                const int same_t_l = tp == l;
+                const int same_t_tl = tp == tl;
+                const int same_l_tl = l == tl;
+                if (same_t_l & same_t_tl) {
+                    ctx = 4; prio_count = 1;
+                    p[0] = tp; mask = 1u << tp;
+                } else if (same_t_l) {
+                    ctx = 3; prio_count = 2;
+                    p[0] = tp; p[1] = tl;
+                    mask = (1u << tp) | (1u << tl);
+                } else if (same_t_tl | same_l_tl) {
+                    ctx = 2; prio_count = 2;
+                    p[0] = tl; p[1] = same_t_tl ? l : tp;
+                    mask = (1u << tl) | (1u << p[1]);
+                } else {
+                    ctx = 1; prio_count = 3;
+                    p[0] = imin(tp, l); p[1] = imax(tp, l); p[2] = tl;
+                    mask = (1u << tp) | (1u << l) | (1u << tl);
+                }
+            }
+            const int color_idx = symbol_adapt(&ts->msac, color_map_cdf[ctx], pal_sz - 1);
+            pal_tmp[(i - j) * stride + j] =
+                resolve_pal_color(color_idx, p, prio_count, mask);
         }
     }
 
@@ -680,6 +717,54 @@ static void obmc_lowest_px(Dav1dTaskContext *const t,
         }
 }
 
+static inline void create_lf_mask_intra(Dav1dTaskContext *const t,
+                                        const enum BlockSize bs,
+                                        const Av1Block *const b,
+                                        const uint8_t (*const lflvl)[4][8][2],
+                                        const int bx4, const int by4,
+                                        const int cbx4, const int cby4,
+                                        const int has_chroma)
+{
+    const Dav1dFrameContext *const f = t->f;
+    dav1d_create_lf_mask_intra(&t->c->lf_mask_dsp, t->lf_mask, f->lf.level,
+                               f->b4_stride,
+                               (const uint8_t (*)[8][2])
+                               &lflvl[b->seg_id][0][0][0],
+                               t->bx, t->by, f->w4, f->h4, bs,
+                               b->tx, b->uvtx, f->cur.p.layout,
+                               &t->a->tx_lpf_y[bx4], &t->l.tx_lpf_y[by4],
+                               has_chroma ? &t->a->tx_lpf_uv[cbx4] : NULL,
+                               has_chroma ? &t->l.tx_lpf_uv[cby4] : NULL);
+}
+
+static inline void create_lf_mask_inter(Dav1dTaskContext *const t,
+                                        const enum BlockSize bs,
+                                        const Av1Block *const b,
+                                        const uint8_t (*const lflvl)[4][8][2],
+                                        const int bx4, const int by4,
+                                        const int cbx4, const int cby4,
+                                        const int has_chroma)
+{
+    const Dav1dFrameContext *const f = t->f;
+    const int is_comp = b->comp_type != COMP_INTER_NONE;
+    const int is_globalmv =
+        b->inter_mode == (is_comp ? GLOBALMV_GLOBALMV : GLOBALMV);
+    const uint8_t (*const lf_lvls)[8][2] = (const uint8_t (*)[8][2])
+        &lflvl[b->seg_id][0][b->ref[0] + 1][!is_globalmv];
+    const uint16_t tx_split[2] = { b->tx_split0, b->tx_split1 };
+    enum RectTxfmSize ytx = b->max_ytx, uvtx = b->uvtx;
+    if (f->frame_hdr->segmentation.lossless[b->seg_id]) {
+        ytx  = (enum RectTxfmSize) TX_4X4;
+        uvtx = (enum RectTxfmSize) TX_4X4;
+    }
+    dav1d_create_lf_mask_inter(t, f->lf.level, f->b4_stride, lf_lvls, f->w4,
+                               f->h4, b->skip, bs, ytx, tx_split, uvtx,
+                               f->cur.p.layout, &t->a->tx_lpf_y[bx4],
+                               &t->l.tx_lpf_y[by4],
+                               has_chroma ? &t->a->tx_lpf_uv[cbx4] : NULL,
+                               has_chroma ? &t->l.tx_lpf_uv[cby4] : NULL);
+}
+
 static int decode_b(Dav1dTaskContext *const t,
                     const enum BlockLevel bl,
                     const enum BlockSize bs,
@@ -707,6 +792,10 @@ static int decode_b(Dav1dTaskContext *const t,
         if (b->intra) {
             f->bd_fn.recon_b_intra(t, bs, intra_edge_flags, b);
 
+            if (f->lf.mask_pass == 2)
+                create_lf_mask_intra(t, bs, b, f->lf.lvl, bx4, by4, cbx4, cby4,
+                                     has_chroma);
+
             const enum IntraPredMode y_mode_nofilt =
                 b->y_mode == FILTER_PRED ? DC_PRED : b->y_mode;
 #define set_ctx(rep_macro) \
@@ -724,9 +813,11 @@ static int decode_b(Dav1dTaskContext *const t,
                     r[x].bs = bs;
                 }
                 refmvs_block *const *rr = &t->rt.r[(t->by & 31) + 5];
+                const int bx = t->bx + bw4 - 1;
                 for (int y = 0; y < bh4 - 1; y++) {
-                    rr[y][t->bx + bw4 - 1].ref.ref[0] = 0;
-                    rr[y][t->bx + bw4 - 1].bs = bs;
+                    refmvs_block *d = &rr[y][bx];
+                    d->ref.ref[0] = 0;
+                    d->bs = bs;
                 }
             }
 
@@ -770,6 +861,10 @@ static int decode_b(Dav1dTaskContext *const t,
             }
             if (f->bd_fn.recon_b_inter(t, bs, b)) return -1;
 
+            if (f->lf.mask_pass == 2)
+                create_lf_mask_inter(t, bs, b, f->lf.lvl, bx4, by4, cbx4, cby4,
+                                     has_chroma);
+
             const uint8_t *const filter = dav1d_filter_dir[b->filter2d];
             BlockContext *edge = t->a;
             for (int i = 0, off = bx4; i < 2; i++, off = by4, edge = &t->l) {
@@ -791,10 +886,12 @@ static int decode_b(Dav1dTaskContext *const t,
                     r[x].bs = bs;
                 }
                 refmvs_block *const *rr = &t->rt.r[(t->by & 31) + 5];
+                const int bx = t->bx + bw4 - 1;
                 for (int y = 0; y < bh4 - 1; y++) {
-                    rr[y][t->bx + bw4 - 1].ref.ref[0] = ref1;
-                    rr[y][t->bx + bw4 - 1].mv.mv[0] = mv1;
-                    rr[y][t->bx + bw4 - 1].bs = bs;
+                    refmvs_block* d = &rr[y][bx];
+                    d->ref.ref[0] = ref1;
+                    d->mv.mv[0] = mv1;
+                    d->bs = bs;
                 }
             }
 
@@ -976,7 +1073,8 @@ static int decode_b(Dav1dTaskContext *const t,
                           1 + (1 << n_bits);
             }
             if (delta_q) {
-                if (dav1d_msac_decode_bool_equi(&ts->msac)) delta_q = -delta_q;
+                const int sign = dav1d_msac_decode_bool_equi(&ts->msac);
+                delta_q = apply_sign_bool(delta_q, sign);
                 delta_q *= 1 << f->frame_hdr->delta.q.res_log2;
             }
             ts->last_qidx = iclip(ts->last_qidx + delta_q, 1, 255);
@@ -997,8 +1095,8 @@ static int decode_b(Dav1dTaskContext *const t,
                                    1 + (1 << n_bits);
                     }
                     if (delta_lf) {
-                        if (dav1d_msac_decode_bool_equi(&ts->msac))
-                            delta_lf = -delta_lf;
+                        const int sign = dav1d_msac_decode_bool_equi(&ts->msac);
+                        delta_lf = apply_sign_bool(delta_lf, sign);
                         delta_lf *= 1 << f->frame_hdr->delta.lf.res_log2;
                     }
                     ts->last_delta_lf.i8[i] =
@@ -1081,28 +1179,26 @@ static int decode_b(Dav1dTaskContext *const t,
 
             b->uv_angle = 0;
             if (b->uv_mode == CFL_PRED) {
-#define SIGN(a) (!!(a) + ((a) > 0))
                 const int sign = dav1d_msac_decode_symbol_adapt8(&ts->msac,
                                      ts->cdf.m.cfl_sign, 7) + 1;
                 const int sign_u = sign * 0x56 >> 8, sign_v = sign - sign_u * 3;
                 assert(sign_u == sign / 3);
                 if (sign_u) {
                     const int ctx = (sign_u == 2) * 3 + sign_v;
-                    b->cfl_alpha[0] = dav1d_msac_decode_symbol_adapt16(&ts->msac,
+                    const int alpha = dav1d_msac_decode_symbol_adapt16(&ts->msac,
                                           ts->cdf.m.cfl_alpha[ctx], 15) + 1;
-                    if (sign_u == 1) b->cfl_alpha[0] = -b->cfl_alpha[0];
+                    b->cfl_alpha[0] = apply_sign_bool(alpha, sign_u & 1);
                 } else {
                     b->cfl_alpha[0] = 0;
                 }
                 if (sign_v) {
                     const int ctx = (sign_v == 2) * 3 + sign_u;
-                    b->cfl_alpha[1] = dav1d_msac_decode_symbol_adapt16(&ts->msac,
+                    const int alpha = dav1d_msac_decode_symbol_adapt16(&ts->msac,
                                           ts->cdf.m.cfl_alpha[ctx], 15) + 1;
-                    if (sign_v == 1) b->cfl_alpha[1] = -b->cfl_alpha[1];
+                    b->cfl_alpha[1] = apply_sign_bool(alpha, sign_v & 1);
                 } else {
                     b->cfl_alpha[1] = 0;
                 }
-#undef SIGN
                 if (DEBUG_BLOCK_INFO)
                     printf("Post-uvalphas[%d/%d]: r=%d\n",
                            b->cfl_alpha[0], b->cfl_alpha[1], ts->msac.rng);
@@ -1214,18 +1310,10 @@ static int decode_b(Dav1dTaskContext *const t,
             f->bd_fn.recon_b_intra(t, bs, intra_edge_flags, b);
         }
 
-        if (f->frame_hdr->loopfilter.level_y[0] ||
-            f->frame_hdr->loopfilter.level_y[1])
-        {
-            dav1d_create_lf_mask_intra(t->lf_mask, f->lf.level, f->b4_stride,
-                                       (const uint8_t (*)[8][2])
-                                       &ts->lflvl[b->seg_id][0][0][0],
-                                       t->bx, t->by, f->w4, f->h4, bs,
-                                       b->tx, b->uvtx, f->cur.p.layout,
-                                       &t->a->tx_lpf_y[bx4], &t->l.tx_lpf_y[by4],
-                                       has_chroma ? &t->a->tx_lpf_uv[cbx4] : NULL,
-                                       has_chroma ? &t->l.tx_lpf_uv[cby4] : NULL);
-        }
+        if (t->frame_thread.pass == f->lf.mask_pass)
+            create_lf_mask_intra(t, bs, b, ts->lflvl, bx4, by4, cbx4, cby4,
+                                 has_chroma);
+
         // update contexts
         const enum IntraPredMode y_mode_nofilt =
             b->y_mode == FILTER_PRED ? DC_PRED : b->y_mode;
@@ -1880,26 +1968,9 @@ static int decode_b(Dav1dTaskContext *const t,
             if (f->bd_fn.recon_b_inter(t, bs, b)) return -1;
         }
 
-        if (f->frame_hdr->loopfilter.level_y[0] ||
-            f->frame_hdr->loopfilter.level_y[1])
-        {
-            const int is_globalmv =
-                b->inter_mode == (is_comp ? GLOBALMV_GLOBALMV : GLOBALMV);
-            const uint8_t (*const lf_lvls)[8][2] = (const uint8_t (*)[8][2])
-                &ts->lflvl[b->seg_id][0][b->ref[0] + 1][!is_globalmv];
-            const uint16_t tx_split[2] = { b->tx_split0, b->tx_split1 };
-            enum RectTxfmSize ytx = b->max_ytx, uvtx = b->uvtx;
-            if (f->frame_hdr->segmentation.lossless[b->seg_id]) {
-                ytx  = (enum RectTxfmSize) TX_4X4;
-                uvtx = (enum RectTxfmSize) TX_4X4;
-            }
-            dav1d_create_lf_mask_inter(t->lf_mask, f->lf.level, f->b4_stride, lf_lvls,
-                                       t->bx, t->by, f->w4, f->h4, b->skip, bs,
-                                       ytx, tx_split, uvtx, f->cur.p.layout,
-                                       &t->a->tx_lpf_y[bx4], &t->l.tx_lpf_y[by4],
-                                       has_chroma ? &t->a->tx_lpf_uv[cbx4] : NULL,
-                                       has_chroma ? &t->l.tx_lpf_uv[cby4] : NULL);
-        }
+        if (t->frame_thread.pass == f->lf.mask_pass)
+            create_lf_mask_inter(t, bs, b, ts->lflvl, bx4, by4, cbx4, cby4,
+                                 has_chroma);
 
         // context updates
         if (is_comp)
@@ -2395,13 +2466,14 @@ static void reset_context(BlockContext *const ctx, const int keyframe, const int
     if (keyframe)
         memset(ctx->mode, DC_PRED, sizeof(ctx->mode));
 
+    memset(ctx->tx_lpf_y, 2, sizeof(ctx->tx_lpf_y));
+    memset(ctx->tx_lpf_uv, 1, sizeof(ctx->tx_lpf_uv));
+
     if (pass == 2) return;
 
     memset(ctx->partition, 0, sizeof(ctx->partition));
     memset(ctx->skip, 0, sizeof(ctx->skip));
     memset(ctx->skip_mode, 0, sizeof(ctx->skip_mode));
-    memset(ctx->tx_lpf_y, 2, sizeof(ctx->tx_lpf_y));
-    memset(ctx->tx_lpf_uv, 1, sizeof(ctx->tx_lpf_uv));
     memset(ctx->tx_intra, -1, sizeof(ctx->tx_intra));
     memset(ctx->tx, TX_64X64, sizeof(ctx->tx));
     if (!keyframe) {
@@ -2594,6 +2666,21 @@ static int check_trailing_bits_after_symbol_coder(const MsacContext *const msac)
     return 0;
 }
 
+// backup t->a/l.tx_lpf_y/uv at tile boundaries to use them to "fix"
+// up the initial value in neighbour tiles when running the loopfilter
+static void backup_tx_lpf_right_edge(const Dav1dTaskContext *const t) {
+    const Dav1dFrameContext *const f = t->f;
+    const int tile_col = t->ts->tiling.col;
+    const int sb_step = f->sb_step;
+    int align_h = (f->bh + 31) & ~31;
+    memcpy(&f->lf.tx_lpf_right_edge[0][align_h * tile_col + t->by],
+           &t->l.tx_lpf_y[t->by & 16], sb_step);
+    const int ss_ver = f->cur.p.layout == DAV1D_PIXEL_LAYOUT_I420;
+    align_h >>= ss_ver;
+    memcpy(&f->lf.tx_lpf_right_edge[1][align_h * tile_col + (t->by >> ss_ver)],
+           &t->l.tx_lpf_uv[(t->by & 16) >> ss_ver], sb_step >> ss_ver);
+}
+
 int dav1d_decode_tile_sbrow(Dav1dTaskContext *const t) {
     const Dav1dFrameContext *const f = t->f;
     const enum BlockLevel root_bl = f->seq_hdr->sb128 ? BL_128X128 : BL_64X64;
@@ -2620,20 +2707,26 @@ int dav1d_decode_tile_sbrow(Dav1dTaskContext *const t) {
     }
 
     reset_context(&t->l, IS_KEY_OR_INTRA(f->frame_hdr), t->frame_thread.pass);
+    const int sb128y = t->by >> 5;
     if (t->frame_thread.pass == 2) {
         const int off_2pass = c->n_tc > 1 ? f->sb128w * f->frame_hdr->tiling.rows : 0;
         for (t->bx = ts->tiling.col_start,
-             t->a = f->a + off_2pass + col_sb128_start + tile_row * f->sb128w;
+             t->a = f->a + off_2pass + col_sb128_start + tile_row * f->sb128w,
+             t->lf_mask = f->lf.mask + sb128y * f->sb128w + col_sb128_start;
              t->bx < ts->tiling.col_end; t->bx += sb_step)
         {
-            if (atomic_load_explicit(c->flush, memory_order_acquire))
+            if (atomic_load_explicit(c->flush, memory_order_relaxed))
                 return 1;
             if (decode_sb(t, root_bl, dav1d_intra_edge_tree[root_bl]))
                 return 1;
-            if (t->bx & 16 || f->seq_hdr->sb128)
+            if (t->bx & 16 || f->seq_hdr->sb128) {
                 t->a++;
+                t->lf_mask++;
+            }
         }
         f->bd_fn.backup_ipred_edge(t);
+        if (f->lf.mask_pass == 2)
+            backup_tx_lpf_right_edge(t);
         return 0;
     }
 
@@ -2643,12 +2736,11 @@ int dav1d_decode_tile_sbrow(Dav1dTaskContext *const t) {
                                    t->by >> 1, (t->by + sb_step) >> 1);
     }
     memset(t->pal_sz_uv[1], 0, sizeof(*t->pal_sz_uv));
-    const int sb128y = t->by >> 5;
     for (t->bx = ts->tiling.col_start, t->a = f->a + col_sb128_start + tile_row * f->sb128w,
          t->lf_mask = f->lf.mask + sb128y * f->sb128w + col_sb128_start;
          t->bx < ts->tiling.col_end; t->bx += sb_step)
     {
-        if (atomic_load_explicit(c->flush, memory_order_acquire))
+        if (atomic_load_explicit(c->flush, memory_order_relaxed))
             return 1;
         if (root_bl == BL_128X128) {
             t->cur_sb_cdef_idx_ptr = t->lf_mask->cdef_idx;
@@ -2722,7 +2814,9 @@ int dav1d_decode_tile_sbrow(Dav1dTaskContext *const t) {
         }
     }
 
-    if (f->seq_hdr->ref_frame_mvs && f->c->n_tc > 1 && IS_INTER_OR_SWITCH(f->frame_hdr)) {
+    if (f->seq_hdr->ref_frame_mvs && f->frame_hdr->refresh_frame_flags &&
+        f->c->n_tc > 1 && IS_INTER_OR_SWITCH(f->frame_hdr))
+    {
         dav1d_refmvs_save_tmvs(&f->c->refmvs_dsp, &t->rt,
                                ts->tiling.col_start >> 1, ts->tiling.col_end >> 1,
                                t->by >> 1, (t->by + sb_step) >> 1);
@@ -2732,15 +2826,8 @@ int dav1d_decode_tile_sbrow(Dav1dTaskContext *const t) {
     if (t->frame_thread.pass != 1)
         f->bd_fn.backup_ipred_edge(t);
 
-    // backup t->a/l.tx_lpf_y/uv at tile boundaries to use them to "fix"
-    // up the initial value in neighbour tiles when running the loopfilter
-    int align_h = (f->bh + 31) & ~31;
-    memcpy(&f->lf.tx_lpf_right_edge[0][align_h * tile_col + t->by],
-           &t->l.tx_lpf_y[t->by & 16], sb_step);
-    const int ss_ver = f->cur.p.layout == DAV1D_PIXEL_LAYOUT_I420;
-    align_h >>= ss_ver;
-    memcpy(&f->lf.tx_lpf_right_edge[1][align_h * tile_col + (t->by >> ss_ver)],
-           &t->l.tx_lpf_uv[(t->by & 16) >> ss_ver], sb_step >> ss_ver);
+    if (t->frame_thread.pass == f->lf.mask_pass)
+        backup_tx_lpf_right_edge(t);
 
     // error out on symbol decoder overread
     if (ts->msac.cnt <= -15) return 1;
@@ -2782,15 +2869,18 @@ int dav1d_decode_frame_init(Dav1dFrameContext *const f) {
             }
         }
         dav1d_free_aligned(f->ts);
-        f->ts = dav1d_alloc_aligned(ALLOC_TILE, sizeof(*f->ts) * n_ts, 32);
-        if (!f->ts) goto error;
+        f->ts = dav1d_alloc_aligned(ALLOC_TILE, sizeof(*f->ts) * n_ts, 64);
+        if (!f->ts) {
+            f->n_ts = 0;
+            goto error;
+        }
         f->n_ts = n_ts;
     }
 
     const int a_sz = f->sb128w * f->frame_hdr->tiling.rows * (1 + (c->n_fc > 1 && c->n_tc > 1));
     if (a_sz != f->a_sz) {
-        dav1d_free(f->a);
-        f->a = dav1d_malloc(ALLOC_TILE, sizeof(*f->a) * a_sz);
+        dav1d_free_aligned(f->a);
+        f->a = dav1d_alloc_aligned(ALLOC_TILE, sizeof(*f->a) * a_sz, 16);
         if (!f->a) {
             f->a_sz = 0;
             goto error;
@@ -2998,15 +3088,17 @@ int dav1d_decode_frame_init(Dav1dFrameContext *const f) {
     // update allocation for loopfilter masks
     if (num_sb128 != f->lf.mask_sz) {
         dav1d_free(f->lf.mask);
-        dav1d_free(f->lf.level);
+        dav1d_free_aligned(f->lf.level[0]);
         f->lf.mask = dav1d_malloc(ALLOC_LF, sizeof(*f->lf.mask) * num_sb128);
         // over-allocate by 3 bytes since some of the SIMD implementations
-        // index this from the level type and can thus over-read by up to 3
-        f->lf.level = dav1d_malloc(ALLOC_LF, sizeof(*f->lf.level) * num_sb128 * 32 * 32 + 3);
-        if (!f->lf.mask || !f->lf.level) {
+        // index these from the level type and can thus over-read by up to 3
+        size_t level_bytes = sizeof(*f->lf.level[0]) * num_sb128 * 32 * 32;
+        f->lf.level[0] = dav1d_alloc_aligned(ALLOC_LF, 2 * level_bytes + 3, 64);
+        if (!f->lf.mask || !f->lf.level[0]) {
             f->lf.mask_sz = 0;
             goto error;
         }
+        f->lf.level[1] = (void*)((uint8_t*)f->lf.level[0] + level_bytes);
         if (c->n_fc > 1) {
             dav1d_free(f->frame_thread.b);
             f->frame_thread.b = dav1d_malloc(ALLOC_BLOCK, sizeof(*f->frame_thread.b) *
@@ -3029,6 +3121,22 @@ int dav1d_decode_frame_init(Dav1dFrameContext *const f) {
             goto error;
         }
         f->lf.lr_mask_sz = lr_mask_sz;
+    }
+    int cdef_planes = 0;
+    if (c->inloop_filters & DAV1D_INLOOPFILTER_CDEF) {
+        for (int i = 0; i < (1 << f->frame_hdr->cdef.n_bits); i++) {
+            cdef_planes |= (!!f->frame_hdr->cdef.y_strength[i]) |
+                           ((!!f->frame_hdr->cdef.uv_strength[i]) << 1);
+        }
+    }
+    f->lf.cdef_planes = cdef_planes;
+
+    if (!(f->frame_hdr->loopfilter.level_y[0] |
+          f->frame_hdr->loopfilter.level_y[1]))
+    {
+        f->lf.mask_pass = -1;
+    } else {
+        f->lf.mask_pass = c->n_fc > 1 ? 2 - f->frame_hdr->delta.lf.present : 0;
     }
     f->lf.restore_planes =
         ((f->frame_hdr->restoration.type[0] != DAV1D_RESTORATION_NONE) << 0) +
@@ -3074,6 +3182,14 @@ int dav1d_decode_frame_init(Dav1dFrameContext *const f) {
                                     f->refpoc, f->mvs, f->refrefpoc, f->ref_mvs,
                                     f->c->n_tc, f->c->n_fc);
         if (ret < 0) goto error;
+    }
+
+    f->frame_thread.entropy_refs = 0;
+    if (IS_INTER_OR_SWITCH(f->frame_hdr)) {
+        for (int n = 0; n < f->rf.n_mfmvs; n++)
+            f->frame_thread.entropy_refs |= 1U << f->rf.mfmv_ref[n];
+        if (f->prev_segmap_ref)
+            f->frame_thread.entropy_refs |= 1U << f->frame_hdr->primary_ref_frame;
     }
 
     // setup dequant tables
@@ -3151,7 +3267,6 @@ int dav1d_decode_frame_init_cdf(Dav1dFrameContext *const f) {
 
     // parse individual tiles per tile group
     int tile_row = 0, tile_col = 0;
-    f->task_thread.update_set = 0;
     for (int i = 0; i < f->n_tile_data; i++) {
         const uint8_t *data = f->tile[i].data.data;
         size_t size = f->tile[i].data.sz;
@@ -3177,8 +3292,6 @@ int dav1d_decode_frame_init_cdf(Dav1dFrameContext *const f) {
                 tile_col = 0;
                 tile_row++;
             }
-            if (j == f->frame_hdr->tiling.update && f->frame_hdr->refresh_context)
-                f->task_thread.update_set = 1;
             data += tile_sz;
             size -= tile_sz;
         }
@@ -3227,7 +3340,9 @@ int dav1d_decode_frame_main(Dav1dFrameContext *const f) {
                 t->ts = &f->ts[tile_row * f->frame_hdr->tiling.cols + tile_col];
                 if (dav1d_decode_tile_sbrow(t)) goto error;
             }
-            if (IS_INTER_OR_SWITCH(f->frame_hdr)) {
+            if (f->seq_hdr->ref_frame_mvs && f->frame_hdr->refresh_frame_flags &&
+                IS_INTER_OR_SWITCH(f->frame_hdr))
+            {
                 dav1d_refmvs_save_tmvs(&f->c->refmvs_dsp, &t->rt,
                                        0, f->bw >> 1, t->by >> 1, by_end);
             }
@@ -3255,11 +3370,11 @@ void dav1d_decode_frame_exit(Dav1dFrameContext *const f, int retval) {
     for (int i = 0; i < 7; i++) {
         if (f->refp[i].p.frame_hdr) {
             if (!retval && c->n_fc > 1 && c->strict_std_compliance &&
-                atomic_load(&f->refp[i].progress[1]) == FRAME_ERROR)
+                atomic_load_explicit(&f->refp[i].progress[1], memory_order_relaxed) == FRAME_ERROR)
             {
                 retval = DAV1D_ERR(EINVAL);
-                atomic_store(&f->task_thread.error, 1);
-                atomic_store(&f->sr_cur.progress[1], FRAME_ERROR);
+                atomic_store_explicit(&f->task_thread.error, 1, memory_order_relaxed);
+                atomic_store_explicit(&f->sr_cur.progress[1], FRAME_ERROR, memory_order_relaxed);
             }
             dav1d_thread_picture_unref(&f->refp[i]);
         }
@@ -3271,7 +3386,8 @@ void dav1d_decode_frame_exit(Dav1dFrameContext *const f, int retval) {
     dav1d_cdf_thread_unref(&f->in_cdf);
     if (f->frame_hdr && f->frame_hdr->refresh_context) {
         if (f->out_cdf.progress)
-            atomic_store(f->out_cdf.progress, retval == 0 ? 1 : TILE_ERROR);
+            atomic_store_explicit(f->out_cdf.progress, retval == 0 ? 1 : TILE_ERROR,
+                                  memory_order_release);
         dav1d_cdf_thread_unref(&f->out_cdf);
     }
     dav1d_ref_dec(&f->cur_segmap_ref);
@@ -3299,17 +3415,17 @@ int dav1d_decode_frame(Dav1dFrameContext *const f) {
             pthread_cond_signal(&f->task_thread.ttd->cond);
             if (!res) {
                 while (!f->task_thread.done[0] ||
-                       atomic_load(&f->task_thread.task_counter) > 0)
+                       f->task_thread.task_counter > 0)
                 {
                     pthread_cond_wait(&f->task_thread.cond,
                                       &f->task_thread.ttd->lock);
                 }
             }
             pthread_mutex_unlock(&f->task_thread.ttd->lock);
-            res = f->task_thread.retval;
+            if (!res) res = f->task_thread.retval;
         } else {
             res = dav1d_decode_frame_main(f);
-            if (!res && f->frame_hdr->refresh_context && f->task_thread.update_set) {
+            if (!res && f->frame_hdr->refresh_context) {
                 dav1d_cdf_thread_update(f->frame_hdr, f->out_cdf.data.cdf,
                                         &f->ts[f->frame_hdr->tiling.update].cdf);
             }
@@ -3344,16 +3460,10 @@ int dav1d_submit_frame(Dav1dContext *const c) {
             pthread_cond_wait(&f->task_thread.cond,
                               &c->task_thread.lock);
         out_delayed = &c->frame_thread.out_delayed[next];
-        if (out_delayed->p.data[0] || atomic_load(&f->task_thread.error)) {
-            unsigned first = atomic_load(&c->task_thread.first);
-            if (first + 1U < c->n_fc)
-                atomic_fetch_add(&c->task_thread.first, 1U);
-            else
-                atomic_store(&c->task_thread.first, 0);
-            atomic_compare_exchange_strong(&c->task_thread.reset_task_cur,
-                                           &first, UINT_MAX);
-            if (c->task_thread.cur && c->task_thread.cur < c->n_fc)
-                c->task_thread.cur--;
+        if (out_delayed->p.data[0] ||
+            atomic_load_explicit(&f->task_thread.error, memory_order_relaxed))
+        {
+            dav1d_task_advance_first(c);
         }
         const int error = f->task_thread.retval;
         if (error) {
@@ -3567,8 +3677,7 @@ int dav1d_submit_frame(Dav1dContext *const c) {
     const int uses_2pass = c->n_fc > 1;
     const int cols = f->frame_hdr->tiling.cols;
     const int rows = f->frame_hdr->tiling.rows;
-    atomic_store(&f->task_thread.task_counter,
-                 (cols * rows + f->sbh) << uses_2pass);
+    f->task_thread.task_counter = (cols * rows + f->sbh) << uses_2pass;
 
     // ref_mvs
     if (IS_INTER_OR_SWITCH(f->frame_hdr) || f->frame_hdr->allow_intrabc) {

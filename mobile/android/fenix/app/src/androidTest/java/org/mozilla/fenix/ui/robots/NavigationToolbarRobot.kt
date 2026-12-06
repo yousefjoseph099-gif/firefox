@@ -2,14 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-@file:Suppress("TooManyFunctions")
-
 package org.mozilla.fenix.ui.robots
 
 import android.net.Uri
 import android.util.Log
 import android.view.KeyEvent
-import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertAny
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
@@ -34,25 +31,19 @@ import androidx.test.espresso.action.ViewActions.pressImeActionButton
 import androidx.test.espresso.assertion.PositionAssertions.isCompletelyAbove
 import androidx.test.espresso.assertion.PositionAssertions.isPartiallyBelow
 import androidx.test.espresso.assertion.ViewAssertions.matches
-import androidx.test.espresso.matcher.ViewMatchers.Visibility
-import androidx.test.espresso.matcher.ViewMatchers.hasDescendant
 import androidx.test.espresso.matcher.ViewMatchers.isRoot
-import androidx.test.espresso.matcher.ViewMatchers.withEffectiveVisibility
 import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.By.textContains
 import androidx.test.uiautomator.UiSelector
 import androidx.test.uiautomator.Until
-import mozilla.components.browser.menu.R as menuR
 import mozilla.components.browser.toolbar.R as toolbarR
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.ADDRESSBAR_SEARCH_BOX
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.ADDRESSBAR_URL_BOX
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.NAVIGATION_BAR
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.SEARCH_SELECTOR
 import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.TABS_COUNTER
-import mozilla.components.ui.tabcounter.R as tabcounterR
-import org.hamcrest.CoreMatchers.allOf
 import org.junit.Assert.assertTrue
 import org.mozilla.fenix.R
 import org.mozilla.fenix.helpers.Constants.LONG_CLICK_DURATION
@@ -73,7 +64,6 @@ import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.packageName
 import org.mozilla.fenix.helpers.TestHelper.waitForAppWindowToBeUpdated
 import org.mozilla.fenix.helpers.ext.waitNotNull
-import org.mozilla.fenix.helpers.matchers.hasItemsCount
 
 /** Implementation of Robot Pattern for the URL toolbar. */
 class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
@@ -91,26 +81,10 @@ class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
         Log.i(TAG, "verifyTabButtonShortcutMenuItems: Verified tab counter shortcut options")
     }
 
-    fun verifyTabButtonShortcutMenuItemsForNormalHomescreen() {
-        Log.i(TAG, "verifyTabButtonShortcutMenuItemsForNormalHomescreen: Trying to verify tab counter shortcut options")
-        onView(withId(menuR.id.mozac_browser_menu_recyclerView))
-            .check(matches(hasItemsCount(2)))
-            .check(matches(hasDescendant(withText("New tab"))))
-            .check(matches(hasDescendant(withText("New private tab"))))
-        Log.i(TAG, "verifyTabButtonShortcutMenuItemsForNormalHomescreen: Verified tab counter shortcut options")
-    }
-
-    fun verifyTabButtonShortcutMenuItemsForPrivateHomescreen() {
-        Log.i(
-            TAG,
-            "verifyTabButtonShortcutMenuItemsForPrivateHomescreen: Trying to verify tab counter shortcut options",
-        )
-        onView(withId(menuR.id.mozac_browser_menu_recyclerView))
-            .check(matches(hasItemsCount(2)))
-            .check(matches(hasDescendant(withText("New tab"))))
-            .check(matches(hasDescendant(withText("New private tab"))))
-        Log.i(TAG, "verifyTabButtonShortcutMenuItemsForPrivateHomescreen: Verified tab counter shortcut options")
-    }
+    /** Matches the reader view toolbar button, whose label also offers Listen to Page when that is turned on. */
+    private fun readerViewToolbarButtonMatcher() =
+        hasContentDescription(getStringResource(R.string.browser_menu_read)) or
+            hasContentDescription(getStringResource(R.string.browser_menu_read_or_listen))
 
     fun verifyReaderViewToolbarButton(isDisplayed: Boolean = false) {
         waitForAppWindowToBeUpdated()
@@ -119,24 +93,14 @@ class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
                 TAG,
                 "verifyReaderViewToolbarButton: Trying to verify that the reader view toolbar button is displayed",
             )
-            composeTestRule
-                .onNodeWithContentDescription(
-                    getStringResource(R.string.browser_menu_read),
-                    useUnmergedTree = true,
-                )
-                .assertIsDisplayed()
+            composeTestRule.onNode(readerViewToolbarButtonMatcher(), useUnmergedTree = true).assertIsDisplayed()
             Log.i(TAG, "verifyReaderViewToolbarButton: Verified that the reader view toolbar button is displayed")
         } else {
             Log.i(
                 TAG,
                 "verifyReaderViewToolbarButton: Trying to verify that the reader view toolbar button is not displayed",
             )
-            composeTestRule
-                .onNodeWithContentDescription(
-                    getStringResource(R.string.browser_menu_read),
-                    useUnmergedTree = true,
-                )
-                .assertIsNotDisplayed()
+            composeTestRule.onNode(readerViewToolbarButtonMatcher(), useUnmergedTree = true).assertIsNotDisplayed()
             Log.i(TAG, "verifyReaderViewToolbarButton: Verified that the reader view toolbar button is not displayed")
         }
     }
@@ -153,12 +117,7 @@ class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
             Log.i(TAG, "clickReaderViewToolbarButton: Clicked the \"Close reader view\" toolbar button")
         } else {
             Log.i(TAG, "clickReaderViewToolbarButton: Trying to click the \"Reader view\" toolbar button")
-            composeTestRule
-                .onNodeWithContentDescription(
-                    getStringResource(R.string.browser_menu_read),
-                    useUnmergedTree = true,
-                )
-                .performClick()
+            composeTestRule.onNode(readerViewToolbarButtonMatcher(), useUnmergedTree = true).performClick()
             Log.i(TAG, "clickReaderViewToolbarButton: Clicked the \"Reader view\" toolbar button")
         }
         waitForAppWindowToBeUpdated()
@@ -204,18 +163,10 @@ class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
             )
         )
 
-    fun verifySearchBarPlaceholder(string: String) {
-        Log.i(
-            TAG,
-            "verifySearchBarPlaceholder: Trying to verify that the search bar place holder is \"Search or enter address\"",
-        )
-        composeTestRule
-            .onAllNodesWithTag(ADDRESSBAR_URL_BOX)
-            .assertAny(hasContentDescription("Search or enter address"))
-        Log.i(
-            TAG,
-            "verifySearchBarPlaceholder: Verified that the search bar place holder is \"Search or enter address\"",
-        )
+    fun verifySearchBarPlaceholder(searchHint: String) {
+        Log.i(TAG, "verifySearchBarPlaceholder: Trying to verify that the search bar place holder is \"$searchHint\"")
+        composeTestRule.onAllNodesWithTag(ADDRESSBAR_URL_BOX).assertAny(hasContentDescription(searchHint))
+        Log.i(TAG, "verifySearchBarPlaceholder: Verified that the search bar place holder is \"$searchHint\"")
     }
 
     fun verifyDefaultSearchEngine(engineName: String) {
@@ -397,7 +348,7 @@ class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
      * Asserts that the navigation bar compose node is positioned relative to the view identified by
      * [referenceResourceId].
      */
-    private fun assertNavBarIsPositioned(referenceResourceId: String, isAtBottom: Boolean = true) {
+    private fun assertNavBarIsPositioned(referenceResourceId: String) {
         val navBarBounds = composeTestRule.onNodeWithTag(NAVIGATION_BAR).fetchSemanticsNode().boundsInWindow
         val reference = mDevice.findObject(UiSelector().resourceId(referenceResourceId))
 
@@ -582,7 +533,6 @@ class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
     class Transition(private val composeTestRule: ComposeTestRule) {
         private lateinit var sessionLoadedIdlingResource: SessionLoadedIdlingResource
 
-        @OptIn(ExperimentalTestApi::class)
         fun enterURLAndEnterToBrowser(
             url: Uri,
             interact: BrowserRobot.() -> Unit,
@@ -726,7 +676,6 @@ class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
             return SearchRobot.Transition(composeTestRule)
         }
 
-        @OptIn(ExperimentalTestApi::class)
         fun clickURLBar(interact: SearchRobot.() -> Unit): SearchRobot.Transition {
             Log.i(TAG, "clickURLBar: Waiting for $waitingTime until the URL bar to exist")
             composeTestRule.waitUntilAtLeastOneExists(hasTestTag(ADDRESSBAR_URL_BOX), waitingTime)
@@ -749,7 +698,6 @@ class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
             return SearchRobot.Transition(composeTestRule)
         }
 
-        @OptIn(ExperimentalTestApi::class)
         fun clickTranslateButton(
             isPageTranslated: Boolean = false,
             originalLanguage: String = "",
@@ -777,7 +725,6 @@ class NavigationToolbarRobot(private val composeTestRule: ComposeTestRule) {
         }
 
         // New navbar design home screen search button
-        @OptIn(ExperimentalTestApi::class)
         fun clickHomeScreenSearchButton(interact: SearchRobot.() -> Unit): SearchRobot.Transition {
             Log.i(TAG, "clickHomeScreenSearchButton: Waiting for $waitingTime ms for the search button to exist.")
             composeTestRule.waitUntilAtLeastOneExists(hasContentDescription("Search or enter address"))
@@ -886,8 +833,6 @@ fun openEditURLView() {
 
 private fun urlBar() = mDevice.findObject(UiSelector().resourceId("$packageName:id/toolbar"))
 
-private fun homeUrlBar() = mDevice.findObject(UiSelector().resourceId("$packageName:id/toolbar_text"))
-
 private fun awesomeBar() =
     mDevice.findObject(UiSelector().resourceId("$packageName:id/mozac_browser_toolbar_edit_url_view"))
 
@@ -925,16 +870,4 @@ private fun pressImeActionOnAwesomeBar() {
     }
 }
 
-private fun threeDotButton() = onView(withId(toolbarR.id.mozac_browser_toolbar_menu))
-
-private fun tabsCounter() =
-    onView(
-        allOf(
-            withId(tabcounterR.id.counter_root),
-            withEffectiveVisibility(Visibility.VISIBLE),
-        )
-    )
-
 private fun clearAddressBarButton() = itemWithResId("$packageName:id/mozac_browser_toolbar_clear_view")
-
-private fun readerViewToggle() = itemWithDescription(getStringResource(R.string.browser_menu_read))

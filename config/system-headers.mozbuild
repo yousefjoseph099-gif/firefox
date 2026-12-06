@@ -582,6 +582,7 @@ system_headers = [
     "Packages.h",
     "Palettes.h",
     "PALM_CMN.H",
+    "pango/pango-attributes.h",
     "pango/pango-break.h",
     "pango/pangofc-decoder.h",
     "pango/pangofc-font.h",
@@ -598,7 +599,6 @@ system_headers = [
     "Pgenerr.h",
     "PGenErr.h",
     "Ph.h",
-    "pixman.h",
     "pk11func.h",
     "pk11pqg.h",
     "pk11priv.h",
@@ -714,6 +714,9 @@ system_headers = [
     "sane/saneopts.h",
     "sanitizer/asan_interface.h",
     "sanitizer/common_interface_defs.h",
+    "sanitizer/linux_syscall_hooks.h",
+    "sanitizer/lsan_interface.h",
+    "sanitizer/tsan_interface.h",
     "sched.h",
     "Scrap.h",
     "Screen.h",
@@ -1394,7 +1397,7 @@ if CONFIG["OS_TARGET"] == "FreeBSD":
 if CONFIG["MOZ_APP_SYSTEM_HEADERS"]:
     include("../" + CONFIG["MOZ_BUILD_APP"] + "/app-system-headers.mozbuild")
 
-if CONFIG["MOZ_PERFETTO"]:
+if CONFIG["MOZ_PERFETTO"] or CONFIG["MOZ_ENABLE_VULKAN_VIDEO"]:
     system_headers += [
         "sys/timerfd.h",
     ]

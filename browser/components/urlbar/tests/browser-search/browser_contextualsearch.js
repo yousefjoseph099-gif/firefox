@@ -15,6 +15,14 @@ const { CustomizableUITestUtils } = ChromeUtils.importESModule(
   "resource://testing-common/CustomizableUITestUtils.sys.mjs"
 );
 
+const { SearchSERPTelemetry, SearchSERPTelemetryUtils } =
+  ChromeUtils.importESModule(
+    "moz-src:///browser/components/search/SearchSERPTelemetry.sys.mjs"
+  );
+
+const PRINT_POSTDATA_URL =
+  "http://mochi.test:8888/browser/browser/components/urlbar/tests/browser/print_postdata.sjs";
+
 const CONFIG = [
   {
     identifier: "default-engine",
@@ -138,6 +146,50 @@ add_task(async function test_engine_match() {
   EventUtils.synthesizeKey("KEY_Enter");
 
   await onLoad;
+});
+
+add_task(async function test_engine_match_stored_history() {
+  // Without stored history there is no visit to check for, so a short query
+  // matches the engine anyway. Otherwise it needs a visit to the engine's site.
+  for (let { prefs, matched } of [
+    { prefs: [["places.history.enabled", false]], matched: true },
+    {
+      prefs: [
+        ["privacy.sanitize.sanitizeOnShutdown", true],
+        ["privacy.clearOnShutdown_v2.browsingHistoryAndDownloads", true],
+      ],
+      matched: true,
+    },
+    {
+      prefs: [
+        ["privacy.sanitize.sanitizeOnShutdown", false],
+        ["privacy.clearOnShutdown_v2.browsingHistoryAndDownloads", false],
+      ],
+      matched: false,
+    },
+  ]) {
+    let promiseClearHistory =
+      PlacesTestUtils.waitForNotification("history-cleared");
+    await PlacesUtils.history.clear();
+    await promiseClearHistory;
+    await SpecialPowers.pushPrefEnv({ set: prefs });
+    // Not the engine's site, so the engine isn't offered for the current host.
+    await loadUri("https://example.org/");
+
+    await UrlbarTestUtils.promiseAutocompleteResultPopup({
+      window,
+      value: "non",
+    });
+    Assert.equal(
+      await hasMatchedEngineAction("non-default-engine"),
+      matched,
+      `Contextual search without a visit with ${JSON.stringify(prefs)}`
+    );
+    await UrlbarTestUtils.promisePopupClose(window, () => {
+      gURLBar.blur();
+    });
+    await SpecialPowers.popPrefEnv();
+  }
 });
 
 add_task(async function test_alias_match() {
@@ -289,9 +341,30 @@ add_task(async function test_host_match_installed_engine_immediate_search() {
   await SearchTestUtils.updateRemoteSettingsConfig([CONFIG[0]]);
   let ext = await SearchTestUtils.installSearchExtension({
     name: "HostMatchEngine",
-    search_url: "https://example.net/search",
+    search_url:
+      "https://example.net/browser/browser/components/urlbar/tests/browser-search/dummy_page.html",
   });
   await AddonTestUtils.waitForSearchProviderStartup(ext);
+
+  SearchSERPTelemetry.overrideSearchTelemetryForTests([
+    {
+      telemetryId: "example",
+      searchPageRegexp:
+        /^https:\/\/example\.net\/browser\/browser\/components\/urlbar\/tests\/browser-search\/dummy_page\.html/,
+      queryParamNames: ["q"],
+      extraAdServersRegexps: [/^https:\/\/example\.com\/ad/],
+      components: [
+        {
+          type: SearchSERPTelemetryUtils.COMPONENTS.AD_LINK,
+          default: true,
+        },
+      ],
+    },
+  ]);
+
+  registerCleanupFunction(() => {
+    SearchSERPTelemetry.overrideSearchTelemetryForTests();
+  });
 
   const query = "testquery";
   let engine = SearchService.getEngineByName("HostMatchEngine");
@@ -308,6 +381,8 @@ add_task(async function test_host_match_installed_engine_immediate_search() {
     "Contextual search action is shown for host-matched installed engine"
   );
 
+  clearSAPTelemetry();
+  let onImpression = TestUtils.topicObserved("reported-page-with-impression");
   let onLoad = BrowserTestUtils.browserLoaded(
     gBrowser.selectedBrowser,
     false,
@@ -316,6 +391,7 @@ add_task(async function test_host_match_installed_engine_immediate_search() {
   let btn = window.document.querySelector(".urlbarView-action-btn");
   EventUtils.synthesizeMouseAtCenter(btn, {}, window);
   await onLoad;
+  await onImpression;
 
   Assert.equal(
     gBrowser.selectedBrowser.currentURI.spec,
@@ -324,6 +400,21 @@ add_task(async function test_host_match_installed_engine_immediate_search() {
   );
   Assert.ok(!gURLBar.searchMode, "Search mode was not entered");
 
+  await SearchUITestUtils.assertSAPTelemetry({
+    engineName: "HostMatchEngine",
+    source: "urlbar",
+    count: 1,
+  });
+
+  let impressions = Glean.serp.impression.testGetValue();
+  Assert.equal(impressions.length, 1, "Should record one SERP impression");
+  Assert.equal(
+    impressions[0].extra.source,
+    "urlbar",
+    "SERP impression should be attributed to the urlbar"
+  );
+
+  clearSAPTelemetry();
   await loadUri("https://example.net/");
   await UrlbarTestUtils.promiseAutocompleteResultPopup({
     window,
@@ -404,33 +495,52 @@ add_task(async function test_tab_to_search_engine() {
   await SearchTestUtils.updateRemoteSettingsConfig(CONFIG);
 });
 
-add_task(async function test_dont_suggest_default_engine() {
+add_task(async function test_opensearch_post_engine() {
+  // Only the default engine's host is configured, so it does not shadow the
+  // page-advertised OpenSearch engine matched below.
+  await SearchTestUtils.updateRemoteSettingsConfig([CONFIG[0]]);
+
+  let pageUrl = (
+    getRootDirectory(gTestPath) + "post_search_engine.html"
+  ).replace("chrome://mochitests/content", "https://example.com");
+  await loadUri(pageUrl);
+
+  await TestUtils.waitForCondition(
+    () => OpenSearchManager.getEngines(gBrowser.selectedBrowser).length,
+    "Waiting for the page's OpenSearch engine to be registered"
+  );
+
   await UrlbarTestUtils.promiseAutocompleteResultPopup({
     window,
-    value: "default",
+    value: "kitten pics",
   });
 
   Assert.ok(
     await hasActions(1),
-    "Default engine is suggested when it matches the query"
+    "Contextual search action is shown for the page's OpenSearch engine"
   );
 
-  // Load a URI from the host of the default engine.
-  await loadUri("https://example.com/");
+  let onLoad = BrowserTestUtils.browserLoaded(
+    gBrowser.selectedBrowser,
+    false,
+    PRINT_POSTDATA_URL
+  );
+  EventUtils.synthesizeKey("KEY_Tab");
+  EventUtils.synthesizeKey("KEY_Enter");
+  await onLoad;
 
-  await UrlbarTestUtils.promiseAutocompleteResultPopup({
-    window,
-    value: "something",
-  });
-
-  Assert.ok(
-    !(await hasActions(1)),
-    "Default engine is not suggested based on current host"
+  let textContent = await SpecialPowers.spawn(
+    gBrowser.selectedBrowser,
+    [],
+    () => content.document.body.textContent
+  );
+  Assert.equal(
+    textContent,
+    "searchterms=kitten+pics",
+    "The search was performed with the query in the POST data"
   );
 
-  await UrlbarTestUtils.promisePopupClose(window, () => {
-    EventUtils.synthesizeKey("KEY_Escape");
-  });
+  await SearchTestUtils.updateRemoteSettingsConfig(CONFIG);
 });
 
 add_task(async function test_dont_suggest_default_engine() {
@@ -519,6 +629,22 @@ add_task(async function keep_search_query_searchbar() {
   gCUITestUtils.removeSearchBar();
   await SpecialPowers.popPrefEnv();
 });
+
+/**
+ * Whether the results offer to search with an engine matching the typed text.
+ *
+ * @param {string} engineName
+ */
+async function hasMatchedEngineAction(engineName) {
+  if (!(await hasActions(1))) {
+    return false;
+  }
+  let { result } = await UrlbarTestUtils.getDetailsOfResultAt(window, 1);
+  return result.payload.actionsResults.some(
+    action =>
+      action.key == "matched-contextual-search" && action.engine == engineName
+  );
+}
 
 async function hasActions(index) {
   if (UrlbarTestUtils.getResultCount(window) <= index) {

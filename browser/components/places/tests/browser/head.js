@@ -108,10 +108,16 @@ async function synthesizeClickOnSelectedTreeCell(aTree, aOptions) {
   aTree.view.selection.getRangeAt(0, min, max);
   let rowID = min.value;
   aTree.ensureRowIsVisible(rowID);
-  // Calculate the click coordinates.
-  var rect = aTree.getCoordsForCellItem(rowID, aTree.columns[0], "text");
-  var x = rect.x + rect.width / 2;
-  var y = rect.y + rect.height / 2;
+  // Calculate the click coordinates. getCoordsForCellItem returns the width the
+  // text would need rather than the space it actually gets, so for a cropped
+  // cell the rect can extend past the tree body (bug 1708159). Clamp it to the
+  // body's content box, which is what the rows are laid out in, or the midpoint
+  // we click lands outside the tree and hits an unrelated element.
+  let rect = aTree.getCoordsForCellItem(rowID, aTree.columns[0], "text");
+  let minX = aTree.body.clientLeft;
+  let maxX = minX + aTree.body.clientWidth;
+  let x = (Math.max(rect.x, minX) + Math.min(rect.x + rect.width, maxX)) / 2;
+  let y = rect.y + rect.height / 2;
   if (aTree.id == "bookmarks-view" || aTree.id == "historyTree") {
     // We are purposefully keeping the main <tree> element unlabeled, because in
     // this specific case, the on-screen label for either "Bookmarks" or
@@ -353,25 +359,14 @@ function fillBookmarkTextField(id, text, win, blur = true) {
  */
 var withSidebarTree = async function (type, taskFn, win = window) {
   let sidebar = win.document.getElementById("sidebar");
-  info("withSidebarTree: waiting sidebar load");
-  let sidebarLoadedPromise = new Promise(resolve => {
-    sidebar.addEventListener(
-      "load",
-      function () {
-        executeSoon(resolve);
-      },
-      { capture: true, once: true }
-    );
-  });
+  info("withSidebarTree: waiting for the sidebar to show");
   let sidebarId =
     type == "bookmarks" ? "viewBookmarksSidebar" : "viewHistorySidebar";
-  win.SidebarController.show(sidebarId);
-  await sidebarLoadedPromise;
+  await win.SidebarController.show(sidebarId);
 
   let treeId = type == "bookmarks" ? "bookmarks-view" : "historyTree";
   let tree = sidebar.contentDocument.getElementById(treeId);
 
-  // Need to executeSoon since the tree is initialized on sidebar load.
   info("withSidebarTree: executing the task");
   try {
     await taskFn(tree);
@@ -422,7 +417,7 @@ function promisePlacesInitComplete() {
   return placesInitCompleteObserved;
 }
 
-// Function copied from browser/base/content/test/general/head.js.
+// Function copied from browser/base/content/test/browser-general/head.js.
 function promisePopupShown(popup) {
   return new Promise(resolve => {
     if (popup.state == "open") {
@@ -437,7 +432,7 @@ function promisePopupShown(popup) {
   });
 }
 
-// Function copied from browser/base/content/test/general/head.js.
+// Function copied from browser/base/content/test/browser-general/head.js.
 function promisePopupHidden(popup) {
   return new Promise(resolve => {
     let onPopupHidden = () => {

@@ -1,9 +1,11 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+import hashlib
 import os
 import pathlib
 import re
+import ssl
 import subprocess
 import sys
 import time
@@ -21,7 +23,9 @@ from mozperftest.profiler import PROFILERS, ProfilingMediator
 """
 Homeview:
 An error of greater than 0.0002 indicates we have 1 icon, any less than this startup is done
-Else(newssite(cvne), shopify (cvne), tab-restore):
+newssite(cvne), shopify (cvne):
+An error of greater than 0.003 indicates we have the loading bar present, any less than this startup is done
+tab-restore:
 An error of greater than 0.001 indicates we have the loading bar present, any less than this startup is done
 """
 PERFHERDER_NAMES = {
@@ -40,19 +44,30 @@ BACKGROUND_TABS = [
     "https://www.temu.com",
     "https://www.espn.com/nfl/game/_/gameId/401671793/chiefs-falcons",
 ]
-SUPPORTED_DEVICES = {"SM-A556E": "a55", "Pixel 6": "p6", "SM-S921B": "s24"}
+CROP_TOP, CROP_BOTTOM, CROP_LEFT, CROP_RIGHT = (
+    100,
+    440,
+    0,
+    20,
+)
+SUPPORTED_DEVICES = {"Pixel 6": "p6", "SM-S921B": "s24"}
+CRITICAL_METRICS = {("newssite_applink_startup", "SM-A55")}
 VALID_IMAGES_DIR = "testing/performance/mobile-startup/expected_startup_screenshots"
 ERROR_THRESHOLD = 8  # This is the lower bound for the high pass filter to remove noise
 MAX_STARTUP_TIME = 25000  # 25000ms = 25 seconds
 PROD_CHRM = "chrome-m"
 PROD_FENIX = "fenix"
 
-# SHA-256 fingerprint of testing/raptor/browsertime/utils/http2-cert.pem,
-# used for cert_override.txt so Fenix trusts the local HTTPS server.
-SERVER_CERT_FINGERPRINT = (
-    "55:31:7E:DD:E2:BA:47:5B:E4:FF:93:19:F6:5B:EA:74:"
-    "97:BF:46:21:D0:2D:A5:64:8C:C8:3E:C3:3B:64:EC:E6"
-)
+# The certificate served by newssite-setup.sh. Its fingerprint goes into
+# cert_override.txt so Fenix trusts the local HTTPS server.
+SERVER_CERT = "testing/raptor/browsertime/utils/http2-cert.pem"
+
+
+def get_device_type(device_model):
+    # The CI A55 pool has several model variants (SM-A556E, SM-A556B, ...).
+    if "a55" in device_model.lower():
+        return "a55"
+    return SUPPORTED_DEVICES.get(device_model)
 
 
 class InvalidLastFrame(Exception):
@@ -136,6 +151,10 @@ class ImageAnalzer:
         )  # enabling notifications for android
         if self.test != "homeview_startup":
             self.create_background_tabs()
+        # End the session the way a user does, by going to the home screen,
+        # so that the app can save state such as its startup caches.
+        self.device.shell("input keyevent KEYCODE_HOME")
+        time.sleep(2)
         self.device.shell(f"am force-stop {self.package_name}")
         # Extra delay needed to avoid shutdown thread active during startup
         time.sleep(3)
@@ -164,11 +183,11 @@ class ImageAnalzer:
             return
 
         profile_dir = f"{data_dir}/{profiles[0]}"
+        der = ssl.PEM_cert_to_DER_cert(pathlib.Path(SERVER_CERT).read_text())
+        fingerprint = hashlib.sha256(der).digest().hex(":").upper()
         # cert_override.txt format: host:port, hash algorithm OID, fingerprint.
         # OID.2.16.840.1.101.3.4.2.1 is SHA-256.
-        override_line = (
-            f"localhost:8000\tOID.2.16.840.1.101.3.4.2.1\t{SERVER_CERT_FINGERPRINT}\t"
-        )
+        override_line = f"localhost:8000\tOID.2.16.840.1.101.3.4.2.1\t{fingerprint}\t"
         self.device.shell_output(
             f"echo '{override_line}' > {profile_dir}/cert_override.txt"
         )
@@ -248,10 +267,14 @@ class ImageAnalzer:
             raise Exception("Frame not read")
         # We crop out the top 100 pixels in each image as when we have --bug-report in the
         # screen-recording command it displays a timestamp which interferes with the image comparisons
-        # We crop out the bottom 100 pixels to remove the fading in of the OS navigation controls
+        # We crop out the bottom pixels to remove the fading in of the OS navigation
+        # controls, and the chrome-m command-line-flags popup
         # We crop out the right 20 pixels to remove the scroll bar as it interferes with startup accuracy
         if cropped:
-            return frame[100 : int(self.height) - 150, 0 : int(self.width) - 20]
+            return frame[
+                CROP_TOP : int(self.height) - CROP_BOTTOM,
+                CROP_LEFT : int(self.width) - CROP_RIGHT,
+            ]
         return frame
 
     def error(self, img1, img2):
@@ -265,11 +288,9 @@ class ImageAnalzer:
 
     def get_page_loaded_time(self, iteration):
         """
-        Returns the index of the frame where the main image on the shopify demo page is displayed
-        for the first time.
-        Specifically, we find the index of the first frame whose image is within an error of 20
-        compared to the final frame, via binary search. The binary search assumes that the error
-        compared to the final frame decreases monotonically in the captured frames.
+        Returns the index of the first frame of the final stable run: scans backwards from the
+        last frame until the error compared to the last frame exceeds self.acceptable_error,
+        and returns the frame after that one.
         """
         final_frame_index = self.video.get(cv2.CAP_PROP_FRAME_COUNT) - 1
         final_frame = self.get_image(final_frame_index)
@@ -328,6 +349,14 @@ class ImageAnalzer:
                 + 60 * 1000 * int(time.group(1))
             )
             total_time_seconds += time_seconds
+            # Fenix process names may be tagged with "sandboxed_" (see bug
+            # 2079728) and "_disable_art_image_" (see bug 2005825) but that
+            # should be ignored for the process names used here.
+            if "org.mozilla.fenix" in process_name:
+                process_name = process_name.replace(":sandboxed_", ":").replace(
+                    "_disable_art_image_", ""
+                )
+
             if "org.mozilla.fenix:tab" in process_name:
                 process_name = "org.mozilla.fenix:tab"
             if (
@@ -335,12 +364,6 @@ class ImageAnalzer:
                 and "sandboxed_process" in process_name
             ):
                 process_name = "com.android.chrome:sandboxed_process"
-
-            # Fenix process names may be tagged with "_disable_art_image_" (see
-            # bug 2005825) but that should be ignored for the process names used
-            # here.
-            if "org.mozilla.fenix" in process_name:
-                process_name = process_name.replace("_disable_art_image_", "")
 
             if process_name not in self.cpu_data.keys():
                 self.cpu_data[process_name] = {}
@@ -355,6 +378,15 @@ class ImageAnalzer:
             self.cpu_data["org.mozilla.fenix:tab"]["time"] += [tab_processes_time]
         self.cpu_data["total"]["time"] += [total_time_seconds]
 
+    def alert_severity(self):
+        """Severity of the alerts produced by this test's main metric."""
+        if self.browser != PROD_FENIX:
+            return "normal"
+        for metric, model in CRITICAL_METRICS:
+            if metric == self.metric_name and model in self.device_model:
+                return "critical"
+        return "normal"
+
     def perfmetrics_cpu_data_ingesting(self):
         for process in self.cpu_data.keys():
             print(
@@ -366,8 +398,8 @@ class ImageAnalzer:
             )
 
     def validate_end_frame(self, frame_to_check):
-        if SUPPORTED_DEVICES.get(self.device_model, False):
-            device = SUPPORTED_DEVICES.get(self.device_model)
+        device = get_device_type(self.device_model)
+        if device:
             filename = f"{self.browser}-{self.test}"
             if self.test == "cold_view_nav_end":
                 if "shopify" in self.test_url:
@@ -377,7 +409,8 @@ class ImageAnalzer:
             filename += f"-{device}.png"
             validated_image = cv2.imread(str(pathlib.Path(VALID_IMAGES_DIR, filename)))
             cropped_image = validated_image[
-                100 : int(self.height) - 150, 0 : int(self.width) - 20
+                CROP_TOP : int(self.height) - CROP_BOTTOM,
+                CROP_LEFT : int(self.width) - CROP_RIGHT,
             ]
             cropped_image = cv2.cvtColor(cropped_image, cv2.COLOR_BGR2GRAY)
             diff = self.error(self.get_image(frame_to_check), cropped_image)
@@ -444,7 +477,9 @@ if __name__ == "__main__":
         + str(start_video_timestamp)
         + ', "name": "'
         + PERFHERDER_NAMES[test]
-        + '", "shouldAlert": true}'
+        + '", "shouldAlert": true, "alertSeverity": "'
+        + ImageObject.alert_severity()
+        + '"}'
     )
 
     print(

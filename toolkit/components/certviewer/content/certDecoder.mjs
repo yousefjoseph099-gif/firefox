@@ -8,7 +8,11 @@ import {
   ECPublicKey,
   RSAPublicKey,
 } from "./vendor/pkijs.js";
-import { hexToIpv6Repr, b64ToPEM } from "./components/utils.mjs";
+import {
+  hexToIpv6Repr,
+  b64ToPEM,
+  normalizeToKebabCase,
+} from "./components/utils.mjs";
 
 const getTimeZone = () => {
   let timeZone = new Date().toString().match(/\(([A-Za-z\s].*)\)/);
@@ -23,8 +27,22 @@ const getTimeZone = () => {
   return timeZone;
 };
 
+const ML_DSA_PARAMETER_SETS = {
+  "2.16.840.1.101.3.4.3.17": "ML-DSA-44",
+  "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
+  "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+};
+
 const getPublicKeyInfo = x509 => {
-  let publicKey = x509.subjectPublicKeyInfo.parsedKey;
+  let spki = x509.subjectPublicKeyInfo;
+  let mlDsaParameterSet = ML_DSA_PARAMETER_SETS[spki.algorithm.algorithmId];
+  if (mlDsaParameterSet) {
+    return {
+      kty: mlDsaParameterSet,
+      publicValue: hashify(spki.subjectPublicKey.valueBlock.valueHex),
+    };
+  }
+  let publicKey = spki.parsedKey;
   if (publicKey instanceof RSAPublicKey) {
     let modulusJSON = publicKey.modulus.toJSON();
     let modulusHex = modulusJSON.valueBlock.valueHex;
@@ -108,7 +126,7 @@ const parseSubsidiary = distinguishedNames => {
     const distinguishedName = strings.names[dn.type];
     const value = dn.value.valueBlock.value;
 
-    if (distinguishedName === undefined) {
+    if (distinguishedName?.long === undefined) {
       subsidiary.dn.push(`OID.${dn.type}=${value}`);
       subsidiary.entries.push([`OID.${dn.type}`, value]);
     } else if (distinguishedName.short === undefined) {
@@ -818,7 +836,7 @@ const strings = {
     },
     "2.5.4.9": {
       short: "street",
-      long: "Stress Address",
+      long: "Street Address",
     },
     "2.5.4.10": {
       short: "o",
@@ -1124,6 +1142,7 @@ const strings = {
     "1.2.840.10045.4.3.2": "ECDSA with SHA-256",
     "1.2.840.10045.4.3.3": "ECDSA with SHA-384",
     "1.2.840.10045.4.3.4": "ECDSA with SHA-512",
+    ...ML_DSA_PARAMETER_SETS,
   },
 
   aia: {
@@ -1261,6 +1280,34 @@ const hashify = rawHash => {
     return arrayBufferToHex(rawHash);
   }
   return rawHash.join(":").toUpperCase();
+};
+
+let fallbackLabels = null;
+
+/**
+ * Returns the English name of a field label that has no Fluent message, or
+ * the dotted OID for unknown attributes.
+ *
+ * @param {string} labelId The kebab-case label of a certificate field.
+ * @returns {string|undefined}
+ */
+export const getFallbackLabel = labelId => {
+  if (!fallbackLabels) {
+    fallbackLabels = new Map();
+    for (const { long } of Object.values(strings.names)) {
+      if (long) {
+        fallbackLabels.set(normalizeToKebabCase(long), long);
+      }
+    }
+    for (const name of strings.san) {
+      fallbackLabels.set(normalizeToKebabCase(name), name);
+    }
+  }
+  const oid = labelId.match(/^oid-(\d+(?:-\d+)*)$/);
+  if (oid) {
+    return `OID.${oid[1].replaceAll("-", ".")}`;
+  }
+  return fallbackLabels.get(labelId);
 };
 
 export const pemToDER = pem => {

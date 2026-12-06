@@ -71,18 +71,18 @@ var _reusedCTMLists = {
     ctm1: [40, 80, Math.PI / 3],
   },
   justMoveRAuto: {
-    ctm0: [40, 80, Math.atan(2)],
-    ctm1_6: [40, 80, Math.atan(2)],
-    ctm1_3: [40, 80, Math.atan(2)],
-    ctm2_3: [40, 80, Math.atan(2)],
-    ctm1: [40, 80, Math.atan(2)],
+    ctm0: [40, 80, 0],
+    ctm1_6: [40, 80, 0],
+    ctm1_3: [40, 80, 0],
+    ctm2_3: [40, 80, 0],
+    ctm1: [40, 80, 0],
   },
   justMoveRAutoReverse: {
-    ctm0: [40, 80, Math.PI + Math.atan(2)],
-    ctm1_6: [40, 80, Math.PI + Math.atan(2)],
-    ctm1_3: [40, 80, Math.PI + Math.atan(2)],
-    ctm2_3: [40, 80, Math.PI + Math.atan(2)],
-    ctm1: [40, 80, Math.PI + Math.atan(2)],
+    ctm0: [40, 80, Math.PI],
+    ctm1_6: [40, 80, Math.PI],
+    ctm1_3: [40, 80, Math.PI],
+    ctm2_3: [40, 80, Math.PI],
+    ctm1: [40, 80, Math.PI],
   },
   nullMoveBasic: {
     ctm0: [0, 0, 0],
@@ -128,12 +128,6 @@ var gMotionBundles = [
     ),
     new AnimMotionTestcase(
       { mpath: "M100 200 L120 220 L130 210", rotate: "60" },
-      _reusedCTMLists.pacedR60
-    ),
-
-    // ..and now with rotate=constant value in radians
-    new AnimMotionTestcase(
-      { path: "M100 200 L120 220 L130 210", rotate: "1.0471975512rad" }, // pi/3
       _reusedCTMLists.pacedR60
     ),
 

@@ -7,10 +7,10 @@ package org.mozilla.fenix.ui
 import androidx.compose.ui.test.junit4.v2.AndroidComposeTestRule as AndroidComposeTestRuleV2
 import androidx.core.net.toUri
 import mozilla.components.browser.errorpages.R as errorpagesR
-import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.customannotations.Converted
+import org.mozilla.fenix.customannotations.Critical
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.helpers.AppAndSystemHelper.setNetworkEnabled
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
@@ -28,13 +28,8 @@ import org.mozilla.fenix.ui.robots.navigationToolbar
 
 /** Tests that verify errors encountered while browsing websites: unsafe pages, connection errors, etc */
 class BrowsingErrorPagesTest {
-    private val malwareWarning =
-        getStringResource(errorpagesR.string.mozac_browser_errorpages_safe_browsing_malware_uri_title)
-    private val phishingWarning = getStringResource(errorpagesR.string.mozac_browser_errorpages_safe_phishing_uri_title)
     private val unwantedSoftwareWarning =
         getStringResource(errorpagesR.string.mozac_browser_errorpages_safe_browsing_unwanted_uri_title)
-    private val harmfulSiteWarning =
-        getStringResource(errorpagesR.string.mozac_browser_errorpages_safe_harmful_uri_title)
 
     @get:Rule(order = 0) val fenixTestRule: FenixTestRule = FenixTestRule()
 
@@ -53,42 +48,6 @@ class BrowsingErrorPagesTest {
 
     @get:Rule(order = 3) val memoryLeaksRule = DetectMemoryLeaksRule(composeTestRule = { composeTestRule })
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2326774
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.BrowsingErrorPagesTest#verifyMalwareWebsiteWarningMessageTest"],
-        bug = 2045673,
-        since = "2026-06",
-    )
-    @SmokeTest
-    @Test
-    fun verifyMalwareWebsiteWarningMessageTest() {
-        val malwareURl = "http://itisatrap.org/firefox/its-an-attack.html"
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(malwareURl.toUri()) {
-                verifyPageContent(malwareWarning)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2326773
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.BrowsingErrorPagesTest#verifyPhishingWebsiteWarningMessageTest"],
-        bug = 2045673,
-        since = "2026-06",
-    )
-    @SmokeTest
-    @Test
-    fun verifyPhishingWebsiteWarningMessageTest() {
-        val phishingURl = "http://itisatrap.org/firefox/its-a-trap.html"
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(phishingURl.toUri()) {
-                verifyPageContent(phishingWarning)
-            }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2326772
     @Converted(
         replacedBy =
@@ -106,24 +65,6 @@ class BrowsingErrorPagesTest {
         navigationToolbar(composeTestRule) {}
             .enterURLAndEnterToBrowser(unwantedURl.toUri()) {
                 verifyPageContent(unwantedSoftwareWarning)
-            }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/329877
-    @Converted(
-        replacedBy =
-            ["org.mozilla.fenix.ui.efficiency.tests.BrowsingErrorPagesTest#verifyHarmfulWebsiteWarningMessageTest"],
-        bug = 2045673,
-        since = "2026-06",
-    )
-    @SmokeTest
-    @Test
-    fun verifyHarmfulWebsiteWarningMessageTest() {
-        val harmfulURl = "https://itisatrap.org/firefox/harmful.html"
-
-        navigationToolbar(composeTestRule) {}
-            .enterURLAndEnterToBrowser(harmfulURl.toUri()) {
-                verifyPageContent(harmfulSiteWarning)
             }
     }
 
@@ -163,7 +104,13 @@ class BrowsingErrorPagesTest {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2140588
-    @Ignore("Failing, see https://bugzilla.mozilla.org/show_bug.cgi?id=1987355")
+    @Converted(
+        replacedBy =
+            ["org.mozilla.fenix.ui.efficiency.tests.BrowsingErrorPagesTest#verifyNoInternetConnectionErrorMessageTest"],
+        bug = 2086589,
+        since = "2026-10",
+    )
+    @Critical
     @Test
     fun verifyNoInternetConnectionErrorMessageTest() {
         val url = "www.example.com"

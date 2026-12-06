@@ -2,21 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-@file:Suppress("DEPRECATION")
-
 package org.mozilla.fenix.ui.robots
 
 import android.util.Log
 import android.widget.RelativeLayout
-import androidx.compose.ui.test.ExperimentalTestApi
-import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.ComposeTestRule
-import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.espresso.Espresso.onView
@@ -41,20 +35,16 @@ import androidx.test.uiautomator.Until
 import mozilla.components.feature.addons.R as addonsR
 import org.hamcrest.CoreMatchers.allOf
 import org.mozilla.fenix.R
-import org.mozilla.fenix.components.menu.MenuDialogTestTag.EXTENSIONS_OPTION_CHEVRON
-import org.mozilla.fenix.components.menu.MenuDialogTestTag.WEB_EXTENSION_ITEM
 import org.mozilla.fenix.helpers.Constants.RETRY_COUNT
 import org.mozilla.fenix.helpers.Constants.TAG
 import org.mozilla.fenix.helpers.Constants.recommendedAddons
 import org.mozilla.fenix.helpers.DataGenerationHelper.getRecommendedExtensionTitle
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
-import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
 import org.mozilla.fenix.helpers.MatcherHelper.assertUIObjectExists
 import org.mozilla.fenix.helpers.MatcherHelper.assertUIObjectIsGone
 import org.mozilla.fenix.helpers.MatcherHelper.itemContainingText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithDescription
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResId
-import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdAndDescription
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdContainingText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithText
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
@@ -151,7 +141,7 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
         }
     }
 
-    fun verifyAddonInstallCompletedPrompt(addonName: String, activityTestRule: HomeActivityIntentTestRule) {
+    fun verifyAddonInstallCompletedPrompt(addonName: String) {
         // Assigns a more descriptive name to the addon if it is "Bitwarden" or "Tomato Clock", otherwise keeps the
         // original name
         // The name of this extenssion is being displayed differently across the app
@@ -201,7 +191,7 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
         Log.i(TAG, "verifyAddonIsInstalled: Trying to verify that the $addonDisplayName add-on was installed")
         onView(
                 allOf(
-                    withId(R.id.add_button),
+                    withId(addonsR.id.add_button),
                     isDescendantOfA(withId(addonsR.id.add_on_item)),
                     hasSibling(hasDescendant(withText(addonDisplayName))),
                 )
@@ -222,7 +212,7 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
 
     fun verifyAddonsItems() {
         Log.i(TAG, "verifyAddonsItems: Trying to verify that the \"Recommended\" heading is visible")
-        onView(allOf(withId(R.id.title), withText("Recommended")))
+        onView(allOf(withId(addonsR.id.title), withText("Recommended")))
             .check(matches(withEffectiveVisibility(Visibility.VISIBLE)))
         Log.i(TAG, "verifyAddonsItems: Verified that the \"Recommended\" heading is visible")
         Log.i(TAG, "verifyAddonsItems: Trying to verify that all uBlock Origin items are completely displayed")
@@ -238,11 +228,11 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
                             hasDescendant(
                                 withText("Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.")
                             ),
-                            hasDescendant(withId(R.id.rating)),
-                            hasDescendant(withId(R.id.review_count)),
+                            hasDescendant(withId(addonsR.id.rating)),
+                            hasDescendant(withId(addonsR.id.review_count)),
                         )
                     ),
-                    hasDescendant(withId(R.id.add_button)),
+                    hasDescendant(withId(addonsR.id.add_button)),
                 )
             )
             .check(matches(isCompletelyDisplayed()))
@@ -255,7 +245,7 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
         Log.i(TAG, "verifyAddonCanBeInstalled: Trying to verify that the install $addonName button is visible")
         onView(
                 allOf(
-                    withId(R.id.add_button),
+                    withId(addonsR.id.add_button),
                     hasSibling(
                         hasDescendant(
                             allOf(
@@ -277,7 +267,7 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
         Log.i(TAG, "selectAllowInPrivateBrowsing: Clicked the \"Allow in private browsing\" check box")
     }
 
-    fun installAddon(addonName: String, activityTestRule: HomeActivityIntentTestRule) {
+    fun installAddon(addonName: String) {
         homeScreen(composeTestRule) {}
             .openThreeDotMenu {}
             .clickExtensionsButton {
@@ -285,11 +275,11 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
                 clickInstallAddon(addonName)
                 verifyAddonPermissionPrompt(addonName)
                 acceptPermissionToInstallAddon()
-                verifyAddonInstallCompletedPrompt(addonName, activityTestRule)
+                verifyAddonInstallCompletedPrompt(addonName)
             }
     }
 
-    fun installAddonInPrivateMode(addonName: String, activityTestRule: HomeActivityIntentTestRule) {
+    fun installAddonInPrivateMode(addonName: String) {
         homeScreen(composeTestRule) {}
             .openThreeDotMenu {}
             .clickExtensionsButton {
@@ -298,7 +288,7 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
                 verifyAddonPermissionPrompt(addonName)
                 selectAllowInPrivateBrowsing()
                 acceptPermissionToInstallAddon()
-                verifyAddonInstallCompletedPrompt(addonName, activityTestRule)
+                verifyAddonInstallCompletedPrompt(addonName)
             }
     }
 
@@ -455,7 +445,7 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
     }
 
     fun verifyExtensionsButtonWithInstalledExtension(extensionTitle: String) {
-        assertUIObjectExists(itemWithResIdAndDescription("mainMenu.extensions", extensionTitle))
+        composeTestRule.onNode(extensionsItem().and(hasText(extensionTitle, substring = true))).assertExists()
     }
 
     fun clickManageExtensionsButtonFromRedesignedMainMenu(composeTestRule: ComposeTestRule) {
@@ -500,10 +490,7 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
 
     fun verifyInstalledExtension(composeTestRule: ComposeTestRule, extensionTitle: String) {
         Log.i(TAG, "verifyInstalledExtension: Trying to verify that extension: $extensionTitle is displayed")
-        composeTestRule
-            .onNode(hasTestTag(WEB_EXTENSION_ITEM))
-            .assert(hasContentDescription(extensionTitle, substring = true))
-            .assertIsDisplayed()
+        composeTestRule.onNode(hasText(extensionTitle, substring = true).and(!extensionsItem())).assertIsDisplayed()
         Log.i(TAG, "verifyInstalledExtension: Verified that extension: $extensionTitle is displayed")
     }
 
@@ -564,7 +551,6 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
             return BrowserRobot.Transition(composeTestRule)
         }
 
-        @OptIn(ExperimentalTestApi::class)
         fun clickDiscoverMoreExtensionsButton(
             composeTestRule: ComposeTestRule,
             interact: BrowserRobot.() -> Unit,
@@ -629,7 +615,7 @@ class SettingsSubMenuAddonsManagerRobot(private val composeTestRule: ComposeTest
             TAG,
             "clickExtensionsChevronFromMainMenu: Trying to click the \"Extensions chevron\" button from the new main menu design.",
         )
-        composeTestRule.extensionsChevronButton().performClick()
+        composeTestRule.onNode(extensionsItem()).performClick()
         Log.i(
             TAG,
             "clickExtensionsChevronFromMainMenu: Clicked the \"Extensions chevron\" button from the new main menu design.",
@@ -706,4 +692,4 @@ private fun addonItem(addonName: String) =
 
 private fun addonsList() = UiScrollable(UiSelector().resourceId("$packageName:id/add_ons_list")).setAsVerticalList()
 
-private fun ComposeTestRule.extensionsChevronButton() = onNodeWithTag(EXTENSIONS_OPTION_CHEVRON, useUnmergedTree = true)
+private fun extensionsItem() = hasText(getStringResource(R.string.browser_menu_extensions))

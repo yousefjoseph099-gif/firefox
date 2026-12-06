@@ -77,7 +77,7 @@ addAboutKbTask(async function testInit(tab) {
       "No shortcuts are customized"
     );
     const unassigned = content.document.querySelectorAll(".key:not(.assigned)");
-    is(unassigned.length, 3, "Three keys are unassigned");
+    is(unassigned.length, 7, "Seven keys are unassigned");
     is(
       unassigned[0].dataset.id,
       "key_duplicateTab",
@@ -85,13 +85,33 @@ addAboutKbTask(async function testInit(tab) {
     );
     is(
       unassigned[1].dataset.id,
+      "key_copyTabURL",
+      "key_copyTabURL is unassigned"
+    );
+    is(
+      unassigned[2].dataset.id,
+      "key_undoCloseTab",
+      "key_undoCloseTab is unassigned"
+    );
+    is(
+      unassigned[3].dataset.id,
       "key_addTabSplitView",
       "key_addTabSplitView is unassigned"
     );
     is(
-      unassigned[2].dataset.id,
+      unassigned[4].dataset.id,
       "key_separateTabSplitView",
       "key_separateTabSplitView is unassigned"
+    );
+    is(
+      unassigned[5].dataset.id,
+      "key_reverseTabsSplitView",
+      "key_reverseTabsSplitView is unassigned"
+    );
+    is(
+      unassigned[6].dataset.id,
+      "key_closeTabsSplitView",
+      "key_closeTabsSplitView is unassigned"
     );
     is(
       content.document.querySelectorAll(".editing").length,
@@ -1365,4 +1385,197 @@ addAboutKbTask(async function testChangeAndResetUnassigned(tab) {
       "key_duplicateTab is not assigned"
     );
   });
+});
+
+/**
+ * Assign a shortcut to key_openDownloads and check how it is recorded.
+ *
+ * @param {object} tab The about:keyboard tab.
+ * @param {Array} keyArgs Arguments for EventUtils.synthesizeKey.
+ * @param {string} display The shortcut expected to be shown afterwards.
+ * @param {string} message The message for the assertion on the shortcut.
+ */
+async function checkRecordedKey(tab, keyArgs, display, message) {
+  await SpecialPowers.spawn(tab, [], async () => {
+    content.downloadsRow = content.document.querySelector(
+      '.key[data-id="key_openDownloads"]'
+    );
+    content.downloadsRow.closest(".category").wrappedJSObject.expanded = true;
+    await content.downloadsRow.closest(".category").wrappedJSObject
+      .updateComplete;
+    ok(
+      !content.downloadsRow.classList.contains("customized"),
+      "key_openDownloads is not customized"
+    );
+    info("Clicking Change for key_openDownloads");
+    const input = content.downloadsRow.querySelector(".newKey").wrappedJSObject;
+    const focused = ContentTaskUtils.waitForEvent(input, "focus");
+    const change = content.downloadsRow.querySelector(".change");
+    change.click();
+    await focused;
+    ok(true, "New key input got focus");
+    content.focused = ContentTaskUtils.waitForEvent(change, "focus");
+  });
+  info(`Pressing ${display}`);
+  EventUtils.synthesizeKey(...keyArgs, window);
+  await SpecialPowers.spawn(
+    tab,
+    [display, message],
+    async (_display, _message) => {
+      await content.focused;
+      ok(true, "Change button got focus");
+      ok(
+        content.downloadsRow.classList.contains("customized"),
+        "key_openDownloads is customized"
+      );
+      is(
+        content.downloadsRow.querySelector(".currentShortcut").wrappedJSObject
+          .value,
+        _display,
+        _message
+      );
+    }
+  );
+  CustomKeys.resetAll();
+}
+
+// Test that a key which Alt remaps to a different character is assigned as the
+// key that was pressed, not as the character it produces.
+addAboutKbTask(async function testAltRemappedKey(tab) {
+  await checkRecordedKey(
+    tab,
+    consts.remappedArgs,
+    consts.remappedDisplay,
+    "Key is the key that was pressed, not the character it produced"
+  );
+});
+
+// Test that a digit pressed with Alt and Shift is assigned as the character it
+// produces, since that is the only character which can match the shortcut.
+addAboutKbTask(async function testAltShiftRemappedDigit(tab) {
+  await checkRecordedKey(
+    tab,
+    consts.remappedDigitArgs,
+    consts.remappedDigitDisplay,
+    "Key is the character that the key produced"
+  );
+});
+
+// Test that a character which takes two UTF-16 code units is assigned as that
+// character rather than as a keycode.
+addAboutKbTask(async function testTwoCodeUnitKey(tab) {
+  await checkRecordedKey(
+    tab,
+    consts.twoCodeUnitArgs,
+    consts.twoCodeUnitDisplay,
+    "Key is the two code unit character"
+  );
+});
+
+// Test that a letter pressed with only AltGraph is not a valid shortcut, since
+// AltGraph is not a shortcut modifier.
+addAboutKbTask(async function testAltGraphAloneInvalid(tab) {
+  await SpecialPowers.spawn(tab, [], async () => {
+    content.downloadsRow = content.document.querySelector(
+      '.key[data-id="key_openDownloads"]'
+    );
+    content.downloadsRow.closest(".category").wrappedJSObject.expanded = true;
+    await content.downloadsRow.closest(".category").wrappedJSObject
+      .updateComplete;
+    info("Clicking Change for key_openDownloads");
+    content.input =
+      content.downloadsRow.querySelector(".newKey").wrappedJSObject;
+    const focused = ContentTaskUtils.waitForEvent(content.input, "focus");
+    content.downloadsRow.querySelector(".change").click();
+    await focused;
+    ok(true, "New key input got focus");
+    content.selected = ContentTaskUtils.waitForEvent(
+      content.input.inputEl,
+      "select"
+    );
+  });
+  info("Pressing AltGraph+M");
+  EventUtils.synthesizeKey(
+    "µ",
+    { altGraphKey: true, keyCode: KeyEvent.DOM_VK_M },
+    window
+  );
+  await SpecialPowers.spawn(tab, [], async () => {
+    await content.selected;
+    is(content.input.value, "Invalid", "Input shows invalid");
+    // Editing ends when the input loses focus.
+    content.input.inputEl.blur();
+    await ContentTaskUtils.waitForCondition(
+      () => !content.downloadsRow.classList.contains("editing"),
+      "Editing ended"
+    );
+    ok(
+      !content.downloadsRow.classList.contains("customized"),
+      "key_openDownloads is not customized"
+    );
+  });
+});
+
+addAboutKbTask(async function testCopyTabURLInspectorConflict(tab) {
+  const inspectorId = isMac ? "key_inspectorMac" : "key_inspector";
+  try {
+    const shortcut = await SpecialPowers.spawn(tab, [inspectorId], async id => {
+      await ContentTaskUtils.waitForCondition(
+        () => content.document.querySelector(`.key[data-id="${id}"]`),
+        "Inspector shortcut is available"
+      );
+      const row = content.document.querySelector(
+        '.key[data-id="key_copyTabURL"]'
+      );
+      const category = row.closest(".category").wrappedJSObject;
+      category.expanded = true;
+      await category.updateComplete;
+      const focused = ContentTaskUtils.waitForEvent(
+        row.querySelector(".newKey"),
+        "focus"
+      );
+      row.querySelector(".change").click();
+      await focused;
+      return content.document.querySelector(
+        `.key[data-id="${id}"] .currentShortcut`
+      ).wrappedJSObject.value;
+    });
+    const handled = PromptTestUtils.handleNextPrompt(
+      window,
+      { modalType: Services.prompt.MODAL_TYPE_CONTENT },
+      { buttonNumClick: 0 }
+    );
+    EventUtils.synthesizeKey("C", { accelKey: true, shiftKey: true }, window);
+    await handled;
+    await SpecialPowers.spawn(
+      tab,
+      [inspectorId, shortcut],
+      async (id, expected) => {
+        await ContentTaskUtils.waitForCondition(
+          () =>
+            content.document.querySelector(
+              '.key[data-id="key_copyTabURL"].customized:not(.editing)'
+            ),
+          "Copy Tab URL has been assigned"
+        );
+        is(
+          content.document.querySelector(
+            '.key[data-id="key_copyTabURL"] .currentShortcut'
+          ).wrappedJSObject.value,
+          expected,
+          "Copy Tab URL uses the reassigned shortcut"
+        );
+        is(
+          content.document.querySelector(
+            `.key[data-id="${id}"] .currentShortcut`
+          ).wrappedJSObject.value,
+          "",
+          "The conflicting Inspector shortcut is cleared"
+        );
+      }
+    );
+  } finally {
+    CustomKeys.resetKey("key_copyTabURL");
+    CustomKeys.resetKey(inspectorId);
+  }
 });

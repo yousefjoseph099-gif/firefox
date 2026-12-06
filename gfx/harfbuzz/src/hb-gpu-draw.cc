@@ -51,6 +51,10 @@ acc_emit (hb_gpu_draw_t *g,
 	  double p2x, double p2y,
 	  double p3x, double p3y)
 {
+  int64_t *budget = g->get_budget_remaining ();
+  if (unlikely (!hb_budget_spend (*budget, HB_BUDGET_1)))
+    return;
+
   if (unlikely (g->num_curves >= HB_GPU_DRAW_MAX_CURVES))
   {
     g->success = false;
@@ -235,6 +239,28 @@ hb_gpu_draw_close_path (hb_draw_funcs_t *dfuncs HB_UNUSED,
   g->acc_close_path ();
 }
 
+static hb_bool_t
+hb_gpu_draw_set_budget (hb_draw_funcs_t *, void *draw_data,
+			int64_t budget, void *)
+{
+  auto *draw = (hb_gpu_draw_t *) draw_data;
+  draw->budget = budget;
+  draw->recharge_budget ();
+  return true;
+}
+
+static int64_t
+hb_gpu_draw_get_budget (hb_draw_funcs_t *, void *draw_data, void *)
+{
+  return ((hb_gpu_draw_t *) draw_data)->budget;
+}
+
+static int64_t *
+hb_gpu_draw_get_budget_remaining (hb_draw_funcs_t *, void *draw_data, void *)
+{
+  return ((hb_gpu_draw_t *) draw_data)->get_budget_remaining ();
+}
+
 static inline void free_static_gpu_draw_funcs ();
 
 static struct hb_gpu_draw_funcs_lazy_loader_t : hb_draw_funcs_lazy_loader_t<hb_gpu_draw_funcs_lazy_loader_t>
@@ -248,6 +274,9 @@ static struct hb_gpu_draw_funcs_lazy_loader_t : hb_draw_funcs_lazy_loader_t<hb_g
     hb_draw_funcs_set_quadratic_to_func (funcs, hb_gpu_draw_quadratic_to, nullptr, nullptr);
     hb_draw_funcs_set_cubic_to_func     (funcs, hb_gpu_draw_cubic_to,     nullptr, nullptr);
     hb_draw_funcs_set_close_path_func   (funcs, hb_gpu_draw_close_path,   nullptr, nullptr);
+    hb_draw_funcs_set_set_budget_func (funcs, hb_gpu_draw_set_budget, nullptr, nullptr);
+    hb_draw_funcs_set_get_budget_func (funcs, hb_gpu_draw_get_budget, nullptr, nullptr);
+    hb_draw_funcs_set_get_budget_remaining_func (funcs, hb_gpu_draw_get_budget_remaining, nullptr, nullptr);
 
     hb_draw_funcs_make_immutable (funcs);
 
@@ -1098,6 +1127,8 @@ hb_gpu_draw_clear (hb_gpu_draw_t *draw)
   draw->ext_min_y =  HUGE_VAL;
   draw->ext_max_x = -HUGE_VAL;
   draw->ext_max_y = -HUGE_VAL;
+
+  draw->recharge_budget ();
 }
 
 /**
@@ -1114,6 +1145,7 @@ hb_gpu_draw_reset (hb_gpu_draw_t *draw)
 {
   draw->x_scale = 0;
   draw->y_scale = 0;
+  draw->budget = HB_BUDGET_DEFAULT;
   hb_gpu_draw_clear (draw);
 }
 
@@ -1125,9 +1157,15 @@ hb_gpu_draw_reset (hb_gpu_draw_t *draw)
  * Returns a blob to the encoder for potential reuse.
  * The caller transfers ownership of @blob.
  *
- * Currently this simply destroys the blob.  A future version
- * may reclaim the underlying buffer to avoid allocation on the
- * next hb_gpu_draw_encode() call.
+ * If @blob came from hb_gpu_draw_encode() its underlying buffer
+ * will be reused by the next call to hb_gpu_draw_encode(),
+ * avoiding a malloc / blob allocation per glyph.
+ *
+ * Finish accessing @blob and its data before recycling, and do
+ * not keep other references to it: later encodes may reuse the
+ * blob and overwrite its data.  An immutable blob, such as one
+ * that a sub-blob was created from, is not reused; it is simply
+ * destroyed.
  *
  * Since: 14.0.0
  **/

@@ -2,14 +2,35 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-const lazy = {};
-
 import { getLogger } from "chrome://browser/content/firefoxview/helpers.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-ChromeUtils.defineESModuleGetters(lazy, {
+/**
+ * @import { HistoryContainerRegistry } from "moz-src:///browser/components/places/history/HistoryContainerBase.sys.mjs"
+ * @import { HistoryDateContainer, HistoryDateRegistry } from "moz-src:///browser/components/places/history/HistoryDateRegistry.sys.mjs"
+ * @import { HistorySiteContainer, HistorySiteRegistry } from "moz-src:///browser/components/places/history/HistorySiteRegistry.sys.mjs"
+ */
+
+const lazy = XPCOMUtils.declareLazy({
+  ContextualIdentityService:
+    "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
+  containersEnabled: { pref: "privacy.userContext.enabled", default: false },
+  HistoryDateRegistry:
+    "moz-src:///browser/components/places/history/HistoryDateRegistry.sys.mjs",
+  HistorySiteRegistry:
+    "moz-src:///browser/components/places/history/HistorySiteRegistry.sys.mjs",
   PlacesQuery: "resource://gre/modules/PlacesQuery.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+  ProfileAge: "resource://gre/modules/ProfileAge.sys.mjs",
+  showAllHistory: { pref: "sidebar.history.showAllHistory", default: false },
 });
+
+const HAS_IMPORTED_HISTORY_PREF = "browser.migrate.interactions.history";
+const IMPORT_HISTORY_DISMISSED_PREF =
+  "browser.tabs.firefox-view.importHistory.dismissed";
+const IMPORT_BANNER_PROFILE_AGE_CUTOFF_DAYS = 8;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 const HISTORY_MAP_L10N_IDS = {
   sidebar: {
@@ -26,6 +47,8 @@ const HISTORY_MAP_L10N_IDS = {
   },
 };
 
+const VALID_SORT_OPTIONS_FOR_CONTAINERS_API = Object.freeze(["date", "site"]);
+
 /**
  * When sorting by date or site, each card "item" is a single visit.
  *
@@ -36,23 +59,57 @@ const HISTORY_MAP_L10N_IDS = {
  */
 
 /**
- * A list of visits displayed on a card.
+ * A card entry from the legacy history API.
  *
- * @typedef {object} CardEntry
- *
+ * @typedef {object} LegacyCardEntry
  * @property {string} domain
  * @property {CardItem[]} items
  * @property {string} l10nId
  */
 
+/**
+ * @typedef {DateCardEntry | SiteCardEntry} CardEntry
+ */
+
+/**
+ * A "date" card, which holds a list of visits that occurred during a specific timeframe.
+ *
+ * @typedef {object} DateCardEntry
+ * @property {string} l10nId
+ * @property {HistoryVisit[]} items
+ * @property {Date} startDate
+ * @property {HistoryDateContainer} container
+ */
+
+/**
+ * A "site" card, which holds the pages for one hostname or local files.
+ *
+ * @typedef {object} SiteCardEntry
+ * @property {string} domain
+ * @property {HistoryVisit[]} items
+ * @property {HistorySiteContainer} container
+ */
+
+/**
+ * The cached history that we currently hold in memory.
+ *
+ * @typedef {object} HistoryCache
+ * @property {(CardEntry | LegacyCardEntry)[]?} entries
+ * @property {string} searchQuery
+ * @property {string} sortOption
+ */
+
 export class HistoryController {
-  /**
-   * @type {{ entries: CardEntry[]; searchQuery: string; sortOption: string; }}
-   */
+  /** @type {HistoryCache} */
   historyCache;
+  /** @type {HistoryContainerRegistry?} */
+  #registry = null;
+  /** @type {mozIStoragePendingStatement?} */
+  #pendingSearch = null;
   host;
   searchQuery;
   sortOption;
+  #profileAge = Infinity;
   #todaysDate;
   #yesterdaysDate;
 
@@ -88,19 +145,100 @@ export class HistoryController {
     };
     this.host = host;
 
+    XPCOMUtils.defineLazyPreferenceGetter(
+      this,
+      "importHistoryDismissed",
+      IMPORT_HISTORY_DISMISSED_PREF,
+      false,
+      () => host.requestUpdate()
+    );
+    XPCOMUtils.defineLazyPreferenceGetter(
+      this,
+      "hasImportedHistory",
+      HAS_IMPORTED_HISTORY_PREF,
+      false,
+      () => host.requestUpdate()
+    );
+
     host.addController(this);
   }
 
   hostConnected() {
-    this.placesQuery.observeHistory(historyMap => this.updateCache(historyMap));
+    this.placesQuery.observeHistory(historyMap => {
+      if (!this.#useHistoryContainers) {
+        this.updateCache(historyMap);
+      }
+    });
+    if (!this.importHistoryDismissed && !this.hasImportedHistory) {
+      this.#updateProfileAge();
+    }
   }
 
   hostDisconnected() {
     this.placesQuery.close();
+    this.#registry?.unloadAll();
+    if (this.#pendingSearch) {
+      this.#pendingSearch.cancel();
+      this.#pendingSearch = null;
+    }
+  }
+
+  getUserContextIdToOpen(row, win) {
+    if (
+      !lazy.containersEnabled ||
+      row.userContextId === undefined ||
+      lazy.PrivateBrowsingUtils.isWindowPrivate(win)
+    ) {
+      return undefined;
+    }
+    return row.containerObj?.userContextId ?? 0;
+  }
+
+  async #updateProfileAge() {
+    const profileAccessor = await lazy.ProfileAge();
+    const profileCreateTime = await profileAccessor.created;
+    this.profileAge = (Date.now() - profileCreateTime) / MS_PER_DAY;
+  }
+
+  /**
+   * The age of the current profile in days.
+   *
+   * @type {number}
+   */
+  get profileAge() {
+    return this.#profileAge;
+  }
+
+  set profileAge(days) {
+    this.#profileAge = days;
+    this.host.requestUpdate();
+  }
+
+  /**
+   * Whether to prompt the user to import history from another browser.
+   *
+   * @type {boolean}
+   */
+  get shouldShowImportBanner() {
+    return (
+      this.profileAge < IMPORT_BANNER_PROFILE_AGE_CUTOFF_DAYS &&
+      !this.hasImportedHistory &&
+      !this.importHistoryDismissed &&
+      Services.policies.isAllowed("profileImport")
+    );
+  }
+
+  dismissImportHistory() {
+    Services.prefs.setBoolPref(IMPORT_HISTORY_DISMISSED_PREF, true);
   }
 
   deleteFromHistory() {
-    return lazy.PlacesUtils.history.remove(this.host.triggerNode.url);
+    const { url, userContextId } = this.host.triggerNode;
+    const filter = { url };
+    if (userContextId !== undefined) {
+      filter.userContextId = userContextId;
+    }
+    return lazy.PlacesUtils.history.removeVisitsByFilter(filter);
   }
 
   onSearchQuery(e) {
@@ -140,6 +278,20 @@ export class HistoryController {
   }
 
   /**
+   * Determine whether the container-based history API is enabled and supports
+   * the current component (i.e. Firefox View or Sidebar) and sort option.
+   *
+   * @returns {boolean}
+   */
+  get #useHistoryContainers() {
+    return (
+      this.component === "sidebar" &&
+      VALID_SORT_OPTIONS_FOR_CONTAINERS_API.includes(this.sortOption) &&
+      lazy.showAllHistory
+    );
+  }
+
+  /**
    * Update cached history.
    *
    * @param {CachedHistory} [historyMap]
@@ -148,9 +300,26 @@ export class HistoryController {
    */
   async updateCache(historyMap) {
     const { searchQuery, sortOption } = this;
-    const entries = searchQuery
-      ? await this.#getVisitsForSearchQuery(searchQuery)
-      : await this.#getVisitsForSortOption(sortOption, historyMap);
+    let entries;
+    let registry = null;
+    if (this.#pendingSearch) {
+      this.#pendingSearch.cancel();
+      this.#pendingSearch = null;
+    }
+    if (!searchQuery && this.#useHistoryContainers) {
+      switch (sortOption) {
+        case "date":
+          ({ entries, registry } = await this.#getVisitsFromDateRegistry());
+          break;
+        case "site":
+          ({ entries, registry } = await this.#getVisitsFromSiteRegistry());
+          break;
+      }
+    } else {
+      entries = searchQuery
+        ? await this.#getVisitsForSearchQuery(searchQuery)
+        : await this.#getVisitsForSortOption(sortOption, historyMap);
+    }
     if (
       this.searchQuery !== searchQuery ||
       this.sortOption !== sortOption ||
@@ -173,8 +342,37 @@ export class HistoryController {
         }
       }
     }
+    this.#registry?.unloadAll();
+    this.#registry = registry;
     this.historyCache = { entries, searchQuery, sortOption };
     this.host.requestUpdate();
+  }
+
+  /**
+   * If this container is expanded, load its visits into memory and render
+   * them in the UI. Otherwise, unload its visits.
+   *
+   * @param {CardEntry} cardEntry
+   * @param {boolean} expanded
+   * @returns {Promise<void>} - Resolves when async loading and UI updates are complete.
+   */
+  async toggleContainerExpanded(cardEntry, expanded) {
+    if (expanded) {
+      await cardEntry.container.load();
+      if (!this.historyVisits.includes(cardEntry)) {
+        // If history was refreshed during the load, and we're no longer showing
+        // this card, then we should immediately unload it from memory.
+        cardEntry.container.unload();
+        return;
+      }
+      for (const visit of cardEntry.items) {
+        this.#normalizeVisit(visit);
+      }
+      await this.host.requestUpdate();
+    } else {
+      cardEntry.container.unload();
+      await this.host.requestUpdate();
+    }
   }
 
   /**
@@ -185,14 +383,33 @@ export class HistoryController {
    */
   #normalizeVisit(visit) {
     visit.time = visit.date.getTime();
-    visit.pageGuid = visit.guid;
-    visit.guid = `${visit.guid}|${visit.time}`;
+    // Visits are cached and can be normalized more than once, so derive `guid`
+    // from the page guid captured on the first pass rather than from the
+    // (already time-suffixed) `guid`, which would otherwise keep growing.
+    visit.pageGuid ??= visit.guid;
+    // A row identifies a page, and for the date sorts a page per day, since
+    // that is how the query groups visits. Keying on the visit time instead
+    // would change a row's identity every time the page is visited again.
+    visit.guid =
+      this.sortOption === "date" || this.sortOption === "datesite"
+        ? `${visit.pageGuid}|${this.placesQuery.getStartOfDayTimestamp(
+            visit.date
+          )}`
+        : visit.pageGuid;
+    if (visit.userContextId) {
+      visit.guid += `|${visit.userContextId}`;
+    }
+    visit.containerObj =
+      lazy.containersEnabled && visit.userContextId
+        ? lazy.ContextualIdentityService.getPublicIdentityFromId(
+            visit.userContextId
+          )
+        : null;
+    visit.containerName = visit.containerObj
+      ? lazy.ContextualIdentityService.getUserContextLabel(visit.userContextId)
+      : null;
     visit.title = visit.title || visit.url;
     visit.icon = `page-icon:${visit.url}`;
-    visit.primaryL10nId = "fxviewtabrow-tabs-list-tab";
-    visit.primaryL10nArgs = JSON.stringify({
-      targetURI: visit.url,
-    });
     visit.secondaryL10nId = "fxviewtabrow-options-menu-button";
     visit.secondaryL10nArgs = JSON.stringify({
       tabTitle: visit.title || visit.url,
@@ -200,6 +417,10 @@ export class HistoryController {
   }
 
   async #getVisitsForSearchQuery(searchQuery) {
+    if (this.#useHistoryContainers) {
+      const items = await this.#searchHistory(searchQuery);
+      return items ? [{ items }] : null;
+    }
     let items = [];
     try {
       items = await this.placesQuery.searchHistory(
@@ -213,6 +434,70 @@ export class HistoryController {
       );
     }
     return [{ items }];
+  }
+
+  /**
+   * Search history without requiring a `PlacesQuery` instance.
+   *
+   * @param {string} searchTerms
+   * @returns {Promise<HistoryVisit[] | null>}
+   *   Visits, or `null` if cancelled.
+   */
+  #searchHistory(searchTerms) {
+    const query = Object.assign(lazy.PlacesUtils.history.getNewQuery(), {
+      searchTerms,
+    });
+    const options = Object.assign(
+      lazy.PlacesUtils.history.getNewQueryOptions(),
+      {
+        queryType: Ci.nsINavHistoryQueryOptions.QUERY_TYPE_HISTORY,
+        resultType: Ci.nsINavHistoryQueryOptions.RESULTS_AS_URI,
+        sortingMode: Ci.nsINavHistoryQueryOptions.SORT_BY_DATE_DESCENDING,
+        maxResults: this.searchResultsLimit,
+      }
+    );
+    return new Promise((resolve, reject) => {
+      const items = [];
+      const statement = lazy.PlacesUtils.history.asyncExecuteLegacyQuery(
+        query,
+        options,
+        {
+          handleResult(resultSet) {
+            let row;
+            while ((row = resultSet.getNextRow())) {
+              items.push({
+                date: lazy.PlacesUtils.toDate(
+                  row.getResultByName("last_visit_date")
+                ),
+                title: row.getResultByName("page_title"),
+                url: row.getResultByName("url"),
+                guid: row.getResultByName("guid"),
+              });
+            }
+          },
+          handleError(error) {
+            reject(new Error(error.message));
+          },
+          handleCompletion: reason => {
+            if (this.#pendingSearch === statement) {
+              this.#pendingSearch = null;
+            }
+            if (reason === Ci.mozIStorageStatementCallback.REASON_FINISHED) {
+              resolve(items);
+            } else if (
+              reason === Ci.mozIStorageStatementCallback.REASON_CANCELED
+            ) {
+              resolve(null);
+            } else {
+              reject(
+                new Error(`History search did not complete (reason: ${reason})`)
+              );
+            }
+          },
+        }
+      );
+      this.#pendingSearch = statement;
+    });
   }
 
   async #getVisitsForSortOption(sortOption, historyMap) {
@@ -233,10 +518,63 @@ export class HistoryController {
         this.#setTodaysDate();
         return this.#getVisitsForDateSite(historyMap);
       case "lastvisited":
+      case "mostvisited":
         return this.#getVisitsForLastVisited(historyMap);
       default:
         return [];
     }
+  }
+
+  /**
+   * Use the `HistoryDateRegistry` API to fetch visits sorted by date.
+   *
+   * @returns {Promise<{ entries: DateCardEntry[], registry: HistoryDateRegistry }>}
+   */
+  async #getVisitsFromDateRegistry() {
+    const now = new Date();
+    const yesterday = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - 1
+    );
+    const registry = await lazy.HistoryDateRegistry.create({ now });
+    const entries = registry.containers.map(container => {
+      const { startDate } = container;
+      let label = "history-date-prev-month";
+      if (this.#isSameDate(startDate, now)) {
+        label = "history-date-today";
+      } else if (this.#isSameDate(startDate, yesterday)) {
+        label = "history-date-yesterday";
+      } else if (this.#isSameMonth(startDate, now)) {
+        label = "history-date-this-month";
+      }
+      return {
+        l10nId: HISTORY_MAP_L10N_IDS[this.component][label],
+        startDate,
+        container,
+        get items() {
+          return container.children;
+        },
+      };
+    });
+    return { entries, registry };
+  }
+
+  /**
+   * Use the `HistorySiteRegistry` API to fetch visits sorted by site.
+   *
+   * @returns {Promise<{ entries: SiteCardEntry[], registry: HistorySiteRegistry }>}
+   */
+  async #getVisitsFromSiteRegistry() {
+    const registry = await lazy.HistorySiteRegistry.create();
+    const entries = registry.containers.map(container => ({
+      domain: container.host ?? "",
+      container,
+      get items() {
+        return container.children;
+      },
+    }));
+    return { entries, registry };
   }
 
   #setTodaysDate() {
@@ -257,7 +595,7 @@ export class HistoryController {
    * Get a list of visits, sorted by date, in reverse chronological order.
    *
    * @param {Map<number, HistoryVisit[]>} historyMap
-   * @returns {CardEntry[]}
+   * @returns {LegacyCardEntry[]}
    */
   #getVisitsForDate(historyMap) {
     const entries = [];
@@ -429,7 +767,7 @@ export class HistoryController {
    * Get a list of visits, sorted by site, in alphabetical order.
    *
    * @param {Map<string, HistoryVisit[]>} historyMap
-   * @returns {CardEntry[]}
+   * @returns {LegacyCardEntry[]}
    */
   #getVisitsForSite(historyMap) {
     return Array.from(historyMap.entries(), ([domain, items]) => ({
@@ -444,7 +782,7 @@ export class HistoryController {
    * order.
    *
    * @param {Map<number, Map<string, HistoryVisit[]>>} historyMap
-   * @returns {CardEntry[]}
+   * @returns {LegacyCardEntry[]}
    */
   #getVisitsForDateSite(historyMap) {
     const entries = [];
@@ -502,7 +840,7 @@ export class HistoryController {
    * Get a list of visits sorted by recency.
    *
    * @param {HistoryVisit[]} items
-   * @returns {CardEntry[]}
+   * @returns {LegacyCardEntry[]}
    */
   #getVisitsForLastVisited(items) {
     return [{ items }];

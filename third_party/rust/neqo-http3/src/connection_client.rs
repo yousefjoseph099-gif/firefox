@@ -10,45 +10,50 @@ use std::{
     iter,
     net::SocketAddr,
     num::NonZeroUsize,
+    ops::Deref,
     rc::Rc,
     time::Instant,
 };
 
 use neqo_common::{
-    Datagram, Decoder, Encoder, Header, MessageType, Role,
-    event::Provider as EventProvider,
-    hex::{Hex, HexWithLen},
-    qdebug, qinfo,
+    Datagram, Decoder, Encoder, Header, Role, event::Provider as EventProvider, hex::HexWithLen,
     qlog::Qlog,
-    qtrace, qwarn,
 };
 use neqo_qpack::Stats as QpackStats;
 use neqo_transport::{
     AppError, Connection, ConnectionEvent, ConnectionId, ConnectionIdGenerator, Output,
-    OutputBatch, Stats as TransportStats, StreamId, StreamType, Version, ZeroRttState,
+    OutputBatch, ResumptionTokenFields as TransportResumptionTokenFields, Stats as TransportStats,
+    StreamId, StreamType, Version, ZeroRttState,
 };
-use nss::{AuthenticationStatus, ResumptionToken, SecretAgentInfo, agent::CertificateInfo};
+use nss::{AuthenticationStatus, ResumptionToken, SecretAgentInfo, cert::CertificateInfo};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
-    Error, Http3Parameters, Http3StreamType, NewStreamType, Priority, PriorityHandler, PushId,
-    ReceiveOutput, Res, SendGroupId,
+    Error, Http3Parameters, Http3StreamType, NewStreamType, Priority, ReceiveOutput, Res,
+    SendGroupId, Stream,
     client_events::{Http3ClientEvent, Http3ClientEvents, WebTransportEvent},
     connection::{Http3Connection, Http3State, RequestDescription},
     features::ConnectType,
     frames::HFrame,
-    push_controller::{PushController, RecvPushEvents},
-    recv_message::{RecvMessage, RecvMessageInfo},
     request_target::RequestTarget,
     settings::HSettings,
 };
 
-// This is used for filtering send_streams and recv_Streams with a stream_ids greater than or equal
-// a given id. Only the same type (bidirectional or unidirectional) streams are filtered.
+// Filters send_streams and recv_streams for request streams (Http or ExtendedConnect) with an ID
+// greater than or equal to a given ID of the same directionality.
 fn id_gte<U>(base: StreamId) -> impl FnMut((&StreamId, &U)) -> Option<StreamId> + 'static
 where
-    U: ?Sized,
+    U: Deref<Target: Stream>,
 {
-    move |(id, _)| (*id >= base && !(id.is_bidi() ^ base.is_bidi())).then_some(*id)
+    move |(id, s)| {
+        (*id >= base
+            && !(id.is_bidi() ^ base.is_bidi())
+            && matches!(
+                s.stream_type(),
+                Http3StreamType::Http | Http3StreamType::ExtendedConnect
+            ))
+        .then_some(*id)
+    }
 }
 
 const fn alpn_from_quic_version(version: Version) -> &'static str {
@@ -279,12 +284,38 @@ pub struct Http3Client {
     conn: Connection,
     base_handler: Http3Connection,
     events: Http3ClientEvents,
-    push_handler: Rc<RefCell<PushController>>,
+    /// A later GOAWAY with this or a higher stream ID rejects no request, if known.
+    goaway_noop_from: Option<StreamId>,
 }
 
 impl Display for Http3Client {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "Http3 client")
+    }
+}
+
+/// The fields of an HTTP/3 resumption token.
+pub struct ResumptionTokenFields<'a> {
+    settings: &'a [u8],
+    transport: &'a [u8],
+}
+
+impl<'a> ResumptionTokenFields<'a> {
+    /// Decodes a token from [`Http3ClientEvent::ResumptionToken`], or returns `None` if it is
+    /// malformed.
+    #[must_use]
+    pub fn decode(token: &'a [u8]) -> Option<Self> {
+        let mut dec = Decoder::from(token);
+        Some(Self {
+            settings: dec.decode_vvec()?,
+            transport: dec.decode_remainder(),
+        })
+    }
+
+    /// The TLS resumption token, or `None` if the transport resumption token is malformed.
+    #[must_use]
+    pub fn tls_token(&self) -> Option<&'a [u8]> {
+        TransportResumptionTokenFields::decode(self.transport).map(|f| f.tls_token())
     }
 }
 
@@ -327,14 +358,13 @@ impl Http3Client {
     #[must_use]
     pub fn new_with_conn(c: Connection, http3_parameters: Http3Parameters) -> Self {
         let events = Http3ClientEvents::default();
-        let push_streams = http3_parameters.get_max_concurrent_push_streams();
         let mut base_handler = Http3Connection::new(http3_parameters, Role::Client);
         base_handler.set_features_listener(events.clone());
         Self {
             conn: c,
-            events: events.clone(),
-            push_handler: Rc::new(RefCell::new(PushController::new(push_streams, events))),
+            events,
             base_handler,
+            goaway_noop_from: None,
         }
     }
 
@@ -416,7 +446,7 @@ impl Http3Client {
             let mut enc = Encoder::default();
             settings.encode_frame_contents(&mut enc);
             enc.encode(token.as_ref());
-            ResumptionToken::new(enc.into(), token.expiration_time())
+            token.clone_with_bytes(enc.into())
         })
     }
 
@@ -437,20 +467,17 @@ impl Http3Client {
         if self.base_handler.state() != &Http3State::Initializing {
             return Err(Error::InvalidState);
         }
-        let mut dec = Decoder::from(token.as_ref());
-        let Some(settings_slice) = dec.decode_vvec() else {
-            return Err(Error::InvalidResumptionToken);
-        };
-        qtrace!("[{self}]   settings {}", HexWithLen::new(settings_slice));
-        let mut dec_settings = Decoder::from(settings_slice);
+        let fields =
+            ResumptionTokenFields::decode(token.as_ref()).ok_or(Error::InvalidResumptionToken)?;
+        trace!("[{self}]   settings {}", HexWithLen::new(fields.settings));
+        let mut dec_settings = Decoder::from(fields.settings);
         let mut settings = HSettings::default();
         Error::map_error(
             settings.decode_frame_contents(&mut dec_settings),
             Error::InvalidResumptionToken,
         )?;
-        let tok = dec.decode_remainder();
-        qtrace!("[{self}]   Transport token {}", Hex::new(tok));
-        self.conn.enable_resumption(now, tok)?;
+        trace!("[{self}]   Transport token [{}]", fields.transport.len());
+        self.conn.enable_resumption(now, fields.transport)?;
         if self.conn.state().closed() {
             let state = self.conn.state().clone();
             let res = self
@@ -464,9 +491,6 @@ impl Http3Client {
                 .set_0rtt_settings(&mut self.conn, settings)?;
             self.events
                 .connection_state_change(self.base_handler.state().clone());
-            self.push_handler
-                .borrow_mut()
-                .maybe_send_max_push_id_frame(&mut self.base_handler);
         }
         Ok(())
     }
@@ -484,12 +508,11 @@ impl Http3Client {
     where
         S: AsRef<str> + Display,
     {
-        qinfo!("[{self}] Close the connection error={error} msg={msg}");
+        info!("[{self}] Close the connection error={error} msg={msg}");
         if !matches!(
             self.base_handler.state(),
             Http3State::Closing(_) | Http3State::Closed(_)
         ) {
-            self.push_handler.borrow_mut().clear();
             self.conn.close(now, error, msg);
             self.base_handler.close(error);
             self.events
@@ -514,7 +537,7 @@ impl Http3Client {
         &mut self,
         now: Instant,
         method: &'t str,
-        target: T,
+        target: &T,
         headers: &'t [Header],
         priority: Priority,
     ) -> Res<StreamId>
@@ -522,29 +545,11 @@ impl Http3Client {
         T: RequestTarget,
     {
         if method == "CONNECT" {
-            qwarn!("Invalid method CONNECT in fetch. Use Http3Client::connect instead.");
+            warn!("Invalid method CONNECT in fetch. Use Http3Client::connect instead.");
             return Err(Error::InvalidInput);
         }
-        let output = self.base_handler.request(
-            &mut self.conn,
-            Box::new(self.events.clone()),
-            Box::new(self.events.clone()),
-            Some(Rc::clone(&self.push_handler)),
-            &RequestDescription {
-                method,
-                connect_type: None,
-                target,
-                headers,
-                priority,
-            },
-            now,
-        );
-        if let Err(e) = &output
-            && e.connection_error()
-        {
-            self.close(now, e.code(), "");
-        }
-        output
+        let request = RequestDescription::new(method, target, headers, None, priority)?;
+        self.request(&request, now)
     }
 
     /// The function establishes a classic HTTP CONNECT tunnel on top of this
@@ -566,19 +571,22 @@ impl Http3Client {
     where
         A: AsRef<str>,
     {
+        let request = RequestDescription::new(
+            "CONNECT",
+            &("", authority.as_ref(), ""),
+            headers,
+            Some(ConnectType::Classic),
+            priority,
+        )?;
+        self.request(&request, now)
+    }
+
+    fn request(&mut self, request: &RequestDescription, now: Instant) -> Res<StreamId> {
         let output = self.base_handler.request(
             &mut self.conn,
             Box::new(self.events.clone()),
             Box::new(self.events.clone()),
-            Some(Rc::clone(&self.push_handler)),
-            &RequestDescription {
-                method: "CONNECT",
-                connect_type: Some(ConnectType::Classic),
-
-                target: ("", authority.as_ref(), ""),
-                headers,
-                priority,
-            },
+            request,
             now,
         );
         if let Err(e) = &output
@@ -608,7 +616,7 @@ impl Http3Client {
     ///
     /// An error will be return if a stream does not exist.
     pub fn cancel_fetch(&mut self, stream_id: StreamId, error: AppError) -> Res<()> {
-        qdebug!("[{self}] reset_stream {stream_id} error={error}");
+        debug!("[{self}] reset_stream {stream_id} error={error}");
         self.base_handler
             .cancel_fetch(stream_id, error, &mut self.conn)
     }
@@ -665,7 +673,7 @@ impl Http3Client {
     /// info that the stream has been closed.) `InvalidInput` if an empty buffer has been
     /// supplied.
     pub fn send_data(&mut self, stream_id: StreamId, buf: &[u8], now: Instant) -> Res<usize> {
-        qinfo!(
+        info!(
             "[{self}] end_data from stream {stream_id} sending {} bytes",
             buf.len()
         );
@@ -689,7 +697,7 @@ impl Http3Client {
         stream_id: StreamId,
         buf: &mut [u8],
     ) -> Res<(usize, bool)> {
-        qdebug!("[{self}] read_data from stream {stream_id}");
+        debug!("[{self}] read_data from stream {stream_id}");
         let res = self
             .base_handler
             .read_data(&mut self.conn, stream_id, buf, now);
@@ -701,48 +709,13 @@ impl Http3Client {
         res
     }
 
-    // API: Push streams
-
-    /// Cancel a push
-    ///
-    /// # Errors
-    ///
-    /// `InvalidStreamId` if the stream does not exist.
-    pub fn cancel_push(&mut self, push_id: PushId) -> Res<()> {
-        self.push_handler
-            .borrow_mut()
-            .cancel(push_id, &mut self.conn, &mut self.base_handler)
-    }
-
-    /// Push response data are read directly into a buffer supplied as a parameter of this function
-    /// to avoid copying data.
-    ///
-    /// # Errors
-    ///
-    /// It returns an error if a stream does not exist(`InvalidStreamId`) or an error has happened
-    /// while reading a stream, e.g. early close, protocol error, etc.
-    pub fn push_read_data(
-        &mut self,
-        now: Instant,
-        push_id: PushId,
-        buf: &mut [u8],
-    ) -> Res<(usize, bool)> {
-        let stream_id = self
-            .push_handler
-            .borrow_mut()
-            .get_active_stream_id(push_id)
-            .ok_or(Error::InvalidStreamId)?;
-        self.conn.stream_keep_alive(stream_id, true)?;
-        self.read_data(now, stream_id, buf)
-    }
-
     /// This function combines  `process_input` and `process_output` function.
     pub fn process<A: AsRef<[u8]> + AsMut<[u8]>>(
         &mut self,
         dgram: Option<Datagram<A>>,
         now: Instant,
     ) -> Output {
-        qtrace!("[{self}] Process");
+        trace!("[{self}] Process");
         if let Some(d) = dgram {
             self.process_input(d, now);
         }
@@ -776,7 +749,7 @@ impl Http3Client {
         now: Instant,
     ) {
         let mut dgrams = dgrams.into_iter().peekable();
-        qtrace!("[{self}] Process multiple datagrams");
+        trace!("[{self}] Process multiple datagrams");
         if dgrams.peek().is_none() {
             return;
         }
@@ -790,16 +763,15 @@ impl Http3Client {
     /// the QUC layer and calls `Http3Connection::process_sending` to ensure that HTTP/3 layer
     /// data, e.g. control frames, are sent.
     fn process_http3(&mut self, now: Instant) {
-        qtrace!("[{self}] Process http3 internal");
+        trace!("[{self}] Process http3 internal");
         match self.base_handler.state() {
             Http3State::ZeroRtt | Http3State::Connected | Http3State::GoingAway(..) => {
+                self.base_handler
+                    .expire_datagram_queues(&mut self.conn, now);
                 let res = self.check_connection_events(now);
                 if self.check_result(now, &res) {
                     return;
                 }
-                self.push_handler
-                    .borrow_mut()
-                    .maybe_send_max_push_id_frame(&mut self.base_handler);
                 let res = self.base_handler.process_sending(&mut self.conn, now);
                 self.check_result(now, &res);
             }
@@ -815,7 +787,7 @@ impl Http3Client {
     /// output datagram only.
     #[expect(clippy::missing_panics_doc, reason = "see expect()")]
     pub fn process_output(&mut self, now: Instant) -> Output {
-        self.process_multiple_output(now, 1.try_into().expect(">0"))
+        self.process_multiple_output(now, NonZeroUsize::MIN)
             .try_into()
             .expect("max_datagrams is 1")
     }
@@ -852,7 +824,7 @@ impl Http3Client {
         now: Instant,
         max_datagrams: NonZeroUsize,
     ) -> OutputBatch {
-        qtrace!("[{self}] Process output");
+        trace!("[{self}] Process output");
 
         // Maybe send() stuff on http3-managed streams
         self.process_http3(now);
@@ -869,17 +841,8 @@ impl Http3Client {
     /// An error results in closing the connection.
     fn check_result<ERR>(&mut self, now: Instant, res: &Res<ERR>) -> bool {
         match &res {
-            Err(Error::HttpGoaway) => {
-                qinfo!("[{self}] Connection error: goaway stream_id increased");
-                self.close(
-                    now,
-                    Error::HttpGeneralProtocol.code(),
-                    "Connection error: goaway stream_id increased",
-                );
-                true
-            }
             Err(e) => {
-                qinfo!("[{self}] Connection error: {e}");
+                info!("[{self}] Connection error: {e}");
                 self.close(now, e.code(), format!("{e}"));
                 true
             }
@@ -902,9 +865,9 @@ impl Http3Client {
     /// [2]: ../neqo_transport/enum.ConnectionEvent.html
     /// [3]: ../neqo_transport/enum.ConnectionEvent.html#variant.RecvStreamReadable
     fn check_connection_events(&mut self, now: Instant) -> Res<()> {
-        qtrace!("[{self}] Check connection events");
+        trace!("[{self}] Check connection events");
         while let Some(e) = self.conn.next_event() {
-            qdebug!("[{self}] check_connection_events - event {e:?}");
+            debug!("[{self}] check_connection_events - event {e:?}");
             match e {
                 ConnectionEvent::NewStream { stream_id } => {
                     // During this event we only add a new stream to the Http3Connection stream
@@ -956,7 +919,6 @@ impl Http3Client {
                 ConnectionEvent::ZeroRttRejected => {
                     self.base_handler.handle_zero_rtt_rejected()?;
                     self.events.zero_rtt_rejected();
-                    self.push_handler.borrow_mut().handle_zero_rtt_rejected();
                 }
                 ConnectionEvent::ResumptionToken(token) => {
                     if let Some(t) = self.encode_resumption_token(&token) {
@@ -965,6 +927,9 @@ impl Http3Client {
                 }
                 ConnectionEvent::Datagram(dgram) => {
                     self.base_handler.handle_datagram(dgram);
+                }
+                ConnectionEvent::OutgoingDatagramSpaceAvailable { stream_id } => {
+                    self.events.datagram_space_available(stream_id);
                 }
                 ConnectionEvent::SendStreamComplete { .. }
                 | ConnectionEvent::OutgoingDatagramOutcome { .. }
@@ -979,17 +944,13 @@ impl Http3Client {
     /// `Http3Client::handle_stream_readable` and handles its response. Reading streams are mostly
     /// handled by [`Http3Connection`][1] because most part of it is common for the client and
     /// server. The following actions need to be handled by the client-specific code:
-    ///  - `ReceiveOutput::NewStream(NewStreamType::Push(_))` - the server cannot receive a push
-    ///    stream,
     ///  - `ReceiveOutput::NewStream(NewStreamType::Http)` - client cannot  receive a
     ///    server-initiated HTTP request,
     ///  - `ReceiveOutput::NewStream(NewStreamType::WebTransportStream(_))` - because
     ///    `Http3ClientEvents`is needed and events handler is specific to the client.
     ///  - `ReceiveOutput::ControlFrames(control_frames)` - some control frame handling differs
     ///    between the  client and the server:
-    ///     - `HFrame::CancelPush` - only the client-side may receive it,
-    ///     - `HFrame::MaxPushId { .. }`, `HFrame::PriorityUpdateRequest { .. } ` and
-    ///       `HFrame::PriorityUpdatePush` can only be receive on the server side,
+    ///     - `HFrame::PriorityUpdateRequest { .. }` can only be received on the server side,
     ///     - `HFrame::Goaway { stream_id }` needs specific handling by the client by the protocol
     ///       specification.
     ///
@@ -999,9 +960,6 @@ impl Http3Client {
             .base_handler
             .handle_stream_readable(&mut self.conn, stream_id, now)?
         {
-            ReceiveOutput::NewStream(NewStreamType::Push(push_id)) => {
-                self.handle_new_push_stream(stream_id, push_id, now)
-            }
             ReceiveOutput::NewStream(NewStreamType::Http(_)) => Err(Error::HttpStreamCreation),
             ReceiveOutput::NewStream(NewStreamType::WebTransportStream(session_id)) => {
                 self.base_handler.webtransport_create_stream_remote(
@@ -1019,17 +977,17 @@ impl Http3Client {
             ReceiveOutput::ControlFrames(control_frames) => {
                 for f in control_frames {
                     match f {
-                        HFrame::CancelPush { push_id } => self
-                            .push_handler
-                            .borrow_mut()
-                            .handle_cancel_push(push_id, &mut self.conn, &mut self.base_handler),
-                        HFrame::MaxPushId { .. }
-                        | HFrame::PriorityUpdateRequest { .. }
-                        | HFrame::PriorityUpdatePush { .. } => Err(Error::HttpFrameUnexpected),
+                        // Server push is not supported. CANCEL_PUSH carries a push ID we never
+                        // authorized (H3_ID_ERROR); MAX_PUSH_ID and PRIORITY_UPDATE_PUSH must never
+                        // be sent to a client (H3_FRAME_UNEXPECTED).
+                        HFrame::CancelPush => Err(Error::HttpId),
+                        HFrame::PriorityUpdateRequest { .. }
+                        | HFrame::MaxPushId
+                        | HFrame::PriorityUpdatePush => Err(Error::HttpFrameUnexpected),
                         HFrame::Goaway { stream_id } => self.handle_goaway(stream_id),
                         _ => {
                             unreachable!(
-                                "we should only put MaxPushId, Goaway and PriorityUpdates into control_frames"
+                                "only Goaway, PriorityUpdateRequest and server-push frames are put into control_frames"
                             );
                         }
                     }?;
@@ -1040,64 +998,36 @@ impl Http3Client {
         }
     }
 
-    fn handle_new_push_stream(
-        &mut self,
-        stream_id: StreamId,
-        push_id: PushId,
-        now: Instant,
-    ) -> Res<()> {
-        if !self.push_handler.borrow().can_receive_push() {
-            return Err(Error::HttpId);
+    #[cold]
+    fn goaway_rejects_nothing(&mut self, goaway_stream_id: StreamId) -> bool {
+        let noop_from = *self.goaway_noop_from.get_or_insert_with(|| {
+            let h = &self.base_handler;
+            let all = StreamId::new(0);
+            h.send_streams()
+                .iter()
+                .filter_map(id_gte(all))
+                .chain(h.recv_streams().iter().filter_map(id_gte(all)))
+                .max()
+                .map_or(all, |mut max| {
+                    max.next();
+                    max
+                })
+        });
+        if goaway_stream_id >= noop_from {
+            return true;
         }
-
-        // Add a new push stream to `PushController`. `add_new_push_stream` may return an error
-        // (this will be a connection error) or a bool.
-        // If false is returned that means that the stream should be reset because the push has
-        // been already canceled (CANCEL_PUSH frame or canceling push from the application).
-        if !self
-            .push_handler
-            .borrow_mut()
-            .add_new_push_stream(push_id, stream_id)?
-        {
-            // We are not interested in the result of stream_stop_sending, we are not interested
-            // in this stream.
-            drop(
-                self.conn
-                    .stream_stop_sending(stream_id, Error::HttpRequestCancelled.code()),
-            );
-            return Ok(());
-        }
-
-        self.base_handler.add_recv_stream(
-            stream_id,
-            Box::new(RecvMessage::new(
-                &RecvMessageInfo {
-                    message_type: MessageType::Response,
-                    stream_type: Http3StreamType::Push,
-                    stream_id,
-                    first_frame_type: None,
-                },
-                Rc::clone(self.base_handler.qpack_decoder()),
-                Box::new(RecvPushEvents::new(push_id, Rc::clone(&self.push_handler))),
-                None,
-                // TODO: think about the right priority for the push streams.
-                PriorityHandler::new(true, Priority::default()),
-            )),
-        );
-        let res = self
-            .base_handler
-            .handle_stream_readable(&mut self.conn, stream_id, now)?;
-        debug_assert!(matches!(res, ReceiveOutput::NoOutput));
-        Ok(())
+        self.goaway_noop_from = None;
+        false
     }
 
     fn handle_goaway(&mut self, goaway_stream_id: StreamId) -> Res<()> {
-        qinfo!("[{self}] handle_goaway {goaway_stream_id}");
+        info!("[{self}] handle_goaway {goaway_stream_id}");
 
         if goaway_stream_id.is_uni() || goaway_stream_id.is_server_initiated() {
             return Err(Error::HttpId);
         }
 
+        let first_goaway = matches!(self.base_handler.state(), Http3State::Connected);
         match self.base_handler.state_mut() {
             Http3State::Connected => {
                 self.base_handler
@@ -1105,7 +1035,7 @@ impl Http3Client {
             }
             Http3State::GoingAway(stream_id) => {
                 if goaway_stream_id > *stream_id {
-                    return Err(Error::HttpGoaway);
+                    return Err(Error::HttpId);
                 }
                 *stream_id = goaway_stream_id;
             }
@@ -1120,17 +1050,18 @@ impl Http3Client {
         // Emit Draining BEFORE resetting streams, because handle_stream_reset below
         // removes sessions with IDs >= goaway_stream_id from the stream tables.
         // Those sessions will also receive a SessionClosed event via the reset path.
-        if !matches!(
-            self.base_handler.state(),
-            Http3State::Closing(..) | Http3State::Closed(..)
-        ) {
-            for session_id in self.base_handler.drain_webtransport_sessions() {
-                self.events.insert(Http3ClientEvent::WebTransport(
-                    WebTransportEvent::Draining {
-                        stream_id: session_id,
-                    },
-                ));
-            }
+        if first_goaway {
+            self.base_handler
+                .drain_webtransport_sessions()
+                .for_each(|session_id| {
+                    self.events.push(Http3ClientEvent::WebTransport(
+                        WebTransportEvent::Draining {
+                            stream_id: session_id,
+                        },
+                    ));
+                });
+        } else if self.goaway_rejects_nothing(goaway_stream_id) {
+            return Ok(());
         }
 
         // Issue reset events for streams >= goaway stream id
@@ -1164,7 +1095,9 @@ impl Http3Client {
             ));
         }
 
-        self.events.goaway_received();
+        if first_goaway {
+            self.events.goaway_received();
+        }
 
         Ok(())
     }
@@ -1202,6 +1135,21 @@ impl Http3Client {
     ) -> Res<bool> {
         self.base_handler
             .webtransport_validate_send_group(session_id, group_id)
+    }
+
+    /// Get statistics for a WebTransport session.
+    ///
+    /// Returns the per-session datagram queue counters; see
+    /// [`SessionStats`](crate::features::extended_connect::stats::SessionStats).
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the session ID is invalid or is not a WebTransport session.
+    pub fn webtransport_session_stats(
+        &self,
+        session_id: StreamId,
+    ) -> Res<crate::features::extended_connect::stats::SessionStats> {
+        self.base_handler.webtransport_session_stats(session_id)
     }
 
     /// Create a WebTransport stream with a send group.
@@ -1246,28 +1194,30 @@ impl EventProvider for Http3Client {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::time::Duration;
+    use std::{iter, time::Duration};
 
     use http::Uri;
-    use neqo_common::{Datagram, Decoder, Encoder, event::Provider as _, qtrace, to_u64};
+    use neqo_common::{Datagram, Decoder, Encoder, event::Provider as _, to_u64};
     use neqo_qpack as qpack;
     use neqo_transport::{
-        CloseReason, ConnectionEvent, ConnectionParameters, INITIAL_LOCAL_MAX_STREAM_DATA,
-        MIN_INITIAL_PACKET_SIZE, Output, State, StreamId, StreamType, Version,
+        CloseReason, ConnectionEvent, ConnectionParameters, Error as TransportError,
+        INITIAL_LOCAL_MAX_STREAM_DATA, MIN_INITIAL_PACKET_SIZE, Output, State, StreamDataLimit,
+        StreamId, StreamType, Version,
     };
-    use nss::{AllowZeroRtt, AntiReplay, ResumptionToken};
+    use nss::{AllowZeroRtt, AntiReplay, Client, ResumptionToken};
     use test_fixture::{
         CountingConnectionIdGenerator, DEFAULT_ADDR, DEFAULT_ALPN_H3, DEFAULT_KEYS,
         DEFAULT_SERVER_NAME, anti_replay, default_server_h3, fixture_init, new_server, now,
     };
+    use tracing::trace;
 
     use super::{
         AuthenticationStatus, Connection, Error, HSettings, Header, Http3Client, Http3ClientEvent,
-        Http3Parameters, Http3State, Rc, RefCell,
+        Http3Parameters, Http3State, Rc, RefCell, ResumptionTokenFields,
     };
     use crate::{
-        Http3Server, Priority, PushId, RecvStream as _,
-        frames::{HFrame, HFrameType},
+        Http3Server, Priority, RecvStream as _,
+        frames::{HFrame, HFrameType, hframe::MAX_HEADER_BYTES},
         qpack_encoder_receiver::EncoderRecvStream,
         settings::{H3_RESERVED_SETTINGS, HSetting, HSettingType},
     };
@@ -1287,6 +1237,10 @@ mod tests {
     }
 
     pub fn default_http3_client_param(max_table_size: u64) -> Http3Client {
+        http3_client_with(ConnectionParameters::default(), max_table_size)
+    }
+
+    fn http3_client_with(conn_params: ConnectionParameters, max_table_size: u64) -> Http3Client {
         fixture_init();
         Http3Client::new(
             DEFAULT_SERVER_NAME,
@@ -1296,13 +1250,11 @@ mod tests {
             Http3Parameters::default()
                 .connection_parameters(
                     // Disable compatible upgrade, which complicates tests.
-                    ConnectionParameters::default()
-                        .versions(Version::default(), vec![Version::default()]),
+                    conn_params.versions(Version::default(), vec![Version::default()]),
                 )
                 .max_table_size_encoder(max_table_size)
                 .max_table_size_decoder(max_table_size)
-                .max_blocked_streams(100)
-                .max_concurrent_push_streams(5),
+                .max_blocked_streams(100),
             now(),
         )
         .expect("create a default client")
@@ -1326,8 +1278,6 @@ mod tests {
 
     // Decoder stream data
     const DECODER_STREAM_DATA: &[u8] = &[0x3];
-
-    const PUSH_STREAM_TYPE: &[u8] = &[0x1];
 
     const CLIENT_SIDE_CONTROL_STREAM_ID: StreamId = StreamId::new(2);
     const CLIENT_SIDE_ENCODER_STREAM_ID: StreamId = StreamId::new(6);
@@ -1381,7 +1331,8 @@ mod tests {
                 conn: default_server_h3(),
                 control_stream_id: None,
                 encoder: Rc::clone(&qpack),
-                encoder_receiver: EncoderRecvStream::new(CLIENT_SIDE_DECODER_STREAM_ID, qpack),
+                encoder_receiver: EncoderRecvStream::new(CLIENT_SIDE_DECODER_STREAM_ID, qpack)
+                    .unwrap(),
                 encoder_stream_id: None,
                 decoder_stream_id: None,
             }
@@ -1402,7 +1353,8 @@ mod tests {
                 conn,
                 control_stream_id: None,
                 encoder: Rc::clone(&qpack),
-                encoder_receiver: EncoderRecvStream::new(CLIENT_SIDE_DECODER_STREAM_ID, qpack),
+                encoder_receiver: EncoderRecvStream::new(CLIENT_SIDE_DECODER_STREAM_ID, qpack)
+                    .unwrap(),
                 encoder_stream_id: None,
                 decoder_stream_id: None,
             }
@@ -1413,7 +1365,8 @@ mod tests {
             self.encoder_stream_id = Some(self.conn.stream_create(StreamType::UniDi).unwrap());
             self.encoder
                 .borrow_mut()
-                .add_send_stream(self.encoder_stream_id.unwrap());
+                .add_send_stream(self.encoder_stream_id.unwrap())
+                .unwrap();
             self.encoder
                 .borrow_mut()
                 .send_encoder_updates(&mut self.conn)
@@ -1432,7 +1385,7 @@ mod tests {
         pub fn create_control_stream(&mut self) {
             // Create control stream
             let control = self.conn.stream_create(StreamType::UniDi).unwrap();
-            qtrace!("[TestServer] control stream: {control}");
+            trace!("[TestServer] control stream: {control}");
             self.control_stream_id = Some(control);
             // Send stream type on the control stream.
             assert_eq!(
@@ -1537,11 +1490,10 @@ mod tests {
         }
 
         // Check that the control stream contains default values.
-        // Expect a SETTINGS frame, some grease, and a MAX_PUSH_ID frame.
+        // Expect a SETTINGS frame and some grease.
         // The default test configuration uses:
         //  - max_table_capacity = 100
         //  - max_blocked_streams = 100
-        // and a maximum of 5 push streams.
         fn check_control_stream(&mut self) {
             let mut buf = [0_u8; 100];
             let (amount, fin) = self
@@ -1561,9 +1513,6 @@ mod tests {
 
             assert_eq!((dec.decode_varint().unwrap() - 0x21) % 0x1f, 0); // Grease
             assert!(dec.decode_vvec().unwrap().len() < 8);
-
-            assert_eq!(dec.decode_varint().unwrap(), 0xd); // MAX_PUSH_ID
-            assert_eq!(dec.decode_vvec().unwrap(), &[4]);
 
             assert_eq!(dec.remaining(), 0);
             assert!(!fin);
@@ -1747,14 +1696,6 @@ mod tests {
         0x0, 0x4, 0x64, 0x65, 0x66, 0x67,
     ];
 
-    const HTTP_RESPONSE_HEADER_ONLY_1: &[u8] = &[
-        // headers
-        0x01, 0x06, 0x00, 0x00, 0xd9, 0x54, 0x01, 0x37,
-    ];
-    const HTTP_RESPONSE_DATA_FRAME_1_ONLY_1: &[u8] = &[0x0, 0x3, 0x61, 0x62, 0x63];
-
-    const HTTP_RESPONSE_DATA_FRAME_2_ONLY_1: &[u8] = &[0x0, 0x4, 0x64, 0x65, 0x66, 0x67];
-
     // The response header from HTTP_RESPONSE_1 (0x01, 0x06, 0x00, 0x00, 0xd9, 0x54, 0x01, 0x36) are
     // decoded into:
     fn check_response_header_1(header: &[Header]) {
@@ -1865,230 +1806,6 @@ mod tests {
         let out = server.conn.process(None::<Datagram>, now());
         let out = client.process(out.dgram(), now());
         drop(server.conn.process(out.dgram(), now()));
-    }
-
-    const PUSH_PROMISE_DATA: &[u8] = &[
-        0x00, 0x00, 0xd1, 0xd7, 0x50, 0x89, 0x41, 0xe9, 0x2a, 0x67, 0x35, 0x53, 0x2e, 0x43, 0xd3,
-        0xc1,
-    ];
-
-    fn check_pushpromise_header(header: &[Header]) {
-        let expected_response_header_1 = &[
-            Header::new(":method", "GET"),
-            Header::new(":scheme", "https"),
-            Header::new(":authority", "something.com"),
-            Header::new(":path", "/"),
-        ];
-        assert_eq!(header, expected_response_header_1);
-    }
-
-    // Send a push promise with push_id and request_stream_id.
-    fn send_push_promise(conn: &mut Connection, stream_id: StreamId, push_id: PushId) {
-        let frame = HFrame::PushPromise {
-            push_id,
-            header_block: PUSH_PROMISE_DATA.to_vec(),
-        };
-        let mut d = Encoder::default();
-        frame.encode(&mut d);
-        _ = conn.stream_send(stream_id, d.as_ref()).unwrap();
-    }
-
-    fn send_push_data_and_exchange_packets(
-        client: &mut Http3Client,
-        server: &mut TestServer,
-        push_id: PushId,
-        close_push_stream: bool,
-    ) -> StreamId {
-        let push_stream_id = send_push_data(&mut server.conn, push_id, close_push_stream);
-
-        let out = server.conn.process_output(now());
-        let out = client.process(out.dgram(), now());
-        drop(server.conn.process(out.dgram(), now()));
-
-        push_stream_id
-    }
-
-    fn send_push_promise_and_exchange_packets(
-        client: &mut Http3Client,
-        server: &mut TestServer,
-        stream_id: StreamId,
-        push_id: PushId,
-    ) {
-        send_push_promise(&mut server.conn, stream_id, push_id);
-
-        let out = server.conn.process_output(now());
-        let out = client.process(out.dgram(), now());
-        drop(server.conn.process(out.dgram(), now()));
-    }
-
-    fn send_cancel_push_and_exchange_packets(
-        client: &mut Http3Client,
-        server: &mut TestServer,
-        push_id: PushId,
-    ) {
-        let frame = HFrame::CancelPush { push_id };
-        let mut d = Encoder::default();
-        frame.encode(&mut d);
-        server
-            .conn
-            .stream_send(server.control_stream_id.unwrap(), d.as_ref())
-            .unwrap();
-
-        let out = server.conn.process_output(now());
-        let out = client.process(out.dgram(), now());
-        drop(server.conn.process(out.dgram(), now()));
-    }
-
-    const PUSH_DATA: &[u8] = &[
-        // headers
-        0x01, 0x06, 0x00, 0x00, 0xd9, 0x54, 0x01, 0x34, // the data frame.
-        0x0, 0x4, 0x61, 0x62, 0x63, 0x64,
-    ];
-
-    // The response header from PUSH_DATA (0x01, 0x06, 0x00, 0x00, 0xd9, 0x54, 0x01, 0x34) are
-    // decoded into:
-    fn check_push_response_header(header: &[Header]) {
-        let expected_push_response_header = [
-            Header::new(":status", "200"),
-            Header::new("content-length", "4"),
-        ];
-        assert_eq!(header, &expected_push_response_header[..]);
-    }
-
-    // The data frame payload from PUSH_DATA is:
-    const EXPECTED_PUSH_RESPONSE_DATA_FRAME: &[u8] = &[0x61, 0x62, 0x63, 0x64];
-
-    // Send push data on a push stream:
-    //  1) push_stream_type PUSH_STREAM_TYPE
-    //  2) push_id
-    //  3) PUSH_DATA that contains encoded headers and a data frame.
-    // This function can only handle small push_id numbers that fit in a varint of length 1 byte.
-    fn send_data_on_push(
-        conn: &mut Connection,
-        push_stream_id: StreamId,
-        push_id: PushId,
-        data: impl AsRef<[u8]>,
-        close_push_stream: bool,
-    ) {
-        // send data
-        _ = conn.stream_send(push_stream_id, PUSH_STREAM_TYPE).unwrap();
-        _ = conn
-            .stream_send(push_stream_id, &[u8::try_from(u64::from(push_id)).unwrap()])
-            .unwrap();
-        _ = conn.stream_send(push_stream_id, data.as_ref()).unwrap();
-        if close_push_stream {
-            conn.stream_close_send(push_stream_id).unwrap();
-        }
-    }
-
-    // Send push data on a push stream:
-    //  1) push_stream_type PUSH_STREAM_TYPE
-    //  2) push_id
-    //  3) PUSH_DATA that contains encoded headers and a data frame.
-    // This function can only handle small push_id numbers that fit in a varint of length 1 byte.
-    fn send_push_data(conn: &mut Connection, push_id: PushId, close_push_stream: bool) -> StreamId {
-        send_push_with_data(conn, push_id, PUSH_DATA, close_push_stream)
-    }
-
-    // Send push data on a push stream:
-    //  1) push_stream_type PUSH_STREAM_TYPE
-    //  2) push_id
-    //  3) and supplied push data.
-    // This function can only handle small push_id numbers that fit in a varint of length 1 byte.
-    fn send_push_with_data(
-        conn: &mut Connection,
-        push_id: PushId,
-        data: &[u8],
-        close_push_stream: bool,
-    ) -> StreamId {
-        // create a push stream
-        let push_stream_id = conn.stream_create(StreamType::UniDi).unwrap();
-        // send data
-        send_data_on_push(conn, push_stream_id, push_id, data, close_push_stream);
-        push_stream_id
-    }
-
-    struct PushPromiseInfo {
-        pub push_id: PushId,
-        pub ref_stream_id: StreamId,
-    }
-
-    // Helper function: read response when a server sends:
-    // - HTTP_RESPONSE_2 on the request_stream_id stream,
-    // - a number of push promises described by a list of PushPromiseInfo.
-    // - and a push streams with push_id in the push_streams list.
-    // All push stream contain PUSH_DATA that decodes to headers (that can be checked by calling
-    // check_push_response_header) and EXPECTED_PUSH_RESPONSE_DATA_FRAME
-    fn read_response_and_push_events(
-        client: &mut Http3Client,
-        push_promises: &[PushPromiseInfo],
-        push_streams: &[PushId],
-        response_stream_id: StreamId,
-    ) {
-        let mut num_push_promises = 0;
-        let mut num_push_stream_headers = 0;
-        let mut num_push_stream_data = 0;
-        while let Some(e) = client.next_event() {
-            match e {
-                Http3ClientEvent::PushPromise {
-                    push_id,
-                    request_stream_id,
-                    headers,
-                } => {
-                    assert!(
-                        push_promises
-                            .iter()
-                            .any(|p| p.push_id == push_id && p.ref_stream_id == request_stream_id)
-                    );
-                    check_pushpromise_header(&headers[..]);
-                    num_push_promises += 1;
-                }
-                Http3ClientEvent::PushHeaderReady {
-                    push_id,
-                    headers,
-                    interim,
-                    fin,
-                } => {
-                    assert!(push_streams.contains(&push_id));
-                    check_push_response_header(&headers);
-                    num_push_stream_headers += 1;
-                    assert!(!fin);
-                    assert!(!interim);
-                }
-                Http3ClientEvent::PushDataReadable { push_id } => {
-                    assert!(push_streams.contains(&push_id));
-                    let mut buf = [0_u8; 100];
-                    let (amount, fin) = client.push_read_data(now(), push_id, &mut buf).unwrap();
-                    assert!(fin);
-                    assert_eq!(amount, EXPECTED_PUSH_RESPONSE_DATA_FRAME.len());
-                    assert_eq!(&buf[..amount], EXPECTED_PUSH_RESPONSE_DATA_FRAME);
-                    num_push_stream_data += 1;
-                }
-                Http3ClientEvent::HeaderReady {
-                    stream_id,
-                    headers,
-                    interim,
-                    fin,
-                } => {
-                    assert_eq!(stream_id, response_stream_id);
-                    check_response_header_2(&headers);
-                    assert!(!fin);
-                    assert!(!interim);
-                }
-                Http3ClientEvent::DataReadable { stream_id } => {
-                    assert_eq!(stream_id, response_stream_id);
-                    let mut buf = [0_u8; 100];
-                    let (amount, _) = client.read_data(now(), stream_id, &mut buf).unwrap();
-                    assert_eq!(amount, EXPECTED_RESPONSE_DATA_2_FRAME_1.len());
-                    assert_eq!(&buf[..amount], EXPECTED_RESPONSE_DATA_2_FRAME_1);
-                }
-                _ => {}
-            }
-        }
-
-        assert_eq!(num_push_promises, push_promises.len());
-        assert_eq!(num_push_stream_headers, push_streams.len());
-        assert_eq!(num_push_stream_data, push_streams.len());
     }
 
     // Client: Test receiving a new control stream and a SETTINGS frame.
@@ -2255,83 +1972,10 @@ mod tests {
         test_wrong_frame_on_control_stream(&[0x1, 0x2, 0x1, 0x2]);
     }
 
-    // send PUSH_PROMISE frame on a control stream
-    #[test]
-    fn push_promise_frame_on_control_stream() {
-        test_wrong_frame_on_control_stream(&[0x5, 0x2, 0x1, 0x2]);
-    }
-
     // send PRIORITY_UPDATE frame on a control stream to the client
     #[test]
     fn priority_update_request_on_control_stream() {
         test_wrong_frame_on_control_stream(&[0x80, 0x0f, 0x07, 0x00, 0x01, 0x03]);
-    }
-
-    #[test]
-    fn priority_update_push_on_control_stream() {
-        test_wrong_frame_on_control_stream(&[0x80, 0x0f, 0x07, 0x01, 0x01, 0x03]);
-    }
-
-    fn test_wrong_frame_on_push_stream(v: &[u8]) {
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(false);
-
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-        // Create a push stream
-        let push_stream_id = server.conn.stream_create(StreamType::UniDi).unwrap();
-
-        // Send the push stream type byte, push_id and frame v.
-        _ = server
-            .conn
-            .stream_send(push_stream_id, &[0x01, 0x0])
-            .unwrap();
-        _ = server.conn.stream_send(push_stream_id, v).unwrap();
-
-        let out = server.conn.process_output(now());
-        let out = client.process(out.dgram(), now());
-        drop(server.conn.process(out.dgram(), now()));
-
-        assert_closed(&client, &Error::HttpFrameUnexpected);
-    }
-
-    #[test]
-    fn cancel_push_frame_on_push_stream() {
-        test_wrong_frame_on_push_stream(&[0x3, 0x1, 0x5]);
-    }
-
-    #[test]
-    fn settings_frame_on_push_stream() {
-        test_wrong_frame_on_push_stream(&[0x4, 0x4, 0x6, 0x4, 0x8, 0x1]);
-    }
-
-    #[test]
-    fn push_promise_frame_on_push_stream() {
-        test_wrong_frame_on_push_stream(&[0x5, 0x2, 0x1, 0x2]);
-    }
-
-    #[test]
-    fn priority_update_request_on_push_stream() {
-        test_wrong_frame_on_push_stream(&[0x80, 0x0f, 0x07, 0x00, 0x01, 0x03]);
-    }
-
-    #[test]
-    fn priority_update_push_on_push_stream() {
-        test_wrong_frame_on_push_stream(&[0x80, 0x0f, 0x07, 0x01, 0x01, 0x03]);
-    }
-
-    #[test]
-    fn goaway_frame_on_push_stream() {
-        test_wrong_frame_on_push_stream(&[0x7, 0x1, 0x5]);
-    }
-
-    #[test]
-    fn max_push_id_frame_on_push_stream() {
-        test_wrong_frame_on_push_stream(&[0xd, 0x1, 0x5]);
-    }
-
-    // send DATA frame before a header frame
-    #[test]
-    fn data_frame_on_push_stream() {
-        test_wrong_frame_on_push_stream(&[0x0, 0x2, 0x1, 0x2]);
     }
 
     // Client: receive unknown stream type
@@ -2382,11 +2026,6 @@ mod tests {
     }
 
     #[test]
-    fn cancel_push_frame_on_request_stream() {
-        test_wrong_frame_on_request_stream(&[0x3, 0x1, 0x5]);
-    }
-
-    #[test]
     fn settings_frame_on_request_stream() {
         test_wrong_frame_on_request_stream(&[0x4, 0x4, 0x6, 0x4, 0x8, 0x1]);
     }
@@ -2397,18 +2036,72 @@ mod tests {
     }
 
     #[test]
-    fn max_push_id_frame_on_request_stream() {
-        test_wrong_frame_on_request_stream(&[0xd, 0x1, 0x5]);
-    }
-
-    #[test]
     fn priority_update_request_on_request_stream() {
         test_wrong_frame_on_request_stream(&[0x80, 0x0f, 0x07, 0x00, 0x01, 0x03]);
     }
 
+    // Server push is not supported. A client that receives push frames or a push stream closes the
+    // connection rather than ignoring them, because it never authorized any push.
+
+    // MAX_PUSH_ID must never be sent to a client, so it is H3_FRAME_UNEXPECTED
+    // (RFC 9114, Section 7.2.7).
     #[test]
-    fn priority_update_push_on_request_stream() {
-        test_wrong_frame_on_request_stream(&[0x80, 0x0f, 0x07, 0x01, 0x01, 0x03]);
+    fn max_push_id_frame_on_control_stream() {
+        test_wrong_frame_on_control_stream(&[0x0d, 0x01, 0x05]);
+    }
+
+    #[test]
+    fn max_push_id_frame_on_request_stream() {
+        test_wrong_frame_on_request_stream(&[0x0d, 0x01, 0x05]);
+    }
+
+    // Sends `v` to the client on the server's control stream and asserts the connection closes with
+    // `expected`.
+    fn control_stream_closes_with(v: &[u8], expected: &Error) {
+        let (mut client, mut server) = connect();
+        _ = server
+            .conn
+            .stream_send(server.control_stream_id.unwrap(), v)
+            .unwrap();
+        let out = server.conn.process_output(now());
+        client.process(out.dgram(), now());
+        assert_closed(&client, expected);
+    }
+
+    // CANCEL_PUSH carries a push ID we never authorized, so it is H3_ID_ERROR
+    // (RFC 9114, Section 7.2.3).
+    #[test]
+    fn cancel_push_frame_on_control_stream() {
+        control_stream_closes_with(&[0x03, 0x01, 0x05], &Error::HttpId);
+    }
+
+    // PUSH_PROMISE carries a push ID we never authorized, so it is H3_ID_ERROR
+    // (RFC 9114, Section 7.2.5).
+    #[test]
+    fn push_promise_frame_on_request_stream() {
+        let (mut client, mut server, request_stream_id) = connect_and_send_request(false);
+        _ = server
+            .conn
+            .stream_send(
+                request_stream_id,
+                &[0x05, 0x05, 0x04, 0x61, 0x62, 0x63, 0x64],
+            )
+            .unwrap();
+        let out = server.conn.process_output(now());
+        client.process_input(out.dgram().unwrap(), now());
+        assert_closed(&client, &Error::HttpId);
+    }
+
+    // A push stream (unidirectional stream type 0x1) is H3_ID_ERROR for a client that never
+    // enabled push (RFC 9114, Section 6.2.2).
+    #[test]
+    fn client_received_push_stream() {
+        let (mut client, mut server) = connect();
+        let push_stream = server.conn.stream_create(StreamType::UniDi).unwrap();
+        _ = server.conn.stream_send(push_stream, &[0x01, 0x00]).unwrap();
+        let out = server.conn.process_output(now());
+        client.process_input(out.dgram().unwrap(), now());
+        assert_closed(&client, &Error::HttpId);
     }
 
     // Test reading of a slowly streamed frame. bytes are received one by one
@@ -2457,45 +2150,6 @@ mod tests {
         client.process(out.dgram(), now());
 
         assert_eq!(client.state(), Http3State::Connected);
-
-        // Now test PushPromise
-        sent = server.conn.stream_send(control_stream, &[0x5]);
-        assert_eq!(sent, Ok(1));
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-
-        sent = server.conn.stream_send(control_stream, &[0x5]);
-        assert_eq!(sent, Ok(1));
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-
-        sent = server.conn.stream_send(control_stream, &[0x4]);
-        assert_eq!(sent, Ok(1));
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-
-        sent = server.conn.stream_send(control_stream, &[0x61]);
-        assert_eq!(sent, Ok(1));
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-
-        sent = server.conn.stream_send(control_stream, &[0x62]);
-        assert_eq!(sent, Ok(1));
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-
-        sent = server.conn.stream_send(control_stream, &[0x63]);
-        assert_eq!(sent, Ok(1));
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-
-        sent = server.conn.stream_send(control_stream, &[0x64]);
-        assert_eq!(sent, Ok(1));
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-
-        // PUSH_PROMISE on a control stream will cause an error
-        assert_closed(&client, &Error::HttpFrameUnexpected);
     }
 
     #[test]
@@ -2686,6 +2340,48 @@ mod tests {
         }
 
         read_response(&mut client, &mut server.conn, request_stream_id);
+    }
+
+    // Committing the data written on a regular request, then resetting, sends RESET_STREAM_AT so
+    // the committed prefix is still reliably delivered.
+    #[test]
+    fn fetch_commit_then_reset_is_reliable() {
+        let (mut client, _server, request_stream_id) = connect_and_send_request(false);
+
+        // Commit the data buffered so far (the request header frame).
+        client.stream_commit(request_stream_id, now()).unwrap();
+
+        // Resetting now reliably delivers the committed prefix via RESET_STREAM_AT.
+        let before = client.transport_stats().frame_tx;
+        client
+            .stream_reset_send(request_stream_id, Error::HttpNone.code())
+            .unwrap();
+        _ = client.process_output(now());
+        let after = client.transport_stats().frame_tx;
+        assert_eq!(after.reset_stream_at, before.reset_stream_at + 1);
+        assert_eq!(after.reset_stream, before.reset_stream);
+    }
+
+    // If the data written on a regular request cannot be flushed to the transport (here because
+    // the connection send credit is exhausted), commit() fails rather than committing a short
+    // prefix. Mirrors `wt_client_stream_commit_blocked_preface_is_safe`.
+    #[test]
+    fn fetch_commit_blocked_when_flow_control_exhausted() {
+        let (mut client, _server) =
+            connect_with_connection_parameters(ConnectionParameters::default().max_data(2000));
+
+        // Soak up the connection send credit on one request.
+        let filler = make_request(&mut client, false, &[]);
+        let buf = [0; 4096];
+        while client.send_data(filler, &buf, now()).unwrap() > 0 {}
+
+        // A fresh request cannot flush its buffered headers, so committing fails.
+        let blocked = make_request(&mut client, false, &[]);
+        assert_eq!(
+            client.stream_commit(blocked, now()),
+            Err(Error::FlowControlLimit)
+        );
+        assert_eq!(client.send_data(blocked, &[0; 10], now()), Ok(0));
     }
 
     // send a request with request body containing request_body. We expect to receive
@@ -3149,6 +2845,7 @@ mod tests {
         client.process(out.dgram(), now());
 
         let mut reset = false;
+        let mut headers = false;
 
         while let Some(e) = client.next_event() {
             match e {
@@ -3166,14 +2863,19 @@ mod tests {
                     assert!(!local);
                     reset = true;
                 }
-                Http3ClientEvent::HeaderReady { .. } | Http3ClientEvent::DataReadable { .. } => {
-                    panic!("We should not get any headers or data");
+                // An already-delivered header block survives a reset (a reliable reset relies on
+                // this); only data events, which require a read on the torn-down stream, are
+                // dropped.
+                Http3ClientEvent::HeaderReady { .. } => headers = true,
+                Http3ClientEvent::DataReadable { .. } => {
+                    panic!("We should not get data after a reset");
                 }
                 _ => {}
             }
         }
 
         assert!(reset);
+        assert!(headers);
 
         // after this stream will be removed from client. We will check this by trying to read
         // from the stream and that should fail.
@@ -3420,7 +3122,7 @@ mod tests {
             client.fetch(
                 now(),
                 "GET",
-                ("https", "something.com", "/"),
+                &("https", "something.com", "/"),
                 &[],
                 Priority::default()
             ),
@@ -3520,6 +3222,146 @@ mod tests {
     }
 
     #[test]
+    fn multiple_goaways_single_event() {
+        let (mut client, mut server) = connect();
+        let goaways = [8, 4, 0]
+            .into_iter()
+            .flat_map(|id| send_goaway(&mut client, &mut server, StreamId::new(id)))
+            .filter(|e| matches!(e, Http3ClientEvent::GoawayReceived))
+            .count();
+        assert_eq!(goaways, 1);
+        assert_eq!(client.state(), Http3State::GoingAway(StreamId::new(0)));
+    }
+
+    /// Sends a GOAWAY to the client and returns the client events.
+    fn send_goaway(
+        client: &mut Http3Client,
+        server: &mut TestServer,
+        stream_id: StreamId,
+    ) -> Vec<Http3ClientEvent> {
+        let mut enc = Encoder::default();
+        HFrame::Goaway { stream_id }.encode(&mut enc);
+        let control_stream_id = server.control_stream_id.unwrap();
+        _ = server
+            .conn
+            .stream_send(control_stream_id, enc.as_ref())
+            .unwrap();
+        let out = server.conn.process_output(now());
+        client.process(out.dgram(), now());
+        client.events().collect()
+    }
+
+    /// The bidi stream IDs >= `base` in `send_streams` and `recv_streams`, in table order.
+    fn bidi_ids_from(client: &Http3Client, base: StreamId) -> (Vec<StreamId>, Vec<StreamId>) {
+        fn from<'a>(ids: impl Iterator<Item = &'a StreamId>, base: StreamId) -> Vec<StreamId> {
+            ids.filter(|id| id.is_bidi() && **id >= base)
+                .copied()
+                .collect()
+        }
+        let h = &client.base_handler;
+        (
+            from(h.send_streams().keys(), base),
+            from(h.recv_streams().keys(), base),
+        )
+    }
+
+    /// The events a GOAWAY raises for rejected requests, in table order.
+    fn rejected_events(send: Vec<StreamId>, recv: Vec<StreamId>) -> Vec<Http3ClientEvent> {
+        let error = Error::HttpRequestRejected.code();
+        send.into_iter()
+            .map(|stream_id| Http3ClientEvent::StopSending { stream_id, error })
+            .chain(recv.into_iter().map(|stream_id| Http3ClientEvent::Reset {
+                stream_id,
+                error,
+                local: false,
+            }))
+            .collect()
+    }
+
+    fn sorted(mut ids: Vec<StreamId>) -> Vec<StreamId> {
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn lower_goaway_rejects_only_new_requests() {
+        let (mut client, mut server) = connect();
+        let ids: Vec<_> = iter::repeat_with(|| make_request(&mut client, false, &[]))
+            .take(20)
+            .collect();
+        send_goaway(&mut client, &mut server, ids[15]);
+
+        let (send, recv) = bidi_ids_from(&client, ids[5]);
+        assert_eq!(sorted(send.clone()), ids[5..15]);
+        assert_eq!(sorted(recv.clone()), ids[5..15]);
+        let events = send_goaway(&mut client, &mut server, ids[5]);
+        assert_eq!(events, rejected_events(send, recv));
+        let (send, recv) = bidi_ids_from(&client, ids[0]);
+        assert_eq!(sorted(send), ids[..5]);
+        assert_eq!(sorted(recv), ids[..5]);
+        assert_eq!(client.state(), Http3State::GoingAway(ids[5]));
+    }
+
+    #[test]
+    fn lower_goaway_skips_ended_requests() {
+        let (mut client, mut server) = connect();
+        let ids: Vec<_> = iter::repeat_with(|| make_request(&mut client, true, &[]))
+            .take(5)
+            .collect();
+        let out = client.process_output(now());
+        drop(server.conn.process(out.dgram(), now()));
+        send_goaway(&mut client, &mut server, ids[4]);
+        send_goaway(&mut client, &mut server, ids[4]);
+
+        server_send_response_and_exchange_packet(
+            &mut client,
+            &mut server,
+            ids[3],
+            HTTP_RESPONSE_1,
+            true,
+        );
+        let mut buf = [0_u8; 100];
+        let read = client.read_data(now(), ids[3], &mut buf).unwrap();
+        assert_eq!(read, (EXPECTED_RESPONSE_DATA_1.len(), true));
+        client.events().for_each(drop);
+        assert_eq!(bidi_ids_from(&client, ids[3]), (vec![], vec![]));
+
+        assert_eq!(send_goaway(&mut client, &mut server, ids[3]), []);
+
+        let (send, recv) = bidi_ids_from(&client, ids[1]);
+        assert_eq!(sorted(recv.clone()), ids[1..3]);
+        let events = send_goaway(&mut client, &mut server, ids[1]);
+        assert_eq!(events, rejected_events(send, recv));
+        assert_eq!(bidi_ids_from(&client, ids[0]), (vec![], vec![ids[0]]));
+    }
+
+    #[test]
+    fn lower_goaway_rejects_request_still_sending() {
+        let (mut client, mut server) = connect();
+        let ids: Vec<_> = iter::repeat_with(|| make_request(&mut client, false, &[]))
+            .take(3)
+            .collect();
+        let out = client.process_output(now());
+        drop(server.conn.process(out.dgram(), now()));
+        server_send_response_and_exchange_packet(
+            &mut client,
+            &mut server,
+            ids[2],
+            HTTP_RESPONSE_1,
+            true,
+        );
+        let mut buf = [0_u8; 100];
+        let read = client.read_data(now(), ids[2], &mut buf).unwrap();
+        assert_eq!(read, (EXPECTED_RESPONSE_DATA_1.len(), true));
+        send_goaway(&mut client, &mut server, StreamId::new(ids[2].as_u64() + 4));
+
+        let (send, recv) = bidi_ids_from(&client, ids[2]);
+        assert_eq!((send.clone(), recv.clone()), (vec![ids[2]], vec![]));
+        let events = send_goaway(&mut client, &mut server, ids[2]);
+        assert_eq!(events, rejected_events(send, recv));
+    }
+
+    #[test]
     fn multiple_goaways_stream_id_increased() {
         let (mut client, mut server) = connect();
         let request_stream_id_1 = make_request(&mut client, false, &[]);
@@ -3547,9 +3389,13 @@ mod tests {
             .unwrap();
 
         let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
+        let out = client.process(out.dgram(), now());
 
-        assert_closed(&client, &Error::HttpGeneralProtocol);
+        assert_closed(&client, &Error::HttpId);
+        server.conn.process_input(out.dgram().unwrap(), now());
+        let expected =
+            CloseReason::Transport(TransportError::PeerApplication(Error::HttpId.code()));
+        assert_eq!(server.conn.state().error(), Some(&expected));
     }
 
     #[test]
@@ -4125,8 +3971,14 @@ mod tests {
     }
 
     fn start_with_0rtt() -> (Http3Client, TestServer) {
-        let (mut client, mut server) = connect();
-        let token = exchange_token(&mut client, &mut server.conn);
+        let (client, server, _) = start_with_0rtt_token(default_http3_client());
+        (client, server)
+    }
+
+    fn start_with_0rtt_token(mut first: Http3Client) -> (Http3Client, TestServer, ResumptionToken) {
+        let mut first_server = TestServer::new();
+        connect_with(&mut first, &mut first_server);
+        let token = exchange_token(&mut first, &mut first_server.conn);
 
         let mut client = default_http3_client();
 
@@ -4141,7 +3993,47 @@ mod tests {
         let zerortt_event = |e| matches!(e, Http3ClientEvent::StateChange(Http3State::ZeroRtt));
         assert!(client.events().any(zerortt_event));
 
-        (client, server)
+        (client, server, token)
+    }
+
+    #[test]
+    fn tls_resumption_token() {
+        let mut client = default_http3_client();
+        let mut server = TestServer::new();
+        connect_with(&mut client, &mut server);
+        let token = exchange_token(&mut client, &mut server.conn);
+        let token = token.as_ref();
+
+        let fields = ResumptionTokenFields::decode(token).unwrap();
+        let tls_token = fields.tls_token().unwrap();
+        assert!(token.ends_with(tls_token));
+        let mut agent = Client::new(DEFAULT_SERVER_NAME, false).unwrap();
+        agent.enable_resumption(tls_token).unwrap();
+
+        for len in 0..token.len() - fields.transport.len() {
+            assert!(ResumptionTokenFields::decode(&token[..len]).is_none());
+        }
+    }
+
+    #[test]
+    fn resume_plaintext_token() {
+        let (mut client, mut server, token) = start_with_0rtt_token(http3_client_with(
+            ConnectionParameters::default().plaintext_resumption_export(true),
+            100,
+        ));
+        assert!(token.is_plaintext());
+
+        let out = client.process_output(now());
+        let out2 = client.process_output(now());
+        server.conn.process_input(out.dgram().unwrap(), now());
+        let out = server.conn.process(out2.dgram(), now());
+        let out = client.process(out.dgram(), now());
+        let out = server.conn.process(out.dgram(), now());
+        let out = client.process(out.dgram(), now());
+        assert_eq!(client.state(), Http3State::Connected);
+        drop(server.conn.process(out.dgram(), now()));
+        assert!(client.tls_info().unwrap().resumed());
+        assert!(server.conn.tls_info().unwrap().resumed());
     }
 
     #[test]
@@ -4234,7 +4126,7 @@ mod tests {
                 .fetch(
                     now(),
                     "GET",
-                    ("https", "something.com", "/"),
+                    &("https", "something.com", "/"),
                     &[],
                     Priority::default()
                 )
@@ -4557,6 +4449,87 @@ mod tests {
                 HSetting::new(HSettingType::MaxTableCapacity, 100),
                 HSetting::new(HSettingType::BlockedStreams, 100),
                 HSetting::new(HSettingType::MaxHeaderListSize, 5000),
+            ],
+            &Http3State::Closing(CloseReason::Application(265)),
+            ENCODER_STREAM_DATA_WITH_CAP_INSTRUCTION,
+        );
+    }
+
+    #[test]
+    fn zero_rtt_new_server_setting_h3_datagram_smaller() {
+        // The server advertised SETTINGS_H3_DATAGRAM=1 before, and now withholds it.
+        zero_rtt_change_settings(
+            &[
+                HSetting::new(HSettingType::MaxTableCapacity, 100),
+                HSetting::new(HSettingType::BlockedStreams, 100),
+                HSetting::new(HSettingType::MaxHeaderListSize, 10000),
+                HSetting::new(HSettingType::EnableH3Datagram, 1),
+            ],
+            &[
+                HSetting::new(HSettingType::MaxTableCapacity, 100),
+                HSetting::new(HSettingType::BlockedStreams, 100),
+                HSetting::new(HSettingType::MaxHeaderListSize, 10000),
+            ],
+            &Http3State::Closing(CloseReason::Application(265)),
+            ENCODER_STREAM_DATA_WITH_CAP_INSTRUCTION,
+        );
+    }
+
+    #[test]
+    fn zero_rtt_new_server_setting_h3_datagram_bigger() {
+        // Turning SETTINGS_H3_DATAGRAM on for the resumed connection is allowed.
+        zero_rtt_change_settings(
+            &[
+                HSetting::new(HSettingType::MaxTableCapacity, 100),
+                HSetting::new(HSettingType::BlockedStreams, 100),
+                HSetting::new(HSettingType::MaxHeaderListSize, 10000),
+            ],
+            &[
+                HSetting::new(HSettingType::MaxTableCapacity, 100),
+                HSetting::new(HSettingType::BlockedStreams, 100),
+                HSetting::new(HSettingType::MaxHeaderListSize, 10000),
+                HSetting::new(HSettingType::EnableH3Datagram, 1),
+            ],
+            &Http3State::Connected,
+            ENCODER_STREAM_DATA_WITH_CAP_INSTRUCTION,
+        );
+    }
+
+    #[test]
+    fn zero_rtt_new_server_setting_webtransport_smaller() {
+        // The server advertised SETTINGS_ENABLE_WEBTRANSPORT=1 before, and now sends 0.
+        zero_rtt_change_settings(
+            &[
+                HSetting::new(HSettingType::MaxTableCapacity, 100),
+                HSetting::new(HSettingType::BlockedStreams, 100),
+                HSetting::new(HSettingType::MaxHeaderListSize, 10000),
+                HSetting::new(HSettingType::EnableWebTransport, 1),
+            ],
+            &[
+                HSetting::new(HSettingType::MaxTableCapacity, 100),
+                HSetting::new(HSettingType::BlockedStreams, 100),
+                HSetting::new(HSettingType::MaxHeaderListSize, 10000),
+                HSetting::new(HSettingType::EnableWebTransport, 0),
+            ],
+            &Http3State::Closing(CloseReason::Application(265)),
+            ENCODER_STREAM_DATA_WITH_CAP_INSTRUCTION,
+        );
+    }
+
+    #[test]
+    fn zero_rtt_extended_connect_disabled() {
+        // The server advertised SETTINGS_ENABLE_CONNECT_PROTOCOL=1 before, and now withholds it.
+        zero_rtt_change_settings(
+            &[
+                HSetting::new(HSettingType::MaxTableCapacity, 100),
+                HSetting::new(HSettingType::BlockedStreams, 100),
+                HSetting::new(HSettingType::MaxHeaderListSize, 10000),
+                HSetting::new(HSettingType::EnableConnect, 1),
+            ],
+            &[
+                HSetting::new(HSettingType::MaxTableCapacity, 100),
+                HSetting::new(HSettingType::BlockedStreams, 100),
+                HSetting::new(HSettingType::MaxHeaderListSize, 10000),
             ],
             &Http3State::Closing(CloseReason::Application(265)),
             ENCODER_STREAM_DATA_WITH_CAP_INSTRUCTION,
@@ -5024,1013 +4997,6 @@ mod tests {
         assert!(client.events().any(header_ready_event));
     }
 
-    // Client: receive a push stream
-    #[test]
-    fn push_single() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Send a push promise.
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-
-        // create a push stream.
-        _ = send_push_data(&mut server.conn, PushId::new(0), true);
-
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_2,
-            true,
-        );
-
-        read_response_and_push_events(
-            &mut client,
-            &[PushPromiseInfo {
-                push_id: PushId::new(0),
-                ref_stream_id: request_stream_id,
-            }],
-            &[PushId::new(0)],
-            request_stream_id,
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-    }
-
-    /// We can't keep the connection alive on the basis of a push promise,
-    /// nor do we want to if the push promise is not interesting to the client.
-    /// We do the next best thing, which is keep any push stream alive if the
-    /// client reads from it.
-    #[test]
-    fn push_keep_alive() {
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Promise a push and deliver, but don't close the stream.
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_2,
-            true,
-        );
-        read_response_and_push_events(
-            &mut client,
-            &[PushPromiseInfo {
-                push_id: PushId::new(0),
-                ref_stream_id: request_stream_id,
-            }],
-            &[], // No push streams yet.
-            request_stream_id,
-        );
-
-        // The client will become idle here.
-        force_idle(&mut client, &mut server);
-        assert_eq!(
-            client.process_output(now()).callback(),
-            DEFAULT_IDLE_TIMEOUT
-        );
-
-        // Reading push data will stop the client from being idle.
-        _ = send_push_data(&mut server.conn, PushId::new(0), false);
-        let out = server.conn.process_output(now());
-        client.process_input(out.dgram().unwrap(), now());
-
-        let mut buf = [0; 16];
-        let (read, fin) = client
-            .push_read_data(now(), PushId::new(0), &mut buf)
-            .unwrap();
-        assert!(read < buf.len());
-        assert!(!fin);
-
-        force_idle(&mut client, &mut server);
-        assert_eq!(
-            client.process_output(now()).callback(),
-            DEFAULT_IDLE_TIMEOUT / 2
-        );
-    }
-
-    #[test]
-    fn push_multiple() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Send a push promise.
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(1));
-
-        // create a push stream.
-        _ = send_push_data(&mut server.conn, PushId::new(0), true);
-
-        // create a second push stream.
-        _ = send_push_data(&mut server.conn, PushId::new(1), true);
-
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_2,
-            true,
-        );
-
-        read_response_and_push_events(
-            &mut client,
-            &[
-                PushPromiseInfo {
-                    push_id: PushId::new(0),
-                    ref_stream_id: request_stream_id,
-                },
-                PushPromiseInfo {
-                    push_id: PushId::new(1),
-                    ref_stream_id: request_stream_id,
-                },
-            ],
-            &[PushId::new(0), PushId::new(1)],
-            request_stream_id,
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-        assert_eq!(
-            client.cancel_push(PushId::new(1)),
-            Err(Error::InvalidStreamId)
-        );
-    }
-
-    #[test]
-    fn push_after_headers() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Send response headers
-        _ = server
-            .conn
-            .stream_send(request_stream_id, HTTP_RESPONSE_HEADER_ONLY_2)
-            .unwrap();
-
-        // Send a push promise.
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-
-        // create a push stream.
-        _ = send_push_data(&mut server.conn, PushId::new(0), true);
-
-        // Send response data
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_DATA_FRAME_ONLY_2,
-            true,
-        );
-
-        read_response_and_push_events(
-            &mut client,
-            &[PushPromiseInfo {
-                push_id: PushId::new(0),
-                ref_stream_id: request_stream_id,
-            }],
-            &[PushId::new(0)],
-            request_stream_id,
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    #[test]
-    fn push_after_response() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Send response headers and data frames
-        _ = server
-            .conn
-            .stream_send(request_stream_id, HTTP_RESPONSE_2)
-            .unwrap();
-
-        // Send a push promise.
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-        // create a push stream.
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), true);
-
-        read_response_and_push_events(
-            &mut client,
-            &[PushPromiseInfo {
-                push_id: PushId::new(0),
-                ref_stream_id: request_stream_id,
-            }],
-            &[PushId::new(0)],
-            request_stream_id,
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    fn check_push_events(client: &mut Http3Client) -> bool {
-        let any_push_event = |e| {
-            matches!(
-                e,
-                Http3ClientEvent::PushPromise { .. }
-                    | Http3ClientEvent::PushHeaderReady { .. }
-                    | Http3ClientEvent::PushDataReadable { .. }
-            )
-        };
-        client.events().any(any_push_event)
-    }
-
-    fn check_data_readable(client: &mut Http3Client) -> bool {
-        let any_data_event = |e| matches!(e, Http3ClientEvent::DataReadable { .. });
-        client.events().any(any_data_event)
-    }
-
-    fn check_header_ready(client: &mut Http3Client) -> bool {
-        let any_event = |e| matches!(e, Http3ClientEvent::HeaderReady { .. });
-        client.events().any(any_event)
-    }
-
-    fn check_header_ready_and_push_promise(client: &mut Http3Client) -> bool {
-        let any_event = |e| {
-            matches!(
-                e,
-                Http3ClientEvent::HeaderReady { .. } | Http3ClientEvent::PushPromise { .. }
-            )
-        };
-        client.events().any(any_event)
-    }
-
-    #[test]
-    fn push_stream_before_promise() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // create a push stream.
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), true);
-
-        // Assert that we do not have any push event.
-        assert!(!check_push_events(&mut client));
-
-        // Now send push_promise
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_2,
-            true,
-        );
-
-        read_response_and_push_events(
-            &mut client,
-            &[PushPromiseInfo {
-                push_id: PushId::new(0),
-                ref_stream_id: request_stream_id,
-            }],
-            &[PushId::new(0)],
-            request_stream_id,
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test receiving pushes out of order.
-    // Push_id 5 is received first, therefore Push_id 3 will be in the PushState:Init state.
-    // Start push_id 3 by receiving a push_promise and then a push stream with the push_id 3.
-    #[test]
-    fn push_out_of_order_1() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(4),
-        );
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(3),
-        );
-        // Start a push stream with push_id 3.
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(3), true);
-
-        assert_eq!(client.state(), Http3State::Connected);
-
-        read_response_and_push_events(
-            &mut client,
-            &[
-                PushPromiseInfo {
-                    push_id: PushId::new(4),
-                    ref_stream_id: request_stream_id,
-                },
-                PushPromiseInfo {
-                    push_id: PushId::new(3),
-                    ref_stream_id: request_stream_id,
-                },
-            ],
-            &[PushId::new(3)],
-            request_stream_id,
-        );
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test receiving pushes out of order.
-    // Push_id 5 is received first, therefore Push_id 3 will be in the PushState:Init state.
-    // Start push_id 3 by receiving a push stream with push_id 3 and then a push_promise.
-    #[test]
-    fn push_out_of_order_2() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(4),
-        );
-
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(3), true);
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(3),
-        );
-
-        read_response_and_push_events(
-            &mut client,
-            &[
-                PushPromiseInfo {
-                    push_id: PushId::new(4),
-                    ref_stream_id: request_stream_id,
-                },
-                PushPromiseInfo {
-                    push_id: PushId::new(3),
-                    ref_stream_id: request_stream_id,
-                },
-            ],
-            &[PushId::new(3)],
-            request_stream_id,
-        );
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test receiving pushes out of order.
-    // Push_id 5 is received first and read so that it is removed from the list,
-    // therefore Push_id 3 will be in the PushState:Init state.
-    // Start push_id 3 by receiving a push stream with the push_id 3 and then a push_promise.
-    #[test]
-    fn push_out_of_order_3() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(4),
-        );
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(4), true);
-        assert_eq!(client.state(), Http3State::Connected);
-
-        // Read push stream with push_id 4 to make it change to closed state.
-        read_response_and_push_events(
-            &mut client,
-            &[PushPromiseInfo {
-                push_id: PushId::new(4),
-                ref_stream_id: request_stream_id,
-            }],
-            &[PushId::new(4)],
-            request_stream_id,
-        );
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(3),
-        );
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(3), true);
-
-        read_response_and_push_events(
-            &mut client,
-            &[PushPromiseInfo {
-                push_id: PushId::new(3),
-                ref_stream_id: request_stream_id,
-            }],
-            &[PushId::new(3)],
-            request_stream_id,
-        );
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // The next test is for receiving a second PushPromise when Push is in the PushPromise state.
-    #[test]
-    fn multiple_push_promise() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(4),
-        );
-
-        // make a second request.
-        let request_stream_id_2 = make_request(&mut client, false, &[]);
-        assert_eq!(request_stream_id_2, 4);
-
-        let out = client.process_output(now());
-        drop(server.conn.process(out.dgram(), now()));
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id_2,
-            PushId::new(4),
-        );
-
-        read_response_and_push_events(
-            &mut client,
-            &[
-                PushPromiseInfo {
-                    push_id: PushId::new(4),
-                    ref_stream_id: request_stream_id,
-                },
-                PushPromiseInfo {
-                    push_id: PushId::new(4),
-                    ref_stream_id: request_stream_id_2,
-                },
-            ],
-            &[],
-            request_stream_id,
-        );
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // The next test is for receiving a second PushPromise when Push is in the Active state.
-    #[test]
-    fn multiple_push_promise_active() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(4),
-        );
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(4), true);
-
-        // make a second request.
-        let request_stream_id_2 = make_request(&mut client, false, &[]);
-        assert_eq!(request_stream_id_2, 4);
-
-        let out = client.process_output(now());
-        drop(server.conn.process(out.dgram(), now()));
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id_2,
-            PushId::new(4),
-        );
-
-        read_response_and_push_events(
-            &mut client,
-            &[
-                PushPromiseInfo {
-                    push_id: PushId::new(4),
-                    ref_stream_id: request_stream_id,
-                },
-                PushPromiseInfo {
-                    push_id: PushId::new(4),
-                    ref_stream_id: request_stream_id_2,
-                },
-            ],
-            &[PushId::new(4)],
-            request_stream_id,
-        );
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // The next test is for receiving a second PushPromise when the push is already closed.
-    // PushPromise will be ignored for the push streams that are consumed.
-    #[test]
-    fn multiple_push_promise_closed() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(4),
-        );
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(4), true);
-
-        read_response_and_push_events(
-            &mut client,
-            &[PushPromiseInfo {
-                push_id: PushId::new(4),
-                ref_stream_id: request_stream_id,
-            }],
-            &[PushId::new(4)],
-            request_stream_id,
-        );
-
-        // make a second request.
-        let request_stream_id_2 = make_request(&mut client, false, &[]);
-        assert_eq!(request_stream_id_2, 4);
-
-        let out = client.process_output(now());
-        drop(server.conn.process(out.dgram(), now()));
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id_2,
-            PushId::new(4),
-        );
-
-        // Check that we do not have a Http3ClientEvent::PushPromise.
-        let push_event = |e| matches!(e, Http3ClientEvent::PushPromise { .. });
-        assert!(!client.events().any(push_event));
-    }
-
-    // Test that max_push_id is enforced when a push promise frame is received.
-    #[test]
-    fn exceed_max_push_id_promise() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Send a push promise. max_push_id is set to 4, to trigger an error we send push_id=5.
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(5),
-        );
-
-        assert_closed(&client, &Error::HttpId);
-    }
-
-    // Test that max_push_id is enforced when a push stream is received.
-    #[test]
-    fn exceed_max_push_id_push_stream() {
-        // Connect and send a request
-        let (mut client, mut server) = connect();
-
-        // Send a push stream. max_push_id is set to 4, to trigger an error we send push_id=5.
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(5), true);
-
-        assert_closed(&client, &Error::HttpId);
-    }
-
-    // Test that max_push_id is enforced when a cancel push frame is received.
-    #[test]
-    fn exceed_max_push_id_cancel_push() {
-        // Connect and send a request
-        let (mut client, mut server, _request_stream_id) = connect_and_send_request(true);
-
-        // Send CANCEL_PUSH for push_id 5.
-        send_cancel_push_and_exchange_packets(&mut client, &mut server, PushId::new(5));
-
-        assert_closed(&client, &Error::HttpId);
-    }
-
-    // Test that max_push_id is enforced when an app calls cancel_push.
-    #[test]
-    fn exceed_max_push_id_cancel_api() {
-        // Connect and send a request
-        let (mut client, _, _) = connect_and_send_request(true);
-
-        assert_eq!(client.cancel_push(PushId::new(5)), Err(Error::HttpId));
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    #[test]
-    fn max_push_id_frame_update_is_sent() {
-        // Max concurrent is 5, sent after >5/2 (3) pushes are closed.
-        const MAX_PUSH_ID_FRAME: &[u8] = &[0xd, 0x1, 0x7];
-
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Send 3 push promises.
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(1));
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(2));
-
-        // create 3 push streams.
-        send_push_data(&mut server.conn, PushId::new(0), true);
-        send_push_data(&mut server.conn, PushId::new(1), true);
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(2), true);
-
-        read_response_and_push_events(
-            &mut client,
-            &[
-                PushPromiseInfo {
-                    push_id: PushId::new(0),
-                    ref_stream_id: request_stream_id,
-                },
-                PushPromiseInfo {
-                    push_id: PushId::new(1),
-                    ref_stream_id: request_stream_id,
-                },
-                PushPromiseInfo {
-                    push_id: PushId::new(2),
-                    ref_stream_id: request_stream_id,
-                },
-            ],
-            &[PushId::new(0), PushId::new(1), PushId::new(2)],
-            request_stream_id,
-        );
-
-        let out = client.process_output(now());
-        drop(server.conn.process(out.dgram(), now()));
-
-        // Check max_push_id frame has been received
-        let control_stream_readable =
-            |e| matches!(e, ConnectionEvent::RecvStreamReadable{stream_id: x} if x == 2);
-        assert!(server.conn.events().any(control_stream_readable));
-        let mut buf = [0_u8; 100];
-        let (amount, fin) = server.conn.stream_recv(StreamId::new(2), &mut buf).unwrap();
-        assert!(!fin);
-
-        assert_eq!(amount, MAX_PUSH_ID_FRAME.len());
-        assert_eq!(&buf[..3], MAX_PUSH_ID_FRAME);
-
-        // Check that we can send push_id=7 now
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(7));
-        send_push_data(&mut server.conn, PushId::new(7), true);
-
-        let out = server.conn.process_output(now());
-        let out = client.process(out.dgram(), now());
-        drop(server.conn.process(out.dgram(), now()));
-
-        assert_eq!(client.state(), Http3State::Connected);
-
-        read_response_and_push_events(
-            &mut client,
-            &[PushPromiseInfo {
-                push_id: PushId::new(7),
-                ref_stream_id: request_stream_id,
-            }],
-            &[PushId::new(7)],
-            request_stream_id,
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test that 2 push streams with the same push_id are caught.
-    #[test]
-    fn duplicate_push_stream() {
-        // Connect and send a request
-        let (mut client, mut server, _request_stream_id) = connect_and_send_request(true);
-
-        // Start a push stream with push_id 0.
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), true);
-
-        // Send it again
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), true);
-
-        assert_closed(&client, &Error::HttpId);
-    }
-
-    // Test that 2 push streams with the same push_id are caught.
-    #[test]
-    fn duplicate_push_stream_active() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), true);
-        // Now the push_stream is in the PushState::Active state
-
-        send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), true);
-
-        assert_closed(&client, &Error::HttpId);
-    }
-
-    fn assert_stop_sending_event(
-        server: &mut TestServer,
-        push_stream_id: StreamId,
-        expected_error: u64,
-    ) {
-        assert!(server.conn.events().any(|e| matches!(
-            e,
-            ConnectionEvent::SendStreamStopSending {
-                stream_id,
-                app_error,
-            } if stream_id == push_stream_id && app_error == expected_error
-        )));
-    }
-
-    // Test CANCEL_PUSH frame: after cancel push any new PUSH_PROMISE or push stream will be
-    // ignored.
-    #[test]
-    fn cancel_push_ignore_promise() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_cancel_push_and_exchange_packets(&mut client, &mut server, PushId::new(0));
-
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-        // Start a push stream with push_id 0.
-        let push_stream_id =
-            send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), false);
-
-        // Assert that we do not have any push event.
-        assert!(!check_push_events(&mut client));
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-
-        // Check that the push has been canceled by the client.
-        assert_stop_sending_event(
-            &mut server,
-            push_stream_id,
-            Error::HttpRequestCancelled.code(),
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test CANCEL_PUSH frame: after cancel push any already received PUSH_PROMISE or push stream
-    // events will be removed.
-    #[test]
-    fn cancel_push_removes_push_events() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-        let push_stream_id =
-            send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), false);
-
-        send_cancel_push_and_exchange_packets(&mut client, &mut server, PushId::new(0));
-
-        // Assert that we do not have any push event.
-        assert!(!check_push_events(&mut client));
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-
-        // Check that the push has been canceled by the client.
-        assert_stop_sending_event(
-            &mut server,
-            push_stream_id,
-            Error::HttpRequestCancelled.code(),
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test CANCEL_PUSH frame: after cancel push any already received push stream will be canceled.
-    #[test]
-    fn cancel_push_frame_after_push_stream() {
-        // Connect and send a request
-        let (mut client, mut server, _) = connect_and_send_request(true);
-
-        // Start a push stream with push_id 0.
-        let push_stream_id =
-            send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), false);
-
-        send_cancel_push_and_exchange_packets(&mut client, &mut server, PushId::new(0));
-
-        // Assert that we do not have any push event.
-        assert!(!check_push_events(&mut client));
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-
-        // Check that the push has been canceled by the client.
-        assert_stop_sending_event(
-            &mut server,
-            push_stream_id,
-            Error::HttpRequestCancelled.code(),
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test a push stream reset after a new PUSH_PROMISE or/and push stream. The events will be
-    // ignored.
-    #[test]
-    fn cancel_push_stream_after_push_promise_and_push_stream() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise(&mut server.conn, request_stream_id, PushId::new(0));
-        // Start a push stream with push_id 0.
-        let push_stream_id =
-            send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), false);
-
-        server
-            .conn
-            .stream_reset_send(push_stream_id, Error::HttpRequestCancelled.code())
-            .unwrap();
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-
-        // Assert that we do not have any push event.
-        assert!(!check_push_events(&mut client));
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test that a PUSH_PROMISE will be ignored after a push stream reset.
-    #[test]
-    fn cancel_push_stream_before_push_promise() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Start a push stream with push_id 0.
-        let push_stream_id =
-            send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), false);
-
-        server
-            .conn
-            .stream_reset_send(push_stream_id, Error::HttpRequestCancelled.code())
-            .unwrap();
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-
-        // Assert that we do not have any push event.
-        assert!(!check_push_events(&mut client));
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test that push_promise events will be removed after application calls cancel_push.
-    #[test]
-    fn app_cancel_push_after_push_promise() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-
-        assert!(client.cancel_push(PushId::new(0)).is_ok());
-
-        // Assert that we do not have any push event.
-        assert!(!check_push_events(&mut client));
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test that push_promise and push data events will be removed after application calls
-    // cancel_push.
-    #[test]
-    fn app_cancel_push_after_push_promise_and_push_stream() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-        let push_stream_id =
-            send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), false);
-
-        assert!(client.cancel_push(PushId::new(0)).is_ok());
-        let out = client.process_output(now());
-        drop(server.conn.process(out.dgram(), now()));
-
-        // Assert that we do not have any push event.
-        assert!(!check_push_events(&mut client));
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-
-        // Check that the push has been canceled by the client.
-        assert_stop_sending_event(
-            &mut server,
-            push_stream_id,
-            Error::HttpRequestCancelled.code(),
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
-    // Test that push_promise events will be ignored after application calls cancel_push.
-    #[test]
-    fn app_cancel_push_before_push_promise() {
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-        let push_stream_id =
-            send_push_data_and_exchange_packets(&mut client, &mut server, PushId::new(0), false);
-
-        assert!(client.cancel_push(PushId::new(0)).is_ok());
-        let out = client.process_output(now());
-        drop(server.conn.process(out.dgram(), now()));
-
-        send_push_promise_and_exchange_packets(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-
-        // Assert that we do not have any push event.
-        assert!(!check_push_events(&mut client));
-
-        // Check that the push has been closed, e.g. calling cancel_push should return
-        // InvalidStreamId.
-        assert_eq!(
-            client.cancel_push(PushId::new(0)),
-            Err(Error::InvalidStreamId)
-        );
-
-        // Check that the push has been canceled by the client.
-        assert_stop_sending_event(
-            &mut server,
-            push_stream_id,
-            Error::HttpRequestCancelled.code(),
-        );
-
-        assert_eq!(client.state(), Http3State::Connected);
-    }
-
     fn setup_server_side_encoder_param(
         client: &mut Http3Client,
         server: &mut TestServer,
@@ -6057,356 +5023,6 @@ mod tests {
 
     fn setup_server_side_encoder(client: &mut Http3Client, server: &mut TestServer) {
         setup_server_side_encoder_param(client, server, 100);
-    }
-
-    fn send_push_promise_using_encoder(
-        client: &mut Http3Client,
-        server: &mut TestServer,
-        stream_id: StreamId,
-        push_id: PushId,
-    ) -> Option<Datagram> {
-        send_push_promise_using_encoder_with_custom_headers(
-            client,
-            server,
-            stream_id,
-            push_id,
-            Header::new("my-header", "my-value"),
-        )
-    }
-
-    fn send_push_promise_using_encoder_with_custom_headers(
-        client: &mut Http3Client,
-        server: &mut TestServer,
-        stream_id: StreamId,
-        push_id: PushId,
-        additional_header: Header,
-    ) -> Option<Datagram> {
-        let mut headers = vec![
-            Header::new(":method", "GET"),
-            Header::new(":scheme", "https"),
-            Header::new(":authority", "something.com"),
-            Header::new(":path", "/"),
-            Header::new("content-length", "3"),
-        ];
-        headers.push(additional_header);
-
-        let encoded_headers =
-            server
-                .encoder
-                .borrow_mut()
-                .encode_header_block(&mut server.conn, &headers, stream_id);
-        let push_promise_frame = HFrame::PushPromise {
-            push_id,
-            header_block: encoded_headers.to_vec(),
-        };
-
-        // Send the encoder instructions, but delay them so that the stream is blocked on decoding
-        // headers.
-        let encoder_inst_pkt = server.conn.process_output(now()).dgram();
-        assert!(encoder_inst_pkt.is_some());
-
-        let mut d = Encoder::default();
-        push_promise_frame.encode(&mut d);
-        server_send_response_and_exchange_packet(client, server, stream_id, &d, false);
-
-        encoder_inst_pkt
-    }
-
-    #[test]
-    fn push_promise_header_decoder_block() {
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        setup_server_side_encoder(&mut client, &mut server);
-
-        let encoder_inst_pkt = send_push_promise_using_encoder(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-
-        // PushPromise is blocked watching for encoder instructions.
-        assert!(!check_push_events(&mut client));
-
-        // Let client receive the encoder instructions.
-        let _out = client.process(encoder_inst_pkt, now());
-
-        // PushPromise is blocked watching for encoder instructions.
-        assert!(check_push_events(&mut client));
-    }
-
-    // If PushPromise is blocked, stream data can still be received.
-    #[test]
-    fn push_promise_blocked_but_stream_is_not_blocked() {
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        setup_server_side_encoder(&mut client, &mut server);
-
-        // Send response headers
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_HEADER_ONLY_1,
-            false,
-        );
-
-        let encoder_inst_pkt = send_push_promise_using_encoder(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-
-        // PushPromise is blocked watching for encoder instructions.
-        assert!(!check_push_events(&mut client));
-
-        // Stream data can be still read
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_DATA_FRAME_1_ONLY_1,
-            false,
-        );
-
-        assert!(check_data_readable(&mut client));
-
-        // Let client receive the encoder instructions.
-        let _out = client.process(encoder_inst_pkt, now());
-
-        // PushPromise is blocked watching for encoder instructions.
-        assert!(check_push_events(&mut client));
-
-        // Stream data can be still read
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_DATA_FRAME_2_ONLY_1,
-            false,
-        );
-
-        assert!(check_data_readable(&mut client));
-    }
-
-    // The response Headers are not block if they do not refer the dynamic table.
-    #[test]
-    fn push_promise_does_not_block_headers() {
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        setup_server_side_encoder(&mut client, &mut server);
-
-        let encoder_inst_pkt = send_push_promise_using_encoder(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-
-        // PushPromise is blocked watching for encoder instructions.
-        assert!(!check_push_events(&mut client));
-
-        // Send response headers
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_HEADER_ONLY_1,
-            false,
-        );
-
-        assert!(check_header_ready(&mut client));
-
-        // Let client receive the encoder instructions.
-        let _out = client.process(encoder_inst_pkt, now());
-
-        // PushPromise is blocked watching for encoder instructions.
-        assert!(check_push_events(&mut client));
-    }
-
-    // The response Headers are blocked if they refer a dynamic table entry.
-    #[test]
-    fn push_promise_block_headers() {
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        setup_server_side_encoder(&mut client, &mut server);
-
-        // Insert an element into a dynamic table.
-        // insert "content-length: 1234
-        server
-            .encoder
-            .borrow_mut()
-            .send_and_insert(&mut server.conn, b"content-length", b"1234")
-            .unwrap();
-        let encoder_inst_pkt1 = server.conn.process_output(now()).dgram();
-        let _out = client.process(encoder_inst_pkt1, now());
-
-        // Send a PushPromise that is blocked until encoder_inst_pkt2 is process by the client.
-        let encoder_inst_pkt2 = send_push_promise_using_encoder(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-        );
-
-        // PushPromise is blocked watching for encoder instructions.
-        assert!(!check_push_events(&mut client));
-
-        let response_headers = vec![
-            Header::new(":status", "200"),
-            Header::new("content-length", "1234"),
-        ];
-        let encoded_headers = server.encoder.borrow_mut().encode_header_block(
-            &mut server.conn,
-            &response_headers,
-            request_stream_id,
-        );
-        let header_hframe = HFrame::Headers {
-            header_block: encoded_headers.to_vec(),
-        };
-        let mut d = Encoder::default();
-        header_hframe.encode(&mut d);
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            &d,
-            false,
-        );
-
-        // The response headers are blocked.
-        assert!(!check_header_ready(&mut client));
-
-        // Let client receive the encoder instructions.
-        let _out = client.process(encoder_inst_pkt2, now());
-
-        // The response headers are blocked.
-        assert!(check_header_ready_and_push_promise(&mut client));
-    }
-
-    // In this test there are 2 push promises that are blocked and the response header is
-    // blocked as well. After a packet is received only the first push promises is unblocked.
-    #[test]
-    fn two_push_promises_and_header_block() {
-        let mut client = default_http3_client_param(200);
-        let mut server = TestServer::new_with_settings(&[
-            HSetting::new(HSettingType::MaxTableCapacity, 200),
-            HSetting::new(HSettingType::BlockedStreams, 100),
-            HSetting::new(HSettingType::MaxHeaderListSize, 10000),
-        ]);
-        connect_only_transport_with(&mut client, &mut server);
-        server.create_control_stream();
-        server.create_qpack_streams();
-        setup_server_side_encoder_param(&mut client, &mut server, 200);
-
-        let request_stream_id = make_request_and_exchange_pkts(&mut client, &mut server, true);
-
-        // Send a PushPromise that is blocked until encoder_inst_pkt2 is process by the client.
-        let encoder_inst_pkt1 = send_push_promise_using_encoder_with_custom_headers(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(0),
-            Header::new("myn1", "myv1"),
-        );
-
-        // PushPromise is blocked watching for encoder instructions.
-        assert!(!check_push_events(&mut client));
-
-        let encoder_inst_pkt2 = send_push_promise_using_encoder_with_custom_headers(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            PushId::new(1),
-            Header::new("myn2", "myv2"),
-        );
-
-        // PushPromise is blocked watching for encoder instructions.
-        assert!(!check_push_events(&mut client));
-
-        let response_headers = vec![
-            Header::new(":status", "200"),
-            Header::new("content-length", "1234"),
-            Header::new("myn3", "myv3"),
-        ];
-        let encoded_headers = server.encoder.borrow_mut().encode_header_block(
-            &mut server.conn,
-            &response_headers,
-            request_stream_id,
-        );
-        let header_hframe = HFrame::Headers {
-            header_block: encoded_headers.to_vec(),
-        };
-        let mut d = Encoder::default();
-        header_hframe.encode(&mut d);
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            &d,
-            false,
-        );
-
-        // The response headers are blocked.
-        assert!(!check_header_ready(&mut client));
-
-        // Let client receive the encoder instructions.
-        let _out = client.process(encoder_inst_pkt1, now());
-
-        assert!(check_push_events(&mut client));
-
-        // Let client receive the encoder instructions.
-        let _out = client.process(encoder_inst_pkt2, now());
-
-        assert!(check_header_ready_and_push_promise(&mut client));
-    }
-
-    // The PushPromise blocked on header decoding will be canceled if the stream is closed.
-    #[test]
-    fn blocked_push_promises_canceled() {
-        const STREAM_CANCELED_ID_0: &[u8] = &[0x40];
-
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        setup_server_side_encoder(&mut client, &mut server);
-
-        drop(
-            send_push_promise_using_encoder(
-                &mut client,
-                &mut server,
-                request_stream_id,
-                PushId::new(0),
-            )
-            .unwrap(),
-        );
-
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_1,
-            true,
-        );
-
-        // Read response that will make stream change to closed state.
-        assert!(check_header_ready(&mut client));
-        let mut buf = [0_u8; 100];
-        _ = client
-            .read_data(now(), request_stream_id, &mut buf)
-            .unwrap();
-
-        let out = client.process_output(now());
-        drop(server.conn.process(out.dgram(), now()));
-        // Check that encoder got stream_canceled instruction.
-        let mut inst = [0_u8; 100];
-        let (amount, fin) = server
-            .conn
-            .stream_recv(CLIENT_SIDE_DECODER_STREAM_ID, &mut inst)
-            .unwrap();
-        assert!(!fin);
-        assert_eq!(amount, STREAM_CANCELED_ID_0.len());
-        assert_eq!(&inst[..amount], STREAM_CANCELED_ID_0);
     }
 
     #[test]
@@ -6567,6 +5183,154 @@ mod tests {
         assert_eq!(server.encoder.borrow_mut().stats().stream_cancelled_recv, 1);
     }
 
+    /// Park a request stream in `DecodingHeaders`, blocked on QPACK encoder instructions, then
+    /// reset it.
+    ///
+    /// Returns two separate datagrams.  The first contains the encoder instructions.
+    /// The second contains the header block, the data, and a `RESET_STREAM`.
+    fn setup_for_recv_after_reset(
+        client: &mut Http3Client,
+        server: &mut TestServer,
+        request_stream_id: StreamId,
+    ) -> (Datagram, Datagram) {
+        setup_server_side_encoder(client, server);
+
+        // Flush the request's FIN acknowledgement so that the client's sending side is retired.
+        // Otherwise `remove_ended` keeps the receiving side alive for its send counterpart and the
+        // transport never forgets the stream.
+        if let Some(d) = server.conn.process_output(now()).dgram() {
+            client.process_input(d, now());
+        }
+
+        // These response headers refer to the dynamic table, so the client blocks on decoding them
+        // while the encoder instructions are withheld. A DATA frame follows the headers so that the
+        // frame reader has something left to read once decoding is unblocked. The sending side is
+        // left open so that it can be reset below.
+        let encoded_headers = server.encoder.borrow_mut().encode_header_block(
+            &mut server.conn,
+            &[
+                Header::new(":status", "200"),
+                Header::new("my-header", "my-header"),
+                Header::new("content-length", "3"),
+            ],
+            request_stream_id,
+        );
+        let encoder_instructions = server.conn.process_output(now()).dgram().unwrap();
+
+        let mut d = Encoder::default();
+        let headers = HFrame::Headers {
+            header_block: encoded_headers.to_vec(),
+        };
+        headers.encode(&mut d);
+        HFrame::Data { len: 3 }.encode(&mut d);
+        d.encode(b"abc");
+        server_send_response_and_exchange_packet(client, server, request_stream_id, &d, false);
+
+        assert!(
+            !client
+                .events()
+                .any(|e| matches!(e, Http3ClientEvent::HeaderReady { .. })),
+            "headers must still be blocked on QPACK"
+        );
+
+        server
+            .conn
+            .stream_reset_send(request_stream_id, Error::HttpRequestCancelled.code())
+            .unwrap();
+        let reset = server.conn.process_output(now()).dgram().unwrap();
+
+        (encoder_instructions, reset)
+    }
+
+    /// The HTTP/3 layer can be asked to read from a stream that the transport has already
+    /// forgotten.  Test that this is handled correctly.
+    ///
+    /// The encoder instructions that unblock header decoding and a `RESET_STREAM` for the blocked
+    /// stream arrive in a batch. The transport generates events for available data, then the reset.
+    /// As a result, the HTTP/3 layer will attempt to read on a stream that has been removed.
+    /// This tests that the handling of that situation is proper.
+    ///
+    /// This depends on `process_multiple_input`, which defers handling of transport events
+    /// at the HTTP/3 layer.  That ensures that the events all arrive in order.
+    #[test]
+    #[expect(
+        clippy::tuple_array_conversions,
+        reason = "best to be explicit in this specific case"
+    )]
+    fn recv_after_stream_removed() {
+        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
+        let (encoder_instructions, reset) =
+            setup_for_recv_after_reset(&mut client, &mut server, request_stream_id);
+
+        // Encoder instructions ahead of the reset, in a single batch.
+        client.process_multiple_input([encoder_instructions, reset], now());
+
+        assert_eq!(client.state(), Http3State::Connected);
+        assert!(client.events().any(|e| matches!(
+            e,
+            Http3ClientEvent::Reset { stream_id, .. } if stream_id == request_stream_id
+        )));
+    }
+
+    /// The same as [`recv_after_stream_removed`], but with reordered packets.
+    /// The encoder instructions arriving after the reset means that the HTTP/3 code does not
+    /// try to read, so this needs no special handling.
+    #[test]
+    #[allow(
+        clippy::allow_attributes,
+        clippy::tuple_array_conversions,
+        reason = "this lint has inconsistent validation, so expect doesn't work"
+    )]
+    fn recv_after_stream_removed_reordered() {
+        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
+        let (encoder_instructions, reset) =
+            setup_for_recv_after_reset(&mut client, &mut server, request_stream_id);
+
+        // Reset ahead of the encoder instructions, in a single batch.
+        client.process_multiple_input([reset, encoder_instructions], now());
+
+        assert_eq!(client.state(), Http3State::Connected);
+        assert!(client.events().any(|e| matches!(
+            e,
+            Http3ClientEvent::Reset { stream_id, .. } if stream_id == request_stream_id
+        )));
+    }
+
+    /// A version of [`recv_after_stream_removed`] with event processing interspersed.
+    /// This did not produce errors.
+    #[test]
+    fn recv_after_stream_removed_events_handled() {
+        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
+        let (encoder_instructions, reset) =
+            setup_for_recv_after_reset(&mut client, &mut server, request_stream_id);
+
+        client.process_input(encoder_instructions, now());
+        client.process_input(reset, now());
+
+        assert_eq!(client.state(), Http3State::Connected);
+        assert!(client.events().any(|e| matches!(
+            e,
+            Http3ClientEvent::Reset { stream_id, .. } if stream_id == request_stream_id
+        )));
+    }
+
+    /// [`recv_after_stream_removed`] with event processing and reordering.
+    #[test]
+    fn recv_after_stream_removed_events_handled_reordered() {
+        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
+        let (encoder_instructions, reset) =
+            setup_for_recv_after_reset(&mut client, &mut server, request_stream_id);
+
+        client.process_input(reset, now());
+        client.process_input(encoder_instructions, now());
+
+        assert_eq!(client.state(), Http3State::Connected);
+        assert!(client.events().any(|e| matches!(
+            e,
+            Http3ClientEvent::Reset { stream_id, .. } if stream_id == request_stream_id
+        )));
+    }
+
     #[test]
     fn qpack_no_stream_cancelled_after_fin() {
         let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
@@ -6610,60 +5374,13 @@ mod tests {
     }
 
     #[test]
-    fn qpack_stream_reset_push_promise_header_decoder_block() {
+    fn qpack_stream_reset_before_dynamic_table_capacity() {
         let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        setup_server_side_encoder(&mut client, &mut server);
-
-        let headers = vec![
-            Header::new(":status", "200"),
-            Header::new("content-length", "3"),
-        ];
-        let encoded_headers = server.encoder.borrow_mut().encode_header_block(
-            &mut server.conn,
-            &headers,
-            request_stream_id,
-        );
-        let hframe = HFrame::Headers {
-            header_block: encoded_headers.to_vec(),
-        };
-
-        // Send the encoder instructions.
-        let out = server.conn.process_output(now());
-        drop(client.process(out.dgram(), now()));
-
-        // Send PushPromise that will be blocked waiting for decoder instructions.
-        drop(
-            send_push_promise_using_encoder(
-                &mut client,
-                &mut server,
-                request_stream_id,
-                PushId::new(0),
-            )
-            .unwrap(),
-        );
-
-        // Send response
-        let mut d = Encoder::default();
-        hframe.encode(&mut d);
-        let d_frame = HFrame::Data { len: 0 };
-        d_frame.encode(&mut d);
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            &d,
-            true,
-        );
-
-        let header_ready_event = |e| matches!(e, Http3ClientEvent::HeaderReady { .. });
-        assert!(client.events().any(header_ready_event));
-
         // Cancel request.
         client
             .cancel_fetch(request_stream_id, Error::HttpRequestCancelled.code())
             .unwrap();
-
+        assert_eq!(server.encoder.borrow_mut().stats().stream_cancelled_recv, 0);
         let out = client.process_output(now());
         drop(server.conn.process(out.dgram(), now()));
         drop(
@@ -6673,25 +5390,6 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(server.encoder.borrow_mut().stats().stream_cancelled_recv, 1);
-    }
-
-    #[test]
-    fn qpack_stream_reset_dynamic_table_zero() {
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-        // Cancel request.
-        client
-            .cancel_fetch(request_stream_id, Error::HttpRequestCancelled.code())
-            .unwrap();
-        assert_eq!(server.encoder.borrow_mut().stats().stream_cancelled_recv, 0);
-        let out = client.process_output(now());
-        drop(server.conn.process(out.dgram(), now()));
-        drop(
-            server
-                .encoder_receiver
-                .receive(&mut server.conn, now())
-                .unwrap(),
-        );
-        assert_eq!(server.encoder.borrow_mut().stats().stream_cancelled_recv, 0);
     }
 
     #[test]
@@ -6761,7 +5459,6 @@ mod tests {
             let mut enc = Encoder::default();
             enc.encode_varint(*f);
             test_wrong_frame_on_control_stream(enc.as_ref());
-            test_wrong_frame_on_push_stream(enc.as_ref());
             test_wrong_frame_on_request_stream(enc.as_ref());
         }
     }
@@ -6854,6 +5551,109 @@ mod tests {
     }
 
     #[test]
+    fn response_w_too_many_1xx() {
+        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
+
+        let status = Header::new(":status", "103");
+        let max_1xx = MAX_HEADER_BYTES / status.field_size();
+        let mut d = Encoder::default();
+        server.encode_headers(request_stream_id, &[status], &mut d);
+        let response = d.as_ref().repeat(max_1xx);
+        send_response_in_packets(&mut client, &mut server, request_stream_id, &response);
+        assert_eq!(interim_count(&mut client), max_1xx);
+        assert_eq!(client.state(), Http3State::Connected);
+
+        server_send_response_and_exchange_packet(
+            &mut client,
+            &mut server,
+            request_stream_id,
+            &d,
+            false,
+        );
+        assert_closed(&client, &Error::HttpExcessiveLoad);
+    }
+
+    fn interim_count(client: &mut Http3Client) -> usize {
+        client
+            .events()
+            .filter(|e| matches!(e, Http3ClientEvent::HeaderReady { interim: true, .. }))
+            .count()
+    }
+
+    fn send_response_in_packets(
+        client: &mut Http3Client,
+        server: &mut TestServer,
+        stream_id: StreamId,
+        response: &[u8],
+    ) {
+        for chunk in response.chunks(1000) {
+            server_send_response_and_exchange_packet(client, server, stream_id, chunk, false);
+        }
+    }
+
+    fn send_max_size_1xx_from_dynamic_table(
+        field: Header,
+    ) -> (Http3Client, TestServer, StreamId, Encoder) {
+        let status = Header::new(":status", "103");
+        let refs = (MAX_HEADER_BYTES - status.field_size()) / field.field_size();
+        let headers = [vec![status], vec![field; refs]].concat();
+        assert_eq!(
+            headers.iter().map(Header::field_size).sum::<usize>(),
+            MAX_HEADER_BYTES
+        );
+
+        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
+        setup_server_side_encoder(&mut client, &mut server);
+
+        let mut d = Encoder::default();
+        server.encode_headers(request_stream_id, &headers, &mut d);
+        assert_eq!(server.encoder.borrow().stats().dynamic_table_references, 1);
+        let encoder_insts = server.conn.process_output(now());
+        drop(client.process(encoder_insts.dgram(), now()));
+        send_response_in_packets(&mut client, &mut server, request_stream_id, d.as_ref());
+        assert_eq!(interim_count(&mut client), 1);
+        assert_eq!(client.state(), Http3State::Connected);
+        (client, server, request_stream_id, d)
+    }
+
+    #[test]
+    fn response_w_1xx_from_dynamic_table() {
+        let field = Header::new("x", "x".repeat(48)); // 4854 references fill MAX_HEADER_BYTES.
+        let (mut client, mut server, request_stream_id, d) =
+            send_max_size_1xx_from_dynamic_table(field);
+        send_response_in_packets(&mut client, &mut server, request_stream_id, d.as_ref());
+        assert_closed(&client, &Error::HttpExcessiveLoad);
+    }
+
+    #[test]
+    fn response_w_1xx_stripped_fields_from_dynamic_table() {
+        let field = Header::new("host", "x".repeat(45));
+        let (mut client, mut server, request_stream_id, d) =
+            send_max_size_1xx_from_dynamic_table(field);
+        send_response_in_packets(&mut client, &mut server, request_stream_id, d.as_ref());
+        assert_closed(&client, &Error::HttpExcessiveLoad);
+    }
+
+    #[test]
+    fn response_after_max_size_1xx() {
+        let field = Header::new("x", "x".repeat(48));
+        let (mut client, mut server, request_stream_id, _) =
+            send_max_size_1xx_from_dynamic_table(field);
+        let mut d = Encoder::default();
+        server.encode_headers(request_stream_id, &[Header::new(":status", "200")], &mut d);
+        server_send_response_and_exchange_packet(
+            &mut client,
+            &mut server,
+            request_stream_id,
+            &d,
+            false,
+        );
+        let is_final = |e| matches!(e, Http3ClientEvent::HeaderReady { interim: false, .. });
+        assert!(client.events().any(is_final));
+        assert_eq!(client.state(), Http3State::Connected);
+    }
+
+    #[test]
     fn response_wo_status() {
         let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
 
@@ -6881,7 +5681,7 @@ mod tests {
             e,
             Http3ClientEvent::Reset {
                 stream_id: request_stream_id,
-                error: Error::InvalidHeader.code(),
+                error: Error::HttpMessage.code(),
                 local: true,
             }
         );
@@ -6894,7 +5694,7 @@ mod tests {
             matches!(e, ConnectionEvent::SendStreamStopSending {
             stream_id,
             app_error
-        } if stream_id == request_stream_id && app_error == Error::InvalidHeader.code())
+        } if stream_id == request_stream_id && app_error == Error::HttpMessage.code())
         };
         assert!(server.conn.events().any(stop_sending_event));
 
@@ -6906,118 +5706,42 @@ mod tests {
         );
     }
 
-    // Client: receive a push stream
+    // Client: a malformed response also resets a request that flow control keeps unsent.
     #[test]
-    fn push_single_with_1xx() {
-        const FIRST_PUSH_ID: PushId = PushId::new(0);
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Send a push promise.
-        send_push_promise(&mut server.conn, request_stream_id, FIRST_PUSH_ID);
-        // Create a push stream
-        let push_stream_id = server.conn.stream_create(StreamType::UniDi).unwrap();
-
-        let mut d = Encoder::default();
-        let headers1xx: &[Header] = &[Header::new(":status", "100")];
-        server.encode_headers(push_stream_id, headers1xx, &mut d);
-
-        let headers200: &[Header] = &[
-            Header::new(":status", "200"),
-            Header::new("my-header", "my-header"),
-            Header::new("content-length", "3"),
-        ];
-        server.encode_headers(push_stream_id, headers200, &mut d);
-
-        // create a push stream.
-        send_data_on_push(&mut server.conn, push_stream_id, FIRST_PUSH_ID, &d, true);
-
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_2,
-            true,
+    fn malformed_response_resets_blocked_request() {
+        let (mut client, mut server) = connect_with_connection_parameters(
+            ConnectionParameters::default().max_stream_data(StreamDataLimit::BiDiRemote, 1),
         );
-
-        let mut events = client.events().filter_map(|e| {
-            if let Http3ClientEvent::PushHeaderReady {
-                push_id,
-                interim,
-                headers,
-                ..
-            } = e
-            {
-                Some((push_id, interim, headers))
-            } else {
-                None
-            }
-        });
-
-        let (push_id_1xx_rec, interim1xx_rec, headers1xx_rec) = events.next().unwrap();
-        assert_eq!(
-            (push_id_1xx_rec, interim1xx_rec, headers1xx_rec.as_ref()),
-            (FIRST_PUSH_ID, true, headers1xx)
-        );
-
-        let (push_id_200_rec, interim200_rec, headers200_rec) = events.next().unwrap();
-        assert_eq!(
-            (push_id_200_rec, interim200_rec, headers200_rec.as_ref()),
-            (FIRST_PUSH_ID, false, headers200)
-        );
-        assert!(events.next().is_none());
-    }
-
-    // Client: receive a push stream
-    #[test]
-    fn push_single_wo_status() {
-        const FIRST_PUSH_ID: PushId = PushId::new(0);
-        // Connect and send a request
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        // Send a push promise.
-        send_push_promise(&mut server.conn, request_stream_id, FIRST_PUSH_ID);
-        // Create a push stream
-        let push_stream_id = server.conn.stream_create(StreamType::UniDi).unwrap();
-
-        let mut d = Encoder::default();
-        let headers = vec![
-            Header::new("my-header", "my-header"),
-            Header::new("content-length", "3"),
-        ];
-        server.encode_headers(request_stream_id, &headers, &mut d);
-
-        send_data_on_push(&mut server.conn, push_stream_id, FIRST_PUSH_ID, &d, false);
-
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            HTTP_RESPONSE_2,
-            true,
-        );
-
-        // Stream has been reset because of their malformed headers.
-        let push_reset_event = |e| {
-            matches!(e, Http3ClientEvent::PushReset {
-            push_id,
-            error,
-        } if push_id == FIRST_PUSH_ID && error == Error::InvalidHeader.code())
-        };
-
-        assert!(client.events().any(push_reset_event));
-
+        let request_stream_id = make_request(&mut client, true, &[]);
+        let has_send_stream =
+            |c: &Http3Client| c.handler().send_streams().contains_key(&request_stream_id);
         let out = client.process_output(now());
-        drop(server.conn.process(out.dgram(), now()));
+        server.conn.process_input(out.dgram().unwrap(), now());
+        assert!(has_send_stream(&client));
 
-        // Check that server has received a reset.
-        let stop_sending_event = |e| {
-            matches!(e, ConnectionEvent::SendStreamStopSending {
-            stream_id,
-            app_error
-        } if stream_id == push_stream_id && app_error == Error::InvalidHeader.code())
+        let mut d = Encoder::default();
+        server.encode_headers(request_stream_id, &[Header::new("a", "b")], &mut d);
+        server_send_response_and_exchange_packet(
+            &mut client,
+            &mut server,
+            request_stream_id,
+            &d,
+            false,
+        );
+
+        let error = Error::HttpMessage.code();
+        let reset = Http3ClientEvent::Reset {
+            stream_id: request_stream_id,
+            error,
+            local: true,
         };
-        assert!(server.conn.events().any(stop_sending_event));
+        assert_eq!(client.events().collect::<Vec<_>>(), [reset]);
+        assert!(!has_send_stream(&client));
+        let reset_stream = ConnectionEvent::RecvStreamReset {
+            stream_id: request_stream_id,
+            app_error: error,
+        };
+        assert!(server.conn.events().any(|e| e == reset_stream));
     }
 
     fn handshake_client_error(client: &mut Http3Client, server: &mut TestServer, error: &Error) {
@@ -7073,7 +5797,7 @@ mod tests {
             e,
             Http3ClientEvent::Reset {
                 stream_id: request_stream_id,
-                error: Error::InvalidHeader.code(),
+                error: Error::HttpMessage.code(),
                 local: true,
             }
         );
@@ -7110,45 +5834,12 @@ mod tests {
     }
 
     #[test]
-    fn malformed_response_excluded_header() {
-        let (mut client, mut server, request_stream_id) = connect_and_send_request(true);
-
-        setup_server_side_encoder(&mut client, &mut server);
-
-        let mut d = Encoder::default();
-        server.encode_headers(
-            request_stream_id,
-            &[
-                Header::new(":status", "200"),
-                Header::new("content-type", "text/plain"),
-                Header::new("connection", "close"),
-            ],
-            &mut d,
-        );
-
-        // Send response
-        server_send_response_and_exchange_packet(
-            &mut client,
-            &mut server,
-            request_stream_id,
-            &d,
-            false,
-        );
-
-        // Stream has been reset because of the malformed headers.
-        let e = client.events().next().unwrap();
-        assert_eq!(
-            e,
-            Http3ClientEvent::HeaderReady {
-                stream_id: request_stream_id,
-                headers: vec![
-                    Header::new(":status", "200"),
-                    Header::new("content-type", "text/plain")
-                ],
-                interim: false,
-                fin: false,
-            }
-        );
+    fn malformed_response_connection_specific_header() {
+        do_malformed_response_test(&[
+            Header::new(":status", "200"),
+            Header::new("content-type", "text/plain"),
+            Header::new("connection", "close"),
+        ]);
     }
 
     #[test]
@@ -7296,24 +5987,6 @@ mod tests {
             .unwrap();
     }
 
-    // Client: receive a push stream
-    #[test]
-    fn incomple_push_stream() {
-        let (mut client, mut server) = connect();
-
-        // Create a push stream
-        let push_stream_id = server.conn.stream_create(StreamType::UniDi).unwrap();
-        _ = server
-            .conn
-            .stream_send(push_stream_id, PUSH_STREAM_TYPE)
-            .unwrap();
-        _ = server.conn.stream_send(push_stream_id, &[0]).unwrap();
-        server.conn.stream_close_send(push_stream_id).unwrap();
-        let out = server.conn.process_output(now());
-        client.process(out.dgram(), now());
-        assert_closed(&client, &Error::HttpGeneralProtocol);
-    }
-
     #[test]
     fn priority_update_during_full_buffer() {
         // set a lower MAX_DATA on the server side to restrict the data the client can send
@@ -7441,7 +6114,7 @@ mod tests {
             e,
             Http3ClientEvent::Reset {
                 stream_id: request_stream_id,
-                error: Error::InvalidHeader.code(),
+                error: Error::HttpGeneralProtocolStream.code(),
                 local: true,
             }
         );

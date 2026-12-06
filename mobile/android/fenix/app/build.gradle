@@ -2,11 +2,15 @@ import com.android.build.api.variant.FilterConfiguration
 
 import java.time.format.DateTimeFormatter
 
+import org.mozilla.conventions.WriteRuntimeDependencies
+import org.mozilla.conventions.GleanIndex
+
 import static org.mozilla.conventions.BuildConfigKt.getBuildId
 
 plugins {
     id 'com.android.application'
     id 'org.mozilla.conventions.zip-test-reports'
+    id 'org.mozilla.android-test-keep-rules'
     id 'org.mozilla.nimbus-gradle-plugin'
     id 'ApkSizePlugin'
     id 'jacoco'
@@ -17,7 +21,6 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
     alias(libs.plugins.protobuf.plugin)
-    alias(libs.plugins.python.envs.plugin)
 }
 
 // The OSS-licenses plugin is only needed for shipping builds, so skip it during
@@ -79,9 +82,11 @@ android {
     def releaseTemplate = {
         // We allow disabling optimization by passing `-PdisableOptimization` to gradle. This is used
         // in automation for UI testing non-debug builds.
-        shrinkResources = !project.hasProperty("disableOptimization")
+        def isUiTestBuildType = project.findProperty("testBuildType") == it.name
+        shrinkResources = !project.hasProperty("disableOptimization") && !isUiTestBuildType
         minifyEnabled = !project.hasProperty("disableOptimization")
         proguardFiles = [getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro']
+        testProguardFiles 'proguard-rules-android-test.pro'
         matchingFallbacks = ['release'] // Use on the "release" build type in dependencies (AARs)
 
         // Present in release builds.
@@ -196,6 +201,7 @@ android {
                 // is a band-aid solution and eventually we should try to find and fix the leaks
                 // instead. :)
                 forkEvery = 80
+                maxParallelForks = (project.findProperty("testForks") ?: "1").toInteger()
                 maxHeapSize = "3072m"
                 minHeapSize = "1024m"
             }
@@ -208,6 +214,19 @@ android {
         androidTest {
             resources.srcDirs += ['src/androidTest/resources']
             assets.srcDirs += files("$projectDir/schemas".toString())
+        }
+        // Web extensions that only the UI tests install.
+        // WebExtensionController.ensureBuiltIn resolves resource://android/assets
+        // against the app's asset manager, so these have to be packaged in the app under test
+        // rather than the test apk.
+        // Added to the debug and other test builds, so they never reach a shipping build.
+        debug {
+            assets.srcDirs += ['src/androidTest/appAssets']
+        }
+        if (project.hasProperty("testBuildType")) {
+            named(project.property("testBuildType")) {
+                assets.srcDirs += ['src/androidTest/appAssets']
+            }
         }
         if (project.hasProperty('baselineProfilePath')) {
             main {
@@ -242,14 +261,6 @@ android {
             // in the base APKs.
             enableSplit = false
         }
-    }
-
-    lint {
-        lintConfig = file("../../shared-lint.xml")
-        baseline = file("lint-baseline.xml")
-        sarifReport = true
-        sarifOutput = file("../build/reports/lint/lint-report.sarif.json")
-        abortOnError = false
     }
 
     // Exclude native libraries for unsupported architectures from third-party dependencies
@@ -306,6 +317,16 @@ androidComponents {
             variant.outputs.each { output ->
                 output.versionName.set(versionName)
             }
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        tasks.register("writeRuntimeDependencies${variant.name.capitalize()}", WriteRuntimeDependencies) {
+            classpath(configurations.named("${variant.name}RuntimeClasspath"))
+            versionName = variant.outputs.first().versionName
+            outputFile = layout.buildDirectory.file("sbom/${variant.name}-runtime-dependencies.json")
         }
     }
 }
@@ -421,13 +442,22 @@ ext {
     // Enable expiration by major version.
     gleanExpireByVersion = Config.majorVersion(project)
     gleanNamespace = "mozilla.telemetry.glean"
-    gleanPythonEnvDir = gradle.mozconfig.substs.GRADLE_GLEAN_PARSER_VENV
+    gleanYamlFiles = GleanIndex.getGleanYamlFiles(project)
 }
 apply plugin: "org.mozilla.telemetry.glean-gradle-plugin"
 
 nimbus {
     // The path to the Nimbus feature manifest file
     manifestFile = "nimbus.fml.yaml"
+    // All the .fml.yaml files that `manifestFile` loads transitively using `includes` or `import`.
+    // Add new files here so `FxNimbus` is regenerated when they change.
+    manifestDependencies = [
+            "onboarding.fml.yaml",
+            "messaging-fenix.fml.yaml",
+            "messaging-evergreen-messages.fml.yaml",
+            "../../android-components/components/browser/engine-gecko/geckoview.fml.yaml",
+            "../../android-components/components/service/nimbus/messaging.fml.yaml",
+    ]
     // The fully qualified class name for the generated features.
     // Map from the variant name to the channel as experimenter and nimbus understand it.
     // If nimbus's channels were accurately set up well for this project, then this
@@ -439,29 +469,26 @@ nimbus {
             release: "release",
             benchmark: "nightly",
     ]
-    applicationServicesDir = gradle.hasProperty('localProperties.autoPublish.application-services.dir')
-            ? gradle.getProperty('localProperties.autoPublish.application-services.dir') : null
 }
 
 dependencies {
-    implementation project('longfox')
     implementation project(':components:browser-engine-gecko')
     implementation project(':components:compose-awesomebar')
     implementation project(':components:compose-base')
     implementation project(':components:compose-browser-toolbar')
-    implementation project(':components:compose-cfr')
+    implementation project(':components:compose-draggable')
+    implementation project(':components:compose-menu')
     implementation project(':components:concept-awesomebar')
     implementation project(':components:concept-base')
     implementation project(':components:concept-engine')
-    implementation project(':components:concept-menu')
     implementation project(':components:concept-push')
     implementation project(':components:concept-storage')
     implementation project(':components:concept-sync')
     implementation project(':components:concept-tabstray')
     implementation project(':components:concept-toolbar')
     implementation project(':components:browser-domains')
+    implementation project(':components:browser-errorpages')
     implementation project(':components:browser-icons')
-    implementation project(':components:browser-menu')
     implementation project(':components:browser-session-storage')
     implementation project(':components:browser-state')
     implementation project(':components:browser-storage-sync')
@@ -473,6 +500,7 @@ dependencies {
     implementation project(':components:feature-addons')
     implementation project(':components:feature-app-links')
     implementation project(':components:feature-autofill')
+    implementation project(':components:feature-automotive')
     implementation project(':components:feature-awesomebar')
     implementation project(':components:feature-contextmenu')
     implementation project(':components:feature-customtabs')
@@ -480,11 +508,11 @@ dependencies {
     implementation project(':components:feature-findinpage')
     implementation project(':components:feature-fxsuggest')
     implementation project(':components:feature-importer')
-    implementation project(':components:feature-password-importer')
     implementation project(':components:feature-intent')
     implementation project(':components:feature-ipprotection')
     implementation project(':components:feature-logins')
     implementation project(':components:feature-media')
+    implementation project(':components:feature-pictureinpicture')
     implementation project(':components:feature-privatemode')
     implementation project(':components:feature-prompts')
     implementation project(':components:feature-protection-dashboard')
@@ -498,9 +526,13 @@ dependencies {
     implementation project(':components:feature-share')
     implementation project(':components:feature-sitepermissions')
     implementation project(':components:feature-summarize')
+    implementation project(':components:feature-listentopage')
     implementation project(':components:feature-syncedtabs')
     implementation project(':components:feature-toolbar')
     implementation project(':components:feature-tab-collections')
+    implementation project(':components:feature-tab-settings')
+    implementation project(':components:feature-tabdata-coordinator')
+    implementation project(':components:feature-tabgroups-storage')
     implementation project(':components:feature-tabs')
     implementation project(':components:feature-top-sites')
     implementation project(':components:feature-webauthn')
@@ -514,6 +546,7 @@ dependencies {
     implementation project(':components:service-location')
     implementation project(':components:service-mars')
     implementation project(':components:service-merino-manifest')
+    implementation project(':components:service-merino-sports')
     implementation project(':components:service-nimbus')
     implementation project(':components:service-pocket')
     implementation project(':components:service-sync-autofill')
@@ -542,13 +575,13 @@ dependencies {
     implementation project(':components:lib-push-firebase')
     implementation project(':components:lib-state')
     implementation project(':components:lib-accelerometer-sensormanager')
+    implementation project(':components:lib-installation-blockstore')
     implementation project(':components:lib-integrity-googleplay')
     implementation project(':components:lib-llm-mlpa')
     implementation project(':components:lib-shake')
     implementation project(':components:lib-ai-controls')
 
     implementation ComponentsDependencies.mozilla_appservices_syncmanager
-    implementation ComponentsDependencies.mozilla_appservices_merino
 
     implementation libs.accompanist.drawablepainter
     implementation libs.adjust
@@ -578,6 +611,8 @@ dependencies {
     implementation libs.androidx.exifinterface
     implementation libs.androidx.fragment
     implementation libs.androidx.fragment.compose
+    implementation libs.androidx.glance.appwidget
+    implementation libs.androidx.glance.preview
     implementation libs.androidx.lifecycle.common
     implementation libs.androidx.lifecycle.livedata
     implementation libs.androidx.lifecycle.process
@@ -614,7 +649,15 @@ dependencies {
     ksp libs.androidx.room.compiler
 
     debugImplementation libs.androidx.compose.ui.tooling
+    debugImplementation libs.androidx.glance.appwidget.preview
     debugImplementation libs.leakcanary
+
+    // Declares androidx.activity.ComponentActivity in the app under test, which the host-less
+    // Compose rules launch. Only added when building a non-debug variant for UI tests, so that
+    // it never reaches a shipping build.
+    if (project.hasProperty("testBuildType") && project.property("testBuildType") != "debug") {
+        addProvider("${project.property('testBuildType')}Implementation", libs.androidx.compose.ui.test.manifest)
+    }
 
     // Exclude Mockito to prevent classpath conflicts with MockK in tests.
     testImplementation (project(':components:support-test')) {
@@ -623,11 +666,15 @@ dependencies {
     testImplementation project(':components:support-test-fakes')
     testImplementation project(':components:support-test-libstate')
     testImplementation testFixtures(project(':components:support-utils'))
+    testImplementation testFixtures(project(':components:feature-tab-settings'))
+    testImplementation testFixtures(project(':components:feature-tabgroups-storage'))
+    testImplementation testFixtures(project(':components:feature-tabdata-coordinator'))
 
     testImplementation ComponentsDependencies.mozilla_appservices_full_megazord_libsForTests
 
     testImplementation libs.androidx.compose.ui.test
     testImplementation libs.androidx.test.core
+    testImplementation libs.androidx.test.espresso.intents
     testImplementation libs.androidx.test.junit
     testImplementation libs.androidx.test.runner
     testImplementation libs.androidx.work.testing
@@ -664,7 +711,6 @@ dependencies {
     androidTestImplementation libs.kotlin.test
     androidTestImplementation libs.androidx.room.testing
     androidTestImplementation libs.leakcanary.instrumentation
-    androidTestImplementation libs.mockk.android
     androidTestImplementation libs.mockwebserver
     androidTestImplementation libs.okhttp
     androidTestRuntimeOnly libs.okio
@@ -676,6 +722,9 @@ dependencies {
         // espresso-contrib pulls hamcrest 2.2 only at runtime; align the test compile classpath to match.
         androidTestImplementation(libs.hamcrest.core)
         androidTestImplementation(libs.hamcrest.library)
+        // espresso-intents does the same on the unit test classpath.
+        testImplementation(libs.hamcrest.core)
+        testImplementation(libs.hamcrest.library)
     }
 
     androidTestUtil libs.androidx.test.orchestrator
@@ -785,8 +834,7 @@ mozilla {
     ktfmtSourcePaths = ["src/**/*.kt", "!**/build/**/*.kt"]
     detektSourcePaths = [
         "**/src/**/*.kt",
-        "!**/test/**", "!**/androidTest/**", "!**/build/**", "!**/resources/**", "!**/tmp/**",
-        "!**/longfox/**"
+        "!**/build/**", "!**/resources/**", "!**/tmp/**"
     ]
     detektConfig = "$projectDir/../config/detekt.yml"
     detektBaseline = "$projectDir/../config/detekt-baseline.xml"

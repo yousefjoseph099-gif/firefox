@@ -15,14 +15,15 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/memory/memory.h"
-#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "api/candidate.h"
 #include "api/local_network_access_permission.h"
@@ -80,8 +81,6 @@ static const size_t TURN_CHANNEL_HEADER_SIZE = 4U;
 // STUN_ERROR_ALLOCATION_MISMATCH error per rfc5766.
 static const size_t MAX_ALLOCATE_MISMATCH_RETRIES = 2;
 
-static const int TURN_SUCCESS_RESULT_CODE = 0;
-
 inline bool IsTurnChannelData(uint16_t msg_type) {
   return ((msg_type & 0xC000) == 0x4000);  // MSB are 0b01
 }
@@ -114,7 +113,7 @@ class TurnAllocateRequest : public StunRequest {
   void OnTryAlternate(StunMessage* response, int code);
   void OnUnknownAttribute(StunMessage* response);
 
-  TurnPort* port_;
+  TurnPort* const port_;
 };
 
 class TurnRefreshRequest : public StunRequest {
@@ -126,7 +125,7 @@ class TurnRefreshRequest : public StunRequest {
   void OnTimeout() override;
 
  private:
-  TurnPort* port_;
+  TurnPort* const port_;
 };
 
 class TurnCreatePermissionRequest : public StunRequest {
@@ -141,9 +140,9 @@ class TurnCreatePermissionRequest : public StunRequest {
   void OnTimeout() override;
 
  private:
-  TurnPort* port_;
+  TurnPort* const port_;
   TurnEntry* entry_;
-  SocketAddress ext_addr_;
+  const SocketAddress ext_addr_;
 };
 
 class TurnChannelBindRequest : public StunRequest {
@@ -224,7 +223,7 @@ class TurnEntry {
   ScopedTaskSafety task_safety_;
 };
 
-TurnPort::TurnPort(const PortParametersRef& args,
+TurnPort::TurnPort(PortParametersRef args,
                    AsyncPacketSocket* socket,
                    const ProtocolAddress& server_address,
                    const RelayCredentials& credentials,
@@ -232,10 +231,13 @@ TurnPort::TurnPort(const PortParametersRef& args,
                    const std::vector<std::string>& tls_alpn_protocols,
                    const std::vector<std::string>& tls_elliptic_curves,
                    TurnCustomizer* customizer,
-                   SSLCertificateVerifier* tls_cert_verifier)
-    : Port(args, IceCandidateType::kRelay),
+                   SSLCertificateVerifier* tls_cert_verifier,
+                   TlsCertPolicy tls_cert_policy,
+                   absl::string_view turn_logging_id)
+    : Port(std::move(args), IceCandidateType::kRelay),
       server_address_(server_address),
       server_url_(ReconstructServerUrl()),
+      tls_cert_policy_(tls_cert_policy),
       tls_alpn_protocols_(tls_alpn_protocols),
       tls_elliptic_curves_(tls_elliptic_curves),
       tls_cert_verifier_(tls_cert_verifier),
@@ -244,7 +246,7 @@ TurnPort::TurnPort(const PortParametersRef& args,
       error_(0),
       stun_dscp_value_(DSCP_NO_CHANGE),
       request_manager_(
-          args.network_thread,
+          thread(),
           [this](std::span<const uint8_t> data, StunRequest* request) {
             OnSendStunPacket(data, request);
           }),
@@ -252,9 +254,10 @@ TurnPort::TurnPort(const PortParametersRef& args,
       state_(STATE_CONNECTING),
       server_priority_(server_priority),
       allocate_mismatch_retries_(0),
-      turn_customizer_(customizer) {}
+      turn_customizer_(customizer),
+      turn_logging_id_(turn_logging_id) {}
 
-TurnPort::TurnPort(const PortParametersRef& args,
+TurnPort::TurnPort(PortParametersRef args,
                    uint16_t min_port,
                    uint16_t max_port,
                    const ProtocolAddress& server_address,
@@ -263,10 +266,13 @@ TurnPort::TurnPort(const PortParametersRef& args,
                    const std::vector<std::string>& tls_alpn_protocols,
                    const std::vector<std::string>& tls_elliptic_curves,
                    TurnCustomizer* customizer,
-                   SSLCertificateVerifier* tls_cert_verifier)
-    : Port(args, IceCandidateType::kRelay, min_port, max_port),
+                   SSLCertificateVerifier* tls_cert_verifier,
+                   TlsCertPolicy tls_cert_policy,
+                   absl::string_view turn_logging_id)
+    : Port(std::move(args), IceCandidateType::kRelay, min_port, max_port),
       server_address_(server_address),
       server_url_(ReconstructServerUrl()),
+      tls_cert_policy_(tls_cert_policy),
       tls_alpn_protocols_(tls_alpn_protocols),
       tls_elliptic_curves_(tls_elliptic_curves),
       tls_cert_verifier_(tls_cert_verifier),
@@ -275,7 +281,7 @@ TurnPort::TurnPort(const PortParametersRef& args,
       error_(0),
       stun_dscp_value_(DSCP_NO_CHANGE),
       request_manager_(
-          args.network_thread,
+          thread(),
           [this](std::span<const uint8_t> data, StunRequest* request) {
             OnSendStunPacket(data, request);
           }),
@@ -283,7 +289,8 @@ TurnPort::TurnPort(const PortParametersRef& args,
       state_(STATE_CONNECTING),
       server_priority_(server_priority),
       allocate_mismatch_retries_(0),
-      turn_customizer_(customizer) {}
+      turn_customizer_(customizer),
+      turn_logging_id_(turn_logging_id) {}
 
 TurnPort::~TurnPort() {
   // TODO(juberti): Should this even be necessary?
@@ -334,15 +341,11 @@ void TurnPort::SetTlsCertPolicy(TlsCertPolicy tls_cert_policy) {
   tls_cert_policy_ = tls_cert_policy;
 }
 
-void TurnPort::SetTurnLoggingId(absl::string_view turn_logging_id) {
-  turn_logging_id_ = std::string(turn_logging_id);
-}
-
-std::vector<std::string> TurnPort::GetTlsAlpnProtocols() const {
+const std::vector<std::string>& TurnPort::GetTlsAlpnProtocols() const {
   return tls_alpn_protocols_;
 }
 
-std::vector<std::string> TurnPort::GetTlsEllipticCurves() const {
+const std::vector<std::string>& TurnPort::GetTlsEllipticCurves() const {
   return tls_elliptic_curves_;
 }
 
@@ -362,8 +365,8 @@ void TurnPort::PrepareAddress() {
   }
 
   if (!AllowedTurnPort(server_address_.address.port())) {
-    // This can only happen after a 300 ALTERNATE SERVER, since the port can't
-    // be created with a disallowed port number.
+    // This shouldn't happen, since disallowed port numbers are rejected both
+    // when the port is created and in SetAlternateServer().
     RTC_LOG(LS_ERROR) << ToString()
                       << ": Attempt to start allocation with disallowed port# "
                       << server_address_.address.port();
@@ -393,9 +396,16 @@ void TurnPort::PrepareAddress() {
       static_cast<int>(server_address_.address.GetIPAddressType()),
       static_cast<int>(IPAddressType::kMaxValue));
 
+  MaybeRequestLocalNetworkAccessPermissionForServer(
+      [this] { OnLocalNetworkAccessPermissionGranted(); });
+}
+
+void TurnPort::MaybeRequestLocalNetworkAccessPermissionForServer(
+    absl::AnyInvocable<void() &&> on_granted) {
   MaybeRequestLocalNetworkAccessPermission(
       server_address_.address,
-      [this](LocalNetworkAccessPermissionStatus status) {
+      [this, on_granted = std::move(on_granted)](
+          LocalNetworkAccessPermissionStatus status) mutable {
         if (status != LocalNetworkAccessPermissionStatus::kGranted) {
           RTC_LOG(LS_ERROR)
               << ToString() << ": Permission denied to connect to TURN server "
@@ -406,7 +416,7 @@ void TurnPort::PrepareAddress() {
           return;
         }
 
-        OnLocalNetworkAccessPermissionGranted();
+        std::move(on_granted)();
       });
 }
 
@@ -516,6 +526,11 @@ bool TurnPort::CreateTurnClientSocket() {
         }
       });
 
+  // A closed socket is fatal for all protocols, not just the connection
+  // oriented ones.
+  socket_->SubscribeCloseEvent(
+      this, [this](AsyncPacketSocket* s, int err) { OnSocketClose(s, err); });
+
   // TCP and UDP with DTLS port is ready to send stun requests after the socket
   // is connected, while pure UDP port is ready to do so once the socket is
   // created.
@@ -524,8 +539,6 @@ bool TurnPort::CreateTurnClientSocket() {
       server_address_.proto == PROTO_DTLS) {
     socket_->SubscribeConnect(
         this, [this](AsyncPacketSocket* socket) { OnSocketConnect(socket); });
-    socket_->SubscribeCloseEvent(
-        this, [this](AsyncPacketSocket* s, int err) { OnSocketClose(s, err); });
   } else {
     state_ = STATE_CONNECTED;
   }
@@ -645,7 +658,7 @@ Connection* TurnPort::CreateConnection(const Candidate& remote_candidate,
   // If the remote endpoint signaled us an mDNS candidate, we do not form a pair
   // with the relay candidate to avoid IP leakage in the CreatePermission
   // request.
-  if (absl::EndsWith(remote_candidate.address().hostname(), LOCAL_TLD)) {
+  if (IsMdnsHostname(remote_candidate.address().hostname())) {
     return nullptr;
   }
 
@@ -714,11 +727,19 @@ int TurnPort::SendTo(std::span<const uint8_t> data,
                      const SocketAddress& addr,
                      const AsyncSocketPacketOptions& options,
                      bool payload) {
-  // Try to find an entry for this specific address; we should have one.
-  TurnEntry* entry = FindEntry(addr);
-  RTC_DCHECK(entry);
-
   if (!ready()) {
+    error_ = ENOTCONN;
+    return SOCKET_ERROR;
+  }
+
+  // Try to find an entry for this specific address. An entry is normally
+  // present, but `Port` may try to send STUN error responses to addresses
+  // for which no entry exists, e.g. when a remote peer sends a request from
+  // an unpaired port on an IP address that has a TURN permission.
+  TurnEntry* entry = FindEntry(addr);
+  if (!entry) {
+    RTC_LOG(LS_WARNING) << ToString() << ": No TurnEntry for "
+                        << addr.ToSensitiveString() << ", dropping packet.";
     error_ = ENOTCONN;
     return SOCKET_ERROR;
   }
@@ -859,6 +880,26 @@ bool TurnPort::SetAlternateServer(const SocketAddress& address) {
     return false;
   }
 
+  // Also block redirects to the unspecified address (0.0.0.0 or ::). Sending
+  // to it reaches the local host on some platforms, so allowing it would be a
+  // way around the loopback check above.
+  if (address.IsAnyIP()) {
+    RTC_LOG(LS_WARNING)
+        << ToString()
+        << ": Blocking attempted redirect to unspecified address.";
+    return false;
+  }
+
+  // Block redirects to ports that TURN servers aren't allowed to use. This is
+  // also checked by PrepareAddress(), but redirects for UDP don't go through
+  // PrepareAddress().
+  if (!AllowedTurnPort(address.port())) {
+    RTC_LOG(LS_WARNING) << ToString()
+                        << ": Blocking attempted redirect to disallowed port# "
+                        << address.port();
+    return false;
+  }
+
   RTC_LOG(LS_INFO) << ToString() << ": Redirecting from TURN server ["
                    << server_address_.address.ToSensitiveNameAndAddressString()
                    << "] to TURN server ["
@@ -939,7 +980,7 @@ void TurnPort::OnAllocateSuccess(const SocketAddress& address,
                                  const SocketAddress& stun_address) {
   state_ = STATE_READY;
 
-  SocketAddress related_address = stun_address;
+  const SocketAddress& related_address = stun_address;
 
   // For relayed candidate, Base is the candidate itself.
   AddAddress(address,          // Candidate address.
@@ -961,7 +1002,7 @@ void TurnPort::OnAllocateError(int error_code, absl::string_view reason) {
       SafeTask(task_safety_.flag(), [this] { NotifyPortError(this); }));
   std::string address = GetLocalAddress().HostAsSensitiveURIString();
   int port = GetLocalAddress().port();
-  if (server_address_.proto == PROTO_TCP &&
+  if (server_address_.proto != PROTO_UDP &&
       server_address_.address.IsPrivateIP()) {
     address.clear();
     port = 0;
@@ -984,7 +1025,7 @@ void TurnPort::HandleRefreshError() {
   request_manager_.Clear();
   state_ = STATE_RECEIVEONLY;
   // Fail and prune all connections; stop sending data.
-  for (auto kv : connections()) {
+  for (auto& kv : connections()) {
     kv.second->FailAndPrune();
   }
 }
@@ -1002,18 +1043,16 @@ void TurnPort::Release() {
 
 void TurnPort::Close() {
   if (!ready()) {
-    OnAllocateError(
-        STUN_ERROR_SERVER_NOT_REACHABLE,
-        GetProtocol() != PROTO_UDP ? "Failed to establish connection" : "");
+    OnAllocateError(STUN_ERROR_SERVER_NOT_REACHABLE,
+                    GetProtocol() != PROTO_UDP
+                        ? "Failed to establish connection"
+                        : "Socket was closed");
   }
   request_manager_.Clear();
   // Stop the port from creating new connections.
   state_ = STATE_DISCONNECTED;
   // Delete all existing connections; stop sending data.
   DestroyAllConnections();
-  if (callbacks_for_test_) {
-    callbacks_for_test_->OnTurnPortClosed();
-  }
 }
 
 DiffServCodePoint TurnPort::StunDscpValue() const {
@@ -1032,9 +1071,18 @@ bool TurnPort::AllowedTurnPort(int port) {
 
 void TurnPort::TryAlternateServer() {
   if (server_address().proto == PROTO_UDP) {
-    // Send another allocate request to alternate server, with the received
-    // realm and nonce values.
-    SendRequest(new TurnAllocateRequest(this), 0);
+    // The UDP socket is reused for the alternate server, so PrepareAddress()
+    // isn't called. Request the Local Network Access permission that it would
+    // otherwise request.
+    MaybeRequestLocalNetworkAccessPermissionForServer([this] {
+      // The socket may have been closed while the permission was pending.
+      if (!connected()) {
+        return;
+      }
+      // Send another allocate request to alternate server, with the received
+      // realm and nonce values.
+      SendRequest(new TurnAllocateRequest(this), 0);
+    });
   } else {
     // Since it's not UDP, we have to delete the connected socket and reconnect
     // with the alternate server. PrepareAddress will send stun binding once
@@ -1195,7 +1243,20 @@ void TurnPort::AddRequestAuthInfo(StunMessage* msg) {
       std::make_unique<StunByteStringAttribute>(STUN_ATTR_REALM, realm_));
   msg->AddAttribute(
       std::make_unique<StunByteStringAttribute>(STUN_ATTR_NONCE, nonce_));
-  const bool success = msg->AddMessageIntegrity(hash());
+  bool success;
+  if (password_algorithm_) {
+    // RFC 8489 section 9.2.3: echo the server's PASSWORD-ALGORITHMS unchanged
+    // and protect the message with MESSAGE-INTEGRITY-SHA256 (only).
+    msg->AddAttribute(std::make_unique<StunByteStringAttribute>(
+        STUN_ATTR_PASSWORD_ALGORITHMS, password_algorithms_value_));
+    msg->AddAttribute(std::make_unique<StunByteStringAttribute>(
+        STUN_ATTR_PASSWORD_ALGORITHM,
+        EncodeStunPasswordAlgorithm(
+            static_cast<uint16_t>(*password_algorithm_))));
+    success = msg->AddMessageIntegritySha256(hash());
+  } else {
+    success = msg->AddMessageIntegrity(hash());
+  }
   RTC_DCHECK(success);
 }
 
@@ -1206,41 +1267,133 @@ int TurnPort::Send(std::span<const uint8_t> data,
 }
 
 void TurnPort::UpdateHash() {
-  const bool success = ComputeStunCredentialHash(credentials_.username, realm_,
-                                                 credentials_.password, &hash_);
+  const bool success = ComputeStunCredentialHash(
+      password_algorithm_.value_or(StunPasswordAlgorithm::kMd5),
+      credentials_.username, realm_, credentials_.password, &hash_);
   RTC_DCHECK(success);
 }
 
-bool TurnPort::UpdateNonce(StunMessage* response) {
+TurnPort::AuthChallengeResult TurnPort::UpdateNonce(StunMessage* response) {
   // When stale nonce error received, we should update
   // hash and store realm and nonce.
-  // Check the mandatory attributes.
-  const StunByteStringAttribute* realm_attr =
-      response->GetByteString(STUN_ATTR_REALM);
-  if (!realm_attr) {
-    RTC_LOG(LS_ERROR) << ToString()
-                      << ": Missing STUN_ATTR_REALM attribute in "
-                         "stale nonce error response.";
-    return false;
-  }
-  set_realm(realm_attr->string_view());
-
-  const StunByteStringAttribute* nonce_attr =
-      response->GetByteString(STUN_ATTR_NONCE);
-  if (!nonce_attr) {
-    RTC_LOG(LS_ERROR) << ToString()
-                      << ": Missing STUN_ATTR_NONCE attribute in "
-                         "stale nonce error response.";
-    return false;
-  }
-  set_nonce(nonce_attr->string_view());
-  return true;
+  return ApplyAuthChallenge(*response, /*attributes_required=*/true,
+                            "stale nonce error response");
 }
 
 void TurnPort::ResetNonce() {
   hash_.clear();
   nonce_.clear();
   realm_.clear();
+  password_algorithm_.reset();
+  password_algorithms_value_.clear();
+}
+
+TurnPort::AuthChallengeResult TurnPort::ApplyAuthChallenge(
+    const StunMessage& response,
+    bool attributes_required,
+    absl::string_view what) {
+  const StunByteStringAttribute* realm_attr =
+      response.GetByteString(STUN_ATTR_REALM);
+  const StunByteStringAttribute* nonce_attr =
+      response.GetByteString(STUN_ATTR_NONCE);
+  if (attributes_required) {
+    if (!realm_attr) {
+      RTC_LOG(LS_ERROR) << ToString()
+                        << ": Missing STUN_ATTR_REALM attribute in " << what
+                        << ".";
+      return AuthChallengeResult::kMissingAttribute;
+    }
+    if (!nonce_attr) {
+      set_realm(realm_attr->string_view());
+      RTC_LOG(LS_ERROR) << ToString()
+                        << ": Missing STUN_ATTR_NONCE attribute in " << what
+                        << ".";
+      return AuthChallengeResult::kMissingAttribute;
+    }
+  }
+
+  // Negotiate first; realm, nonce and algorithm state are only committed
+  // together, so a failure leaves the previous (consistent) state untouched.
+  std::optional<PasswordAlgorithmChoice> choice;
+  if (nonce_attr) {
+    choice = NegotiatePasswordAlgorithm(
+        response, nonce_attr->string_view(),
+        realm_attr ? realm_attr->string_view() : absl::string_view(realm_));
+    if (!choice) {
+      RTC_LOG(LS_ERROR) << ToString()
+                        << ": Password algorithm negotiation failed for "
+                        << what << ".";
+      return AuthChallengeResult::kNegotiationFailed;
+    }
+    password_algorithms_value_ = std::move(choice->algorithms_value);
+    if (choice->algorithm != password_algorithm_) {
+      password_algorithm_ = choice->algorithm;
+      if (!hash_.empty()) {
+        UpdateHash();
+      }
+    }
+  }
+  if (realm_attr) {
+    set_realm(realm_attr->string_view());
+  }
+  if (nonce_attr) {
+    set_nonce(nonce_attr->string_view());
+  }
+  return AuthChallengeResult::kOk;
+}
+
+std::optional<TurnPort::PasswordAlgorithmChoice>
+TurnPort::NegotiatePasswordAlgorithm(const StunMessage& response,
+                                     absl::string_view nonce,
+                                     absl::string_view realm) const {
+  if (env().field_trials().IsEnabled(
+          "WebRTC-TurnPasswordAlgorithmsKillSwitch") ||
+      !StunNonceHasPasswordAlgorithmsBit(nonce)) {
+    // Legacy behavior (kill switch enabled, or the server did not signal
+    // password algorithm support): MD5 and MESSAGE-INTEGRITY.
+    return PasswordAlgorithmChoice();
+  }
+
+  // RFC 8489 section 9.2.5: the server signalled support for password
+  // algorithms; without a usable PASSWORD-ALGORITHMS the response must not be
+  // acted upon.
+  const StunByteStringAttribute* algorithms_attr =
+      response.GetByteString(STUN_ATTR_PASSWORD_ALGORITHMS);
+  if (!algorithms_attr) {
+    RTC_LOG(LS_ERROR) << ToString()
+                      << ": Nonce signals password algorithms but "
+                         "PASSWORD-ALGORITHMS is missing.";
+    return std::nullopt;
+  }
+  std::optional<std::vector<StunPasswordAlgorithmEntry>> algorithms =
+      ParseStunPasswordAlgorithms(algorithms_attr->string_view());
+  if (!algorithms) {
+    RTC_LOG(LS_ERROR) << ToString()
+                      << ": Malformed PASSWORD-ALGORITHMS attribute.";
+    return std::nullopt;
+  }
+
+  // Pick the first algorithm in the server's order that we support.
+  for (const StunPasswordAlgorithmEntry& entry : *algorithms) {
+    if (!entry.parameters.empty()) {
+      continue;  // SHA-256 and MD5 have no parameters.
+    }
+    if (entry.algorithm ==
+            static_cast<uint16_t>(StunPasswordAlgorithm::kSha256) ||
+        entry.algorithm == static_cast<uint16_t>(StunPasswordAlgorithm::kMd5)) {
+      if (realm.empty()) {
+        RTC_LOG(LS_ERROR) << ToString() << ": Missing realm.";
+        return std::nullopt;
+      }
+      PasswordAlgorithmChoice choice;
+      choice.algorithm = static_cast<StunPasswordAlgorithm>(entry.algorithm);
+      choice.algorithms_value = std::string(algorithms_attr->string_view());
+      return choice;
+    }
+  }
+  RTC_LOG(LS_ERROR) << ToString()
+                    << ": No supported password algorithm offered.";
+  return std::nullopt;
 }
 
 bool TurnPort::HasPermission(const IPAddress& ipaddr) const {
@@ -1299,11 +1452,6 @@ void TurnPort::HandleConnectionDestroyed(Connection* conn) {
                                        }),
                               kTurnPermissionTimeout);
   }
-}
-
-void TurnPort::SetCallbacksForTest(CallbacksForTest* callbacks) {
-  RTC_DCHECK(!callbacks_for_test_);
-  callbacks_for_test_ = callbacks;
 }
 
 std::string TurnPort::ReconstructServerUrl() {
@@ -1486,35 +1634,28 @@ void TurnAllocateRequest::OnAuthChallenge(StunMessage* response, int code) {
     return;
   }
 
-  // Check the mandatory attributes.
-  const StunByteStringAttribute* realm_attr =
-      response->GetByteString(STUN_ATTR_REALM);
-  if (!realm_attr) {
-    RTC_LOG(LS_WARNING) << port_->ToString()
-                        << ": Missing STUN_ATTR_REALM attribute in "
-                           "allocate unauthorized response.";
-    return;
+  switch (port_->ApplyAuthChallenge(*response, /*attributes_required=*/true,
+                                    "allocate unauthorized response")) {
+    case TurnPort::AuthChallengeResult::kOk:
+      break;
+    case TurnPort::AuthChallengeResult::kMissingAttribute:
+      return;
+    case TurnPort::AuthChallengeResult::kNegotiationFailed:
+      port_->OnAllocateError(STUN_ERROR_UNAUTHORIZED,
+                             "Password algorithm negotiation failed.");
+      return;
   }
-  port_->set_realm(realm_attr->string_view());
-
-  const StunByteStringAttribute* nonce_attr =
-      response->GetByteString(STUN_ATTR_NONCE);
-  if (!nonce_attr) {
-    RTC_LOG(LS_WARNING) << port_->ToString()
-                        << ": Missing STUN_ATTR_NONCE attribute in "
-                           "allocate unauthorized response.";
-    return;
-  }
-  port_->set_nonce(nonce_attr->string_view());
 
   // Send another allocate request, with the received realm and nonce values.
   port_->SendRequest(new TurnAllocateRequest(port_), 0);
 }
 
 void TurnAllocateRequest::OnTryAlternate(StunMessage* response, int code) {
-  // According to RFC 5389 section 11, there are use cases where
+  // According to RFC 8489 section 10, there are use cases where
   // authentication of response is not possible, we're not validating
-  // message integrity.
+  // message integrity. However, this only concerns responses to unauthenticated
+  // requests. As per RFC 8489 section 14.8, an unauthenticated 300 response to
+  // an authenticated request is still discarded by CheckResponse.
   // Get the alternate server address attribute value.
   const StunAddressAttribute* alternate_server_attr =
       response->GetAddress(STUN_ATTR_ALTERNATE_SERVER);
@@ -1528,30 +1669,34 @@ void TurnAllocateRequest::OnTryAlternate(StunMessage* response, int code) {
                            "Missing alternate server attribute.");
     return;
   }
+  // With the password algorithms trial, a nonce signalling password
+  // algorithms without a usable PASSWORD-ALGORITHMS must not be acted upon
+  // (RFC 8489 section 9.2.5), so the redirect is not followed. This check has
+  // no side effects.
+  const StunByteStringAttribute* nonce_check_attr =
+      response->GetByteString(STUN_ATTR_NONCE);
+  if (nonce_check_attr) {
+    const StunByteStringAttribute* realm_check_attr =
+        response->GetByteString(STUN_ATTR_REALM);
+    if (!port_->NegotiatePasswordAlgorithm(
+            *response, nonce_check_attr->string_view(),
+            realm_check_attr ? realm_check_attr->string_view()
+                             : absl::string_view(port_->realm_))) {
+      port_->OnAllocateError(STUN_ERROR_TRY_ALTERNATE,
+                             "Password algorithm negotiation failed.");
+      return;
+    }
+  }
+
   if (!port_->SetAlternateServer(alternate_server_attr->GetAddress())) {
     port_->OnAllocateError(STUN_ERROR_TRY_ALTERNATE,
                            "Failed to set alternate server.");
     return;
   }
 
-  // Check the attributes.
-  const StunByteStringAttribute* realm_attr =
-      response->GetByteString(STUN_ATTR_REALM);
-  if (realm_attr) {
-    RTC_LOG(LS_INFO) << port_->ToString()
-                     << ": Applying STUN_ATTR_REALM attribute in "
-                        "try alternate error response.";
-    port_->set_realm(realm_attr->string_view());
-  }
-
-  const StunByteStringAttribute* nonce_attr =
-      response->GetByteString(STUN_ATTR_NONCE);
-  if (nonce_attr) {
-    RTC_LOG(LS_INFO) << port_->ToString()
-                     << ": Applying STUN_ATTR_NONCE attribute in "
-                        "try alternate error response.";
-    port_->set_nonce(nonce_attr->string_view());
-  }
+  // Apply the realm, nonce and (with the trial) password algorithm if present.
+  port_->ApplyAuthChallenge(*response, /*attributes_required=*/false,
+                            "try alternate error response");
 
   // For TCP, we can't close the original Tcp socket during handling a 300 as
   // we're still inside that socket's event handler. Doing so will cause
@@ -1613,19 +1758,22 @@ void TurnRefreshRequest::OnResponse(StunMessage* response) {
     port->thread()->PostTask(
         SafeTask(port->task_safety_.flag(), [port] { port->Close(); }));
   }
-
-  if (port_->callbacks_for_test_) {
-    port_->callbacks_for_test_->OnTurnRefreshResult(TURN_SUCCESS_RESULT_CODE);
-  }
 }
 
 void TurnRefreshRequest::OnErrorResponse(StunMessage* response) {
   int error_code = response->GetErrorCodeValue();
 
   if (error_code == STUN_ERROR_STALE_NONCE) {
-    if (port_->UpdateNonce(response)) {
-      // Send RefreshRequest immediately.
-      port_->SendRequest(new TurnRefreshRequest(port_), 0);
+    switch (port_->UpdateNonce(response)) {
+      case TurnPort::AuthChallengeResult::kOk:
+        // Send RefreshRequest immediately.
+        port_->SendRequest(new TurnRefreshRequest(port_), 0);
+        break;
+      case TurnPort::AuthChallengeResult::kMissingAttribute:
+        break;
+      case TurnPort::AuthChallengeResult::kNegotiationFailed:
+        port_->OnRefreshError();
+        break;
     }
   } else {
     RTC_LOG(LS_WARNING) << port_->ToString()
@@ -1633,9 +1781,6 @@ void TurnRefreshRequest::OnErrorResponse(StunMessage* response) {
                         << hex_encode(id()) << ", code=" << error_code
                         << ", rtt=" << Elapsed();
     port_->OnRefreshError();
-    if (port_->callbacks_for_test_) {
-      port_->callbacks_for_test_->OnTurnRefreshResult(error_code);
-    }
   }
 }
 
@@ -1873,10 +2018,6 @@ int TurnEntry::Send(std::span<const uint8_t> data,
 void TurnEntry::OnCreatePermissionSuccess() {
   RTC_LOG(LS_INFO) << port_->ToString() << ": Create permission for "
                    << ext_addr_.ToSensitiveString() << " succeeded";
-  if (port_->callbacks_for_test_) {
-    port_->callbacks_for_test_->OnTurnCreatePermissionResult(
-        TURN_SUCCESS_RESULT_CODE);
-  }
 
   // If `state_` is STATE_BOUND, the permission will be refreshed
   // by ChannelBindRequest.
@@ -1893,8 +2034,15 @@ void TurnEntry::OnCreatePermissionSuccess() {
 
 void TurnEntry::OnCreatePermissionError(StunMessage* response, int code) {
   if (code == STUN_ERROR_STALE_NONCE) {
-    if (port_->UpdateNonce(response)) {
-      SendCreatePermissionRequest(0);
+    switch (port_->UpdateNonce(response)) {
+      case TurnPort::AuthChallengeResult::kOk:
+        SendCreatePermissionRequest(0);
+        break;
+      case TurnPort::AuthChallengeResult::kMissingAttribute:
+        break;
+      case TurnPort::AuthChallengeResult::kNegotiationFailed:
+        port_->FailAndPruneConnection(ext_addr_);
+        break;
     }
   } else {
     bool found = port_->FailAndPruneConnection(ext_addr_);
@@ -1903,9 +2051,6 @@ void TurnEntry::OnCreatePermissionError(StunMessage* response, int code) {
                            "code="
                         << code << "; pruned connection.";
     }
-  }
-  if (port_->callbacks_for_test_) {
-    port_->callbacks_for_test_->OnTurnCreatePermissionResult(code);
   }
 }
 
@@ -1925,9 +2070,17 @@ void TurnEntry::OnChannelBindError(StunMessage* response, int code) {
   // we will fail and prune the connection and rely on ICE restart to
   // re-establish a new connection if needed.
   if (code == STUN_ERROR_STALE_NONCE) {
-    if (port_->UpdateNonce(response)) {
-      // Send channel bind request with fresh nonce.
-      SendChannelBindRequest(0);
+    switch (port_->UpdateNonce(response)) {
+      case TurnPort::AuthChallengeResult::kOk:
+        // Send channel bind request with fresh nonce.
+        SendChannelBindRequest(0);
+        break;
+      case TurnPort::AuthChallengeResult::kMissingAttribute:
+        break;
+      case TurnPort::AuthChallengeResult::kNegotiationFailed:
+        state_ = STATE_UNBOUND;
+        port_->FailAndPruneConnection(ext_addr_);
+        break;
     }
   } else {
     state_ = STATE_UNBOUND;

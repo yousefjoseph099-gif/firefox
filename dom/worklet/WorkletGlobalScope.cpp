@@ -6,6 +6,7 @@
 
 #include "js/RealmOptions.h"
 #include "mozilla/SchedulerGroup.h"
+#include "mozilla/dom/BindingUtils.h"
 #include "mozilla/dom/Console.h"
 #include "mozilla/dom/WorkletGlobalScopeBinding.h"
 #include "mozilla/dom/WorkletImpl.h"
@@ -105,6 +106,10 @@ bool WorkletGlobalScope::ShouldResistFingerprinting(RFPTarget aTarget) const {
   return mImpl->ShouldResistFingerprinting(aTarget);
 }
 
+bool WorkletGlobalScope::CrossOriginIsolated() const {
+  return mImpl->CrossOriginIsolated();
+}
+
 void WorkletGlobalScope::Dump(const Optional<nsAString>& aString) const {
   WorkletThread::AssertIsOnWorkletThread();
 
@@ -149,6 +154,10 @@ JS::RealmOptions WorkletGlobalScope::CreateRealmOptions() const {
       IsSharedMemoryAllowed());
 
   return options;
+}
+
+bool IsWorkletGlobal(JSObject* aObj) {
+  return IS_INSTANCE_OF(WorkletGlobalScope, aObj);
 }
 
 }  // namespace mozilla::dom

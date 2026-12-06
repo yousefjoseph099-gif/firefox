@@ -3,9 +3,12 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 #ifndef include_dom_media_ipc_RemoteVideoDecoderChild_h
 #define include_dom_media_ipc_RemoteVideoDecoderChild_h
+#include <map>
+
 #include "RemoteDecoderChild.h"
 #include "RemoteDecoderParent.h"
 #include "RemoteMediaManagerChild.h"
+#include "mozilla/layers/VideoBridgeChild.h"
 
 namespace mozilla::layers {
 class BufferRecycleBin;
@@ -37,33 +40,50 @@ class RemoteVideoDecoderChild : public RemoteDecoderChild {
   MOZ_IS_CLASS_INIT MediaResult
   InitIPDL(const VideoInfo& aVideoInfo, float aFramerate,
            const CreateDecoderParams::OptionSet& aOptions,
-           mozilla::Maybe<layers::TextureFactoryIdentifier> aIdentifier,
            const Maybe<uint64_t>& aMediaEngineId,
            const Maybe<TrackingId>& aTrackingId, PRemoteCDMActor* aCDM);
 
   MediaResult ProcessOutput(DecodedOutputIPDL&& aDecodedData) override;
 
+ protected:
+  void OnDecode(const nsTArray<RefPtr<MediaRawData>>& aSamples) override;
+  void OnFlush() override;
+
  private:
   RefPtr<mozilla::layers::BufferRecycleBin> mBufferRecycleBin;
+  // When the remote decoder is recycled across a resolution change, it keeps
+  // the configuration it was created with, so we track the display size of
+  // each sample by its time in microseconds, as the remote decoder rounds it,
+  // to apply to the decoded frames.
+  std::map<int64_t, gfx::IntSize> mDisplaySizes MOZ_GUARDED_BY(mManagerThread);
 };
 
 class RemoteVideoDecoderParent final : public RemoteDecoderParent {
  public:
-  RemoteVideoDecoderParent(
-      RemoteMediaManagerParent* aParent, const VideoInfo& aVideoInfo,
-      float aFramerate, const CreateDecoderParams::OptionSet& aOptions,
-      const Maybe<layers::TextureFactoryIdentifier>& aIdentifier,
-      nsISerialEventTarget* aManagerThread, TaskQueue* aDecodeTaskQueue,
-      const Maybe<uint64_t>& aMediaEngineId, Maybe<TrackingId> aTrackingId,
-      RemoteCDMParent* aCDM);
+  RemoteVideoDecoderParent(RemoteMediaManagerParent* aParent,
+                           const VideoInfo& aVideoInfo, float aFramerate,
+                           const CreateDecoderParams::OptionSet& aOptions,
+                           nsISerialEventTarget* aManagerThread,
+                           TaskQueue* aDecodeTaskQueue,
+                           const Maybe<uint64_t>& aMediaEngineId,
+                           Maybe<TrackingId> aTrackingId,
+                           RemoteCDMParent* aCDM);
 
  protected:
+  void ActorDestroy(ActorDestroyReason aWhy) override;
+
   IPCResult RecvConstruct(ConstructResolver&& aResolver) override;
 
   MediaResult ProcessDecodedData(MediaDataDecoder::DecodedData&& aData,
                                  DecodedOutputIPDL& aDecodedData) override;
 
+  MediaResult AdjustDecodeError(const MediaResult& aError) override;
+
  private:
+  void RequestTextureFactoryIdentifier(ConstructResolver&& aResolver);
+  void CreateDecoder(const Maybe<layers::TextureFactoryIdentifier>& aIdentifier,
+                     ConstructResolver&& aResolver);
+
   // Can only be accessed from the manager thread
   // Note: we can't keep a reference to the original VideoInfo here
   // because unlike in typical MediaDataDecoder situations, we're being
@@ -72,6 +92,10 @@ class RemoteVideoDecoderParent final : public RemoteDecoderParent {
   const VideoInfo mVideoInfo;
   const float mFramerate;
   RefPtr<KnowsCompositorVideo> mKnowsCompositor;
+  MozPromiseRequestHolder<GenericNonExclusivePromise> mVideoBridgeRequest;
+  MozPromiseRequestHolder<
+      layers::VideoBridgeChild::GetTextureFactoryIdentifierPromise>
+      mIdentifierRequest;
 };
 
 }  // namespace mozilla

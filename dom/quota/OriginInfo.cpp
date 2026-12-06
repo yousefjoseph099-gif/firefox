@@ -10,17 +10,15 @@
 #include "OriginUpserter.h"
 #include "mozIStorageConnection.h"
 #include "mozIStorageStatement.h"
+#include "mozilla/MathAlgorithms.h"
 #include "mozilla/dom/quota/AssertionsImpl.h"
 #include "mozilla/dom/quota/QuotaCommon.h"
 #include "mozilla/dom/quota/ResultExtensions.h"
 #include "mozilla/dom/quota/UsageInfo.h"
+#include "mozilla/glean/DomQuotaMetrics.h"
 
-#if defined(NIGHTLY_BUILD) || defined(DEBUG)
-#  define CHECK_USAGE() \
-    CheckIfUsageIsConsistent("OriginInfo::"_ns + nsDependentCString(__func__))
-#else
-#  define CHECK_USAGE()
-#endif
+#define CHECK_USAGE() \
+  CheckIfUsageIsConsistent("OriginInfo::"_ns + nsDependentCString(__func__))
 
 namespace mozilla::dom::quota {
 
@@ -32,15 +30,17 @@ namespace mozilla::dom::quota {
 // resort to check the origin scheme instead to initialize mIsExtension.
 OriginInfo::OriginInfo(GroupInfo* aGroupInfo, const nsACString& aOrigin,
                        const nsACString& aStorageOrigin, bool aIsPrivate,
-                       const ClientUsageArray& aClientUsages, uint64_t aUsage,
-                       int64_t aAccessTime, int32_t aMaintenanceDate,
-                       bool aPersisted, bool aDirectoryExists)
+                       bool aIsEncrypted, const ClientUsageArray& aClientUsages,
+                       int64_t aUsage, int64_t aAccessTime,
+                       int32_t aMaintenanceDate, bool aPersisted,
+                       bool aDirectoryExists)
     : mGroupInfo(aGroupInfo),
       mOrigin(aOrigin),
       mStorageOrigin(aStorageOrigin),
       mAccessTime(aAccessTime),
       mMaintenanceDate(aMaintenanceDate),
       mIsPrivate(aIsPrivate),
+      mIsEncrypted(aIsEncrypted),
       mAccessed(false),
       mPersisted(aPersisted),
       mIsExtension(StringBeginsWith(aOrigin, "moz-extension://"_ns)),
@@ -57,11 +57,9 @@ OriginInfo::OriginInfo(GroupInfo* aGroupInfo, const nsACString& aOrigin,
   MOZ_COUNT_CTOR(OriginInfo);
 }
 
-#if defined(NIGHTLY_BUILD) || defined(DEBUG)
 bool OriginInfo::CheckIfUsageIsConsistent(const nsACString& context) const {
   return CheckClientUsagesConsistency(mClientUsages, mUsage, context);
 }
-#endif  // defined(NIGHTLY_BUILD) || defined(DEBUG)
 
 int64_t OriginInfo::LockedUsage() const {
   AssertCurrentThreadOwnsQuotaMutex();
@@ -76,7 +74,8 @@ OriginMetadata OriginInfo::FlattenToOriginMetadata() const {
           mOrigin,
           mStorageOrigin,
           mIsPrivate,
-          mGroupInfo->mPersistenceType};
+          mGroupInfo->mPersistenceType,
+          mIsEncrypted};
 }
 
 OriginStateMetadata OriginInfo::LockedFlattenToOriginStateMetadata() const {
@@ -118,35 +117,9 @@ nsresult OriginInfo::LockedBindToStatement(
       aStatement->BindInt64ByName("last_access_time"_ns, mAccessTime)));
   QM_TRY(MOZ_TO_RESULT(aStatement->BindInt32ByName("last_maintenance_date"_ns,
                                                    mMaintenanceDate)));
-  OriginStateMetadata stateMetadata = LockedFlattenToOriginStateMetadata();
   QM_TRY(MOZ_TO_RESULT(aStatement->BindInt32ByName(
-      "metadata_flags"_ns, stateMetadata.ToMetadataFlags())));
-
-  return NS_OK;
-}
-
-nsresult OriginInfo::UpdateDirtyMetadata(mozIStorageConnection* aConnection,
-                                         uint32_t aMetadataFlags,
-                                         int64_t aLastAccessTime) const {
-  MOZ_ASSERT(aConnection);
-
-  nsCOMPtr<mozIStorageStatement> stmt;
-  QM_TRY(MOZ_TO_RESULT(aConnection->CreateStatement(
-      "UPDATE origin SET metadata_flags = :metadata_flags, "
-      "last_access_time = :last_access_time "
-      "WHERE repository_id = :repository_id "
-      "AND origin = :origin;"_ns,
-      getter_AddRefs(stmt))));
-
-  QM_TRY(MOZ_TO_RESULT(
-      stmt->BindInt32ByName("metadata_flags"_ns, aMetadataFlags)));
-  QM_TRY(MOZ_TO_RESULT(
-      stmt->BindInt64ByName("last_access_time"_ns, aLastAccessTime)));
-  QM_TRY(MOZ_TO_RESULT(
-      stmt->BindInt32ByName("repository_id"_ns, mGroupInfo->mPersistenceType)));
-  QM_TRY(MOZ_TO_RESULT(stmt->BindUTF8StringByName("origin"_ns, mOrigin)));
-
-  QM_TRY(MOZ_TO_RESULT(stmt->Execute()));
+      "metadata_flags"_ns,
+      LockedFlattenToFullOriginMetadata().ToMetadataFlags())));
 
   return NS_OK;
 }
@@ -155,50 +128,56 @@ void OriginInfo::LockedDecreaseUsage(Client::Type aClientType, int64_t aSize,
                                      DirtyTrackingAutoLock& aProofOfLock) {
   AssertCurrentThreadOwnsQuotaMutex();
 
-  MOZ_ASSERT(mClientUsages[aClientType].isSome());
-  QM_ASSERT_NO_UNDERFLOW_2(
-      mClientUsages[aClientType].value(), aSize,
-      "mClientUsages["_ns + Client::TypeToText(aClientType) + "]"_ns);
+  if (mClientUsages[aClientType].isNothing()) {
+    return;
+  }
   mClientUsages[aClientType] = Some(mClientUsages[aClientType].value() - aSize);
+  QM_ASSERT_NOT_NEGATIVE_2(
+      mClientUsages[aClientType].value(),
+      "mClientUsages["_ns + Client::TypeToText(aClientType) + "]"_ns);
+  LockedMaybeRecordUsageUnderflow(aClientType,
+                                  mClientUsages[aClientType].value(), __func__);
 
-  QM_ASSERT_NO_UNDERFLOW(mUsage, aSize);
   mUsage -= aSize;
+  QM_ASSERT_NOT_NEGATIVE(mUsage);
   MakeDirty(aProofOfLock);
 
   if (!LockedPersisted()) {
-    QM_ASSERT_NO_UNDERFLOW(mGroupInfo->mUsage, aSize);
     mGroupInfo->mUsage -= aSize;
+    QM_ASSERT_NOT_NEGATIVE(mGroupInfo->mUsage);
   }
 
   QuotaManager* quotaManager = QuotaManager::Get();
   MOZ_ASSERT(quotaManager);
 
-  QM_ASSERT_NO_UNDERFLOW(quotaManager->mTemporaryStorageUsage, aSize);
   quotaManager->mTemporaryStorageUsage -= aSize;
+  QM_ASSERT_NOT_NEGATIVE(quotaManager->mTemporaryStorageUsage);
+  quotaManager->LockedMaybeRecordTemporaryStorageUsageUnderflow(__func__);
 }
 
 void OriginInfo::LockedResetUsageForClient(
     Client::Type aClientType, DirtyTrackingAutoLock& aProofOfLock) {
   AssertCurrentThreadOwnsQuotaMutex();
 
-  uint64_t size = mClientUsages[aClientType].valueOr(0);
+  int64_t size = mClientUsages[aClientType].valueOr(0);
 
   mClientUsages[aClientType].reset();
 
-  QM_ASSERT_NO_UNDERFLOW(mUsage, size);
   mUsage -= size;
+  QM_ASSERT_NOT_NEGATIVE(mUsage);
   MakeDirty(aProofOfLock);
 
   if (!LockedPersisted()) {
-    QM_ASSERT_NO_UNDERFLOW(mGroupInfo->mUsage, size);
     mGroupInfo->mUsage -= size;
+    QM_ASSERT_NOT_NEGATIVE(mGroupInfo->mUsage);
   }
 
   QuotaManager* quotaManager = QuotaManager::Get();
   MOZ_ASSERT(quotaManager);
 
-  QM_ASSERT_NO_UNDERFLOW(quotaManager->mTemporaryStorageUsage, size);
   quotaManager->mTemporaryStorageUsage -= size;
+  QM_ASSERT_NOT_NEGATIVE(quotaManager->mTemporaryStorageUsage);
+  quotaManager->LockedMaybeRecordTemporaryStorageUsageUnderflow(__func__);
 }
 
 UsageInfo OriginInfo::LockedGetUsageForClient(Client::Type aClientType) {
@@ -223,89 +202,103 @@ void OriginInfo::LockedPersist(DirtyTrackingAutoLock& aProofOfLock) {
   MakeDirty(aProofOfLock);
 
   // Remove Usage from GroupInfo
-  QM_ASSERT_NO_UNDERFLOW(mGroupInfo->mUsage, mUsage);
   mGroupInfo->mUsage -= mUsage;
+  QM_ASSERT_NOT_NEGATIVE(mGroupInfo->mUsage);
+  mGroupInfo->mReservedUsage -= mReservedUsage;
+  QM_ASSERT_NOT_NEGATIVE(mGroupInfo->mReservedUsage);
 }
 
-void OriginInfo::LockedTruncateUsages(Client::Type aClientType, uint64_t aDelta,
+void OriginInfo::LockedTruncateUsages(Client::Type aClientType, int64_t aDelta,
                                       DirtyTrackingAutoLock& aProofOfLock) {
   AssertCurrentThreadOwnsQuotaMutex();
+
+  if (mClientUsages[aClientType].isNothing()) {
+    return;
+  }
 
   QuotaManager* quotaManager = QuotaManager::Get();
   MOZ_ASSERT(quotaManager);
 
-  QM_ASSERT_NO_UNDERFLOW(quotaManager->mTemporaryStorageUsage, aDelta);
   quotaManager->mTemporaryStorageUsage -= aDelta;
+  QM_ASSERT_NOT_NEGATIVE(quotaManager->mTemporaryStorageUsage);
+  quotaManager->LockedMaybeRecordTemporaryStorageUsageUnderflow(__func__);
 
   if (!LockedPersisted()) {
-    QM_ASSERT_NO_UNDERFLOW(mGroupInfo->mUsage, aDelta);
     mGroupInfo->mUsage -= aDelta;
+    QM_ASSERT_NOT_NEGATIVE(mGroupInfo->mUsage);
   }
 
-  QM_ASSERT_NO_UNDERFLOW(mUsage, aDelta);
   mUsage -= aDelta;
+  QM_ASSERT_NOT_NEGATIVE(mUsage);
   MakeDirty(aProofOfLock);
 
   MOZ_ASSERT(mClientUsages[aClientType].isSome());
-  QM_ASSERT_NO_UNDERFLOW_2(
-      mClientUsages[aClientType].value(), aDelta,
-      "mClientUsages["_ns + Client::TypeToText(aClientType) + "]"_ns);
   mClientUsages[aClientType] =
       Some(mClientUsages[aClientType].value() - aDelta);
-};
+  QM_ASSERT_NOT_NEGATIVE_2(
+      mClientUsages[aClientType].value(),
+      "mClientUsages["_ns + Client::TypeToText(aClientType) + "]"_ns);
+  LockedMaybeRecordUsageUnderflow(aClientType,
+                                  mClientUsages[aClientType].value(), __func__);
+}
+
+void OriginInfo::LockedMaybeRecordUsageUnderflow(Client::Type aClientType,
+                                                 int64_t aUsage,
+                                                 StaticString aCallSite) {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  if (aUsage >= 0) {
+    return;
+  }
+
+  if (!ThrottleCounter(mUsageUnderflowCount[aClientType])) {
+    return;
+  }
+
+  glean::quotamanager::UsageUnderflowExtra extra;
+  extra.callSite.emplace(aCallSite);
+  extra.client.emplace(Client::TypeToText(aClientType));
+  extra.magnitude.emplace(FloorLog2(Abs(aUsage)));
+  glean::quotamanager::usage_underflow.Record(Some(extra));
+}
 
 Maybe<bool> OriginInfo::LockedUpdateUsages(
-    Client::Type aClientType, uint64_t aDelta,
+    Client::Type aClientType, int64_t aDelta,
     DirtyTrackingAutoLock& aProofOfLock) {
   AssertCurrentThreadOwnsQuotaMutex();
 
   QuotaManager* quotaManager = QuotaManager::Get();
   MOZ_ASSERT(quotaManager);
 
-  const auto& complementaryPersistenceTypes =
-      ComplementaryPersistenceTypes(mGroupInfo->mPersistenceType);
-
   AssertNoOverflow(mClientUsages[aClientType].valueOr(0), aDelta);
-  uint64_t newClientUsage = mClientUsages[aClientType].valueOr(0) + aDelta;
+  int64_t newClientUsage = mClientUsages[aClientType].valueOr(0) + aDelta;
 
   AssertNoOverflow(mUsage, aDelta);
-  uint64_t newUsage = mUsage + aDelta;
+  int64_t newUsage = mUsage + aDelta;
   MakeDirty(aProofOfLock);
 
   // Temporary storage has no limit for origin usage (there's a group and the
   // global limit though).
 
-  uint64_t newGroupUsage = mGroupInfo->mUsage;
+  int64_t newGroupUsage = mGroupInfo->mUsage;
   if (!LockedPersisted()) {
     AssertNoOverflow(mGroupInfo->mUsage, aDelta);
     newGroupUsage += aDelta;
 
-    uint64_t groupUsage = mGroupInfo->mUsage;
-    for (const auto& complementaryPersistenceType :
-         complementaryPersistenceTypes) {
-      const auto& complementaryGroupInfo =
-          mGroupInfo->mGroupInfoPair->LockedGetGroupInfo(
-              complementaryPersistenceType);
-
-      if (complementaryGroupInfo) {
-        AssertNoOverflow(groupUsage, complementaryGroupInfo->mUsage);
-        groupUsage += complementaryGroupInfo->mUsage;
-      }
-    }
-
     // Temporary storage has a hard limit for group usage (20 % of the global
     // limit).
-    AssertNoOverflow(groupUsage, aDelta);
-    if (groupUsage + aDelta > quotaManager->GetGroupLimit()) {
+    if (LockedGroupUsageWithReservations() + aDelta >
+        quotaManager->GetGroupLimit()) {
       return Some(false);
     }
   }
 
   AssertNoOverflow(quotaManager->mTemporaryStorageUsage, aDelta);
-  uint64_t newTemporaryStorageUsage =
+  int64_t newTemporaryStorageUsage =
       quotaManager->mTemporaryStorageUsage + aDelta;
 
-  if (newTemporaryStorageUsage <= quotaManager->mTemporaryStorageLimit) {
+  if (newTemporaryStorageUsage + quotaManager->mTemporaryStorageReservedUsage <=
+      quotaManager->mTemporaryStorageLimit) {
     mClientUsages[aClientType] = Some(newClientUsage);
 
     mUsage = newUsage;
@@ -321,7 +314,7 @@ Maybe<bool> OriginInfo::LockedUpdateUsages(
 }
 
 bool OriginInfo::LockedUpdateUsagesForEviction(
-    Client::Type aClientType, uint64_t aDelta,
+    Client::Type aClientType, int64_t aDelta,
     DirtyTrackingAutoLock& aProofOfLock) {
   AssertCurrentThreadOwnsQuotaMutex();
 
@@ -329,39 +322,23 @@ bool OriginInfo::LockedUpdateUsagesForEviction(
   MOZ_ASSERT(quotaManager);
 
   AssertNoOverflow(mUsage, aDelta);
-  uint64_t newUsage = mUsage + aDelta;
+  int64_t newUsage = mUsage + aDelta;
   MakeDirty(aProofOfLock);
 
   AssertNoOverflow(mClientUsages[aClientType].valueOr(0), aDelta);
-  uint64_t newClientUsage = mClientUsages[aClientType].valueOr(0) + aDelta;
+  int64_t newClientUsage = mClientUsages[aClientType].valueOr(0) + aDelta;
 
   AssertNoOverflow(quotaManager->mTemporaryStorageUsage, aDelta);
-  uint64_t newTemporaryStorageUsage =
+  int64_t newTemporaryStorageUsage =
       quotaManager->mTemporaryStorageUsage + aDelta;
 
-  uint64_t newGroupUsage = mGroupInfo->mUsage;
+  int64_t newGroupUsage = mGroupInfo->mUsage;
   if (!LockedPersisted()) {
     AssertNoOverflow(mGroupInfo->mUsage, aDelta);
     newGroupUsage += aDelta;
 
-    uint64_t groupUsage = mGroupInfo->mUsage;
-
-    const auto& complementaryPersistenceTypes =
-        ComplementaryPersistenceTypes(mGroupInfo->mPersistenceType);
-    for (const auto& complementaryPersistenceType :
-         complementaryPersistenceTypes) {
-      const auto& complementaryGroupInfo =
-          mGroupInfo->mGroupInfoPair->LockedGetGroupInfo(
-              complementaryPersistenceType);
-
-      if (complementaryGroupInfo) {
-        AssertNoOverflow(groupUsage, complementaryGroupInfo->mUsage);
-        groupUsage += complementaryGroupInfo->mUsage;
-      }
-    }
-
-    AssertNoOverflow(groupUsage, aDelta);
-    if (groupUsage + aDelta > quotaManager->GetGroupLimit()) {
+    if (LockedGroupUsageWithReservations() + aDelta >
+        quotaManager->GetGroupLimit()) {
       // Unfortunately some other thread increased the group usage in the
       // meantime and we are not below the group limit anymore.
       return false;
@@ -371,8 +348,10 @@ bool OriginInfo::LockedUpdateUsagesForEviction(
   AssertNoOverflow(quotaManager->mTemporaryStorageUsage, aDelta);
   newTemporaryStorageUsage = quotaManager->mTemporaryStorageUsage + aDelta;
 
-  NS_ASSERTION(newTemporaryStorageUsage <= quotaManager->mTemporaryStorageLimit,
-               "How come?!");
+  NS_ASSERTION(
+      newTemporaryStorageUsage + quotaManager->mTemporaryStorageReservedUsage <=
+          quotaManager->mTemporaryStorageLimit,
+      "How come?!");
 
   // Ok, we successfully freed enough space and the operation can continue
   // without throwing the quota error.
@@ -388,17 +367,181 @@ bool OriginInfo::LockedUpdateUsagesForEviction(
   return true;
 };
 
+int64_t OriginInfo::LockedGroupUsageWithReservations() const {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  int64_t groupUsage = mGroupInfo->mUsage + mGroupInfo->mReservedUsage;
+
+  for (const auto& complementaryPersistenceType :
+       ComplementaryPersistenceTypes(mGroupInfo->mPersistenceType)) {
+    const auto& complementaryGroupInfo =
+        mGroupInfo->mGroupInfoPair->LockedGetGroupInfo(
+            complementaryPersistenceType);
+
+    if (complementaryGroupInfo) {
+      groupUsage += complementaryGroupInfo->mUsage +
+                    complementaryGroupInfo->mReservedUsage;
+    }
+  }
+
+  return groupUsage;
+}
+
+void OriginInfo::LockedAdjustReservedUsage(int64_t aDelta) {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  // A removed OriginInfo has already been subtracted from the group and the
+  // global reserved usage; there is nothing left to adjust.
+  if (!mGroupInfo) {
+    return;
+  }
+
+  QuotaManager* quotaManager = QuotaManager::Get();
+  MOZ_ASSERT(quotaManager);
+
+  if (aDelta > 0) {
+    AssertNoOverflow(mReservedUsage, aDelta);
+    AssertNoOverflow(mGroupInfo->mReservedUsage, aDelta);
+    AssertNoOverflow(quotaManager->mTemporaryStorageReservedUsage, aDelta);
+  }
+  mReservedUsage += aDelta;
+  QM_ASSERT_NOT_NEGATIVE(mReservedUsage);
+  if (!LockedPersisted()) {
+    mGroupInfo->mReservedUsage += aDelta;
+    QM_ASSERT_NOT_NEGATIVE(mGroupInfo->mReservedUsage);
+  }
+  quotaManager->mTemporaryStorageReservedUsage += aDelta;
+  QM_ASSERT_NOT_NEGATIVE(quotaManager->mTemporaryStorageReservedUsage);
+}
+
+Maybe<bool> OriginInfo::LockedReserve(uint64_t aDelta) {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  QuotaManager* quotaManager = QuotaManager::Get();
+  MOZ_ASSERT(quotaManager);
+
+  const int64_t delta = AssertedCast<int64_t>(aDelta);
+
+  if (!LockedPersisted() && LockedGroupUsageWithReservations() + delta >
+                                quotaManager->GetGroupLimit()) {
+    return Some(false);
+  }
+
+  if (quotaManager->mTemporaryStorageUsage +
+          quotaManager->mTemporaryStorageReservedUsage + delta >
+      quotaManager->mTemporaryStorageLimit) {
+    return Nothing();
+  }
+
+  LockedAdjustReservedUsage(delta);
+
+  return Some(true);
+}
+
+bool OriginInfo::LockedReserveForEviction(uint64_t aDelta) {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  QuotaManager* quotaManager = QuotaManager::Get();
+  MOZ_ASSERT(quotaManager);
+
+  const int64_t delta = AssertedCast<int64_t>(aDelta);
+
+  if (!LockedPersisted() && LockedGroupUsageWithReservations() + delta >
+                                quotaManager->GetGroupLimit()) {
+    return false;
+  }
+
+  LockedAdjustReservedUsage(delta);
+
+  return true;
+}
+
+void OriginInfo::LockedUnreserve(int64_t aDelta) {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  LockedAdjustReservedUsage(-aDelta);
+}
+
+void OriginInfo::LockedCommitReservation(Client::Type aClientType,
+                                         int64_t aDelta,
+                                         int64_t aReservationDelta,
+                                         DirtyTrackingAutoLock& aProofOfLock) {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  LockedAdjustReservedUsage(aReservationDelta);
+
+  if (aDelta < 0) {
+    LockedTruncateUsages(aClientType, -aDelta, aProofOfLock);
+    return;
+  }
+
+  QuotaManager* quotaManager = QuotaManager::Get();
+  MOZ_ASSERT(quotaManager);
+
+  const uint64_t delta = AssertedCast<uint64_t>(aDelta);
+
+  AssertNoOverflow(mClientUsages[aClientType].valueOr(0), delta);
+  mClientUsages[aClientType] =
+      Some(mClientUsages[aClientType].valueOr(0) + delta);
+
+  AssertNoOverflow(mUsage, delta);
+  mUsage += delta;
+  MakeDirty(aProofOfLock);
+
+  if (!LockedPersisted()) {
+    AssertNoOverflow(mGroupInfo->mUsage, delta);
+    mGroupInfo->mUsage += delta;
+  }
+
+  AssertNoOverflow(quotaManager->mTemporaryStorageUsage, delta);
+  quotaManager->mTemporaryStorageUsage += AssertedCast<int64_t>(delta);
+}
+
 void OriginInfo::MakeDirty(DirtyTrackingAutoLock& aProofOfLock) {
+  AssertCurrentThreadOwnsQuotaMutex();
+  MOZ_ASSERT(aProofOfLock.IsValid());
+  MOZ_ASSERT(!aProofOfLock.IsReservationOnly());
+
+  LockedMarkDirty();
+}
+
+void OriginInfo::LockedMarkDirty() {
   AssertCurrentThreadOwnsQuotaMutex();
 
   mLastModifiedTime = TimeStamp::Now();
-  if (!mMetadataDirty) {
+  if (mMetadataDirty) {
+    return;
+  }
+
+  mMetadataDirty = true;
+
+  if (mDirectoryExists) {
     auto* const quotaManager = QuotaManager::Get();
     MOZ_ASSERT(quotaManager);
 
-    quotaManager->RegisterDirtyOriginInfo(aProofOfLock);
-    mMetadataDirty = true;
+    quotaManager->RegisterDirtyOriginInfo(this);
   }
+}
+
+void OriginInfo::LockedMarkDirtyOnDisk() {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  mDirtyOnDisk = true;
+  LockedMarkDirty();
+}
+
+void OriginInfo::LockedAcquireWriteLease() {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  AssertNoOverflow(mWriteLeaseCount, 1);
+  ++mWriteLeaseCount;
+}
+
+void OriginInfo::LockedReleaseWriteLease() {
+  AssertCurrentThreadOwnsQuotaMutex();
+
+  AssertNoUnderflow(mWriteLeaseCount, 1);
+  --mWriteLeaseCount;
 }
 
 void OriginInfo::LockedDirectoryCreated() {
@@ -406,6 +549,17 @@ void OriginInfo::LockedDirectoryCreated() {
   MOZ_ASSERT(!mDirectoryExists);
 
   mDirectoryExists = true;
+
+  // Origins without a directory are not queued for flushing (the flush would
+  // requeue them forever), so queue now if a flush is pending. The caller
+  // sets mDirtyOnDisk via LockedMarkDirtyOnDisk after CreateDirectoryMetadata2
+  // succeeds.
+  if (mMetadataDirty) {
+    auto* const quotaManager = QuotaManager::Get();
+    MOZ_ASSERT(quotaManager);
+
+    quotaManager->RegisterDirtyOriginInfo(this);
+  }
 }
 
 }  // namespace mozilla::dom::quota

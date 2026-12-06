@@ -334,7 +334,6 @@ skip-if = [
 
 ["test_sharedworker_event_listener_leaks.html"]
 skip-if = [
-  "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11' && asan", # Disabled on Linux64 opt asan, bug 1493563
   "os == 'win' && debug && xorigin", # high frequency intermittent
 ]
 
@@ -392,3 +391,6 @@ support-files = [
   "test_worker_interfaces.js",
   "!/dom/tests/mochitest/general/interface_exposure_checker.js",
 ]
+
+["test_worker_nursery_prefs.html"]
+support-files = ["worker_nursery_prefs.js"]

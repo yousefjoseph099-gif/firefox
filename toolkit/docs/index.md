@@ -16,7 +16,6 @@ crashreporter/crashreporter/index
 internal-urls
 search/index
 ipprotection/index
-components/normandy/normandy/index
 components/nimbus/docs/index
 components/messaging-system/docs/index
 components/pictureinpicture/pictureinpicture/index
@@ -27,7 +26,6 @@ components/glean/index
 modules/toolkit_modules/index
 content/toolkit_widgets/index
 components/resistfingerprinting/resistfingerprinting/index
-components/url-classifier/url-classifier/index
 components/extensions/webextensions/index
 /extensions/spellcheck/index
 mozapps/dmgInstallHelper/docs/index
@@ -38,4 +36,5 @@ components/sessionstore/index
 actors/actors/picture-in-picture-child-video-wrapper-api
 components/captchadetection/captcha-detection/index
 components/contentrelevancy/index
+mozapps/pushnotificationhelper/index
 ```

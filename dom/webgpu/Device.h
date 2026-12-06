@@ -11,7 +11,6 @@
 #include "mozilla/MozPromise.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/WeakPtr.h"
-#include "mozilla/webgpu/PWebGPUTypes.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
 #include "mozilla/webrender/WebRenderAPI.h"
 #include "nsTHashSet.h"
@@ -202,6 +201,16 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY
 void reportCompilationMessagesToConsole(
     const RefPtr<ShaderModule>& aShaderModule,
     const nsTArray<WebGPUCompilationMessage>& aMessages);
+
+// A device's GPU-side resources are freed only when its id is dropped, which
+// waits for its `GPUDevice` to be garbage collected, even if it has been
+// destroyed. Each device is expensive: on D3D12, for example, its
+// shader-visible descriptor heap alone holds 1,000,000 descriptors, around 32
+// MiB. To encourage garbage collection of unused devices before they exhaust
+// GPU memory, we associate a comparable amount of memory with each device.
+inline size_t BindingJSObjectMallocBytes(Device* aDevice) {
+  return 32 * 1024 * 1024;
+}
 
 }  // namespace webgpu
 }  // namespace mozilla

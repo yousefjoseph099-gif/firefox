@@ -27,7 +27,6 @@
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/Element.h"
-#include "mozilla/dom/FeaturePolicyUtils.h"
 #include "mozilla/dom/File.h"
 #include "mozilla/dom/GetUserMediaRequestBinding.h"
 #include "mozilla/dom/MediaDeviceInfo.h"
@@ -35,6 +34,7 @@
 #include "mozilla/dom/MediaDevicesBinding.h"
 #include "mozilla/dom/MediaStreamBinding.h"
 #include "mozilla/dom/MediaStreamTrackBinding.h"
+#include "mozilla/dom/PermissionsPolicyUtils.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/UserActivation.h"
 #include "mozilla/dom/WindowContext.h"
@@ -162,7 +162,6 @@ using dom::ConstrainLongRange;
 using dom::DisplayMediaStreamConstraints;
 using dom::Document;
 using dom::Element;
-using dom::FeaturePolicyUtils;
 using dom::File;
 using dom::GetUserMediaRequest;
 using dom::MediaDeviceKind;
@@ -179,6 +178,7 @@ using dom::MediaTrackSettings;
 using dom::OwningBooleanOrMediaTrackConstraints;
 using dom::OwningStringOrStringSequence;
 using dom::OwningStringOrStringSequenceOrConstrainDOMStringParameters;
+using dom::PermissionsPolicyUtils;
 using dom::Promise;
 using dom::Sequence;
 using dom::UserActivation;
@@ -1318,6 +1318,7 @@ static const MediaTrackConstraints& GetInvariant(
 // Source getter returning full list
 
 static void GetMediaDevices(MediaEngine* aEngine, MediaSourceEnum aSrcType,
+                            bool aChromeCaller,
                             MediaManager::MediaDeviceSet& aResult,
                             const char* aMediaDeviceName = nullptr) {
   MOZ_ASSERT(MediaManager::IsInMediaThread());
@@ -1326,7 +1327,8 @@ static void GetMediaDevices(MediaEngine* aEngine, MediaSourceEnum aSrcType,
       fmt::ptr(aEngine), static_cast<uint8_t>(aSrcType),
       aMediaDeviceName ? aMediaDeviceName : "null");
   nsTArray<RefPtr<MediaDevice>> devices;
-  aEngine->EnumerateDevices(aSrcType, MediaSinkEnum::Other, &devices);
+  aEngine->EnumerateDevices(aSrcType, MediaSinkEnum::Other, aChromeCaller,
+                            &devices);
 
   /*
    * We're allowing multiple tabs to access the same camera for parity
@@ -1488,6 +1490,30 @@ class GetUserMediaTask {
   const enum CallerType mCallerType;
 };
 
+// Glean label names must be lowercase, unlike dom::GetEnumString(), so this
+// cannot just reuse the WebIDL enum strings (e.g. "audioCapture").
+static const char* GleanLabelForMediaSource(MediaSourceEnum aSource) {
+  switch (aSource) {
+    case MediaSourceEnum::Camera:
+      return "camera";
+    case MediaSourceEnum::Screen:
+      return "screen";
+    case MediaSourceEnum::Application:
+      return "application";
+    case MediaSourceEnum::Window:
+      return "window";
+    case MediaSourceEnum::Browser:
+      return "browser";
+    case MediaSourceEnum::Microphone:
+      return "microphone";
+    case MediaSourceEnum::AudioCapture:
+      return "audiocapture";
+    case MediaSourceEnum::Other:
+      return "other";
+  }
+  MOZ_CRASH("Unexpected MediaSourceEnum value");
+}
+
 /**
  * Describes a requested task that handles response from the UI to a
  * getUserMedia() request and sends results back to content.  If the request
@@ -1518,6 +1544,18 @@ class GetUserMediaStreamTask final : public GetUserMediaTask {
   void Allowed(RefPtr<LocalMediaDevice> aAudioDevice,
                RefPtr<LocalMediaDevice> aVideoDevice) {
     MOZ_ASSERT(aAudioDevice || aVideoDevice);
+    if (aAudioDevice) {
+      glean::webrtc::get_user_media_source_granted
+          .Get(nsDependentCString(
+              GleanLabelForMediaSource(aAudioDevice->GetMediaSource())))
+          .Add();
+    }
+    if (aVideoDevice) {
+      glean::webrtc::get_user_media_source_granted
+          .Get(nsDependentCString(
+              GleanLabelForMediaSource(aVideoDevice->GetMediaSource())))
+          .Add();
+    }
     mAudioDevice = std::move(aAudioDevice);
     mVideoDevice = std::move(aVideoDevice);
     // Reuse the same thread to save memory.
@@ -2332,6 +2370,8 @@ MediaManager::MaybeRequestPermissionAndEnumerateRawDevices(
 /* static */ RefPtr<MediaManager::MediaDeviceSetRefCnt>
 MediaManager::EnumerateRawDevices(EnumerationParams aParams) {
   MOZ_ASSERT(IsInMediaThread());
+  const bool chromeCaller =
+      aParams.mFlags.contains(EnumerationFlag::ChromeCaller);
   // Only enumerate what's asked for, and only fake cams and mics.
   RefPtr<MediaEngine> fakeBackend, realBackend;
   if (aParams.HasFakeCams() || aParams.HasFakeMics()) {
@@ -2349,6 +2389,10 @@ MediaManager::EnumerateRawDevices(EnumerationParams aParams) {
   Maybe<MediaDeviceSet> speakers;
   RefPtr devices = new MediaDeviceSetRefCnt();
 
+  if (aParams.mVideo) {
+    videoBackend = aParams.HasFakeCams() ? fakeBackend : realBackend;
+  }
+
   // Enumerate microphones first, then cameras, then speakers, since
   // the enumerateDevices() algorithm expects them listed in that order.
   if (const auto& audio = aParams.mAudio; audio.isSome()) {
@@ -2356,9 +2400,10 @@ MediaManager::EnumerateRawDevices(EnumerationParams aParams) {
     MediaDeviceSet audios;
     LOG("EnumerateRawDevices: Getting audio sources with {} backend",
         audioBackend == fakeBackend ? "fake" : "real");
-    GetMediaDevices(audioBackend, audio->mInputType, audios,
+    GetMediaDevices(audioBackend, audio->mInputType, chromeCaller, audios,
                     audio->mForcedDeviceName.get());
     if (audio->mInputType == MediaSourceEnum::Microphone &&
+        aParams.VideoInputType() == MediaSourceEnum::Camera &&
         audioBackend == videoBackend) {
       micsOfVideoBackend.emplace();
       micsOfVideoBackend->AppendElements(audios);
@@ -2366,19 +2411,18 @@ MediaManager::EnumerateRawDevices(EnumerationParams aParams) {
     devices->AppendElements(std::move(audios));
   }
   if (const auto& video = aParams.mVideo; video.isSome()) {
-    videoBackend = aParams.HasFakeCams() ? fakeBackend : realBackend;
     MediaDeviceSet videos;
     LOG("EnumerateRawDevices: Getting video sources with {} backend",
         videoBackend == fakeBackend ? "fake" : "real");
-    GetMediaDevices(videoBackend, video->mInputType, videos,
+    GetMediaDevices(videoBackend, video->mInputType, chromeCaller, videos,
                     video->mForcedDeviceName.get());
     devices->AppendElements(std::move(videos));
   }
   if (aParams.mFlags.contains(EnumerationFlag::EnumerateAudioOutputs)) {
     MediaDeviceSet outputs;
     MOZ_ASSERT(realBackend);
-    realBackend->EnumerateDevices(MediaSourceEnum::Other,
-                                  MediaSinkEnum::Speaker, &outputs);
+    realBackend->EnumerateDevices(
+        MediaSourceEnum::Other, MediaSinkEnum::Speaker, chromeCaller, &outputs);
     speakers = Some(MediaDeviceSet());
     speakers->AppendElements(outputs);
     devices->AppendElements(std::move(outputs));
@@ -2399,8 +2443,8 @@ MediaManager::EnumerateRawDevices(EnumerationParams aParams) {
                  aParams.mAudio->mForcedDeviceName);
       audios.AppendElements(micsOfVideoBackend.extract());
     } else {
-      GetMediaDevices(videoBackend, MediaSourceEnum::Microphone, audios,
-                      aParams.mVideo->mForcedMicrophoneName.get());
+      GetMediaDevices(videoBackend, MediaSourceEnum::Microphone, chromeCaller,
+                      audios, aParams.mVideo->mForcedMicrophoneName.get());
     }
     if (videoBackend == realBackend) {
       // When using the real backend for video, there could also be
@@ -2410,7 +2454,8 @@ MediaManager::EnumerateRawDevices(EnumerationParams aParams) {
         audios.AppendElements(speakers.extract());
       } else {
         realBackend->EnumerateDevices(MediaSourceEnum::Other,
-                                      MediaSinkEnum::Speaker, &audios);
+                                      MediaSinkEnum::Speaker, chromeCaller,
+                                      &audios);
       }
     }
     GuessVideoDeviceGroupIDs(*devices, audios);
@@ -2514,6 +2559,7 @@ static void ForeachObservedPref(const Function& aFunction) {
   aFunction("media.audio_loopback_dev"_ns);
   aFunction("media.video_loopback_dev"_ns);
   aFunction("media.getusermedia.fake-camera-name"_ns);
+  aFunction("media.getusermedia.fake-microphone-name"_ns);
 #ifdef MOZ_WEBRTC
   aFunction("media.navigator.video.resize_mode.enabled"_ns);
   aFunction("media.navigator.video.default_resize_mode"_ns);
@@ -3148,22 +3194,22 @@ RefPtr<MediaManager::StreamPromise> MediaManager::GetUserMedia(
     if (IsOn(c.mAudio)) {
       if (audioType == MediaSourceEnum::Microphone) {
         if (Preferences::GetBool("media.getusermedia.microphone.deny", false) ||
-            !FeaturePolicyUtils::IsFeatureAllowed(doc, u"microphone"_ns)) {
+            !PermissionsPolicyUtils::IsFeatureAllowed(doc, u"microphone"_ns)) {
           disabled = true;
         }
-      } else if (!FeaturePolicyUtils::IsFeatureAllowed(doc,
-                                                       u"display-capture"_ns)) {
+      } else if (!PermissionsPolicyUtils::IsFeatureAllowed(
+                     doc, u"display-capture"_ns)) {
         disabled = true;
       }
     }
     if (IsOn(c.mVideo)) {
       if (videoType == MediaSourceEnum::Camera) {
         if (Preferences::GetBool("media.getusermedia.camera.deny", false) ||
-            !FeaturePolicyUtils::IsFeatureAllowed(doc, u"camera"_ns)) {
+            !PermissionsPolicyUtils::IsFeatureAllowed(doc, u"camera"_ns)) {
           disabled = true;
         }
-      } else if (!FeaturePolicyUtils::IsFeatureAllowed(doc,
-                                                       u"display-capture"_ns)) {
+      } else if (!PermissionsPolicyUtils::IsFeatureAllowed(
+                     doc, u"display-capture"_ns)) {
         disabled = true;
       }
     }
@@ -3210,6 +3256,9 @@ RefPtr<MediaManager::StreamPromise> MediaManager::GetUserMedia(
   EnumerationFlags flags = EnumerationFlag::AllowPermissionRequest;
   if (forceFakes) {
     flags += EnumerationFlag::ForceFakes;
+  }
+  if (isChrome) {
+    flags += EnumerationFlag::ChromeCaller;
   }
   if (privileged && videoType == MediaSourceEnum::Browser &&
       c.mVideo.IsMediaTrackConstraints() &&
@@ -3518,8 +3567,8 @@ RefPtr<LocalDevicePromise> MediaManager::SelectAudioOutput(
   bool isHandlingUserInput = UserActivation::IsHandlingUserInput();
   nsCOMPtr<nsIPrincipal> principal =
       nsGlobalWindowInner::Cast(aWindow)->GetPrincipal();
-  if (!FeaturePolicyUtils::IsFeatureAllowed(aWindow->GetExtantDoc(),
-                                            u"speaker-selection"_ns)) {
+  if (!PermissionsPolicyUtils::IsFeatureAllowed(aWindow->GetExtantDoc(),
+                                                u"speaker-selection"_ns)) {
     return LocalDevicePromise::CreateAndReject(
         MakeRefPtr<MediaMgrError>(
             MediaMgrError::Name::NotAllowedError,
@@ -3702,8 +3751,8 @@ RefPtr<GetUserMediaWindowListener> MediaManager::GetOrMakeWindowListener(
     MOZ_ASSERT(PrincipalHandleMatches(windowListener->GetPrincipalHandle(),
                                       principal));
   } else {
-    windowListener = new GetUserMediaWindowListener(
-        windowId, MakePrincipalHandle(principal));
+    windowListener =
+        new GetUserMediaWindowListener(windowId, PrincipalHandle(principal));
     AddWindowID(windowId, windowListener);
   }
   return windowListener;
@@ -4367,7 +4416,7 @@ void DeviceListener::Activate(RefPtr<LocalMediaDevice> aDevice,
                                            &DeviceListener::Stop);
   }
 
-  mDeviceState = MakeUnique<DeviceState>(
+  mDeviceState = std::make_unique<DeviceState>(
       std::move(aDevice), std::move(aTrackSource), offWhileDisabled);
   mDeviceState->mDeviceMuted = aStartMuted;
   mDeviceState->mAllocated = aIsAllocated;

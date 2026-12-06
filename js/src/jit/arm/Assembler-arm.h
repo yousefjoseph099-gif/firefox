@@ -204,6 +204,9 @@ static constexpr Register WasmCallRefReg = ABINonArgReg3;
 static constexpr Register WasmTailCallInstanceScratchReg = ABINonArgReg1;
 static constexpr Register WasmTailCallRAScratchReg = lr;
 static constexpr Register WasmTailCallFPScratchReg = ABINonArgReg3;
+// Second scratch register for stores while WasmTailCallRAScratchReg (lr) holds
+// the return address. Must not hold anything live at a return call.
+static constexpr Register WasmTailCallSecondScratchReg = r8;
 
 // Register used as a scratch along the return path in the fast js -> wasm stub
 // code.  This must not overlap ReturnReg, JSReturnOperand, or InstanceReg.
@@ -221,6 +224,7 @@ static constexpr Register JSReturnReg_Type = r3;
 static constexpr Register JSReturnReg_Data = r2;
 static constexpr Register StackPointer = sp;
 static constexpr Register FramePointer = r11;
+static constexpr Register LinkRegister = lr;
 static constexpr Register ReturnReg = r0;
 static constexpr Register64 ReturnReg64(r1, r0);
 
@@ -274,6 +278,10 @@ static constexpr Register RegExpExecTestStringReg = CallTempReg1;
 static constexpr Register RegExpSearcherRegExpReg = CallTempReg0;
 static constexpr Register RegExpSearcherStringReg = CallTempReg1;
 static constexpr Register RegExpSearcherLastIndexReg = CallTempReg2;
+
+// Register used by the bailout tail and bailout stubs during stack
+// reconstruction.
+static constexpr Register BailoutStubHandlerReg = CallTempReg0;
 
 static constexpr FloatRegister d0 = {FloatRegisters::d0, VFPRegister::Double};
 static constexpr FloatRegister d1 = {FloatRegisters::d1, VFPRegister::Double};
@@ -1725,6 +1733,7 @@ class Assembler : public AssemblerShared {
   static bool SupportsFastUnalignedFPAccesses() { return false; }
   static bool SupportsFloat64To16() { return false; }
   static bool SupportsFloat32To16() { return ARMFlags::HasFPHalfPrecision(); }
+  static bool SupportsAndNot() { return true; }
 
   static bool HasRoundInstruction(RoundingMode mode) { return false; }
 
@@ -1887,6 +1896,7 @@ class Assembler : public AssemblerShared {
   // opportunistic dump of the pool, prefferably when it is more convenient to
   // do a dump.
   void flushBuffer();
+  void flushBufferIfDue() { flushBuffer(); }
   void enterNoPool(size_t maxInst);
   void leaveNoPool();
   void enterNoNops();

@@ -7,11 +7,13 @@ const HOMEPAGE_PREF = "browser.startup.homepage";
 const PRIVACY_SEGMENTATION_PREF = "browser.dataFeatureRecommendations.enabled";
 const MESSAGING_ACTION_PREF = "special-message-testpref";
 const TIMESTAMP_PREF = "termsofuse.acceptedDate";
+const FIRST_ACCEPTED_TIMESTAMP_PREF = "termsofuse.firstAcceptedDate";
 
 const PREFS_TO_CLEAR = [
   HOMEPAGE_PREF,
   PRIVACY_SEGMENTATION_PREF,
   TIMESTAMP_PREF,
+  FIRST_ACCEPTED_TIMESTAMP_PREF,
   `messaging-system-action.${MESSAGING_ACTION_PREF}`,
 ];
 
@@ -484,63 +486,6 @@ add_task(async function test_copyFromPref_missing_source_throws() {
   );
 });
 
-add_task(async function test_set_rs_granted_pref() {
-  const RS_GRANTED_PREF = "rs.granted.pref";
-  MessagingSystemAllowlists._setForTest({ setPref: [RS_GRANTED_PREF] });
-  registerCleanupFunction(() => {
-    MessagingSystemAllowlists._resetForTest();
-    Services.prefs.clearUserPref(RS_GRANTED_PREF);
-  });
-
-  const action = {
-    type: "SET_PREF",
-    data: {
-      pref: {
-        name: RS_GRANTED_PREF,
-        value: true,
-      },
-    },
-  };
-
-  await SMATestUtils.executeAndValidateAction(action);
-
-  Assert.ok(
-    Services.prefs.getBoolPref(RS_GRANTED_PREF),
-    "Pref granted only via the Remote Settings allowlist was set under its real name"
-  );
-});
-
-add_task(async function test_rs_granted_pref_not_honored_onImpression() {
-  const RS_GRANTED_PREF = "rs.granted.pref.on.impression";
-  MessagingSystemAllowlists._setForTest({ setPref: [RS_GRANTED_PREF] });
-  registerCleanupFunction(() => {
-    MessagingSystemAllowlists._resetForTest();
-    Services.prefs.clearUserPref(`messaging-system-action.${RS_GRANTED_PREF}`);
-  });
-
-  const action = {
-    type: "SET_PREF",
-    data: {
-      pref: {
-        name: RS_GRANTED_PREF,
-        value: true,
-      },
-      onImpression: true,
-    },
-  };
-
-  await SMATestUtils.executeAndValidateAction(action);
-
-  Assert.ok(
-    !Services.prefs.prefHasUserValue(RS_GRANTED_PREF),
-    "Remote Settings allowlist does not apply to onImpression prefs"
-  );
-  Assert.ok(
-    Services.prefs.getBoolPref(`messaging-system-action.${RS_GRANTED_PREF}`),
-    "Pref was namespaced instead of set under its real name"
-  );
-});
-
 add_task(async function test_copyFromPref_overwrite_same_type() {
   const sourcePrefName = "messaging-system-action.source.overwrite.string";
   Services.prefs.setStringPref(sourcePrefName, "new");
@@ -569,5 +514,30 @@ add_task(async function test_copyFromPref_overwrite_same_type() {
     Services.prefs.getStringPref(targetPrefName),
     Services.prefs.getStringPref(sourcePrefName),
     "Overwrote existing target value with source value (same type)"
+  );
+});
+
+add_task(async function test_write_once_pref_not_overwritten() {
+  const firstAcceptedDate = "1748736000000";
+  Services.prefs.setStringPref(
+    FIRST_ACCEPTED_TIMESTAMP_PREF,
+    firstAcceptedDate
+  );
+  Services.prefs.setStringPref(TIMESTAMP_PREF, "1756684800000");
+
+  await SMATestUtils.executeAndValidateAction({
+    type: "SET_PREF",
+    data: {
+      pref: {
+        name: FIRST_ACCEPTED_TIMESTAMP_PREF,
+        value: { copyFromPref: TIMESTAMP_PREF },
+      },
+    },
+  });
+
+  Assert.equal(
+    Services.prefs.getStringPref(FIRST_ACCEPTED_TIMESTAMP_PREF),
+    firstAcceptedDate,
+    "Write once pref with a non default value not overwritten"
   );
 });

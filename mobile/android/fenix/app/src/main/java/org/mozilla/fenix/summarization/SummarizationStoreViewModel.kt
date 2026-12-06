@@ -45,7 +45,6 @@ import mozilla.components.feature.summarize.summarizationReducer
  *   embedded settings screen.
  * @param errorReporter reports caught exceptions to the crash reporting service.
  */
-@Suppress("LongParameterList")
 class SummarizationStoreViewModel(
     currentTab: SessionState?,
     initializedFromShake: Boolean,
@@ -162,6 +161,7 @@ private fun EngineSession?.asPageMetadataExtractor(): PageMetadataExtractor = {
                             wordCount = metadata.wordCount,
                             language = metadata.language,
                             isReaderable = metadata.isReaderable,
+                            isGated = metadata.isGated,
                         )
                     )
                 },

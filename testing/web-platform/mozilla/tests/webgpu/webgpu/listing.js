@@ -3849,6 +3849,16 @@ export const listing = [
       "expression",
       "call",
       "user",
+      "ptr_aliasing"
+    ]
+  },
+  {
+    "file": [
+      "shader",
+      "execution",
+      "expression",
+      "call",
+      "user",
       "ptr_params"
     ]
   },
@@ -4184,6 +4194,24 @@ export const listing = [
     "file": [
       "shader",
       "execution",
+      "mutation",
+      "mesa",
+      "no_input"
+    ]
+  },
+  {
+    "file": [
+      "shader",
+      "execution",
+      "mutation",
+      "mesa",
+      "uniform_input"
+    ]
+  },
+  {
+    "file": [
+      "shader",
+      "execution",
       "override"
     ]
   },
@@ -4268,6 +4296,15 @@ export const listing = [
       "shader",
       "execution",
       "stage"
+    ]
+  },
+  {
+    "file": [
+      "shader",
+      "execution",
+      "statement",
+      "assignment",
+      "vector"
     ]
   },
   {

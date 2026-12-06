@@ -21,7 +21,6 @@
 #include "api/rtp_sender_interface.h"
 #include "api/scoped_refptr.h"
 #include "api/units/data_rate.h"
-#include "api/video/video_bitrate_allocation.h"
 #include "api/video/video_frame.h"
 #include "api/video/video_frame_type.h"
 #include "api/video/video_layers_allocation.h"
@@ -46,7 +45,8 @@ namespace webrtc {
 class VideoStreamEncoderInterface {
  public:
   // Interface for receiving encoded video frames and notifications about
-  // configuration changes.
+  // configuration changes. All callback methods are invoked on the
+  // VideoStreamEncoder's worker queue (the queue on which it was constructed).
   class EncoderSink : public EncodedImageCallback {
    public:
     virtual void OnEncoderConfigurationChanged(
@@ -55,11 +55,13 @@ class VideoStreamEncoderInterface {
         VideoEncoderConfig::ContentType content_type,
         int min_transmit_bitrate_bps) = 0;
 
-    virtual void OnBitrateAllocationUpdated(
-        const VideoBitrateAllocation& allocation) = 0;
-
     virtual void OnVideoLayersAllocationUpdated(
         VideoLayersAllocation allocation) = 0;
+
+    // Returns per-simulcast-layer RTP timestamp offsets used to compute
+    // EncodedImageCallback::Result::frame_id synchronously on the encoder
+    // thread. Empty if offsets are not used.
+    virtual std::vector<uint32_t> GetRtpTimestampOffsets() const { return {}; }
   };
 
   virtual ~VideoStreamEncoderInterface() = default;
@@ -70,7 +72,6 @@ class VideoStreamEncoderInterface {
   // is moved to Call this method could be deleted altogether in favor of
   // Call-level APIs only.
   virtual void AddAdaptationResource(scoped_refptr<Resource> resource) = 0;
-  virtual std::vector<scoped_refptr<Resource>> GetAdaptationResources() = 0;
 
   // Sets the source that will provide video frames to the VideoStreamEncoder's
   // OnFrame method. `degradation_preference` control whether or not resolution
@@ -104,10 +105,6 @@ class VideoStreamEncoderInterface {
   // no arguments and for RTCRtpSender.generateKeyFrame with a list of
   // rids/layers.
   virtual void SendKeyFrame(const std::vector<VideoFrameType>& layers = {}) = 0;
-
-  // Inform the encoder that a loss has occurred.
-  virtual void OnLossNotification(
-      const VideoEncoder::LossNotification& loss_notification) = 0;
 
   // Set the currently estimated network properties. A `target_bitrate`
   // of zero pauses the encoder.

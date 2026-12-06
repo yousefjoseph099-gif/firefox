@@ -186,12 +186,18 @@ bool GlobalObject::skipDeselectedConstructor(JSContext* cx, JSProtoKey key) {
 #ifdef ENABLE_WASM_TYPE_REFLECTIONS
     case JSProto_WasmFunction:
 #endif
-#ifdef ENABLE_WASM_JSPI
-    case JSProto_WasmSuspending:
-    case JSProto_SuspendError:
-#endif
     case JSProto_WasmException:
       return false;
+    case JSProto_WasmSuspending:
+    case JSProto_SuspendError:
+#ifdef ENABLE_WASM_JSPI
+      return false;
+#else
+      // With ENABLE_WASM_JSPI off, no existing caller passes these values in.
+      // But we can still get here via manually supplying them, since the enums
+      // exist. Safely skip, rather than crash in default case.
+      return true;
+#endif
 
 #ifdef JS_HAS_INTL_API
     case JSProto_Intl:
@@ -205,8 +211,6 @@ bool GlobalObject::skipDeselectedConstructor(JSContext* cx, JSProtoKey key) {
     case JSProto_PluralRules:
     case JSProto_RelativeTimeFormat:
     case JSProto_Segmenter:
-      return false;
-
     case JSProto_Temporal:
     case JSProto_Duration:
     case JSProto_Instant:
@@ -217,7 +221,7 @@ bool GlobalObject::skipDeselectedConstructor(JSContext* cx, JSProtoKey key) {
     case JSProto_PlainYearMonth:
     case JSProto_TemporalNow:
     case JSProto_ZonedDateTime:
-      return !JS::Prefs::experimental_temporal();
+      return false;
 #endif
 
     // Return true if the given constructor has been disabled at run-time.
@@ -1057,6 +1061,7 @@ void GlobalObjectData::trace(JSTracer* trc, GlobalObject* global) {
   TraceEdge(trc, &boundFunctionShapeWithDefaultProto,
             "global-bound-function-shape");
   TraceEdge(trc, &regExpShapeWithDefaultProto, "global-regexp-shape");
+  TraceEdge(trc, &promiseShapeWithDefaultProto, "global-promise-shape");
 
   regExpRealm.trace(trc);
 

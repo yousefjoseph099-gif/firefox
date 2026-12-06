@@ -18,6 +18,50 @@ export const TRUSTED_FAVICON_SCHEMES = Object.freeze([
   "resource",
 ]);
 
+// Maximum width and height of a decoded favicon image.
+export const MAX_ICON_SIZE = 2048;
+
+// ICO files listing more distinct sizes than this are decoded only once.
+export const MAX_ICO_IMAGE_COUNT = 16;
+
+// ICO images larger than this in both dimensions are downscaled to it.
+export const MAX_ICO_IMAGE_SIZE = 512;
+
+/**
+ * Checks whether a list of image sizes, that will be decoded together for a
+ * single favicon, stays within the count and size limits. Their total area must
+ * not exceed the area of a single image of the maximum size.
+ *
+ * @param {Array<{width: number, height: number}>} sizes
+ * @param {number} [maxSize] Maximum width and height of each image.
+ * @returns {boolean}
+ */
+export function areValidFaviconSizes(sizes, maxSize = MAX_ICON_SIZE) {
+  if (
+    !Array.isArray(sizes) ||
+    !sizes.length ||
+    sizes.length > MAX_ICO_IMAGE_COUNT
+  ) {
+    return false;
+  }
+  let area = 0;
+  for (let size of sizes) {
+    let { width, height } = size ?? {};
+    if (
+      !Number.isInteger(width) ||
+      !Number.isInteger(height) ||
+      width <= 0 ||
+      height <= 0 ||
+      width > maxSize ||
+      height > maxSize
+    ) {
+      return false;
+    }
+    area += width * height;
+  }
+  return area <= MAX_ICON_SIZE * MAX_ICON_SIZE;
+}
+
 /**
  * Creates a moz-remote-image: URL wrapping the specified URL.
  *
@@ -26,8 +70,19 @@ export const TRUSTED_FAVICON_SCHEMES = Object.freeze([
  * @param {object} options
  *   Further configuration options for loading.
  * @param {number} [options.size]
- *   The size of the final image. Should be > 0. Assumes that all images are
- *   square.
+ *   Either the desired maximum size of the final image or the desired actual
+ *   size, depending on the value of the `stretch` option. If `stretch` is
+ *   falsey, this can be undefined, in which case the image will be decoded at
+ *   its intrinsic size. However, note that SVGs without a `width` and `height`
+ *   on their `<svg>` have no intrinsic size, and an undefined `size` will cause
+ *   those image loads to fail.
+ * @param {boolean} [options.stretch]
+ *   Controls how the image will be resized along with the `size` option. If
+ *   true (the default) or the image lacks an intrinsic size, it will be
+ *   stretched into a square of side length `size`. If false, `size` is treated
+ *   as a maximum bound: If the image is larger than `size` in either dimension,
+ *   it will be shrunk and its intrinsic aspect ratio will be preserved; if the
+ *   image isn't larger, it won't be resized at all.
  * @param {string} [options.colorScheme]
  *   Either "dark" or "light". Used for SVGs.
  * @param {number} [options.contentParentId]
@@ -37,6 +92,13 @@ function getMozRemoteImageURL(url, options = {}) {
   if (options.size !== undefined) {
     options.height = options.width = options.size;
     delete options.size;
+  }
+
+  if (options.hasOwnProperty("stretch")) {
+    options.stretch = !!options.stretch;
+  } else {
+    // TODO: This should default to false. Audit and update callers.
+    options.stretch = true;
   }
 
   let params = new URLSearchParams({

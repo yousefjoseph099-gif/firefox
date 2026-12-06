@@ -11,6 +11,9 @@ import io.mockk.mockk
 import io.mockk.verify
 import io.mockk.verifyAll
 import kotlin.test.assertNotNull
+import mozilla.components.browser.engine.gecko.facts.GeckoEngineSessionStateFacts
+import mozilla.components.browser.session.storage.facts.SessionStorageFacts
+import mozilla.components.browser.thumbnails.facts.BrowserThumbnailsFacts
 import mozilla.components.compose.browser.awesomebar.AwesomeBarFacts as ComposeAwesomeBarFacts
 import mozilla.components.feature.autofill.facts.AutofillFacts
 import mozilla.components.feature.awesomebar.facts.AwesomeBarFacts
@@ -21,7 +24,9 @@ import mozilla.components.feature.awesomebar.provider.HistoryStorageSuggestionPr
 import mozilla.components.feature.awesomebar.provider.SearchSuggestionProvider
 import mozilla.components.feature.awesomebar.provider.SessionSuggestionProvider
 import mozilla.components.feature.contextmenu.facts.ContextMenuFacts
+import mozilla.components.feature.downloads.facts.ShareResourceFacts
 import mozilla.components.feature.media.facts.MediaFacts
+import mozilla.components.feature.pictureinpicture.PictureInPictureFacts
 import mozilla.components.feature.prompts.dialog.GeneratedPasswordFacts
 import mozilla.components.feature.prompts.dialog.LoginDialogFacts
 import mozilla.components.feature.prompts.facts.CreditCardAutofillDialogFacts
@@ -48,18 +53,24 @@ import org.junit.runner.RunWith
 import org.mozilla.fenix.GleanMetrics.AndroidAutofill
 import org.mozilla.fenix.GleanMetrics.Awesomebar
 import org.mozilla.fenix.GleanMetrics.BrowserSearch
+import org.mozilla.fenix.GleanMetrics.BrowserThumbnails
 import org.mozilla.fenix.GleanMetrics.ContextMenu
 import org.mozilla.fenix.GleanMetrics.ContextualMenu
 import org.mozilla.fenix.GleanMetrics.CreditCards
 import org.mozilla.fenix.GleanMetrics.GeneratedPasswordDialog
 import org.mozilla.fenix.GleanMetrics.LoginDialog
 import org.mozilla.fenix.GleanMetrics.MediaNotification
+import org.mozilla.fenix.GleanMetrics.MediaState
 import org.mozilla.fenix.GleanMetrics.NativeShareSheet
 import org.mozilla.fenix.GleanMetrics.PerfAwesomebar
+import org.mozilla.fenix.GleanMetrics.Pip
 import org.mozilla.fenix.GleanMetrics.ProgressiveWebApp
+import org.mozilla.fenix.GleanMetrics.SessionStorage
+import org.mozilla.fenix.GleanMetrics.ShareSheet
 import org.mozilla.fenix.GleanMetrics.SitePermissions
 import org.mozilla.fenix.GleanMetrics.SyncedTabs
 import org.mozilla.fenix.GleanMetrics.TrackingProtection
+import org.mozilla.fenix.browser.TabGroupContextMenuCandidate
 import org.mozilla.fenix.components.metrics.ReleaseMetricController.Companion
 import org.mozilla.fenix.components.metrics.ReleaseMetricController.Companion.SHARE_LINK_CONTEXT_MENU_ITEM_ID
 import org.mozilla.fenix.helpers.FenixGleanTestRule
@@ -726,6 +737,55 @@ class MetricControllerTest {
     }
 
     @Test
+    fun `WHEN a share duration fact is processed THEN the share type, content type and duration are recorded`() {
+        val controller = createReleaseMetricController()
+        val fact =
+            Fact(
+                component = Component.FEATURE_DOWNLOADS,
+                action = Action.IMPLEMENTATION_DETAIL,
+                item = ShareResourceFacts.Items.SHARE_DURATION,
+                metadata =
+                    mapOf(
+                        ShareResourceFacts.MetadataKeys.SHARE_TYPE to ShareResourceFacts.ShareType.DIRECT,
+                        ShareResourceFacts.MetadataKeys.CONTENT_TYPE to ShareResourceFacts.ShareContentType.PDF,
+                        ShareResourceFacts.MetadataKeys.DURATION_MS to 150L,
+                    ),
+            )
+
+        with(controller) { fact.process() }
+
+        val extra = ShareSheet.shareFileResourceSuccess.testGetValue()?.single()?.extra
+        assertEquals("direct", extra?.get("share_type"))
+        assertEquals("pdf", extra?.get("content_type"))
+        assertEquals("150", extra?.get("duration_ms"))
+    }
+
+    @Test
+    fun `WHEN a share failed fact is processed THEN the share type, content type and failure reason are recorded`() {
+        val controller = createReleaseMetricController()
+        val fact =
+            Fact(
+                component = Component.FEATURE_DOWNLOADS,
+                action = Action.IMPLEMENTATION_DETAIL,
+                item = ShareResourceFacts.Items.SHARE_FAILED,
+                metadata =
+                    mapOf(
+                        ShareResourceFacts.MetadataKeys.SHARE_TYPE to ShareResourceFacts.ShareType.DIRECT,
+                        ShareResourceFacts.MetadataKeys.CONTENT_TYPE to ShareResourceFacts.ShareContentType.PDF,
+                        ShareResourceFacts.MetadataKeys.FAILURE_REASON to ShareResourceFacts.FailureReason.TIMEOUT,
+                    ),
+            )
+
+        with(controller) { fact.process() }
+
+        val extra = ShareSheet.shareFileResourceFail.testGetValue()?.single()?.extra
+        assertEquals("direct", extra?.get("share_type"))
+        assertEquals("pdf", extra?.get("content_type"))
+        assertEquals("timeout", extra?.get("failure_reason"))
+        assertNull(ShareSheet.shareFileResourceSuccess.testGetValue())
+    }
+
+    @Test
     fun `WHEN the share-link context menu item is tapped THEN native_share_sheet_shown is recorded with context_menu_link source`() {
         val controller = createReleaseMetricController()
         val fact =
@@ -750,6 +810,28 @@ class MetricControllerTest {
         val tappedEvents = ContextMenu.itemTapped.testGetValue()
         assertEquals(1, tappedEvents?.size)
         assertEquals("share_link", tappedEvents?.single()?.extra?.get("named"))
+    }
+
+    @Test
+    fun `WHEN the open-in-tab-group context menu item is tapped THEN item_tapped is recorded as open_in_tab_group`() {
+        val controller = createReleaseMetricController()
+        val fact =
+            Fact(
+                Component.FEATURE_CONTEXTMENU,
+                mockk(relaxed = true),
+                ContextMenuFacts.Items.ITEM,
+                metadata = mapOf("item" to TabGroupContextMenuCandidate.OPEN_IN_TAB_GROUP_ID),
+            )
+
+        assertNull(ContextMenu.itemTapped.testGetValue())
+
+        with(controller) {
+            fact.process()
+        }
+
+        val tappedEvents = ContextMenu.itemTapped.testGetValue()
+        assertEquals(1, tappedEvents?.size)
+        assertEquals("open_in_tab_group", tappedEvents?.single()?.extra?.get("named"))
     }
 
     @Test
@@ -817,6 +899,42 @@ class MetricControllerTest {
         }
 
         assertNotNull(ProgressiveWebApp.installTap.testGetValue())
+    }
+
+    @Test
+    fun `WHEN processing a picture-in-picture window shown fact THEN record it with the address bar source`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(Component.FEATURE_PICTUREINPICTURE, Action.DISPLAY, PictureInPictureFacts.Items.WINDOW).process()
+        }
+
+        assertEquals("address_bar", MediaState.pictureInPicture.testGetValue()?.single()?.extra?.get("source"))
+    }
+
+    @Test
+    fun `WHEN processing picture-in-picture window expanded and dismissed facts THEN record whether the app is in the foreground`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    Component.FEATURE_PICTUREINPICTURE,
+                    Action.CLICK,
+                    PictureInPictureFacts.Items.WINDOW,
+                    metadata = mapOf(PictureInPictureFacts.MetadataKeys.APP_FOREGROUND to true),
+                )
+                .process()
+            Fact(
+                    Component.FEATURE_PICTUREINPICTURE,
+                    Action.CANCEL,
+                    PictureInPictureFacts.Items.WINDOW,
+                    metadata = mapOf(PictureInPictureFacts.MetadataKeys.APP_FOREGROUND to false),
+                )
+                .process()
+        }
+
+        assertEquals("true", Pip.windowExpanded.testGetValue()?.single()?.extra?.get("app_foreground"))
+        assertEquals("false", Pip.windowDismissed.testGetValue()?.single()?.extra?.get("app_foreground"))
     }
 
     @Test
@@ -1171,6 +1289,293 @@ class MetricControllerTest {
 
         assertEquals(1, SitePermissions.permissionsDenied.testGetValue()!!.size)
         assertEquals("deny", SitePermissions.permissionsDenied.testGetValue()!!.single().extra!!["permissions"])
+    }
+
+    @Test
+    fun `WHEN capture_attempted fact is processed THEN captureAttempted labeled counter is incremented for the trigger`() {
+        val controller = createReleaseMetricController()
+
+        listOf(
+                BrowserThumbnailsFacts.CaptureAttemptedTriggers.LOAD_COMPLETED,
+                BrowserThumbnailsFacts.CaptureAttemptedTriggers.TAB_COUNTER_CLICK,
+                BrowserThumbnailsFacts.CaptureAttemptedTriggers.SWIPE_TO_SWITCH_TABS,
+                BrowserThumbnailsFacts.CaptureAttemptedTriggers.EXTERNAL_REQUEST,
+            )
+            .forEach { trigger ->
+                assertNull(BrowserThumbnails.captureAttempted[trigger].testGetValue())
+
+                controller.run {
+                    Fact(
+                            component = Component.BROWSER_THUMBNAILS,
+                            action = Action.IMPLEMENTATION_DETAIL,
+                            item = BrowserThumbnailsFacts.Items.CAPTURE_ATTEMPTED,
+                            value = trigger,
+                        )
+                        .process()
+                }
+
+                assertEquals(1, BrowserThumbnails.captureAttempted[trigger].testGetValue())
+            }
+    }
+
+    @Test
+    fun `WHEN capture_attempted fact has a null value THEN no captureAttempted label is incremented`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_THUMBNAILS,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = BrowserThumbnailsFacts.Items.CAPTURE_ATTEMPTED,
+                    value = null,
+                )
+                .process()
+        }
+
+        listOf(
+                BrowserThumbnailsFacts.CaptureAttemptedTriggers.LOAD_COMPLETED,
+                BrowserThumbnailsFacts.CaptureAttemptedTriggers.TAB_COUNTER_CLICK,
+                BrowserThumbnailsFacts.CaptureAttemptedTriggers.SWIPE_TO_SWITCH_TABS,
+                BrowserThumbnailsFacts.CaptureAttemptedTriggers.EXTERNAL_REQUEST,
+            )
+            .forEach { trigger ->
+                assertNull(BrowserThumbnails.captureAttempted[trigger].testGetValue())
+            }
+    }
+
+    @Test
+    fun `WHEN capture_result fact is processed THEN captureResult labeled counter is incremented for the outcome`() {
+        val controller = createReleaseMetricController()
+
+        listOf(
+                BrowserThumbnailsFacts.CaptureResults.SUCCEEDED,
+                BrowserThumbnailsFacts.CaptureResults.NULL_BITMAP,
+                BrowserThumbnailsFacts.CaptureResults.LOW_MEMORY,
+            )
+            .forEach { result ->
+                assertNull(BrowserThumbnails.captureResult[result].testGetValue())
+
+                controller.run {
+                    Fact(
+                            component = Component.BROWSER_THUMBNAILS,
+                            action = Action.IMPLEMENTATION_DETAIL,
+                            item = BrowserThumbnailsFacts.Items.CAPTURE_RESULT,
+                            value = result,
+                        )
+                        .process()
+                }
+
+                assertEquals(1, BrowserThumbnails.captureResult[result].testGetValue())
+            }
+    }
+
+    @Test
+    fun `WHEN capture_result fact has a null value THEN no captureResult label is incremented`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_THUMBNAILS,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = BrowserThumbnailsFacts.Items.CAPTURE_RESULT,
+                    value = null,
+                )
+                .process()
+        }
+
+        listOf(
+                BrowserThumbnailsFacts.CaptureResults.SUCCEEDED,
+                BrowserThumbnailsFacts.CaptureResults.NULL_BITMAP,
+                BrowserThumbnailsFacts.CaptureResults.LOW_MEMORY,
+            )
+            .forEach { result ->
+                assertNull(BrowserThumbnails.captureResult[result].testGetValue())
+            }
+    }
+
+    @Test
+    fun `WHEN capture_duration fact is processed THEN captureDuration timing distribution accumulates the sample`() {
+        val controller = createReleaseMetricController()
+
+        assertNull(BrowserThumbnails.captureDuration.testGetValue())
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_THUMBNAILS,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = BrowserThumbnailsFacts.Items.CAPTURE_DURATION,
+                    metadata = mapOf(BrowserThumbnailsFacts.MetadataKeys.DURATION_MS to 42L),
+                )
+                .process()
+        }
+
+        val distribution = BrowserThumbnails.captureDuration.testGetValue()
+        assertNotNull(distribution)
+        assertEquals(1L, distribution.count)
+    }
+
+    @Test
+    fun `WHEN capture_duration fact has missing duration metadata THEN nothing is accumulated`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_THUMBNAILS,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = BrowserThumbnailsFacts.Items.CAPTURE_DURATION,
+                    metadata = null,
+                )
+                .process()
+        }
+
+        assertNull(BrowserThumbnails.captureDuration.testGetValue())
+    }
+
+    @Test
+    fun `WHEN session storage restore fact is processed THEN the restore event is recorded`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_SESSION_STORAGE,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = SessionStorageFacts.Items.RESTORE,
+                    metadata =
+                        mapOf(
+                            SessionStorageFacts.Metadata.DURATION_MS to 42L,
+                            SessionStorageFacts.Metadata.FILE_BYTES to 1000L,
+                            SessionStorageFacts.Metadata.TABS_IN_FILE to 4,
+                            SessionStorageFacts.Metadata.TABS_RESTORED to 3,
+                        ),
+                )
+                .process()
+        }
+
+        assertEquals(
+            mapOf("duration_ms" to "42", "file_bytes" to "1000", "tabs_in_file" to "4", "tabs_restored" to "3"),
+            SessionStorage.restoreCompleted.testGetValue()?.single()?.extra,
+        )
+    }
+
+    @Test
+    fun `WHEN session storage restore fact has missing metadata THEN no restore event is recorded`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_SESSION_STORAGE,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = SessionStorageFacts.Items.RESTORE,
+                    metadata = null,
+                )
+                .process()
+        }
+
+        assertNull(SessionStorage.restoreCompleted.testGetValue())
+    }
+
+    @Test
+    fun `WHEN session storage save fact is processed THEN duration, file size and bytes per tab are recorded`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_SESSION_STORAGE,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = SessionStorageFacts.Items.SAVE,
+                    metadata =
+                        mapOf(
+                            SessionStorageFacts.Metadata.DURATION_MS to 5L,
+                            SessionStorageFacts.Metadata.FILE_BYTES to 900L,
+                            SessionStorageFacts.Metadata.TABS_IN_FILE to 3,
+                        ),
+                )
+                .process()
+        }
+
+        assertEquals(1L, SessionStorage.saveDuration.testGetValue()?.count)
+        assertEquals(900L, SessionStorage.saveFileSize.testGetValue()?.sum)
+        assertEquals(300L, SessionStorage.saveBytesPerTab.testGetValue()?.sum)
+    }
+
+    @Test
+    fun `WHEN session storage save fact has missing metadata THEN nothing is recorded`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_SESSION_STORAGE,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = SessionStorageFacts.Items.SAVE,
+                    metadata = mapOf(SessionStorageFacts.Metadata.DURATION_MS to 5L),
+                )
+                .process()
+        }
+
+        assertNull(SessionStorage.saveDuration.testGetValue())
+        assertNull(SessionStorage.saveFileSize.testGetValue())
+        assertNull(SessionStorage.saveBytesPerTab.testGetValue())
+    }
+
+    @Test
+    fun `WHEN engine state restored fact is processed THEN engine state length and history entries are recorded`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_ENGINE_GECKO,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = GeckoEngineSessionStateFacts.Items.STATE_RESTORED,
+                    metadata =
+                        mapOf(
+                            GeckoEngineSessionStateFacts.Metadata.ENGINE_STATE_LENGTH to 2048,
+                            GeckoEngineSessionStateFacts.Metadata.HISTORY_ENTRIES to 12,
+                        ),
+                )
+                .process()
+        }
+
+        assertEquals(2048L, SessionStorage.engineStateLength.testGetValue()?.sum)
+        assertEquals(1L, SessionStorage.historyEntries.testGetValue()?.count)
+        assertEquals(12L, SessionStorage.historyEntries.testGetValue()?.sum)
+    }
+
+    @Test
+    fun `WHEN disk_write_duration fact is processed THEN diskWriteDuration timing distribution accumulates the sample`() {
+        val controller = createReleaseMetricController()
+
+        assertNull(BrowserThumbnails.diskWriteDuration.testGetValue())
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_THUMBNAILS,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = BrowserThumbnailsFacts.Items.DISK_WRITE_DURATION,
+                    metadata = mapOf(BrowserThumbnailsFacts.MetadataKeys.DURATION_MS to 128L),
+                )
+                .process()
+        }
+
+        val distribution = BrowserThumbnails.diskWriteDuration.testGetValue()
+        assertNotNull(distribution)
+        assertEquals(1L, distribution.count)
+    }
+
+    @Test
+    fun `WHEN disk_write_duration fact has missing duration metadata THEN nothing is accumulated`() {
+        val controller = createReleaseMetricController()
+
+        controller.run {
+            Fact(
+                    component = Component.BROWSER_THUMBNAILS,
+                    action = Action.IMPLEMENTATION_DETAIL,
+                    item = BrowserThumbnailsFacts.Items.DISK_WRITE_DURATION,
+                    metadata = null,
+                )
+                .process()
+        }
+
+        assertNull(BrowserThumbnails.diskWriteDuration.testGetValue())
     }
 
     private fun createReleaseMetricController(

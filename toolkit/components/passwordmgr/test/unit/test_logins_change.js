@@ -269,6 +269,28 @@ add_task(async function test_invalid_characters() {
 });
 
 /**
+ * Tests lone surrogates, which can come from web form fields, in nsILoginInfo
+ * properties.
+ */
+add_task(async function test_lone_surrogates() {
+  let loginList = [
+    TestData.authLogin({ origin: "http://lone\uD83D.example.com" }),
+    TestData.authLogin({ httpRealm: "realm\uDE00" }),
+    TestData.formLogin({ formActionOrigin: "http://lone\uD83D.example.com" }),
+    TestData.formLogin({ usernameField: "field\uD83D" }),
+    TestData.formLogin({ passwordField: "\uDE00field" }),
+    TestData.formLogin({ username: "Foobar\uD83D" }),
+    TestData.formLogin({ password: "\uDE00MyVeryCoolPassword" }),
+  ];
+  for (let loginInfo of loginList) {
+    await checkLoginInvalid(
+      loginInfo,
+      /login values can't contain lone surrogates/
+    );
+  }
+});
+
+/**
  * Tests removing a login that does not exists.
  */
 add_task(async function test_removeLogin_nonexisting() {
@@ -280,6 +302,72 @@ add_task(async function test_removeLogin_nonexisting() {
     Services.logins.removeLoginAsync(nonExistentLogin),
     /No matching logins/
   );
+});
+
+/**
+ * Tests that removing a login requires the credentials to match, and does not
+ * fall back to a stored login with an empty username.
+ */
+add_task(async function test_removeLogin_requiresMatchingCredentials() {
+  const loginInfo = await Services.logins.addLoginAsync(TestData.formLogin());
+
+  const wrongPassword = loginInfo.clone();
+  wrongPassword.password = "not the stored password";
+  await Assert.rejects(
+    Services.logins.removeLoginAsync(wrongPassword),
+    /No matching logins/
+  );
+  await LoginTestUtils.checkLogins([loginInfo]);
+
+  await LoginTestUtils.clearData();
+
+  const emptyUsernameLogin = await Services.logins.addLoginAsync(
+    TestData.formLogin({ username: "" })
+  );
+  await Assert.rejects(
+    Services.logins.removeLoginAsync(TestData.formLogin()),
+    /No matching logins/
+  );
+  await LoginTestUtils.checkLogins([emptyUsernameLogin]);
+
+  await LoginTestUtils.clearData();
+});
+
+/**
+ * Tests that modifying a login requires the password of the login to modify to
+ * match the stored one.
+ */
+add_task(async function test_modifyLogin_requiresMatchingCredentials() {
+  const loginInfo = await Services.logins.addLoginAsync(TestData.formLogin());
+
+  const wrongPassword = loginInfo.clone();
+  wrongPassword.password = "not the stored password";
+  await Assert.rejects(
+    Services.logins.modifyLoginAsync(
+      wrongPassword,
+      newPropertyBag({ password: "the new password" })
+    ),
+    /No matching logins/
+  );
+  await LoginTestUtils.checkLogins([loginInfo]);
+
+  await LoginTestUtils.clearData();
+});
+
+/**
+ * Tests that a login can still be removed when the storage backend normalized
+ * a field on write, so the caller's login is not field-for-field identical to
+ * the stored one.
+ */
+add_task(async function test_removeLogin_normalizedOrigin() {
+  const loginInfo = TestData.formLogin({
+    origin: "https://example.org",
+    formActionOrigin: "https://example.org/",
+  });
+  await Services.logins.addLoginAsync(loginInfo);
+
+  await Services.logins.removeLoginAsync(loginInfo);
+  await LoginTestUtils.checkLogins([]);
 });
 
 /**

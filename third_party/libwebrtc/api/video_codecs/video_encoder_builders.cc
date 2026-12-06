@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <utility>
 #include <variant>
@@ -107,6 +108,12 @@ FrameEncodeSettingsBuilder& FrameEncodeSettingsBuilder::EffortLevel(
   return *this;
 }
 
+FrameEncodeSettingsBuilder& FrameEncodeSettingsBuilder::GeneratePsnr(
+    bool generate_psnr) {
+  settings_.set_generate_psnr(generate_psnr);
+  return *this;
+}
+
 FrameEncodeSettingsBuilder& FrameEncodeSettingsBuilder::FrameOutput(
     std::unique_ptr<VideoEncoderInterface::FrameOutput> frame_output) {
   settings_.set_frame_output(std::move(frame_output));
@@ -154,11 +161,13 @@ StaticEncoderSettingsBuilder& StaticEncoderSettingsBuilder::CqpRcMode() {
 
 StaticEncoderSettingsBuilder& StaticEncoderSettingsBuilder::CbrRcMode(
     TimeDelta max_buffer_size,
-    TimeDelta target_buffer_size) {
+    TimeDelta target_buffer_size,
+    double max_intra_bitrate_factor) {
   settings_.set_rc_mode(
       VideoEncoderFactoryInterface::StaticEncoderSettings::Cbr{
           .max_buffer_size = max_buffer_size,
-          .target_buffer_size = target_buffer_size});
+          .target_buffer_size = target_buffer_size,
+          .max_intra_bitrate_factor = max_intra_bitrate_factor});
   return *this;
 }
 
@@ -215,7 +224,7 @@ PredictionConstraintsBuilder& PredictionConstraintsBuilder::ScalingFactors(
 }
 
 PredictionConstraintsBuilder& PredictionConstraintsBuilder::SupportedFrameTypes(
-    std::vector<VideoEncoderInterface::FrameType> supported_frame_types) {
+    std::set<VideoEncoderInterface::FrameType> supported_frame_types) {
   constraints_.set_supported_frame_types(std::move(supported_frame_types));
   return *this;
 }
@@ -267,6 +276,16 @@ CapabilitiesBuilder& CapabilitiesBuilder::WithPerformance(
       capabilities_.performance();
   f(performance);
   capabilities_.set_performance(std::move(performance));
+  return *this;
+}
+
+CapabilitiesBuilder& CapabilitiesBuilder::WithOutputCapabilities(
+    FunctionView<void(
+        VideoEncoderFactoryInterface::Capabilities::OutputCapabilities&)> f) {
+  VideoEncoderFactoryInterface::Capabilities::OutputCapabilities
+      output_capabilities = capabilities_.output_capabilities();
+  f(output_capabilities);
+  capabilities_.set_output_capabilities(std::move(output_capabilities));
   return *this;
 }
 

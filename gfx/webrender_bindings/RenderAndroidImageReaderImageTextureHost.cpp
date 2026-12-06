@@ -4,8 +4,7 @@
 
 #include "RenderAndroidImageReaderImageTextureHost.h"
 
-#include "GLContextEGL.h"
-#include "GLLibraryEGL.h"
+#include "GLContext.h"
 #include "GLReadTexImageHelper.h"
 #include "OGLShaderConfig.h"
 #include "mozilla/gfx/2D.h"
@@ -20,13 +19,13 @@ namespace wr {
 
 RenderAndroidImageReaderImageTextureHost::
     RenderAndroidImageReaderImageTextureHost(
-        const layers::GpuProcessAndroidImageReaderId aImageReaderId,
         const layers::AndroidMediaCodecFrameId aFrameId,
-        const gfx::IntSize aSize, const gfx::SurfaceFormat aFormat)
-    : mImageReaderId(aImageReaderId),
-      mFrameId(aFrameId),
+        const gfx::IntSize aSize, const gfx::SurfaceFormat aFormat,
+        layers::AndroidImageReader* aImageReader)
+    : mFrameId(aFrameId),
       mSize(aSize),
-      mFormat(aFormat) {
+      mFormat(aFormat),
+      mImageReader(aImageReader) {
   MOZ_COUNT_CTOR_INHERITED(RenderAndroidImageReaderImageTextureHost,
                            RenderTextureHost);
 }
@@ -41,17 +40,22 @@ gfx::IntSize RenderAndroidImageReaderImageTextureHost::GetSize() const {
   return mSize;
 }
 
+void RenderAndroidImageReaderImageTextureHost::SetReadFenceFd(
+    UniqueFileHandle&& aFenceFd) {
+  if (!mAndroidImageConsumer) {
+    return;
+  }
+  mAndroidImageConsumer->SetReadFenceFd(std::move(aFenceFd));
+}
+
 bool RenderAndroidImageReaderImageTextureHost::EnsureLockable() {
-  MOZ_ASSERT(mGL);
+  MOZ_RELEASE_ASSERT(mGL);
 
   if (!mAndroidImageConsumer) {
-    auto* imageReaderMap = layers::GpuProcessAndroidImageReaderMap::Get();
-    if (!imageReaderMap) {
+    if (!mImageReader) {
       return false;
     }
-
-    mAndroidImageConsumer =
-        imageReaderMap->GetImageConsumer(mImageReaderId, mGL);
+    mAndroidImageConsumer = mImageReader->GetOrCreateImageConsumer(mGL);
     if (!mAndroidImageConsumer) {
       return false;
     }
@@ -59,14 +63,16 @@ bool RenderAndroidImageReaderImageTextureHost::EnsureLockable() {
 
   MOZ_ASSERT(mAndroidImageConsumer);
 
-  mAndroidImageConsumer->UpdateTexImage(mFrameId);
-
-  if (!mAndroidImageConsumer->HasImage()) {
-    // XXX
+  if (!mAndroidImageConsumer->PrepareTexture(mFrameId)) {
     return false;
   }
 
-  MOZ_RELEASE_ASSERT(mAndroidImageConsumer->GetSize() == mSize);
+  if (mAndroidImageConsumer->GetSize() != mSize) {
+    gfxCriticalNoteOnce << "AndroidImageReader size mismatch: actual="
+                        << mAndroidImageConsumer->GetSize()
+                        << ", expected=" << mSize;
+  }
+  MOZ_ASSERT(mAndroidImageConsumer->GetSize() == mSize);
   MOZ_RELEASE_ASSERT(mAndroidImageConsumer->GetFormat() == mFormat);
 
   const auto handle = mAndroidImageConsumer->GetGlTextureHandle();
@@ -110,7 +116,21 @@ size_t RenderAndroidImageReaderImageTextureHost::Bytes() {
 }
 
 gfx::SurfaceFormat RenderAndroidImageReaderImageTextureHost::GetFormat() const {
-  return mFormat;
+  MOZ_ASSERT(mFormat == gfx::SurfaceFormat::R8G8B8A8 ||
+             mFormat == gfx::SurfaceFormat::R8G8B8X8);
+
+  if (mFormat == gfx::SurfaceFormat::R8G8B8A8) {
+    return gfx::SurfaceFormat::B8G8R8A8;
+  }
+
+  if (mFormat == gfx::SurfaceFormat::R8G8B8X8) {
+    return gfx::SurfaceFormat::B8G8R8X8;
+  }
+
+  gfxCriticalNoteOnce
+      << "Unexpected color format of RenderAndroidImageReaderImageTextureHost";
+
+  return gfx::SurfaceFormat::UNKNOWN;
 }
 
 already_AddRefed<gfx::DataSourceSurface>

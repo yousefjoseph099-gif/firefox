@@ -16,6 +16,7 @@ add_task(async function setURI() {
   await SpecialPowers.pushPrefEnv({
     set: [["browser.urlbar.scotchBonnet.enableOverride", false]],
   });
+  UrlbarTestUtils.registerZeroPrefixProvider();
   for (let test of [
     // initialURL, searchString, url, expectSearchMode
 
@@ -97,9 +98,9 @@ async function doSetURITest(initialURL, searchString, url, expectSearchMode) {
     });
     await UrlbarTestUtils.promisePopupClose(window);
     Assert.strictEqual(
-      gBrowser.selectedBrowser.userTypedValue,
+      gBrowser.selectedBrowser.urlbarOverrideValue,
       searchString,
-      `userTypedValue should be ${searchString}`
+      `urlbarOverrideValue should be ${searchString}`
     );
 
     // Call setURI.

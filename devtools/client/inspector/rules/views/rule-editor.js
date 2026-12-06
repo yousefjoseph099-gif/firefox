@@ -4,7 +4,6 @@
 
 "use strict";
 
-const { l10n } = require("resource://devtools/shared/inspector/css-logic.js");
 const {
   PSEUDO_CLASSES,
   ELEMENT_SPECIFIC_PSEUDO_CLASSES,
@@ -32,7 +31,9 @@ const {
   SELECTOR_PSEUDO_CLASS,
 } = require("resource://devtools/shared/css/parsing-utils.js");
 const EventEmitter = require("resource://devtools/shared/event-emitter.js");
-const CssLogic = require("resource://devtools/shared/inspector/css-logic.js");
+const {
+  shortSource,
+} = require("resource://devtools/client/shared/stylesheet-utils.js");
 
 loader.lazyRequireGetter(
   this,
@@ -189,10 +190,9 @@ class RuleEditor extends EventEmitter {
       this.source = createChild(this.element, "div", {
         class: "ruleview-rule-source theme-link",
       });
-      this.source.addEventListener("click", this.#onSourceClick);
-
       const sourceLabel = this.doc.createElement("a");
       sourceLabel.classList.add("ruleview-rule-source-label");
+      sourceLabel.addEventListener("click", this.#onSourceClick);
       this.source.appendChild(sourceLabel);
     }
     this.#updateSourceLink();
@@ -265,7 +265,9 @@ class RuleEditor extends EventEmitter {
           "aria-pressed": isHighlighted,
           // This is used in rules.js for the selector highlighter
           "data-computed-selector": computedSelector,
-          title: l10n("rule.selectorHighlighter.tooltip"),
+          title: STYLE_INSPECTOR_L10N.getStr(
+            "rule.selectorHighlighter.tooltip"
+          ),
         });
       }
     }
@@ -604,7 +606,7 @@ class RuleEditor extends EventEmitter {
       line = originalLocation.line;
     }
 
-    let sourceTextContent = CssLogic.shortSource({
+    let sourceTextContent = shortSource({
       constructed,
       href: displayURL,
     });
@@ -614,10 +616,16 @@ class RuleEditor extends EventEmitter {
       sourceTextContent += ":" + line;
       displayLocation += ":" + line;
     }
-    const title = COMPONENT_L10N.getFormatStr(
-      "frame.viewsourceinstyleeditor",
-      displayLocation
-    );
+    // Jump to the style sheet if the pref is disabled or if the link goes to an inline style.
+    // Once the debugger supports viewing inline styles sheets is available, lets remove the inline check.
+    const panelStr =
+      !Services.prefs.getBoolPref(
+        "devtools.debugger.features.stylesheets-in-debugger",
+        false
+      ) || !this.rule.sheet?.href
+        ? "frame.viewsourceinstyleeditor"
+        : "frame.viewsourceindebugger";
+    const title = COMPONENT_L10N.getFormatStr(panelStr, displayLocation);
 
     const sourceLabel = this.element.querySelector(
       ".ruleview-rule-source-label"

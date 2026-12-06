@@ -29,6 +29,7 @@ mozilla::LazyLogModule gAudioSinkLog("AudioSink");
 
 // The amount of audio frames that is used to fuzz rounding errors.
 static const int64_t AUDIO_FUZZ_FRAMES = 1;
+static_assert(AudioSink::kMaxHeldGapFrames > AUDIO_FUZZ_FRAMES);
 
 using media::TimeUnit;
 
@@ -38,7 +39,7 @@ AudioSink::AudioSink(AbstractThread* aThread,
     : mOwnerThread(aThread),
       mOutputRate(
           DecideAudioPlaybackSampleRate(aInfo, aShouldResistFingerprinting)),
-      mOutputChannels(DecideAudioPlaybackChannels(aInfo)),
+      mOutputChannels(AudioPlaybackChannels(aInfo)),
       mAudibilityMonitor(
           mOutputRate,
           StaticPrefs::dom_media_silence_duration_for_audibility()),
@@ -48,7 +49,7 @@ AudioSink::AudioSink(AbstractThread* aThread,
   InitPlaybackState();
   // Not much to initialize here if there's no audio.
   if (!aInfo.IsValid()) {
-    mProcessedSPSCQueue = MakeUnique<SPSCQueue<AudioDataValue>>(0);
+    mProcessedSPSCQueue = std::make_unique<SPSCQueue<AudioDataValue>>(0);
     return;
   }
   // Twice the limit that trigger a refill.
@@ -58,7 +59,8 @@ AudioSink::AudioSink(AbstractThread* aThread,
       std::clamp(capacitySeconds * mOutputChannels * mOutputRate, 0.,
                  std::numeric_limits<int>::max() - 1.));
   elementCount -= elementCount % mOutputChannels;
-  mProcessedSPSCQueue = MakeUnique<SPSCQueue<AudioDataValue>>(elementCount);
+  mProcessedSPSCQueue =
+      std::make_unique<SPSCQueue<AudioDataValue>>(elementCount);
   SINK_LOG("Ringbuffer has space for {} elements ({} seconds)",
            mProcessedSPSCQueue->Capacity(),
            static_cast<float>(elementCount) / mOutputChannels / mOutputRate);
@@ -164,6 +166,7 @@ void AudioSink::ApplyPlaybackParams(const PlaybackParams& aParams) {
   mAudioStream->SetVolume(aParams.mVolume);
   mAudioStream->SetPlaybackRate(aParams.mPlaybackRate);
   mAudioStream->SetPreservesPitch(aParams.mPreservesPitch);
+  mAudioStream->SetStreamName(aParams.mStreamName);
 }
 
 void AudioSink::ConnectAudioQueues() {
@@ -308,29 +311,38 @@ void AudioSink::ShutDown() {
     mAudioStream = nullptr;
     ReenqueueUnplayedAudioDataIfNeeded();
   }
+  mStoppedForSeek = false;
   mProcessedQueueFinished = true;
 }
 
 void AudioSink::PrepareForReuse() {
   MOZ_ASSERT(mOwnerThread->IsCurrentThreadIn());
   MOZ_ASSERT(mAudioStream);
-  SINK_LOG("PrepareForReuse: detaching audio-queue listeners for seek reuse");
+  SINK_LOG("PrepareForReuse: dropping queued pre-seek audio for seek reuse");
 
-  // The cubeb stream keeps running across the seek, so we must not touch the
-  // ring buffer here (the live callback is consuming it). Just detach from the
-  // audio queues so the sink doesn't react to the decode reset during the seek;
-  // the buffered pre-seek audio keeps draining under the live callback and the
-  // remainder is dropped in ResetForReuse.
+  // Detach from the audio queues so the sink doesn't react to the decode reset
+  // during the seek, and clear the ring buffer by setting
+  // mDiscardUpToSampleCount, because that data is pre-seek and the stream must
+  // only output silence during seeking.
   mAudioQueueListener.DisconnectIfExists();
   mAudioQueueFinishListener.DisconnectIfExists();
   mProcessedQueueListener.DisconnectIfExists();
+  mStoppedForSeek = true;
+  mDiscardUpToSampleCount = mTotalSamplesPushed;
 }
 
 RefPtr<MediaSink::EndedPromise> AudioSink::ResetForReuse(
     const PlaybackParams& aParams, const media::TimeUnit& aStartTime) {
   MOZ_ASSERT(mOwnerThread->IsCurrentThreadIn());
   MOZ_ASSERT(mAudioStream);
+  MOZ_ASSERT(mDiscardUpToSampleCount == mTotalSamplesPushed,
+             "Nothing may be pushed while the sink is stopped for a seek");
   SINK_LOG("ResetForReuse to start time {}", aStartTime.ToMicroseconds());
+
+  // This is safe because the sink is shut down, and all event listeners that
+  // push to this queue are disconnected at this time and nobody can be writing
+  // to it.
+  mProcessedSPSCQueue->ResetProducerThreadId();
 
   ApplyPlaybackParams(aParams);
 
@@ -347,23 +359,19 @@ RefPtr<MediaSink::EndedPromise> AudioSink::ResetForReuse(
   mLastProcessedPacket = Nothing();
   mConverter = nullptr;
 
-  // Resuming into a playing state; bring the stream's logical state back in
-  // sync with the sink.
   mAudioStream->Resume();
-  ConnectAudioQueues();
 
-  // Everything pushed so far is pre-seek, so snapshotting the push total here
-  // makes the callback drop exactly the currently-queued samples and play
-  // everything enqueued afterwards. Snapshot before refilling so the post-seek
-  // audio pushed next is kept.
-  mDiscardUpToSampleCount = mTotalSamplesPushed;
+  // Must precede ConnectAudioQueues() and NotifyAudioNeeded(); see
+  // AudioClock::Rebase.
+  mAudioStream->RebaseLive();
+
+  ConnectAudioQueues();
 
   // Ensure at least one post-seek packet is converted and ready to play.
   NotifyAudioNeeded();
 
-  // The stream was never stopped, so there is no cubeb_stream_start; rebase the
-  // still-running clock and re-arm the ended promise for the reused stream.
-  mAudioStream->RebaseLive();
+  mStoppedForSeek = false;
+
   return mAudioStream->ReinitEndedPromise();
 }
 
@@ -459,8 +467,10 @@ uint32_t AudioSink::PopFrames(AudioDataValue* aBuffer, uint32_t aFrames,
   if (samplesRead != samplesToPop) {
     if (Ended()) {
       SINK_LOG("Last PopFrames -- Source ended.");
+    } else if (IsIntentionallySilent()) {
+      SINK_LOG_V("Stopped for a seek, outputting silence.");
     } else {
-      NS_WARNING("Underrun when popping samples from audiosink ring buffer.");
+      SINK_LOG("Underrun when popping samples from audiosink ring buffer.");
       TRACE_COMMENT("AudioSink::PopFrames", "Underrun %u frames missing",
                     SampleToFrame(samplesToPop - samplesRead));
     }
@@ -481,8 +491,8 @@ uint32_t AudioSink::PopFrames(AudioDataValue* aBuffer, uint32_t aFrames,
 
 bool AudioSink::Ended() const {
   // Return true when error encountered so AudioStream can start draining.
-  // Both atomic so we don't need locking
-  return mProcessedQueueFinished || mErrored;
+  // All atomic so we don't need locking.
+  return mErrored || (!mStoppedForSeek && mProcessedQueueFinished);
 }
 
 void AudioSink::CheckIsAudible(const Span<AudioDataValue>& aInterleaved,
@@ -585,10 +595,10 @@ void AudioSink::NotifyAudioNeeded() {
         mErrored = true;
         return;
       }
-      mConverter = MakeUnique<AudioConverter>(inConfig, outConfig);
+      mConverter = std::make_unique<AudioConverter>(inConfig, outConfig);
     }
 
-    // See if there's a gap in the audio. If there is, push silence into the
+    // See if there's a gap in the audio. If there is, push frames into the
     // audio hardware, so we can play across the gap.
     // Calculate the timestamp of the next chunk of audio in numbers of
     // samples.
@@ -606,42 +616,51 @@ void AudioSink::NotifyAudioNeeded() {
 
     if (missingFrames.value() > AUDIO_FUZZ_FRAMES) {
       // The next audio packet begins some time after the end of the last packet
-      // we pushed to the audio hardware. We must push silence into the audio
+      // we pushed to the audio hardware. We must push frames into the audio
       // hardware so that the next audio packet begins playback at the correct
       // time. But don't push more than the ring buffer can receive.
       SINK_LOG("Sample time {} > frames parsed {}", sampleTime.value(),
                mFramesParsed);
 
+      // Silence would put a discontinuity in the signal on each side of a
+      // small gap, so small gaps hold the next packet's first frame instead.
+      const bool holdFirstFrame = missingFrames.value() <= kMaxHeldGapFrames;
+
       // Convert available output frames to input frames to correctly bound the
-      // silence buffer size when input and output sample rates differ.
+      // gap buffer size when input and output sample rates differ.
       int64_t inputFramesAvail = static_cast<int64_t>(SampleToFrame(
                                      mProcessedSPSCQueue->AvailableWrite())) *
                                  data->mRate / mOutputRate;
-      missingFrames =
-          std::min<int64_t>(std::min<int64_t>(INT32_MAX, missingFrames.value()),
-                            inputFramesAvail);
-      mFramesParsed += missingFrames.value();
+      const int64_t framesToFill = std::min<int64_t>(
+          {INT32_MAX, missingFrames.value(), inputFramesAvail});
+      mFramesParsed += framesToFill;
 
-      SINK_LOG("Gap in the audio input, push {} frames of silence",
-               missingFrames.value());
+      SINK_LOG("Gap in the audio input, push {} frames of {}", framesToFill,
+               holdFirstFrame ? "the next packet's first frame" : "silence");
 
-      RefPtr<AudioData> silenceData;
-      AlignedAudioBuffer silenceBuffer(missingFrames.value() * data->mChannels);
-      if (!silenceBuffer) {
+      AlignedAudioBuffer gapBuffer(framesToFill * data->mChannels);
+      if (!gapBuffer) {
         NS_WARNING("OOM in AudioSink");
         mErrored = true;
         return;
       }
-      if (mConverter->InputConfig() != mConverter->OutputConfig()) {
-        AlignedAudioBuffer convertedData =
-            mConverter->Process(AudioSampleBuffer(std::move(silenceBuffer)))
-                .Forget();
-        silenceData = CreateAudioFromBuffer(std::move(convertedData), data);
-      } else {
-        silenceData = CreateAudioFromBuffer(std::move(silenceBuffer), data);
+      if (holdFirstFrame) {
+        const Span<AudioDataValue> firstFrame =
+            data->Data().To(data->mChannels);
+        for (int64_t i = 0; i < framesToFill; i++) {
+          std::copy_n(firstFrame.Elements(), data->mChannels,
+                      gapBuffer.Data() + i * data->mChannels);
+        }
       }
-      TRACE("Pushing silence");
-      PushProcessedAudio(silenceData);
+      if (mConverter->InputConfig() != mConverter->OutputConfig()) {
+        gapBuffer = mConverter->Process(AudioSampleBuffer(std::move(gapBuffer)))
+                        .Forget();
+      }
+      const RefPtr<AudioData> gapData =
+          CreateAudioFromBuffer(std::move(gapBuffer), data);
+      TRACE_COMMENT("AudioSink::FillGap", "%" PRId64 " frames of %s",
+                    framesToFill, holdFirstFrame ? "held frame" : "silence");
+      PushProcessedAudio(gapData);
     }
 
     mLastEndTime = data->GetEndTime();
@@ -739,7 +758,7 @@ void AudioSink::GetDebugInfo(dom::MediaSinkDebugInfo& aInfo) {
   aInfo.mAudioSinkWrapper.mAudioSink.mIsPlaying = mPlaying;
   aInfo.mAudioSinkWrapper.mAudioSink.mOutputRate = mOutputRate;
   aInfo.mAudioSinkWrapper.mAudioSink.mWritten = mWritten;
-  aInfo.mAudioSinkWrapper.mAudioSink.mHasErrored = bool(mErrored);
+  aInfo.mAudioSinkWrapper.mAudioSink.mHasErrored = mErrored.load();
   aInfo.mAudioSinkWrapper.mAudioSink.mPlaybackComplete =
       mAudioStream ? mAudioStream->IsPlaybackCompleted() : false;
 }

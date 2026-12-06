@@ -19,6 +19,7 @@ add_task(async function clickLink() {
   await SpecialPowers.pushPrefEnv({
     set: [["browser.urlbar.scotchBonnet.enableOverride", false]],
   });
+  UrlbarTestUtils.registerZeroPrefixProvider();
   for (let test of [
     // searchString, href to use in the link
     [LINK_PAGE_URL, LINK_PAGE_URL],
@@ -50,8 +51,8 @@ async function doClickLinkTest(searchString, href) {
         fireInputEvent: true,
       });
       Assert.ok(
-        gBrowser.selectedBrowser.userTypedValue,
-        "userTypedValue should be defined"
+        gBrowser.selectedBrowser.urlbarOverrideValue,
+        "urlbarOverrideValue should be defined"
       );
     } else {
       // Open top sites.
@@ -59,9 +60,9 @@ async function doClickLinkTest(searchString, href) {
         document.getElementById("Browser:OpenLocation").doCommand();
       });
       Assert.strictEqual(
-        gBrowser.selectedBrowser.userTypedValue,
+        gBrowser.selectedBrowser.urlbarOverrideValue,
         null,
-        "userTypedValue should be null"
+        "urlbarOverrideValue should be null"
       );
     }
 

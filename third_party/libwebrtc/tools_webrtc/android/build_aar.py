@@ -56,7 +56,8 @@ def _ParseArgs():
         '--build-dir',
         type=os.path.abspath,
         default=DEFAULT_BUILD_DIR,
-        help='Build dir. By default will create and use temporary dir.')
+        help='Build dir. Must be a direct subdirectory of %s. '
+        'Defaults to %%(default)s.' % SRC_DIR)
     parser.add_argument('--output',
                         default='libwebrtc.aar',
                         type=os.path.abspath,
@@ -167,8 +168,13 @@ def _GetArmVersion(arch):
     raise Exception('Unknown arch: ' + arch)
 
 
-def Build(build_dir, arch, use_remoteexec, extra_gn_args, extra_gn_switches,
-          extra_ninja_switches):
+def Build(build_dir,
+          arch,
+          use_remoteexec,
+          extra_gn_args,
+          extra_gn_switches,
+          extra_ninja_switches,
+          targets=None):
     """Generates target architecture using GN and builds it using ninja."""
     logging.info('Building: %s', arch)
     output_directory = _GetOutputDirectory(build_dir, arch)
@@ -182,10 +188,7 @@ def Build(build_dir, arch, use_remoteexec, extra_gn_args, extra_gn_switches,
         'use_siso': True,
     }
     if use_remoteexec:
-        gn_args.update({
-            'use_remoteexec': True,
-            'use_reclient': False,
-        })
+        gn_args['use_remoteexec'] = True
     arm_version = _GetArmVersion(arch)
     if arm_version:
         gn_args['arm_version'] = arm_version
@@ -197,7 +200,7 @@ def Build(build_dir, arch, use_remoteexec, extra_gn_args, extra_gn_switches,
     gn_args_list.extend(extra_gn_switches)
     _RunGN(gn_args_list)
 
-    ninja_args = TARGETS[:]
+    ninja_args = list(targets) if targets is not None else TARGETS[:]
     if use_remoteexec:
         ninja_args.extend(['-remote_jobs', '200'])
     ninja_args.extend(extra_ninja_switches)
@@ -243,9 +246,14 @@ def BuildAar(build_dir,
     extra_gn_switches = extra_gn_switches or []
     extra_ninja_switches = extra_ninja_switches or []
 
-    for arch in archs:
+    # classes.jar is only collected from archs[0], so only build the Java
+    # target ('sdk/android:libwebrtc') for the first architecture.
+    for i, arch in enumerate(archs):
+        targets = TARGETS if i == 0 else [
+            'sdk/android:libjingle_peerconnection_so'
+        ]
         Build(build_dir, arch, use_remoteexec, extra_gn_args,
-              extra_gn_switches, extra_ninja_switches)
+              extra_gn_switches, extra_ninja_switches, targets)
 
     with zipfile.ZipFile(output_file, 'w') as aar_file:
         # Architecture doesn't matter here, arbitrarily using the first one.
@@ -261,8 +269,9 @@ def main():
     args = _ParseArgs()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
 
-    if not pathlib.Path(args.build_dir).is_relative_to(SRC_DIR):
-        logging.error('--build-dir must be under %s.', SRC_DIR)
+    if pathlib.Path(args.build_dir).parent != pathlib.Path(SRC_DIR):
+        logging.error('--build-dir must be a direct subdirectory of %s.',
+                      SRC_DIR)
         return 1
 
     return BuildAar(args.build_dir, args.arch, args.output,

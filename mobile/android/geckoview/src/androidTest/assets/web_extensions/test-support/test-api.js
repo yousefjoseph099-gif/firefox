@@ -12,6 +12,12 @@ const { E10SUtils } = ChromeUtils.importESModule(
 const { Preferences } = ChromeUtils.importESModule(
   "resource://gre/modules/Preferences.sys.mjs"
 );
+const { setTimeout } = ChromeUtils.importESModule(
+  "resource://gre/modules/Timer.sys.mjs"
+);
+const { GeckoViewPictureInPictureController } = ChromeUtils.importESModule(
+  "resource://gre/modules/GeckoViewPictureInPicture.sys.mjs"
+);
 
 this.test = class extends ExtensionAPI {
   onStartup() {
@@ -102,6 +108,22 @@ this.test = class extends ExtensionAPI {
           );
         },
 
+        /* Whether the video at `selector` is being cloned into another video element. */
+        async isVideoCloning(tabId, selector) {
+          return getActorForTab(tabId, "TestSupport").sendQuery(
+            "IsVideoCloning",
+            { selector }
+          );
+        },
+
+        /* The message the video controls overlay shows over the video at `selector`, if any. */
+        async getVideoStatusMessage(tabId, selector) {
+          return getActorForTab(tabId, "TestSupport").sendQuery(
+            "GetVideoStatusMessage",
+            { selector }
+          );
+        },
+
         async getRequestedLocales() {
           return Services.locale.requestedLocales;
         },
@@ -112,9 +134,37 @@ this.test = class extends ExtensionAPI {
           return pids[0];
         },
 
+        async getBrowsingContextGroupIdForTab(tabId) {
+          const tab = context.extension.tabManager.get(tabId);
+          return tab.browser.browsingContext.group.id;
+        },
+
+        async getRemoteTypeForTab(tabId) {
+          const tab = context.extension.tabManager.get(tabId);
+          return tab.browser.remoteType;
+        },
+
+        async mintPictureInPicturePlacementToken(tabId) {
+          const tab = context.extension.tabManager.get(tabId);
+          return GeckoViewPictureInPictureController.mintPlacementToken(
+            tab.browser.browsingContext.group.id,
+            tab.browser.remoteType
+          );
+        },
+
         async waitForContentTransformsReceived(tabId) {
-          return getActorForTab(tabId).sendQuery(
-            "WaitForContentTransformsReceived"
+          const { browsingContext } =
+            context.extension.tabManager.get(tabId).browser;
+          return Promise.all(
+            browsingContext
+              .getAllBrowsingContextsInSubtree()
+              .map(bc => bc.currentWindowGlobal)
+              .filter(windowGlobal => windowGlobal?.isProcessRoot)
+              .map(windowGlobal =>
+                windowGlobal
+                  .getActor("TestSupport")
+                  .sendQuery("WaitForContentTransformsReceived")
+              )
           );
         },
 
@@ -160,9 +210,32 @@ this.test = class extends ExtensionAPI {
           );
         },
 
+        async waitForTopLevelRemoteAccessibleDoc(tabId, url) {
+          const { browser } = context.extension.tabManager.get(tabId);
+          const accService = Cc[
+            "@mozilla.org/accessibilityService;1"
+          ].getService(Ci.nsIAccessibilityService);
+          for (;;) {
+            const doc = accService.getAccessibleFor(browser)?.firstChild;
+            if (
+              doc instanceof Ci.nsIAccessibleDocument &&
+              doc.URL == url &&
+              doc.childCount > 0
+            ) {
+              return doc.childCount;
+            }
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+        },
+
         async getActive(tabId) {
           const tab = context.extension.tabManager.get(tabId);
           return tab.browser.docShellIsActive;
+        },
+
+        async getPrimary(tabId) {
+          const tab = context.extension.tabManager.get(tabId);
+          return tab.browser.hasAttribute("primary");
         },
 
         async getProfilePath() {
@@ -267,10 +340,10 @@ this.test = class extends ExtensionAPI {
           alertsService.teardown();
         },
 
-        async notifyUserGestureActivation(tabId) {
-          return getActorForTab(tabId, "TestSupport").sendQuery(
-            "NotifyUserGestureActivation"
-          );
+        async showPicker(tabId, selector) {
+          return getActorForTab(tabId, "TestSupport").sendQuery("ShowPicker", {
+            selector,
+          });
         },
 
         /* Seeds the tracking protection database with the given content blocking log. */

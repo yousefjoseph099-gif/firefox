@@ -110,8 +110,8 @@ AudioSendStream::Stats FakeAudioSendStream::GetStats(
 
 FakeAudioReceiveStream::FakeAudioReceiveStream(
     int id,
-    const AudioReceiveStreamInterface::Config& config)
-    : id_(id), config_(config) {}
+    AudioReceiveStreamInterface::Config config)
+    : id_(id), config_(std::move(config)) {}
 
 const AudioReceiveStreamInterface::Config& FakeAudioReceiveStream::GetConfig()
     const {
@@ -459,15 +459,11 @@ void FakeFlexfecReceiveStream::OnRtpPacket(const RtpPacketReceived&) {
   RTC_DCHECK_NOTREACHED() << "Not implemented.";
 }
 
-FakeCall::FakeCall(const Environment& env)
-    : FakeCall(env, Thread::Current(), Thread::Current()) {}
+FakeCall::FakeCall(const Environment& env) : FakeCall(env, Thread::Current()) {}
 
-FakeCall::FakeCall(const Environment& env,
-                   TaskQueueBase* worker_thread,
-                   TaskQueueBase* network_thread)
+FakeCall::FakeCall(const Environment& env, TaskQueueBase* network_thread)
     : env_(env),
       network_thread_(network_thread),
-      worker_thread_(worker_thread),
       audio_network_state_(kNetworkUp),
       video_network_state_(kNetworkUp),
       num_created_send_streams_(0),
@@ -568,9 +564,9 @@ void FakeCall::DestroyAudioSendStream(AudioSendStream* send_stream) {
 }
 
 AudioReceiveStreamInterface* FakeCall::CreateAudioReceiveStream(
-    const AudioReceiveStreamInterface::Config& config) {
+    AudioReceiveStreamInterface::Config config) {
   audio_receive_streams_.push_back(
-      new FakeAudioReceiveStream(next_stream_id_++, config));
+      new FakeAudioReceiveStream(next_stream_id_++, std::move(config)));
   ++num_created_receive_streams_;
   return audio_receive_streams_.back();
 }
@@ -731,10 +727,6 @@ Call::Stats FakeCall::GetStats() const {
 
 TaskQueueBase* FakeCall::network_thread() const {
   return network_thread_;
-}
-
-TaskQueueBase* FakeCall::worker_thread() const {
-  return worker_thread_;
 }
 
 void FakeCall::SignalChannelNetworkState(MediaType media, NetworkState state) {

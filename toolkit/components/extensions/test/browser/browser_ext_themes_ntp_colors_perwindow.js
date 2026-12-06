@@ -2,17 +2,18 @@
 
 // This test checks whether the new tab page color properties work per-window.
 
-// @nova-cleanup(remove-conditional): Remove novaEnabled check; always use .nova-outer-wrapper
-const outerWrapperClass = Services.prefs.getBoolPref(
-  "browser.newtabpage.activity-stream.nova.enabled",
-  false
-)
-  ? ".nova-outer-wrapper"
-  : ".outer-wrapper";
+const outerWrapperClass = ".nova-outer-wrapper";
 
 add_setup(async function () {
   await SpecialPowers.pushPrefEnv({
-    set: [["test.wait300msAfterTabSwitch", true]],
+    set: [
+      // Tests get no default Top Sites, but this test needs at least one tile
+      // to read the card background colors from.
+      [
+        "browser.newtabpage.activity-stream.default.sites",
+        "https://example.com/",
+      ],
+    ],
   });
 
   SpecialPowers.registerConsoleListener(function onConsoleMessage(msg) {
@@ -289,7 +290,7 @@ add_task(async function test_per_window_ntp_theme() {
     "check-window",
     async ({ theme, isBrightText, winId }) => {
       let win = Services.wm.getOuterWindowWithId(winId);
-      win.NewTabPagePreloading.removePreloadedBrowser(win);
+      BrowserTestUtils.removePreloadedBrowser(win.gBrowser);
       // These pages were initially chosen because LightweightThemeChild.sys.mjs
       // treats them specially.
       for (let url of ["about:newtab", "about:home"]) {

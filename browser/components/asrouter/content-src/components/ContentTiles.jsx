@@ -20,8 +20,9 @@ import { EmbeddedBackupRestore } from "./EmbeddedBackupRestore";
 import { PinnableSitesList } from "./PinnableSitesList";
 import { ContentToggle } from "./ContentToggle";
 import { TextBoxTile } from "./TextBoxTile";
+import { LinkParagraph } from "./LinkParagraph";
 
-const HEADER_STYLES = [
+export const HEADER_STYLES = [
   "backgroundColor",
   "border",
   "padding",
@@ -39,7 +40,7 @@ const TILE_STYLES = [
   "paddingInline",
 ];
 
-const CONTAINER_STYLES = [
+export const CONTAINER_STYLES = [
   "padding",
   "margin",
   "marginBlock",
@@ -55,6 +56,24 @@ const CONTAINER_STYLES = [
   "alignItems",
   "gap",
 ];
+
+/**
+ * @param {object|object[]} tiles - The tiles of the screen being shown.
+ * @returns {object} Impression context, if any.
+ */
+export function getTileImpressionContext(tiles) {
+  const pinnableSites = (Array.isArray(tiles) ? tiles : [tiles]).find(
+    tile => tile?.type === "pinnable_sites" && Array.isArray(tile.data)
+  );
+  if (!pinnableSites) {
+    return {};
+  }
+  return {
+    total_sites: pinnableSites.data.length,
+    personalized_sites: pinnableSites.data.filter(item => item?.personalized)
+      .length,
+  };
+}
 
 export const ContentTiles = props => {
   const { content } = props;
@@ -253,7 +272,7 @@ export const ContentTiles = props => {
       >
         {header?.title && (
           <button
-            className="tile-header secondary"
+            className={`tile-header secondary${header.linkStyle ? " link-style" : ""}`}
             onClick={() => toggleTile(index, tile)}
             {...tileHeaderProps}
             style={MultiStageUtils.getValidStyle(header.style, HEADER_STYLES)}
@@ -283,7 +302,7 @@ export const ContentTiles = props => {
             {title && (
               <Localized text={title}>
                 {/* H1 content is provided by Localized */}
-                {/* eslint-disable-next-line jsx-a11y/heading-has-content */}
+                {/* eslint-disable-next-line jsx-a11y-x/heading-has-content */}
                 <h1 className="tile-title" id={`content-tile-title-${index}`} />
               </Localized>
             )}
@@ -318,6 +337,7 @@ export const ContentTiles = props => {
                   props.setActiveSingleSelectSelection
                 }
                 singleSelectId={`single-select-${index}`}
+                messageId={props.messageId}
               />
             )}
             {tile.type === "mobile_downloads" && tile.data && (
@@ -357,7 +377,10 @@ export const ContentTiles = props => {
               />
             )}
             {tile.type === "theme-picker" && (
-              <EmbeddedThemePicker handleAction={props.handleAction} />
+              <EmbeddedThemePicker
+                handleAction={props.handleAction}
+                installSource={tile.data?.installSource}
+              />
             )}
             {tile.type === "action_checklist" && tile.data && (
               <ActionChecklist
@@ -374,6 +397,7 @@ export const ContentTiles = props => {
                 handleAction={props.handleAction}
                 content={{ tiles: tile }}
                 skipButton={props.content.skip_button}
+                layout={content.position}
               />
             )}
             {tile.type === "fx_backup_file_path" && (
@@ -417,6 +441,12 @@ export const ContentTiles = props => {
               <TextBoxTile
                 content={{ tiles: tile }}
                 contentToggled={props.contentToggleChecked}
+              />
+            )}
+            {tile.type === "text" && tile.text && (
+              <LinkParagraph
+                text_content={tile}
+                handleAction={props.handleAction}
               />
             )}
           </div>

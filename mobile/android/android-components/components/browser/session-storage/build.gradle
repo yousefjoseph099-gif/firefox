@@ -20,6 +20,7 @@ dependencies {
     api project(':components:browser-state')
 
     implementation project(':components:concept-engine')
+    implementation project(':components:support-base')
     implementation project(':components:support-ktx')
     implementation project(':components:support-utils')
 
@@ -53,6 +54,7 @@ dependencies {
     androidTestImplementation libs.androidx.test.uiautomator
     androidTestImplementation libs.kotlin.test
     androidTestImplementation libs.leakcanary.instrumentation
+    androidTestImplementation libs.kotlinx.coroutines.test
     androidTestImplementation libs.okhttp
     constraints {
         // Various AndroidX dependencies pull in 1.1.1 transitively; OkHttp 5 requires 1.2.0.

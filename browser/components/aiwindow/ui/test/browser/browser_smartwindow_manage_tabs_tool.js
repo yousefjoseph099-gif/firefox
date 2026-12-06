@@ -7,8 +7,11 @@ const { MockEngineManager } = ChromeUtils.importESModule(
   "resource://testing-common/AIWindowTestUtils.sys.mjs"
 );
 
-const { UI_TYPES, ToolUI } = ChromeUtils.importESModule(
+const { UI_TYPES } = ChromeUtils.importESModule(
   "moz-src:///browser/components/aiwindow/ui/modules/ToolUI.sys.mjs"
+);
+const { ToolTabActions } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/aiwindow/ui/modules/ToolTabActions.sys.mjs"
 );
 
 const { tabManagementService } = ChromeUtils.importESModule(
@@ -25,17 +28,19 @@ const { toolFns } = ChromeUtils.importESModule(
 );
 
 /**
- * Test suite for manage_tabs tool functionality in AI Window
+ * Test suite for manage_tabs tool functionality in AI Window.
+ *
+ * The telemetry funnel tests for this tool live in
+ * browser_smartwindow_manage_tabs_tool_telemetry.js; the file was split in
+ * bug 2070425 to keep each browser-chrome file's peak memory down and avoid an
+ * intermittent OOM.
  */
 add_setup(async function () {
   await Services.fog.testFlushAllChildren();
 
   // Set up test preferences to avoid network issues
   await SpecialPowers.pushPrefEnv({
-    set: [
-      ["browser.smartwindow.endpoint", "http://localhost:0/v1"],
-      ["dom.security.https_first", false],
-    ],
+    set: [["dom.security.https_first", false]],
   });
 });
 
@@ -173,7 +178,7 @@ add_task(async function test_manage_tabs_confirmation_ui() {
     Assert.ok(confirmationData.hasCancelButton, "Should have cancel button");
   } finally {
     sandbox.restore();
-    mockEngineMan.cleanupMocks();
+    await mockEngineMan.cleanupMocks();
     await BrowserTestUtils.closeWindow(win);
     Services.fog.testResetFOG();
   }
@@ -399,7 +404,7 @@ add_task(async function test_retry_after_cancellation() {
     );
   } finally {
     sandbox.restore();
-    mockEngineMan.cleanupMocks();
+    await mockEngineMan.cleanupMocks();
     await BrowserTestUtils.closeWindow(win);
     Services.fog.testResetFOG();
   }
@@ -425,7 +430,7 @@ add_task(async function test_close_tab_in_non_interacting_window() {
       "Target tab starts open in the non-interacting window"
     );
 
-    const result = await ToolUI.closeSelectedTabs(
+    const result = await ToolTabActions.closeSelectedTabs(
       selectedTabs,
       tokenToKey,
       interactingWindow
@@ -483,7 +488,7 @@ add_task(async function test_close_tabs_spanning_multiple_windows() {
   ];
 
   try {
-    const result = await ToolUI.closeSelectedTabs(
+    const result = await ToolTabActions.closeSelectedTabs(
       selectedTabs,
       tokenToKey,
       windowA
@@ -505,6 +510,52 @@ add_task(async function test_close_tabs_spanning_multiple_windows() {
   } finally {
     await BrowserTestUtils.closeWindow(windowA);
     await BrowserTestUtils.closeWindow(windowB);
+  }
+});
+
+add_task(async function test_group_tabs_skips_chat_tab_window() {
+  const interactingWindow = await openAIWindow();
+  const otherWindow = await openAIWindow();
+
+  const chatTab = interactingWindow.gBrowser.selectedTab;
+  const tabA = await BrowserTestUtils.openNewForegroundTab(
+    otherWindow.gBrowser,
+    "https://example.com/"
+  );
+  const tabB = await BrowserTestUtils.openNewForegroundTab(
+    otherWindow.gBrowser,
+    "https://example.org/"
+  );
+
+  const tokenToKey = new Map([
+    ["token-a", tabA.permanentKey],
+    ["token-b", tabB.permanentKey],
+    ["token-chat", chatTab.permanentKey],
+  ]);
+  const selectedTabs = [
+    { token: "token-a", url: "https://example.com/" },
+    { token: "token-b", url: "https://example.org/" },
+    { token: "token-chat", url: AIWINDOW_URL, isChatTab: true },
+  ];
+
+  try {
+    const result = await ToolTabActions.createTabGroup({
+      tabs: selectedTabs,
+      tokenToKey,
+      window: interactingWindow,
+      label: "Group",
+    });
+
+    Assert.ok(result.success, "Should create the group");
+    Assert.deepEqual(
+      tabA.group.tabs,
+      [tabA, tabB],
+      "The group holds the tabs in the other window"
+    );
+    Assert.ok(!chatTab.group, "The chat tab is not grouped");
+  } finally {
+    await BrowserTestUtils.closeWindow(otherWindow);
+    await BrowserTestUtils.closeWindow(interactingWindow);
   }
 });
 
@@ -538,7 +589,7 @@ add_task(async function test_undo_close_tabs_spanning_multiple_windows() {
   ];
 
   try {
-    const closeResult = await ToolUI.closeSelectedTabs(
+    const closeResult = await ToolTabActions.closeSelectedTabs(
       selectedTabs,
       tokenToKey,
       windowA
@@ -613,7 +664,7 @@ add_task(async function test_close_last_tab_keeps_window_open() {
   const selectedTabs = [{ token: "token-a", url: "https://example.com/" }];
 
   try {
-    const result = await ToolUI.closeSelectedTabs(
+    const result = await ToolTabActions.closeSelectedTabs(
       selectedTabs,
       tokenToKey,
       interactingWindow
@@ -647,5 +698,103 @@ add_task(async function test_close_last_tab_keeps_window_open() {
   } finally {
     await BrowserTestUtils.closeWindow(otherWindow);
     await BrowserTestUtils.closeWindow(interactingWindow);
+  }
+});
+
+// These two tests go through ai-window instead of calling ToolUI.handleUpdate
+// directly. ai-window is what works out which tab the chat is in, so a test
+// that passes the tab in itself would not check that part at all.
+
+add_task(async function test_open_tabs_groups_the_fullpage_chat_tab() {
+  const win = await openAIWindow();
+  const urls = ["https://example.com/origin-a", "https://example.com/origin-b"];
+
+  try {
+    const chatTab = win.gBrowser.selectedTab;
+    const aiWindow =
+      win.gBrowser.selectedBrowser.contentDocument.querySelector("ai-window");
+    const toolCallId = "origin-tab-fullpage";
+    const message = aiWindow.conversation.addAssistantMessage(
+      "text",
+      "Confirm?"
+    );
+    message.toolUIData = {
+      toolCallId,
+      uiType: UI_TYPES.TAB_GROUP_CONFIRMATION,
+      properties: { actionType: "open_tabs" },
+    };
+
+    await aiWindow.handleToolUIUpdate({
+      messageId: message.id,
+      toolCallId,
+      updateType: "confirm-open-and-group-tabs-selection",
+      updateData: {
+        selectedTabs: urls.map((url, index) => ({ token: String(index), url })),
+        tabGroupLabel: "Origin",
+      },
+    });
+
+    await TestUtils.waitForCondition(
+      () => chatTab.group,
+      "The fullpage chat tab should join the group it created"
+    );
+    Assert.ok(
+      chatTab.group.tabs.includes(chatTab),
+      "The created group holds the chat tab"
+    );
+    Assert.equal(
+      chatTab.group.label,
+      "Origin",
+      "The group carries the requested label"
+    );
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
+  }
+});
+
+add_task(async function test_open_tabs_from_sidebar_leaves_active_tab_out() {
+  const { win, sidebarBrowser } = await openAIWindowWithSidebar(
+    "https://example.com/sidebar-origin"
+  );
+  const urls = [
+    "https://example.com/sidebar-a",
+    "https://example.com/sidebar-b",
+  ];
+
+  try {
+    const activeTab = win.gBrowser.selectedTab;
+    const aiWindow = sidebarBrowser.contentDocument.querySelector("ai-window");
+    const toolCallId = "origin-tab-sidebar";
+    const message = aiWindow.conversation.addAssistantMessage(
+      "text",
+      "Confirm?"
+    );
+    message.toolUIData = {
+      toolCallId,
+      uiType: UI_TYPES.TAB_GROUP_CONFIRMATION,
+      properties: { actionType: "open_tabs" },
+    };
+
+    await aiWindow.handleToolUIUpdate({
+      messageId: message.id,
+      toolCallId,
+      updateType: "confirm-open-and-group-tabs-selection",
+      updateData: {
+        selectedTabs: urls.map((url, index) => ({ token: String(index), url })),
+        tabGroupLabel: "Origin",
+      },
+    });
+
+    // Wait for the group so the assertion below is not racing its creation.
+    await TestUtils.waitForCondition(
+      () => win.gBrowser.tabGroups.length,
+      "A group should be created for the opened tabs"
+    );
+    Assert.ok(
+      !activeTab.group,
+      "A sidebar conversation must not pull the active web page into the group"
+    );
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
   }
 });

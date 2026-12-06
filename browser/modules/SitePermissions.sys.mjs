@@ -1019,10 +1019,27 @@ let gPermissions = {
       exactHostMatch: true,
     },
 
+    // Only set by enterprise policy. Shown in the permission panel, but not in
+    // Page Info, since users can't grant it.
+    "clipboard-read": {
+      exactHostMatch: true,
+    },
+
     "open-protocol-handler": {
       labelID: "open-protocol-handler",
       exactHostMatch: true,
       states: [SitePermissions.UNKNOWN, SitePermissions.ALLOW],
+    },
+
+    // Whether a site may prompt to register a protocol handler via
+    // navigator.registerProtocolHandler. ALLOW is never stored, accepting a
+    // prompt registers the handler without recording a permission. Unlike
+    // open-protocol-handler this is not keyed per scheme. It is keyed on the
+    // top-level site, also for requests from its iframes.
+    "register-protocol-handler": {
+      labelID: "register-protocol-handler",
+      exactHostMatch: true,
+      states: [SitePermissions.UNKNOWN, SitePermissions.BLOCK],
     },
 
     xr: {

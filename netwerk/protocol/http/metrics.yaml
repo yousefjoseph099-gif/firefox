@@ -137,6 +137,70 @@ netwerk:
       - necko@mozilla.com
     expires: never
 
+  happy_eyeballs_dns_answer_spread_v2:
+    type: labeled_timing_distribution
+    time_unit: nanosecond
+    description: >
+      Happy Eyeballs: time between the first and the last positive DNS answer
+      of a single algorithm run, across the A, AAAA and HTTPS queries (a
+      positive answer is one that carried at least one address or service
+      info). Used to tune the resolution delay
+      (network.http.happy_eyeballs_resolution_delay). A run with a single
+      positive answer records 0, which Glean stores in the lowest (1 ns)
+      bucket; any real spread, even below 1 ms, lands in a higher bucket.
+      Every run with a positive answer records one sample per label.
+
+      Labels:
+      - until_first_attempt: Only answers received before the first
+        connection attempt, i.e. while the resolution delay applies.
+      - until_end: All answers received during the run.
+    labels:
+      - until_first_attempt
+      - until_end
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2088678
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2088678
+    notification_emails:
+      - necko@mozilla.com
+    expires: never
+
+  happy_eyeballs_last_answer_to_attempt:
+    type: labeled_custom_distribution
+    description: >
+      Happy Eyeballs: time in milliseconds from the last positive DNS answer
+      to the first connection attempt of a single algorithm run, i.e. the time
+      spent waiting after happy_eyeballs_dns_answer_spread ends. Recorded once
+      per run.
+
+      Labels describe what ended the wait:
+      - no_wait: No algorithmic wait, or gap below 1 ms; may include processing delay.
+      - address_negative: Negative preferred-family answer ended the wait.
+      - https_negative: Negative HTTPS answer ended the wait.
+      - address_timeout: Timer expired awaiting the preferred address family.
+      - https_timeout: Timer expired awaiting HTTPS.
+      - both_timeout: Timer expired awaiting both.
+    range_min: 1
+    range_max: 10000
+    bucket_count: 100
+    histogram_type: exponential
+    unit: ms
+    labels:
+      - no_wait
+      - address_negative
+      - https_negative
+      - address_timeout
+      - https_timeout
+      - both_timeout
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2086705
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2086705
+    notification_emails:
+      - necko@mozilla.com
+      - omansfeld@mozilla.com
+    expires: never
+
   happy_eyeballs_connection_attempt_count:
     type: labeled_custom_distribution
     description: >
@@ -1068,8 +1132,10 @@ network:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=772589
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1580077
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1877839
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1961664
     data_reviews:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1580077#c10
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1961664
     notification_emails:
       - necko@mozilla.com
       - vgosu@mozilla.com
@@ -1083,6 +1149,9 @@ network:
         bugzilla_notification_emails:
           - acreskey@mozilla.com
           - necko@mozilla.com
+    send_in_pings:
+      - metrics
+      - network-health
 
   http3_tls_handshake:
     <<: &http3_tls_handshake
@@ -1406,6 +1475,31 @@ networking:
       - necko@mozilla.com
     expires: never
 
+  http_chunked_line_endings:
+    type: labeled_counter
+    description: >
+      Number of chunked HTTP/1.x responses, by whether any of their chunked
+      framing lines ended with a bare LF instead of CRLF, and by whether they
+      were sent through an HTTP or HTTPS proxy without CONNECT ("proxied") or
+      not ("direct", which includes SOCKS proxies and CONNECT tunnels). A
+      response is counted once: when the first bare LF is found, or when it
+      reaches the end of its chunked body without one. Used to tell whether
+      CRLF can be required on every connection.
+    labels:
+      - direct_crlf
+      - direct_bare_lf
+      - proxied_crlf
+      - proxied_bare_lf
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061501
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061501
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - necko@mozilla.com
+    expires: 168
+
   https_rr_prefs_usage:
     type: quantity
     description: >
@@ -1427,7 +1521,7 @@ networking:
   trr_connection_cycle_count:
     type: labeled_counter
     description: >
-      Number of times we cycled the TRR connection during a subsession.
+      Number of times we cycled the TRR connection.
       Keyed by TRR provider URL.
     bugs:
       - https://bugzil.la/1737198
@@ -1982,19 +2076,16 @@ http:
       - necko@mozilla.com
     expires: never
 
-  response_version:
-    type: custom_distribution
+  altsvc_h3_expired_staleness:
+    type: timing_distribution
+    time_unit: second
     description: >
-      HTTP: Protocol Version Used on Response from nsHttp.h
-    range_min: 0
-    range_max: 48
-    bucket_count: 49
-    histogram_type: linear
+      When an expired HTTP/3 Alt-Svc mapping is discarded on lookup, how long
+      past its expiry (TTL) it was, i.e. how stale the discarded mapping was.
     bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1935420
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037081
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2063577
     data_reviews:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1935420
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2063577
     notification_emails:
       - necko@mozilla.com
     expires: never
@@ -2182,6 +2273,27 @@ http:
       - kershaw@mozilla.com
     expires: never
 
+  transaction_retry_count:
+    type: labeled_custom_distribution
+    description: >
+      Number of times an HTTP transaction was retried before it finished,
+      labeled by the final outcome.
+    range_min: 0
+    range_max: 10
+    bucket_count: 11
+    histogram_type: linear
+    unit: retries
+    labels:
+      - success
+      - failure
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2099172
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2099172
+    notification_emails:
+      - necko@mozilla.com
+    expires: never
+
   transaction_wait_time_http:
     type: timing_distribution
     description: >
@@ -2235,28 +2347,6 @@ http:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1654309
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1749881
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2037081
-    data_reviews:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1296288
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1654309
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1749881
-    notification_emails:
-      - necko@mozilla.com
-      - vgosu@mozilla.com
-    expires: never
-
-  tls_early_data_accepted:
-    type: labeled_counter
-    description: >
-      TLS early data was used and it was accepted (true) or rejected (false) by
-      the remote host.
-    labels:
-      - "false"
-      - "true"
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1296288
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1654309
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1749881
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2062940
     data_reviews:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1296288
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1654309
@@ -2654,23 +2744,6 @@ http3:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2037081
     data_reviews:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1655566
-    notification_emails:
-      - necko@mozilla.com
-    expires: never
-
-  loss_ratio:
-    type: custom_distribution
-    description: >
-      HTTP3: packet loss ratio (multiply by 10000).
-    range_min: 1
-    range_max: 2000
-    bucket_count: 100
-    histogram_type: exponential
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1677951
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2062940
-    data_reviews:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1677951
     notification_emails:
       - necko@mozilla.com
     expires: never

@@ -9,6 +9,7 @@
 #include "mozilla/MathAlgorithms.h"
 
 #include <cstddef>
+#include <type_traits>
 
 #include "jit/shared/Assembler-shared.h"
 #include "jit/shared/IonAssemblerBuffer.h"  // jit::BufferOffset
@@ -978,11 +979,23 @@ class AssemblerX86Shared : public AssemblerShared {
   }
 
  protected:
+  void useNearLabel(Label* label, JmpSrc j) {
+    JmpSrc prev;
+    if (label->used()) {
+      prev = JmpSrc(label->offset());
+    }
+    label->use(j.offset());
+    masm.setNextShortJump(j, prev);
+  }
+
   void jSrc(Condition cond, Label* label) {
     if (label->bound()) {
       // The jump can be immediately encoded to the correct destination.
       masm.jCC_i(static_cast<X86Encoding::Condition>(cond),
                  JmpDst(label->offset()));
+    } else if (label->isNear()) {
+      useNearLabel(label,
+                   masm.jCC_short(static_cast<X86Encoding::Condition>(cond)));
     } else {
       // Thread the jump list through the unpatched jump targets.
       JmpSrc j = masm.jCC(static_cast<X86Encoding::Condition>(cond));
@@ -998,6 +1011,8 @@ class AssemblerX86Shared : public AssemblerShared {
     if (label->bound()) {
       // The jump can be immediately encoded to the correct destination.
       masm.jmp_i(JmpDst(label->offset()));
+    } else if (label->isNear()) {
+      useNearLabel(label, masm.jmp_short());
     } else {
       // Thread the jump list through the unpatched jump targets.
       JmpSrc j = masm.jmp();
@@ -1012,6 +1027,7 @@ class AssemblerX86Shared : public AssemblerShared {
 
   // Comparison of EAX against the address given by a Label.
   JmpSrc cmpSrc(Label* label) {
+    MOZ_ASSERT(!label->isNear());
     JmpSrc j = masm.cmp_eax();
     if (label->bound()) {
       // The jump can be immediately patched to the correct destination.
@@ -1034,8 +1050,13 @@ class AssemblerX86Shared : public AssemblerShared {
       JmpSrc jmp(label->offset());
       do {
         JmpSrc next;
-        more = masm.nextJump(jmp, &next);
-        masm.linkJump(jmp, dst);
+        if (label->isNear()) {
+          more = masm.nextShortJump(jmp, &next);
+          masm.linkShortJump(jmp, dst);
+        } else {
+          more = masm.nextJump(jmp, &next);
+          masm.linkJump(jmp, dst);
+        }
         jmp = next;
       } while (more);
     }
@@ -1086,6 +1107,8 @@ class AssemblerX86Shared : public AssemblerShared {
 
   // Re-routes pending jumps to a new label.
   void retarget(Label* label, Label* target) {
+    MOZ_ASSERT(!label->isNear());
+    MOZ_ASSERT(!target->isNear());
     if (!label->used()) {
       return;
     }
@@ -1131,6 +1154,7 @@ class AssemblerX86Shared : public AssemblerShared {
     masm.ret_i(n.value - sizeof(void*));
   }
   CodeOffset call(Label* label) {
+    MOZ_ASSERT(!label->isNear());
     JmpSrc j = masm.call();
     if (label->bound()) {
       masm.linkJump(j, JmpDst(label->offset()));
@@ -1192,6 +1216,27 @@ class AssemblerX86Shared : public AssemblerShared {
   }
 
   void breakpoint() { masm.int3(); }
+
+  void crash() {
+#ifdef DEBUG
+    breakpoint();
+#endif
+    masm.ud2();
+  }
+
+  void rstorssp(const Address& src) {
+    masm.rstorssp_m(src.offset, src.base.encoding());
+  }
+  void saveprevssp() { masm.saveprevssp(); }
+
+  void ldmxcsr(const Address& src) {
+    masm.ldmxcsr_mr(src.offset, src.base.encoding());
+  }
+
+  void stmxcsr(const Address& dest) {
+    masm.stmxcsr_rm(dest.offset, dest.base.encoding());
+  }
+
   CodeOffset ud2() {
     MOZ_ASSERT(hasCreator());
     CodeOffset off(masm.currentOffset());
@@ -1215,6 +1260,7 @@ class AssemblerX86Shared : public AssemblerShared {
   static bool SupportsWasmSimd() { return CPUInfo::IsSSE41Present(); }
   static bool SupportsFloat64To16() { return false; }
   static bool SupportsFloat32To16() { return CPUInfo::IsF16CPresent(); }
+  static bool SupportsAndNot() { return CPUInfo::IsBMI1Present(); }
   static bool HasAVX() { return CPUInfo::IsAVXPresent(); }
   static bool HasAVX2() { return CPUInfo::IsAVX2Present(); }
   static bool HasFMA() { return CPUInfo::IsFMAPresent(); }
@@ -2338,6 +2384,22 @@ class AssemblerX86Shared : public AssemblerShared {
     masm.pop_r(src.encoding());
   }
   void pop(const Address& src) { masm.pop_m(src.offset, src.base.encoding()); }
+
+  template <typename... Regs>
+  void pushRegs(const Regs&... regs) {
+    static_assert((std::is_convertible_v<Regs, Register> && ...));
+    static_assert(sizeof...(Regs) > 0);
+
+    (push(regs), ...);
+  }
+
+  template <typename... Regs>
+  void popRegs(const Regs&... regs) {
+    static_assert((std::is_convertible_v<Regs, Register> && ...));
+    static_assert(sizeof...(Regs) > 0);
+
+    (pop(regs), ...);
+  }
 
   void pushFlags() { masm.push_flags(); }
   void popFlags() { masm.pop_flags(); }
@@ -4459,15 +4521,15 @@ class AssemblerX86Shared : public AssemblerShared {
     }
     MOZ_CRASH("unexpected mode");
   }
-  void vroundsd(X86Encoding::RoundingMode mode, FloatRegister src,
-                FloatRegister dest) {
+  void vroundsd(X86Encoding::RoundingMode mode, FloatRegister src1,
+                FloatRegister src0, FloatRegister dest) {
     MOZ_ASSERT(HasSSE41());
-    masm.vroundsd_irr(mode, src.encoding(), dest.encoding());
+    masm.vroundsd_irr(mode, src1.encoding(), src0.encoding(), dest.encoding());
   }
-  void vroundss(X86Encoding::RoundingMode mode, FloatRegister src,
-                FloatRegister dest) {
+  void vroundss(X86Encoding::RoundingMode mode, FloatRegister src1,
+                FloatRegister src0, FloatRegister dest) {
     MOZ_ASSERT(HasSSE41());
-    masm.vroundss_irr(mode, src.encoding(), dest.encoding());
+    masm.vroundss_irr(mode, src1.encoding(), src0.encoding(), dest.encoding());
   }
 
   unsigned vinsertpsMask(unsigned sourceLane, unsigned destLane,
@@ -4903,6 +4965,7 @@ class AssemblerX86Shared : public AssemblerShared {
   }
 
   void flushBuffer() {}
+  void flushBufferIfDue() {}
 
   // Patching.
 

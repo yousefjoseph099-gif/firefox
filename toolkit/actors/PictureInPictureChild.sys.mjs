@@ -18,7 +18,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
 });
 
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
-import { WebVTT } from "resource://gre/modules/vtt.sys.mjs";
+import { WebVTT } from "moz-src:///dom/media/webvtt/vtt.sys.mjs";
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
@@ -116,7 +116,7 @@ ChromeUtils.defineLazyGetter(lazy, "gSiteOverrides", () => {
 
 ChromeUtils.defineLazyGetter(lazy, "logConsole", () => {
   return console.createInstance({
-    prefix: "PictureInPictureChild",
+    logModule: "PictureInPictureChild",
     maxLogLevel: Services.prefs.getBoolPref(
       "media.videocontrols.picture-in-picture.log",
       false
@@ -355,11 +355,149 @@ export class PictureInPictureLauncherChild extends JSWindowActorChild {
 }
 
 /**
+ * Tracks which <video> elements of a document are eligible for
+ * Picture-in-Picture and reports their count to the parent with
+ * PictureInPicture:UpdateEligiblePipVideoCount. Subclasses must be registered
+ * for the UAWidgetSetupOrChange event.
+ */
+export class PictureInPictureEligibilityChild extends JSWindowActorChild {
+  constructor() {
+    super();
+    this.urlbarToggleEligiblePipVideos = new WeakSet();
+    this.trackingVideos = new WeakSet();
+  }
+
+  didDestroy() {
+    for (let video of ChromeUtils.nondeterministicGetWeakSetKeys(
+      this.urlbarToggleEligiblePipVideos
+    )) {
+      video.removeEventListener("emptied", this);
+      video.removeEventListener("loadedmetadata", this);
+      video.removeEventListener("durationchange", this);
+    }
+
+    for (let video of ChromeUtils.nondeterministicGetWeakSetKeys(
+      this.trackingVideos
+    )) {
+      video.removeEventListener("emptied", this);
+      video.removeEventListener("loadedmetadata", this);
+      video.removeEventListener("durationchange", this);
+    }
+  }
+
+  handleEvent(event) {
+    if (!event.isTrusted) {
+      // We don't care about synthesized events that might be coming from
+      // content JS.
+      return;
+    }
+
+    // Don't capture events from Picture-in-Picture content windows
+    if (gPlayerContents.has(this.contentWindow)) {
+      return;
+    }
+
+    switch (event.type) {
+      case "UAWidgetSetupOrChange": {
+        if (
+          this.contentWindow.HTMLVideoElement.isInstance(event.target) &&
+          event.target.ownerDocument == this.document
+        ) {
+          this.registerVideo(event.target);
+        }
+        break;
+      }
+      case "durationchange":
+      // Intentional fall-through
+      case "emptied":
+      // Intentional fall-through
+      case "loadedmetadata": {
+        this.updateUrlbarPipVideoEligibility(event.target);
+        break;
+      }
+    }
+  }
+
+  /**
+   * Starts tracking a <video> for Picture-in-Picture eligibility.
+   *
+   * @param {Element} video The <video> element to register.
+   */
+  registerVideo(video) {
+    video.addEventListener("emptied", this);
+    video.addEventListener("loadedmetadata", this);
+    video.addEventListener("durationchange", this);
+
+    this.trackingVideos.add(video);
+
+    this.updateUrlbarPipVideoEligibility(video);
+  }
+
+  /**
+   * @param {Element} video The <video> element to check.
+   * @returns {boolean} Whether the video should be reported as eligible.
+   */
+  isVideoEligible(video) {
+    return PictureInPictureChild.videoIsPiPEligible(video);
+  }
+
+  updateUrlbarPipVideoEligibility(video) {
+    if (this.isVideoEligible(video)) {
+      if (!this.urlbarToggleEligiblePipVideos.has(video)) {
+        this.urlbarToggleEligiblePipVideos.add(video);
+
+        let mutationObserver = new this.contentWindow.MutationObserver(
+          mutationList => {
+            this.handleEligiblePipVideoMutation(mutationList);
+          }
+        );
+        mutationObserver.observe(video.parentNode, { childList: true });
+      }
+    } else if (this.urlbarToggleEligiblePipVideos.has(video)) {
+      this.urlbarToggleEligiblePipVideos.delete(video);
+    }
+
+    let videos = ChromeUtils.nondeterministicGetWeakSetKeys(
+      this.urlbarToggleEligiblePipVideos
+    );
+
+    this.sendAsyncMessage("PictureInPicture:UpdateEligiblePipVideoCount", {
+      pipCount: videos.length,
+      pipDisabledCount: videos.reduce(
+        (accumulator, currentVal) =>
+          accumulator + (currentVal.disablePictureInPicture ? 1 : 0),
+        0
+      ),
+    });
+  }
+
+  handleEligiblePipVideoMutation(mutationList) {
+    for (let mutationRecord of mutationList) {
+      let video = mutationRecord.removedNodes[0];
+      this.urlbarToggleEligiblePipVideos.delete(video);
+    }
+
+    let videos = ChromeUtils.nondeterministicGetWeakSetKeys(
+      this.urlbarToggleEligiblePipVideos
+    );
+
+    this.sendAsyncMessage("PictureInPicture:UpdateEligiblePipVideoCount", {
+      pipCount: videos.length,
+      pipDisabledCount: videos.reduce(
+        (accumulator, currentVal) =>
+          accumulator + (currentVal.disablePictureInPicture ? 1 : 0),
+        0
+      ),
+    });
+  }
+}
+
+/**
  * The PictureInPictureToggleChild is responsible for displaying the overlaid
  * Picture-in-Picture toggle over top of <video> elements that the mouse is
  * hovering.
  */
-export class PictureInPictureToggleChild extends JSWindowActorChild {
+export class PictureInPictureToggleChild extends PictureInPictureEligibilityChild {
   constructor() {
     super();
     // We need to maintain some state about various things related to the
@@ -383,9 +521,6 @@ export class PictureInPictureToggleChild extends JSWindowActorChild {
     Services.prefs.addObserver(PIP_ENABLED_PREF, this.observerFunction);
     Services.prefs.addObserver(TOGGLE_FIRST_SEEN_PREF, this.observerFunction);
     Services.cpmm.sharedData.addEventListener("change", this);
-
-    this.urlbarToggleEligiblePipVideos = new WeakSet();
-    this.trackingVideos = new WeakSet();
   }
 
   receiveMessage(message) {
@@ -418,21 +553,7 @@ export class PictureInPictureToggleChild extends JSWindowActorChild {
     this.videoWrapper?.destroy();
     this.videoWrapper = null;
 
-    for (let video of ChromeUtils.nondeterministicGetWeakSetKeys(
-      this.urlbarToggleEligiblePipVideos
-    )) {
-      video.removeEventListener("emptied", this);
-      video.removeEventListener("loadedmetadata", this);
-      video.removeEventListener("durationchange", this);
-    }
-
-    for (let video of ChromeUtils.nondeterministicGetWeakSetKeys(
-      this.trackingVideos
-    )) {
-      video.removeEventListener("emptied", this);
-      video.removeEventListener("loadedmetadata", this);
-      video.removeEventListener("durationchange", this);
-    }
+    super.didDestroy();
 
     // ensure we don't access the state
     this.isDestroyed = true;
@@ -580,15 +701,6 @@ export class PictureInPictureToggleChild extends JSWindowActorChild {
         }
         break;
       }
-      case "UAWidgetSetupOrChange": {
-        if (
-          this.contentWindow.HTMLVideoElement.isInstance(event.target) &&
-          event.target.ownerDocument == this.document
-        ) {
-          this.registerVideo(event.target);
-        }
-        break;
-      }
       case "contextmenu": {
         if (this.toggleEnabled) {
           this.checkContextMenu(event);
@@ -635,12 +747,8 @@ export class PictureInPictureToggleChild extends JSWindowActorChild {
         this.onVisibilityChange(event);
         break;
       }
-      case "durationchange":
-      // Intentional fall-through
-      case "emptied":
-      // Intentional fall-through
-      case "loadedmetadata": {
-        this.updateUrlbarPipVideoEligibility(event.target);
+      default: {
+        super.handleEvent(event);
         break;
       }
     }
@@ -666,20 +774,12 @@ export class PictureInPictureToggleChild extends JSWindowActorChild {
 
     state.intersectionObserver.observe(video);
 
-    if (!lazy.PIP_URLBAR_BUTTON) {
-      return;
+    if (lazy.PIP_URLBAR_BUTTON) {
+      super.registerVideo(video);
     }
-
-    video.addEventListener("emptied", this);
-    video.addEventListener("loadedmetadata", this);
-    video.addEventListener("durationchange", this);
-
-    this.trackingVideos.add(video);
-
-    this.updateUrlbarPipVideoEligibility(video);
   }
 
-  updateUrlbarPipVideoEligibility(video) {
+  isVideoEligible(video) {
     // Bug 2041113: use a video wrapper to exclude YouTube preview videos
     // from being marked as urlbar PiP eligible videos. But only apply
     // the wrapper lazily if the hasUrlbarEligibilityOverride override exists.
@@ -689,55 +789,7 @@ export class PictureInPictureToggleChild extends JSWindowActorChild {
     }
     let isWrapperEligible =
       this.videoWrapper?.isUrlbarToggleEligible(video) ?? true;
-    let isEligible =
-      isWrapperEligible && PictureInPictureChild.videoIsPiPEligible(video);
-    if (isEligible) {
-      if (!this.urlbarToggleEligiblePipVideos.has(video)) {
-        this.urlbarToggleEligiblePipVideos.add(video);
-
-        let mutationObserver = new this.contentWindow.MutationObserver(
-          mutationList => {
-            this.handleEligiblePipVideoMutation(mutationList);
-          }
-        );
-        mutationObserver.observe(video.parentElement, { childList: true });
-      }
-    } else if (this.urlbarToggleEligiblePipVideos.has(video)) {
-      this.urlbarToggleEligiblePipVideos.delete(video);
-    }
-
-    let videos = ChromeUtils.nondeterministicGetWeakSetKeys(
-      this.urlbarToggleEligiblePipVideos
-    );
-
-    this.sendAsyncMessage("PictureInPicture:UpdateEligiblePipVideoCount", {
-      pipCount: videos.length,
-      pipDisabledCount: videos.reduce(
-        (accumulator, currentVal) =>
-          accumulator + (currentVal.disablePictureInPicture ? 1 : 0),
-        0
-      ),
-    });
-  }
-
-  handleEligiblePipVideoMutation(mutationList) {
-    for (let mutationRecord of mutationList) {
-      let video = mutationRecord.removedNodes[0];
-      this.urlbarToggleEligiblePipVideos.delete(video);
-    }
-
-    let videos = ChromeUtils.nondeterministicGetWeakSetKeys(
-      this.urlbarToggleEligiblePipVideos
-    );
-
-    this.sendAsyncMessage("PictureInPicture:UpdateEligiblePipVideoCount", {
-      pipCount: videos.length,
-      pipDisabledCount: videos.reduce(
-        (accumulator, currentVal) =>
-          accumulator + (currentVal.disablePictureInPicture ? 1 : 0),
-        0
-      ),
-    });
+    return isWrapperEligible && super.isVideoEligible(video);
   }
 
   urlbarToggle(eventExtraKeys) {
@@ -1670,6 +1722,12 @@ export class PictureInPictureChild extends JSWindowActorChild {
   // A reference to current WebVTT track currently displayed on the content window
   _currentWebVTTTrack = null;
 
+  // The TextTrackList currently observed for track lifecycle changes.
+  #textTrackList = null;
+
+  // Avoid registering duplicate wrapper observers on later setupTextTracks calls.
+  #captionChangeListenerRegistered = false;
+
   // A weak reference to the PictureInPictureWindow (the one exposed to web content)
   #weakPictureInPictureWindow;
 
@@ -1709,47 +1767,77 @@ export class PictureInPictureChild extends JSWindowActorChild {
     headStyleElement.setAttribute("rel", "stylesheet");
     headStyleElement.setAttribute(
       "href",
-      "chrome://global/skin/pictureinpicture/texttracks.css"
+      "resource://content-accessible/texttracks.css"
     );
     headStyleElement.setAttribute("type", "text/css");
     return headStyleElement;
   }
 
   /**
-   * Sets up Picture-in-Picture to support displaying text tracks from WebVTT
-   * or if WebVTT isn't supported we will register the caption change mutation observer if
-   * the site wrapper exists.
-   *
-   * If the originating video supports WebVTT, try to read the
-   * active track and cues. Display any active cues on the pip window
-   * right away if applicable.
+   * Listens for changes to the originating video's TextTrackList, including
+   * tracks added or removed after Picture-in-Picture opens, and displays any
+   * active WebVTT cues. A site wrapper caption observer may coexist with these
+   * listeners, but active WebVTT cues take priority over wrapper captions in
+   * PictureInPictureChildVideoWrapper.updatePiPTextTracks().
    *
    * @param originatingVideo {Element|null}
    *  The <video> being displayed in Picture-in-Picture mode, or null if that <video> no longer exists.
    */
   setupTextTracks(originatingVideo) {
-    const isWebVTTSupported = !!originatingVideo.textTracks?.length;
+    const textTracks = originatingVideo.textTracks;
 
-    if (!isWebVTTSupported) {
-      this.setUpCaptionChangeListener(originatingVideo);
-      return;
+    if (this.#textTrackList !== textTracks) {
+      this.removeTextTrackListeners(this.#textTrackList);
+      this.#textTrackList = textTracks;
+      this.addTextTrackListeners(this.#textTrackList);
     }
 
-    // Verify active track for originating video
+    this.syncWebVTTTextTrack(originatingVideo);
+
+    if (!this._currentWebVTTTrack && !this.#captionChangeListenerRegistered) {
+      this.setUpCaptionChangeListener(originatingVideo);
+    }
+  }
+
+  addTextTrackListeners(textTrackList) {
+    textTrackList?.addEventListener("change", this);
+    textTrackList?.addEventListener("addtrack", this);
+    textTrackList?.addEventListener("removetrack", this);
+  }
+
+  removeTextTrackListeners(textTrackList) {
+    textTrackList?.removeEventListener("change", this);
+    textTrackList?.removeEventListener("addtrack", this);
+    textTrackList?.removeEventListener("removetrack", this);
+  }
+
+  /**
+   * Updates the active WebVTT track for the current TextTrackList state.
+   *
+   * @param originatingVideo {Element}
+   *  The <video> being displayed in Picture-in-Picture mode.
+   */
+  syncWebVTTTextTrack(originatingVideo) {
+    const previousWebVTTTrack = this._currentWebVTTTrack;
+    this._currentWebVTTTrack?.removeEventListener(
+      "cuechange",
+      this.onCueChange
+    );
+
     this.setActiveTextTrack(originatingVideo.textTracks);
 
-    if (!this._currentWebVTTTrack) {
-      // If WebVTT track is invalid, try using a video wrapper
-      this.setUpCaptionChangeListener(originatingVideo);
+    if (this._currentWebVTTTrack) {
+      this._currentWebVTTTrack.addEventListener("cuechange", this.onCueChange);
+      this.updateWebVTTTextTracksDisplay(this._currentWebVTTTrack.activeCues);
       return;
     }
 
-    // Listen for changes in tracks and active cues
-    originatingVideo.textTracks.addEventListener("change", this);
-    this._currentWebVTTTrack.addEventListener("cuechange", this.onCueChange);
-
-    const cues = this._currentWebVTTTrack.activeCues;
-    this.updateWebVTTTextTracksDisplay(cues);
+    if (previousWebVTTTrack) {
+      this.updateWebVTTTextTracksDisplay(null);
+      if (!this.#captionChangeListenerRegistered) {
+        this.setUpCaptionChangeListener(originatingVideo);
+      }
+    }
   }
 
   /**
@@ -1771,16 +1859,11 @@ export class PictureInPictureChild extends JSWindowActorChild {
    *  The <video> being displayed in Picture-in-Picture mode, or null if that <video> no longer exists.
    */
   removeTextTracks(originatingVideo) {
-    const isWebVTTSupported = !!originatingVideo.textTracks;
-
     this.removeCaptionChangeListener(originatingVideo);
 
-    if (!isWebVTTSupported) {
-      return;
-    }
-
     // No longer listen for changes to tracks and active cues
-    originatingVideo.textTracks.removeEventListener("change", this);
+    this.removeTextTrackListeners(this.#textTrackList);
+    this.#textTrackList = null;
     this._currentWebVTTTrack?.removeEventListener(
       "cuechange",
       this.onCueChange
@@ -2114,43 +2197,22 @@ export class PictureInPictureChild extends JSWindowActorChild {
           let video = this.getWeakVideo();
           // We may want to keep the pip window open if the video
           // is still in DOM. But if video src is no longer defined,
-          // close Picture-in-Picture.
+          // or the video is no longer rendered, close Picture-in-Picture.
           this.emptiedTimeout = setTimeout(() => {
-            if (!video || !video.src) {
+            if (!video || !video.src || !video.checkVisibility()) {
               this.closePictureInPicture({ reason: "VideoElEmptied" });
             }
           }, lazy.EMPTIED_TIMEOUT_MS);
         }
         break;
       }
-      case "change": {
-        // Clear currently stored track data (webvtt support) before reading
-        // a new track.
-        if (this._currentWebVTTTrack) {
-          this._currentWebVTTTrack.removeEventListener(
-            "cuechange",
-            this.onCueChange
-          );
-          this._currentWebVTTTrack = null;
+      case "change":
+      case "addtrack":
+      case "removetrack": {
+        const originatingVideo = this.getWeakVideo();
+        if (originatingVideo && event.target === this.#textTrackList) {
+          this.syncWebVTTTextTrack(originatingVideo);
         }
-
-        const tracks = event.target;
-        this.setActiveTextTrack(tracks);
-        const isCurrentTrackAvailable = this._currentWebVTTTrack;
-
-        // If tracks are disabled or invalid while change occurs,
-        // remove text tracks from the pip window and stop here.
-        if (!isCurrentTrackAvailable || !tracks.length) {
-          this.updateWebVTTTextTracksDisplay(null);
-          return;
-        }
-
-        this._currentWebVTTTrack.addEventListener(
-          "cuechange",
-          this.onCueChange
-        );
-        const cues = this._currentWebVTTTrack.activeCues;
-        this.updateWebVTTTextTracksDisplay(cues);
         break;
       }
       case "timeupdate":
@@ -2461,12 +2523,14 @@ export class PictureInPictureChild extends JSWindowActorChild {
   setUpCaptionChangeListener(originatingVideo) {
     if (this.videoWrapper) {
       this.videoWrapper.setCaptionContainerObserver(originatingVideo, this);
+      this.#captionChangeListenerRegistered = true;
     }
   }
 
   removeCaptionChangeListener(originatingVideo) {
     if (this.videoWrapper) {
       this.videoWrapper.removeCaptionContainerObserver(originatingVideo, this);
+      this.#captionChangeListenerRegistered = false;
     }
   }
 
@@ -2567,15 +2631,32 @@ export class PictureInPictureChild extends JSWindowActorChild {
       }
     }
 
-    let loadPromise = new Promise(resolve => {
-      this.contentWindow.addEventListener("load", resolve, {
-        once: true,
-        mozSystemGroup: true,
-        capture: true,
+    // On Android the embedder has already loaded a document in the player session, so there is
+    // nothing to wait for. Reloading would swap the WindowGlobal and destroy this actor before
+    // it could reply to PictureInPicture:SetupPlayer.
+    if (AppConstants.platform != "android") {
+      let loadPromise = new Promise(resolve => {
+        this.contentWindow.addEventListener("load", resolve, {
+          once: true,
+          mozSystemGroup: true,
+          capture: true,
+        });
       });
-    });
-    this.contentWindow.location.reload();
-    await loadPromise;
+      this.contentWindow.location.reload();
+      await loadPromise;
+
+      // If the originating document went away while we were waiting, its
+      // pagehide already fired and trackOriginatingVideo would never hear it.
+      if (
+        Cu.isDeadWrapper(originatingVideo) ||
+        !originatingVideo.ownerDocument.isActive()
+      ) {
+        gOriginatingVideoMap.delete(originatingVideo);
+        this.weakVideo = null;
+        await this.closePictureInPicture({ reason: "Pagehide" });
+        return;
+      }
+    }
 
     // We're committed to adding the video to this window now. Ensure we track
     // the content window before we do so, so that the toggle actor can
@@ -2938,6 +3019,10 @@ export class PictureInPictureChild extends JSWindowActorChild {
     return this.#subtitlesEnabled;
   }
 
+  get hasActiveWebVTTTrack() {
+    return !!this._currentWebVTTTrack;
+  }
+
   set isSubtitlesEnabled(val) {
     if (val) {
       Glean.pictureinpicture.subtitlesShownSubtitles.record({
@@ -3121,6 +3206,10 @@ class PictureInPictureChildVideoWrapper {
    * be displayed as plain text.
    */
   updatePiPTextTracks(text, type) {
+    if (this.#PictureInPictureChild.hasActiveWebVTTTrack) {
+      return;
+    }
+
     if (!this.#PictureInPictureChild.isSubtitlesEnabled && text) {
       this.#PictureInPictureChild.isSubtitlesEnabled = true;
       this.#PictureInPictureChild.sendAsyncMessage(
