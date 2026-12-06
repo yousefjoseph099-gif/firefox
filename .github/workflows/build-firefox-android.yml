@@ -1,5 +1,4 @@
 name: Build Firefox for Android with built-in Parental Control
-
 on:
   workflow_dispatch:
   push:
@@ -12,6 +11,11 @@ env:
   ADDON_URL: https://addons.mozilla.org/firefox/downloads/file/4724939/parental_whitelist_control-1.6.0.xpi
   ADDON_ID: parental-whitelist@control.local
   ADDON_DIR: mobile/android/fenix/app/src/main/assets/extensions/parental-whitelist-control
+  # الإضافة الثانية: BlockNSFW (النسخة 2.0.10 من AMO). المعرّف الفعلي
+  # يُقرأ من manifest.json أثناء البناء؛ القيمة أدناه احتياطية فقط.
+  ADDON2_URL: https://addons.mozilla.org/firefox/downloads/file/5355430/blocknsfw_porn_adult_content-2.0.10.xpi
+  ADDON2_ID_FALLBACK: blocknsfw@extension.local
+  ADDON2_DIR: mobile/android/fenix/app/src/main/assets/extensions/blocknsfw
   # Forces mach/pip/gradle to flush output line-by-line instead of buffering
   # in big silent chunks, so the Actions log actually shows progress.
   PYTHONUNBUFFERED: "1"
@@ -39,7 +43,6 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
           df -h
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -52,30 +55,49 @@ jobs:
           curl -L -o /tmp/addon.xpi "$ADDON_URL"
           unzip -o /tmp/addon.xpi -d "$ADDON_DIR"
           test -f "$ADDON_DIR/manifest.json" && echo "OK: manifest.json found"
-
-      # ملاحظة: خطوة جديدة. نوع البناء debug (المستخدَم فعليًا في
-      # fenix:assembleDebug) لا يملك ملف تجاوز خاص به لاسم التطبيق، على
-      # عكس beta/nightly/release التي يملك كل منها ملف
-      # src/<variant>/res/values/static_strings.xml مستقلًا بقيمة
-      # "Firefox Beta" / "Firefox Nightly" / "Firefox". لذلك يسقط debug
-      # تلقائيًا إلى القيمة الافتراضية في src/main/res/values/static_strings.xml
-      # وهي حرفيًا "Firefox Fenix" — وهذا هو اسم التطبيق الذي يظهر فعليًا
-      # على الهاتف. هذه الخطوة تضيف نفس نوع ملف التجاوز، بنفس نمط الملفات
-      # الموجودة أصلًا في المستودع، مقصورًا على نوع البناء debug فقط —
-      # لا شيء آخر يتغيّر (main وباقي الأنواع تبقى كما هي).
-      - name: Brand the debug build as "Firefox" instead of "Firefox Fenix"
+      # خطوة (BlockNSFW): منفصلة تمامًا عن خطوة الإضافة الأولى أعلاه،
+      # بمجلد خاص بها، ولا تغيّر أي شيء من الخطوة السابقة. تفشل صراحةً
+      # إذا فشل التنزيل أو لم يوجد manifest.json، وتقرأ معرّف الإضافة
+      # الفعلي من الـ manifest بدل افتراضه.
+      - name: Download and unpack the second extension (BlockNSFW) into the app
         run: |
-          DIR="mobile/android/fenix/app/src/debug/res/values"
+          mkdir -p "$ADDON2_DIR"
+          curl --fail -L -o /tmp/addon2.xpi "$ADDON2_URL"
+          unzip -o /tmp/addon2.xpi -d "$ADDON2_DIR"
+          if [ ! -f "$ADDON2_DIR/manifest.json" ]; then
+            echo "::error::لم يتم العثور على manifest.json لإضافة BlockNSFW بعد فك الضغط."
+            exit 1
+          fi
+          echo "OK: manifest.json found (BlockNSFW)"
+          EXT_ID=$(jq -r '(.browser_specific_settings.gecko.id // .applications.gecko.id // empty)' "$ADDON2_DIR/manifest.json")
+          if [ -z "$EXT_ID" ]; then
+            echo "::warning::لا يوجد معرّف gecko داخل manifest.json، سيُستخدم المعرّف الاحتياطي: $ADDON2_ID_FALLBACK"
+            EXT_ID="$ADDON2_ID_FALLBACK"
+          fi
+          echo "BlockNSFW extension id: $EXT_ID"
+          echo "ADDON2_ID=$EXT_ID" >> "$GITHUB_ENV"
+      # ملاحظة: خطوة التسمية. نوع البناء الآن release (وليس debug)، وهو
+      # يملك أصلًا ملف src/release/res/values/static_strings.xml. هذه
+      # الخطوة تضمن أن قيمة app_name في ذلك الملف هي "Firefox" بالضبط
+      # (تعديل القيمة فقط دون المساس ببقية السلاسل في الملف)، وإن لم
+      # يوجد الملف تنشئه بنفس نمط التجاوز الذي كانت تستخدمه خطوة debug.
+      - name: Brand the release build as "Firefox"
+        run: |
+          DIR="mobile/android/fenix/app/src/release/res/values"
+          F="$DIR/static_strings.xml"
           mkdir -p "$DIR"
-          cat > "$DIR/static_strings.xml" <<'EOF'
+          if [ -f "$F" ]; then
+            sed -i -E 's|(<string name="app_name"[^>]*>)[^<]*(</string>)|\1Firefox\2|' "$F"
+          else
+            cat > "$F" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name" translatable="false">Firefox</string>
           </resources>
           EOF
-          echo "Wrote $DIR/static_strings.xml:"
-          cat "$DIR/static_strings.xml"
-
+          fi
+          echo "app_name في $F:"
+          grep -n 'name="app_name"' "$F"
       # ملاحظة: تم إصلاح هذه الخطوة بعد فشل حقيقي في compileDebugKotlin.
       # الإدراج القديم كان يستدعي `runtime.webExtensionController` — لكن
       # `runtime` في GeckoProvider.kt هو حقل مستوى-الكلاس النوعي المُحتمل
@@ -128,7 +150,48 @@ jobs:
           PYEOF
           echo "----- diff -----"
           git diff -- "$FILE"
-
+      # خطوة (BlockNSFW): نفس آلية الخطوة السابقة بالضبط، لكن
+      # كإدراج ثانٍ مستقل بعدها، بمجلد ومعرّف الإضافة الثانية. الخطوة
+      # السابقة لم تُعدَّل. الإدراجان يوضعان بعد سطر GeckoRuntime.create(...)
+      # نفسه وكلاهما يستخدم المتغيّر geckoRuntime، فلا تعارض بينهما.
+      # الشرط نفسه ينطبق هنا: إذا أُعيدت تسمية geckoRuntime في الكود
+      # الأصلي فيلزم تحديث الاسم في الخطوتين.
+      - name: Auto-wire the second built-in extension (BlockNSFW) into Fenix
+        run: |
+          FILE=$(find mobile/android/fenix -name "GeckoProvider.kt" | head -n1)
+          if [ -z "$FILE" ]; then
+            echo "::error::تعذّر إيجاد GeckoProvider.kt."
+            exit 1
+          fi
+          echo "الملف: $FILE"
+          python3 - "$FILE" "$ADDON2_ID" "$(basename "$ADDON2_DIR")" << 'PYEOF'
+          import sys, re
+          path, addon_id, dir_name = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(path, encoding="utf-8") as f:
+              content = f.read()
+          m = re.search(r'(GeckoRuntime\.create\([^)]*\))|(GeckoRuntime\.Builder.*?\.build\(\))', content, re.S)
+          if not m:
+              print("::error::تعذّر إيجاد نقطة إدراج آمنة في GeckoProvider.kt.")
+              sys.exit(1)
+          insertion = f'''
+          geckoRuntime.webExtensionController.ensureBuiltIn(
+              "resource://android/assets/extensions/{dir_name}/",
+              "{addon_id}"
+          ).accept({{ ext2 ->
+              ext2?.let {{ extension2 ->
+                  geckoRuntime.webExtensionController.setAllowedInPrivateBrowsing(extension2, true)
+              }}
+          }})
+          '''
+          idx = m.end()
+          content = content[:idx] + insertion + content[idx:]
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(content)
+          print("تم التعديل:", path)
+          PYEOF
+          echo "عدد استدعاءات ensureBuiltIn في الملف (المتوقع 2): $(grep -c 'ensureBuiltIn' "$FILE")"
+          echo "----- diff -----"
+          git diff -- "$FILE"
       # ---------------------------------------------------------------
       # Caching. First run still populates these from scratch (slow).
       # Every run AFTER that reuses them instead of re-downloading the
@@ -145,7 +208,6 @@ jobs:
           key: mozbuild-${{ runner.os }}-${{ hashFiles('python/mozboot/**') }}
           restore-keys: |
             mozbuild-${{ runner.os }}-
-
       - name: Cache pip / mach site virtualenvs
         uses: actions/cache@v4
         with:
@@ -155,7 +217,6 @@ jobs:
           key: mach-sites-${{ runner.os }}-${{ hashFiles('python/sites/*.txt') }}
           restore-keys: |
             mach-sites-${{ runner.os }}-
-
       - name: Cache Gradle
         uses: actions/cache@v4
         with:
@@ -165,14 +226,12 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-${{ runner.os }}-
-
       - name: Bootstrap for Android (artifact mode, non-interactive)
         run: |
           echo "Bootstrap start: $(date)"
           python3 ./mach --no-interactive bootstrap \
             --application-choice="GeckoView/Firefox for Android Artifact Mode"
           echo "Bootstrap end: $(date)"
-
       # ملاحظة: تم تغيير هذه الخطوة بالكامل. بدلًا من نسخ الملف إلى
       # .mozconfig (وهو ما تعارض مع ملف mozconfig آخر موجود مسبقًا في
       # الشجرة وسبّب خطأ "Multiple default mozconfig files present")،
@@ -188,7 +247,6 @@ jobs:
           echo "MOZCONFIG=$GITHUB_WORKSPACE/ci.mozconfig" >> "$GITHUB_ENV"
           echo "Using MOZCONFIG=$GITHUB_WORKSPACE/ci.mozconfig"
           cat "$GITHUB_WORKSPACE/ci.mozconfig"
-
       # ملاحظة: تمت إضافة TERM=dumb وخيارات Gradle للطباعة المسطّحة،
       # لأن الطرفية غير التفاعلية في Actions لا تعرض أشرطة التقدّم
       # التي يرسمها Gradle عبر رموز \r، فيبدو السجلّ "متجمّدًا" رغم
@@ -211,38 +269,26 @@ jobs:
           STATUS=$?
           echo "Build end: $(date)"
           exit $STATUS
-
-      # ملاحظة: تم تصحيح اسم المهمة هنا. الشجرة لا تحتوي مشروعًا فرعيًا
-      # اسمه ':fenix:app' — بل مشروع ':fenix' نفسه هو تطبيق أندرويد
-      # ('com.android.application') ومجلده مضبوط مباشرةً على
-      # mobile/android/fenix/app في settings.gradle الجذري:
-      #   include ':fenix'
-      #   project(':fenix').projectDir = .../mobile/android/fenix/app
-      # وهذا مؤكَّد أيضًا من مخرجات "./mach gradle projects" في التشغيلة
-      # السابقة: project ':fenix' - /mobile/android/fenix/app
-      # لذلك اسم المهمة الصحيح هو 'fenix:assembleDebug'، وليس
-      # 'fenix:app:assembleDebug' (الذي فشل بخطأ "project 'app' not
-      # found in project ':fenix'"). لا توجد نكهات إنتاج (product
-      # flavors) معرّفة في app/build.gradle، فقط أنواع بناء (debug,
-      # nightly, beta, release, benchmark) — لذا 'assembleDebug' وحدها
-      # كافية دون أي بادئة نكهة.
+      # ملاحظة: اسم المهمة الصحيح هو 'fenix:assembleRelease' (مشروع
+      # ':fenix' نفسه هو تطبيق أندرويد، وليس ':fenix:app'). تغيّر النوع من
+      # debug إلى release: نسخة release غير موقّعة افتراضيًا، لذلك تُوقَّع
+      # في خطوة مستقلة لاحقة (Sign the release APK) قبل النشر.
       - name: Build Fenix (Gradle)
         run: |
           set -o pipefail
           echo "Build Fenix start: $(date)" | tee -a build.log
-          if ./mach gradle fenix:assembleDebug --stacktrace 2>&1 | tee -a build.log; then
+          if ./mach gradle fenix:assembleRelease --stacktrace 2>&1 | tee -a build.log; then
             echo "Build Fenix end: $(date)" | tee -a build.log
           else
             STATUS=$?
             {
-              echo "::warning::فشلت fenix:assembleDebug. عرض المشاريع الفعلية المتاحة:"
+              echo "::warning::فشلت fenix:assembleRelease. عرض المشاريع الفعلية المتاحة:"
               ./mach gradle projects 2>&1 || true
               echo "عرض كل مهام assemble المتاحة فعليًا:"
               ./mach gradle tasks --all 2>&1 | grep -i assemble || true
             } | tee -a build.log
             exit $STATUS
           fi
-
       # يرفع السجلّ حتى لو انتهت المهلة أو أُلغيت المهمة، حتى تعرف
       # بالضبط أين توقفت في المرة القادمة.
       - name: Upload build log
@@ -253,39 +299,23 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      # ملاحظة: المسار الثابت السابق كان يفترض بنية مجلدات غير صحيحة
-      # (كان ناقصًا /build/، وهو المكان القياسي الذي يضع فيه Gradle
-      # مخرجات الـ APK). بدلًا من تخمين مسار ثابت آخر قد يكون خاطئًا
-      # أيضًا بسبب اختلاف اسم الـ variant، نبحث الآن في كامل مجلد
-      # obj-android-artifact ونطبع كل ما نجده، لتشخيص فوري بدل فشل أعمى.
-      # ملاحظة: البحث السابق كان واسعًا جدًا — --enable-project=mobile/android
-      # يبني كل التطبيقات التجريبية المرفقة مع GeckoView أيضًا (مثل
-      # MessagingExample)، وليس Fenix فقط. لذلك أضفنا شرط المسار */fenix/*
-      # حتى لا يلتقط أول ملف APK عشوائي، بل تحديدًا APK الخاص بـ Fenix.
-      #
-      # ملاحظة إضافية — إصلاح جوهري: app/build.gradle يعرّف splits.abi
-      # بثلاث معماريات: armeabi-v7a (32-بت، قديمة)، arm64-v8a (64-بت،
-      # الحديثة التي تستخدمها كل هواتف أندرويد تقريبًا اليوم)، وx86_64.
-      # لكن mozconfig-android-artifact يبني الكود الأصلي (native) لمعمارية
-      # aarch64-linux-android فقط. النتيجة: Gradle يُنتج فعليًا 3 ملفات
-      # APK منفصلة، لكن ملفي armeabi-v7a وx86_64 لا يحتويان مكتبة Gecko
-      # الأصلية على الإطلاق (لأننا لم نبنِ لهما) — أي أنهما معطوبان. أخذ
-      # "${apks[0]}" (الترتيب الأول كيفما جاء من find، غير مضمون) كان قد
-      # يلتقط بالضبط أحد هذين الملفين المعطوبين بدل نسخة arm64-v8a
-      # الفعلية العاملة. الآن نُفلتر صراحةً على arm64-v8a فقط.
-      - name: Locate and rename APK
+      # ملاحظة: نبحث الآن عن APK نوع release تحديدًا (مسار يحتوي /release/)
+      # داخل مجلد Fenix، ونُفلتر على arm64-v8a فقط، لأن mozconfig يبني الكود
+      # الأصلي لمعمارية aarch64-linux-android فقط، وأي معمارية أخرى من
+      # ملفات الـ splits لا تحتوي مكتبة Gecko الأصلية (أي معطوبة).
+      # الملف الناتج غير موقّع، ويُحفظ باسم unsigned.apk.
+      - name: Locate the unsigned release APK
         run: |
-          echo "Searching for the Fenix APK under obj-android-artifact..."
-          mapfile -t apks < <(find obj-android-artifact -iname "*.apk" -path "*/fenix/*" -not -path "*/androidTest/*" 2>/dev/null)
+          echo "Searching for the Fenix release APK under obj-android-artifact..."
+          mapfile -t apks < <(find obj-android-artifact -iname "*.apk" -path "*/fenix/*" -path "*/release/*" -not -path "*/androidTest/*" 2>/dev/null)
           if [ ${#apks[@]} -eq 0 ]; then
-            echo "::error::لم يتم العثور على أي ملف APK خاص بـ Fenix."
+            echo "::error::لم يتم العثور على أي ملف APK من نوع release خاص بـ Fenix."
             echo "All APKs found anywhere in the tree (for diagnosis):"
             find obj-android-artifact -name "*.apk" 2>/dev/null
             exit 1
           fi
-          echo "Fenix APK(s) found:"
+          echo "Fenix release APK(s) found:"
           printf '%s\n' "${apks[@]}"
-
           apk=""
           for candidate in "${apks[@]}"; do
             case "$candidate" in
@@ -295,18 +325,85 @@ jobs:
                 ;;
             esac
           done
-
           if [ -z "$apk" ]; then
             echo "::error::لم يتم العثور على نسخة arm64-v8a (64-بت) من الـ APK بين الملفات أعلاه."
             exit 1
           fi
-
           echo "Using arm64-v8a (64-bit) build: $apk"
-          cp "$apk" ./fenix-parental-control.apk
-
+          cp "$apk" ./unsigned.apk
+      # ملاحظة: التوقيع إلزامي لتثبيت نسخة release على الهاتف. ترتيب
+      # الأولوية لمفتاح التوقيع:
+      # 1) الأسرار الأربعة في Secrets (اختياري، الأكثر أمانًا).
+      # 2) ملف المفتاح المحفوظ في المستودع ci-signing/release.keystore.
+      # 3) إن لم يوجد أيٌّ منهما: يُولَّد مفتاح مرة واحدة ويُحفَظ تلقائيًا
+      #    في المستودع (commit)، فتُوقَّع كل البناءات التالية بنفس المفتاح،
+      #    وتُثبَّت كل نسخة فوق السابقة مع الحفاظ على بيانات التطبيق.
+      # تنبيه: إن كان المستودع عامًا (public) فالمفتاح الخاص يكون مرئيًا
+      # للجميع في الحالتين 2 و3.
+      - name: Sign the release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          SEARCH_DIRS="$HOME/.mozbuild /usr/local/lib/android/sdk"
+          APKSIGNER=$(find $SEARCH_DIRS -type f -name apksigner 2>/dev/null | sort -V | tail -n1)
+          ZIPALIGN=$(find $SEARCH_DIRS -type f -name zipalign 2>/dev/null | sort -V | tail -n1)
+          AAPT2=$(find $SEARCH_DIRS -type f -name aapt2 -path "*build-tools*" 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$APKSIGNER" ] || [ -z "$ZIPALIGN" ]; then
+            echo "::error::لم يتم العثور على apksigner أو zipalign في Android SDK."
+            exit 1
+          fi
+          echo "apksigner: $APKSIGNER"
+          echo "zipalign: $ZIPALIGN"
+          KS_REPO="ci-signing/release.keystore"
+          REPO_PASS="firefox-fork-signing-key"
+          NEW_KEY=0
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "استخدام مفتاح التوقيع من Secrets."
+            KS="$RUNNER_TEMP/release.keystore"
+            echo "$KEYSTORE_B64" | base64 -d > "$KS"
+            export KS_PASS="$KEYSTORE_PASSWORD" SIGN_ALIAS="$KEY_ALIAS" SIGN_KEY_PASS="$KEY_PASSWORD"
+          elif [ -f "$KS_REPO" ]; then
+            echo "استخدام مفتاح التوقيع المحفوظ في المستودع: $KS_REPO"
+            KS="$KS_REPO"
+            export KS_PASS="$REPO_PASS" SIGN_ALIAS="fork" SIGN_KEY_PASS="$REPO_PASS"
+          else
+            echo "لا يوجد مفتاح سابق. سيُولَّد مفتاح جديد مرة واحدة ويُحفَظ في المستودع."
+            mkdir -p ci-signing
+            KS="$KS_REPO"
+            export KS_PASS="$REPO_PASS" SIGN_ALIAS="fork" SIGN_KEY_PASS="$REPO_PASS"
+            keytool -genkeypair -keystore "$KS" -alias "$SIGN_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$SIGN_KEY_PASS" \
+              -dname "CN=Firefox Fork"
+            NEW_KEY=1
+          fi
+          "$ZIPALIGN" -f -p 4 unsigned.apk aligned.apk
+          "$APKSIGNER" sign --ks "$KS" --ks-key-alias "$SIGN_ALIAS" \
+            --ks-pass env:KS_PASS --key-pass env:SIGN_KEY_PASS \
+            --out firefox-parental-control.apk aligned.apk
+          "$APKSIGNER" verify --verbose firefox-parental-control.apk
+          if [ -n "$AAPT2" ]; then
+            "$AAPT2" dump badging firefox-parental-control.apk | grep -E "^package:|application-label:" || true
+          fi
+          if [ "$NEW_KEY" = "1" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f "$KS_REPO"
+            git commit -m "Add release signing key (generated once by CI)"
+            if git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"; then
+              echo "تم حفظ المفتاح في المستودع."
+            else
+              echo "::warning::تعذّر حفظ المفتاح في المستودع؛ البناء القادم سيولّد مفتاحًا جديدًا."
+            fi
+          fi
+          case "$KS" in "$RUNNER_TEMP"/*) rm -f "$KS" ;; esac
       - name: Publish APK as a downloadable Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: Fenix Parental Control build ${{ github.run_number }}
-          files: fenix-parental-control.apk
+          name: Firefox Parental Control build ${{ github.run_number }}
+          files: firefox-parental-control.apk
