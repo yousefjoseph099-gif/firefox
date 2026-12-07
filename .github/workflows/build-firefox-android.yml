@@ -23,16 +23,10 @@ env:
 jobs:
   build-android:
     runs-on: ubuntu-latest
-    # 360 minutes is the hard ceiling GitHub enforces on hosted runners —
-    # you cannot go higher than this without a self-hosted runner.
+    # 360 minutes is the hard ceiling GitHub enforces on hosted runners.
     timeout-minutes: 360
 
     steps:
-      # fetch-depth كان 1 سابقًا، وهذا يمنع "mach artifact install" من
-      # إيجاد أي التزام (commit) بنته أتمتة موزيلا فعليًا، لأنه لا توجد
-      # أي تاريخ محلي للبحث فيه سوى القمة نفسها — وهو بالضبط سبب خطأ
-      # "Tried 2 pushheads, no built artifacts found". رفع العمق إلى
-      # 100 يمنح mach فرصة إيجاد أقرب مراجعة معروفة لموزيلا.
       - name: Checkout fork
         uses: actions/checkout@v4
         with:
@@ -43,6 +37,19 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
           df -h
+
+      # جديد: ملف swap بحجم 10GB على القرص المؤقت /mnt لتفادي قتل
+      # العملية (exit code 143) عند ضغط الذاكرة أثناء R8 والتغليف.
+      - name: Add swap space
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 10G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+          df -h /mnt
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -55,10 +62,7 @@ jobs:
           curl -L -o /tmp/addon.xpi "$ADDON_URL"
           unzip -o /tmp/addon.xpi -d "$ADDON_DIR"
           test -f "$ADDON_DIR/manifest.json" && echo "OK: manifest.json found"
-      # خطوة (BlockNSFW): منفصلة تمامًا عن خطوة الإضافة الأولى أعلاه،
-      # بمجلد خاص بها، ولا تغيّر أي شيء من الخطوة السابقة. تفشل صراحةً
-      # إذا فشل التنزيل أو لم يوجد manifest.json، وتقرأ معرّف الإضافة
-      # الفعلي من الـ manifest بدل افتراضه.
+
       - name: Download and unpack the second extension (BlockNSFW) into the app
         run: |
           mkdir -p "$ADDON2_DIR"
@@ -76,11 +80,7 @@ jobs:
           fi
           echo "BlockNSFW extension id: $EXT_ID"
           echo "ADDON2_ID=$EXT_ID" >> "$GITHUB_ENV"
-      # ملاحظة: خطوة التسمية. نوع البناء الآن release (وليس debug)، وهو
-      # يملك أصلًا ملف src/release/res/values/static_strings.xml. هذه
-      # الخطوة تضمن أن قيمة app_name في ذلك الملف هي "Firefox" بالضبط
-      # (تعديل القيمة فقط دون المساس ببقية السلاسل في الملف)، وإن لم
-      # يوجد الملف تنشئه بنفس نمط التجاوز الذي كانت تستخدمه خطوة debug.
+
       - name: Brand the release build as "Firefox"
         run: |
           DIR="mobile/android/fenix/app/src/release/res/values"
@@ -98,21 +98,7 @@ jobs:
           fi
           echo "app_name في $F:"
           grep -n 'name="app_name"' "$F"
-      # ملاحظة: تم إصلاح هذه الخطوة بعد فشل حقيقي في compileDebugKotlin.
-      # الإدراج القديم كان يستدعي `runtime.webExtensionController` — لكن
-      # `runtime` في GeckoProvider.kt هو حقل مستوى-الكلاس النوعي المُحتمل
-      # قيمته null (`private var runtime: GeckoRuntime? = null`) ولا
-      # يُسنَد إلا بعد عودة الدالة، وليس هو نفس الغرض الذي أُنشئ للتو عند
-      # نقطة الإدراج. القيمة الصحيحة غير القابلة لـ null في تلك النقطة
-      # هي المتغيّر المحلي `geckoRuntime` من:
-      #   val geckoRuntime = GeckoRuntime.create(context, runtimeSettings)
-      # كما أن `.accept { ext -> ... }` يُعيد `WebExtension?` قابلة لـ
-      # null فعليًا (نتائج GeckoResult غير المتزامنة قد تكتمل بـ null
-      # حتى مع معامل نوع غير قابل لـ null)، لذا يلزم فحصها بأمان قبل
-      # تمريرها إلى setAllowedInPrivateBrowsing التي تتطلب قيمة غير null.
-      # هذا الإصلاح يستهدف تحديدًا شكل الشيفرة الحالي في هذا المستودع
-      # (GeckoRuntime.create مُسندة إلى val اسمه geckoRuntime) — إذا
-      # أعاد موزيلا تسمية هذا المتغيّر مستقبلًا فسيلزم تحديث هذا الاسم هنا.
+
       - name: Auto-wire the built-in extension into Fenix
         run: |
           FILE=$(find mobile/android/fenix -name "GeckoProvider.kt" | head -n1)
@@ -126,8 +112,6 @@ jobs:
           path, addon_id = sys.argv[1], sys.argv[2]
           with open(path, encoding="utf-8") as f:
               content = f.read()
-          # يطابق إما GeckoRuntime.create(...) الحديثة أو نمط
-          # .Builder()....build() الأقدم، أيهما موجودًا فعليًا.
           m = re.search(r'(GeckoRuntime\.create\([^)]*\))|(GeckoRuntime\.Builder.*?\.build\(\))', content, re.S)
           if not m:
               print("::error::تعذّر إيجاد نقطة إدراج آمنة في GeckoProvider.kt.")
@@ -150,12 +134,7 @@ jobs:
           PYEOF
           echo "----- diff -----"
           git diff -- "$FILE"
-      # خطوة (BlockNSFW): نفس آلية الخطوة السابقة بالضبط، لكن
-      # كإدراج ثانٍ مستقل بعدها، بمجلد ومعرّف الإضافة الثانية. الخطوة
-      # السابقة لم تُعدَّل. الإدراجان يوضعان بعد سطر GeckoRuntime.create(...)
-      # نفسه وكلاهما يستخدم المتغيّر geckoRuntime، فلا تعارض بينهما.
-      # الشرط نفسه ينطبق هنا: إذا أُعيدت تسمية geckoRuntime في الكود
-      # الأصلي فيلزم تحديث الاسم في الخطوتين.
+
       - name: Auto-wire the second built-in extension (BlockNSFW) into Fenix
         run: |
           FILE=$(find mobile/android/fenix -name "GeckoProvider.kt" | head -n1)
@@ -192,11 +171,9 @@ jobs:
           echo "عدد استدعاءات ensureBuiltIn في الملف (المتوقع 2): $(grep -c 'ensureBuiltIn' "$FILE")"
           echo "----- diff -----"
           git diff -- "$FILE"
+
       # ---------------------------------------------------------------
-      # Caching. First run still populates these from scratch (slow).
-      # Every run AFTER that reuses them instead of re-downloading the
-      # Android SDK/NDK, rust toolchain, pip packages and Gradle deps —
-      # this is what turns a 1h28m bootstrap into a few minutes.
+      # Caching
       # ---------------------------------------------------------------
       - name: Cache mozbuild toolchain (Android SDK/NDK, rustup)
         uses: actions/cache@v4
@@ -208,6 +185,7 @@ jobs:
           key: mozbuild-${{ runner.os }}-${{ hashFiles('python/mozboot/**') }}
           restore-keys: |
             mozbuild-${{ runner.os }}-
+
       - name: Cache pip / mach site virtualenvs
         uses: actions/cache@v4
         with:
@@ -217,6 +195,7 @@ jobs:
           key: mach-sites-${{ runner.os }}-${{ hashFiles('python/sites/*.txt') }}
           restore-keys: |
             mach-sites-${{ runner.os }}-
+
       - name: Cache Gradle
         uses: actions/cache@v4
         with:
@@ -226,32 +205,23 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-${{ runner.os }}-
+
       - name: Bootstrap for Android (artifact mode, non-interactive)
         run: |
           echo "Bootstrap start: $(date)"
           python3 ./mach --no-interactive bootstrap \
             --application-choice="GeckoView/Firefox for Android Artifact Mode"
           echo "Bootstrap end: $(date)"
-      # ملاحظة: تم تغيير هذه الخطوة بالكامل. بدلًا من نسخ الملف إلى
-      # .mozconfig (وهو ما تعارض مع ملف mozconfig آخر موجود مسبقًا في
-      # الشجرة وسبّب خطأ "Multiple default mozconfig files present")،
-      # نُنشئ ملفًا بمسار مخصص ونوجّه إليه عبر متغيّر البيئة MOZCONFIG،
-      # ما يتجاوز آلية الاكتشاف التلقائي تمامًا ويمنع تكرار هذا الخطأ.
+
       - name: Apply Android artifact mozconfig
         run: |
           cat mozconfig-android-artifact > "$GITHUB_WORKSPACE/ci.mozconfig"
           # بناء arm64 فقط — يغطي فعليًا كل هواتف أندرويد الحديثة.
-          # هذا أكبر عامل لتقليل وقت البناء؛ احذف هذا السطر إذا كنت
-          # فعلًا بحاجة لبناء armv7/x86/x86_64 أيضًا.
           echo 'ac_add_options --target=aarch64-linux-android' >> "$GITHUB_WORKSPACE/ci.mozconfig"
           echo "MOZCONFIG=$GITHUB_WORKSPACE/ci.mozconfig" >> "$GITHUB_ENV"
           echo "Using MOZCONFIG=$GITHUB_WORKSPACE/ci.mozconfig"
           cat "$GITHUB_WORKSPACE/ci.mozconfig"
-      # ملاحظة: تمت إضافة TERM=dumb وخيارات Gradle للطباعة المسطّحة،
-      # لأن الطرفية غير التفاعلية في Actions لا تعرض أشرطة التقدّم
-      # التي يرسمها Gradle عبر رموز \r، فيبدو السجلّ "متجمّدًا" رغم
-      # أن البناء مستمر فعليًا. كما أضفنا نبضة (heartbeat) كل دقيقتين
-      # كدليل حي مستقل عن سلوك أي أداة بناء.
+
       - name: Build (verbose, with heartbeat)
         env:
           TERM: dumb
@@ -269,15 +239,35 @@ jobs:
           STATUS=$?
           echo "Build end: $(date)"
           exit $STATUS
-      # ملاحظة: اسم المهمة الصحيح هو 'fenix:assembleRelease' (مشروع
-      # ':fenix' نفسه هو تطبيق أندرويد، وليس ':fenix:app'). تغيّر النوع من
-      # debug إلى release: نسخة release غير موقّعة افتراضيًا، لذلك تُوقَّع
-      # في خطوة مستقلة لاحقة (Sign the release APK) قبل النشر.
+
+      # جديد: إعدادات ذاكرة Gradle/Kotlin + إيقاف أي daemons متبقية
+      # من الخطوة السابقة قبل بدء بناء Fenix.
+      - name: Tune Gradle memory
+        run: |
+          pkill -f GradleDaemon || true
+          pkill -f KotlinCompileDaemon || true
+          cat >> mobile/android/gradle.properties <<'EOF'
+
+          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC
+          kotlin.daemon.jvmargs=-Xmx2g
+          org.gradle.workers.max=2
+          org.gradle.parallel=false
+          org.gradle.daemon=false
+          EOF
+          free -h
+
+      # تغيير: تعطيل مهام lintVital (فحص جودة فقط، لا يؤثر على الـ APK)
+      # وتحديد عدد العمال وحجم الـ heap لتفادي نفاد الذاكرة.
       - name: Build Fenix (Gradle)
+        env:
+          TERM: dumb
+          GRADLE_OPTS: "-Dorg.gradle.console=plain -Dorg.gradle.daemon=false -Xmx3g"
         run: |
           set -o pipefail
           echo "Build Fenix start: $(date)" | tee -a build.log
-          if ./mach gradle fenix:assembleRelease --stacktrace 2>&1 | tee -a build.log; then
+          if ./mach gradle fenix:assembleRelease \
+              -x lintVitalRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease \
+              --max-workers=2 --stacktrace 2>&1 | tee -a build.log; then
             echo "Build Fenix end: $(date)" | tee -a build.log
           else
             STATUS=$?
@@ -289,8 +279,15 @@ jobs:
             } | tee -a build.log
             exit $STATUS
           fi
-      # يرفع السجلّ حتى لو انتهت المهلة أو أُلغيت المهمة، حتى تعرف
-      # بالضبط أين توقفت في المرة القادمة.
+
+      # جديد: تشخيص الذاكرة والقرص عند الفشل لمعرفة السبب بدقة.
+      - name: Diagnose memory and disk on failure
+        if: failure()
+        run: |
+          free -h || true
+          df -h || true
+          sudo dmesg 2>/dev/null | grep -iE "out of memory|killed process|oom" | tail -n 20 || true
+
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
@@ -299,11 +296,6 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      # ملاحظة: نبحث الآن عن APK نوع release تحديدًا (مسار يحتوي /release/)
-      # داخل مجلد Fenix، ونُفلتر على arm64-v8a فقط، لأن mozconfig يبني الكود
-      # الأصلي لمعمارية aarch64-linux-android فقط، وأي معمارية أخرى من
-      # ملفات الـ splits لا تحتوي مكتبة Gecko الأصلية (أي معطوبة).
-      # الملف الناتج غير موقّع، ويُحفظ باسم unsigned.apk.
       - name: Locate the unsigned release APK
         run: |
           echo "Searching for the Fenix release APK under obj-android-artifact..."
@@ -331,15 +323,7 @@ jobs:
           fi
           echo "Using arm64-v8a (64-bit) build: $apk"
           cp "$apk" ./unsigned.apk
-      # ملاحظة: التوقيع إلزامي لتثبيت نسخة release على الهاتف. ترتيب
-      # الأولوية لمفتاح التوقيع:
-      # 1) الأسرار الأربعة في Secrets (اختياري، الأكثر أمانًا).
-      # 2) ملف المفتاح المحفوظ في المستودع ci-signing/release.keystore.
-      # 3) إن لم يوجد أيٌّ منهما: يُولَّد مفتاح مرة واحدة ويُحفَظ تلقائيًا
-      #    في المستودع (commit)، فتُوقَّع كل البناءات التالية بنفس المفتاح،
-      #    وتُثبَّت كل نسخة فوق السابقة مع الحفاظ على بيانات التطبيق.
-      # تنبيه: إن كان المستودع عامًا (public) فالمفتاح الخاص يكون مرئيًا
-      # للجميع في الحالتين 2 و3.
+
       - name: Sign the release APK
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
@@ -401,6 +385,7 @@ jobs:
             fi
           fi
           case "$KS" in "$RUNNER_TEMP"/*) rm -f "$KS" ;; esac
+
       - name: Publish APK as a downloadable Release
         uses: softprops/action-gh-release@v2
         with:
